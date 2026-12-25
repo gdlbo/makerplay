@@ -689,6 +689,176 @@ class CommonJsNodeFsScriptTest {
     }
 
     @Test
+    fun `desktop compatibility shims answer with inert documented shapes`() {
+        runHarness(
+            """
+            const req = globalThis.require;
+            for (const name of ["electron", "greenworks", "steamworks", "steamworks.js", "dns",
+              "dns/promises", "domain", "vm", "tty", "timers", "timers/promises",
+              "stream/promises", "stream/consumers", "localforage", "adm-zip"]) {
+              const loaded = req(name);
+              assert.ok(loaded != null && (typeof loaded === "object" || typeof loaded === "function"), name);
+            }
+
+            const electron = req("electron");
+            assert.equal(await electron.ipcRenderer.invoke("channel", 1), undefined);
+            electron.ipcRenderer.send("channel", 1);
+            assert.equal(electron.ipcRenderer.sendSync("channel"), undefined);
+            await electron.shell.openExternal("https://example.com");
+            assert.deepEqual(await electron.dialog.showOpenDialog({}), { canceled: true, filePaths: [] });
+            assert.equal((await electron.dialog.showSaveDialog({})).canceled, true);
+            electron.clipboard.writeText("hello");
+            assert.equal(electron.clipboard.readText(), "hello");
+            assert.equal(electron.app.getPath("userData"), "/data");
+            assert.equal(electron.app.isReady(), true);
+            await electron.app.whenReady();
+            const win = electron.remote.getCurrentWindow();
+            win.setTitle("Game");
+            assert.equal(win.getTitle(), "Game");
+            assert.equal(win.isDestroyed(), false);
+            assert.equal(typeof new electron.BrowserWindow({ width: 800, height: 600 }).loadURL, "function");
+
+            const greenworks = req("greenworks");
+            assert.equal(greenworks.initAPI(), true);
+            assert.equal(greenworks.isSteamRunning(), true);
+            await new Promise((resolve, reject) =>
+              greenworks.activateAchievement("ACH_TEST", resolve, reject));
+            assert.equal(await new Promise((resolve, reject) =>
+              greenworks.getAchievement("ACH_TEST", resolve, reject)), true);
+            assert.deepEqual(greenworks.getAchievementNames(), ["ACH_TEST"]);
+            greenworks.setStat("wins", 3);
+            assert.equal(greenworks.getStatInt("wins"), 3);
+            assert.equal(greenworks.isSubscribedApp(), true);
+            assert.equal(greenworks.getFriendCount(), 0);
+            await new Promise((resolve, reject) =>
+              greenworks.saveTextToFile("cloud.txt", "data", resolve, reject));
+            assert.equal(await new Promise((resolve, reject) =>
+              greenworks.readTextFromFile("cloud.txt", resolve, reject)), "data");
+
+            const steam = req("steamworks.js").init(480);
+            assert.equal(steam.localplayer.getName(), "Player");
+            assert.equal(typeof steam.localplayer.getSteamId().steamId64, "bigint");
+            assert.equal(steam.achievement.isActivated("ACH_TEST"), true);
+            assert.equal(steam.achievement.activate("ACH_TWO"), true);
+            assert.equal(steam.stats.getInt("wins"), 3);
+            assert.equal(steam.cloud.readFile("cloud.txt"), "data");
+            assert.equal(steam.apps.isSubscribedApp(), true);
+            steam.callback.register(0, () => {}).disconnect();
+
+            const dns = req("dns");
+            const local = await new Promise((resolve, reject) =>
+              dns.lookup("localhost", (error, address, family) =>
+                error ? reject(error) : resolve([address, family])));
+            assert.deepEqual(local, ["127.0.0.1", 4]);
+            const dnsError = await new Promise((resolve) =>
+              dns.resolve4("example.com", (error) => resolve(error)));
+            assert.equal(dnsError.code, "ENOTFOUND");
+            assert.deepEqual(await req("dns/promises").lookup("127.0.0.1"),
+              { address: "127.0.0.1", family: 4 });
+            await assert.rejects(req("dns/promises").resolveTxt("example.com"),
+              (error) => error.code === "ENOTFOUND");
+            assert.deepEqual(new dns.Resolver().getServers(), []);
+
+            const domain = req("domain").create();
+            assert.equal(domain.run(() => 42), 42);
+            const domainErrors = [];
+            domain.on("error", (error) => domainErrors.push(error.message));
+            domain.run(() => { throw new Error("boom"); });
+            assert.deepEqual(domainErrors, ["boom"]);
+            assert.equal(domain.bind((a, b) => a + b)(2, 3), 5);
+            assert.equal(domain.intercept((value) => value * 2)(null, 21), 42);
+
+            const vm = req("vm");
+            assert.equal(vm.runInThisContext("1 + 2"), 3);
+            const sandbox = vm.createContext({ x: 10 });
+            assert.equal(vm.isContext(sandbox), true);
+            assert.equal(vm.runInContext("x + 5", sandbox), 15);
+            assert.equal(new vm.Script("x * 2").runInNewContext({ x: 4 }), 8);
+            assert.equal(vm.compileFunction("return a + b;", ["a", "b"])(1, 2), 3);
+
+            const tty = req("tty");
+            assert.equal(tty.isatty(1), false);
+            const ttyOut = new tty.WriteStream(1);
+            assert.equal(ttyOut.isTTY, false);
+            assert.deepEqual(ttyOut.getWindowSize(), [80, 24]);
+            ttyOut.write("log line");
+            ttyOut.end();
+
+            const timers = req("timers");
+            const handle = timers.setTimeout(() => {}, 1000);
+            assert.equal(handle.hasRef(), true);
+            handle.unref();
+            assert.equal(handle.hasRef(), false);
+            timers.clearTimeout(handle);
+            assert.equal(await req("timers/promises").setTimeout(1, "done"), "done");
+            const ticks = [];
+            for await (const tick of req("timers/promises").setInterval(1, "tick")) {
+              ticks.push(tick);
+              if (ticks.length === 2) break;
+            }
+            assert.deepEqual(ticks, ["tick", "tick"]);
+
+            const { Readable } = req("stream");
+            const source = new Readable({ read() { this.push("abc"); this.push(null); } });
+            assert.equal(await req("stream/consumers").text(source), "abc");
+            assert.equal(typeof req("stream/promises").pipeline, "function");
+
+            const localforage = req("localforage");
+            await localforage.setItem("save", { level: 7 });
+            assert.deepEqual(await localforage.getItem("save"), { level: 7 });
+            assert.equal(await localforage.getItem("missing"), null);
+            assert.equal(await localforage.length(), 1);
+            assert.deepEqual(await localforage.keys(), ["save"]);
+            const seen = [];
+            await localforage.iterate((value, key, number) => seen.push([key, value.level, number]));
+            assert.deepEqual(seen, [["save", 7, 1]]);
+            const other = localforage.createInstance({ name: "other" });
+            assert.equal(await other.length(), 0);
+            await localforage.removeItem("save");
+            assert.equal(await localforage.length(), 0);
+
+            const AdmZip = req("adm-zip");
+            const zip = new AdmZip();
+            zip.addFile("data/hello.txt", Buffer.from("hello zip"));
+            zip.addFile("empty/", Buffer.alloc(0));
+            assert.equal(zip.getEntryCount(), 2);
+            assert.equal(zip.readAsText("data/hello.txt"), "hello zip");
+            const reparsed = new AdmZip(zip.toBuffer());
+            assert.equal(reparsed.readAsText("data/hello.txt"), "hello zip");
+            assert.equal(reparsed.getEntry("empty/").isDirectory, true);
+            assert.equal(reparsed.readFile("missing.txt"), null);
+
+            // A deflated entry built with node's zlib must inflate through the shim.
+            const nodeZlib = require("node:zlib");
+            const payload = Buffer.from("deflated payload ".repeat(20));
+            const compressed = nodeZlib.deflateRawSync(payload);
+            const name = Buffer.from("packed.txt");
+            const localHeader = Buffer.alloc(30);
+            localHeader.writeUInt32LE(0x04034b50, 0);
+            localHeader.writeUInt16LE(8, 8);
+            localHeader.writeUInt32LE(compressed.length, 18);
+            localHeader.writeUInt32LE(payload.length, 22);
+            localHeader.writeUInt16LE(name.length, 26);
+            const central = Buffer.alloc(46);
+            central.writeUInt32LE(0x02014b50, 0);
+            central.writeUInt16LE(8, 10);
+            central.writeUInt32LE(compressed.length, 20);
+            central.writeUInt32LE(payload.length, 24);
+            central.writeUInt16LE(name.length, 28);
+            const end = Buffer.alloc(22);
+            end.writeUInt32LE(0x06054b50, 0);
+            end.writeUInt16LE(1, 8);
+            end.writeUInt16LE(1, 10);
+            end.writeUInt32LE(central.length + name.length, 12);
+            end.writeUInt32LE(localHeader.length + name.length + compressed.length, 16);
+            const deflated = new AdmZip(Buffer.concat(
+              [localHeader, name, compressed, central, name, end]));
+            assert.equal(deflated.readAsText("packed.txt"), payload.toString());
+            """,
+        )
+    }
+
+    @Test
     fun `builtins required by the example games resolve`() {
         runHarness(
             """
@@ -884,6 +1054,7 @@ class CommonJsNodeFsScriptTest {
             "commonjs/host.js",
             "commonjs/unsupported.js",
             "commonjs/nw.js",
+            "commonjs/compat-shims.js",
             "commonjs/loader.js",
         )
     }

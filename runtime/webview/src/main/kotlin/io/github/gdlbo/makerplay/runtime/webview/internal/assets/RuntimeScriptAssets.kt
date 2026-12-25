@@ -85,6 +85,7 @@ internal object RuntimeScriptAssets {
         "runtime/commonjs/host.js",
         "runtime/commonjs/unsupported.js",
         "runtime/commonjs/nw.js",
+        "runtime/commonjs/compat-shims.js",
         "runtime/commonjs/loader.js",
     )
 
