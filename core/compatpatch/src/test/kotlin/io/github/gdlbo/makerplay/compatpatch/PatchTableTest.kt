@@ -86,7 +86,7 @@ class PatchTableTest {
                 literalPatch(
                     id = "first",
                     find = "start()",
-                    replace = "markerInserted();",
+                    replace = "markerInserted()",
                 ),
                 literalPatch(
                     id = "second",

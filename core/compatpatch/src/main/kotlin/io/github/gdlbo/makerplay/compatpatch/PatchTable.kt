@@ -267,9 +267,9 @@ private class MarkerAutomaton(private val markers: List<String>) {
     private val rootTransitions = IntArray(ASCII_SIZE) { -1 }
 
     init {
-        transitions += HashMap()
-        failure += 0
-        output += mutableListOf()
+        transitions.add(HashMap())
+        failure.add(0)
+        output.add(mutableListOf())
         markers.forEachIndexed { markerIndex, marker ->
             var node = 0
             for (char in marker) {
@@ -279,9 +279,9 @@ private class MarkerAutomaton(private val markers: List<String>) {
                 } else {
                     val created = transitions.size
                     transitions[node][char] = created
-                    transitions += HashMap()
-                    failure += 0
-                    output += mutableListOf()
+                    transitions.add(HashMap())
+                    failure.add(0)
+                    output.add(mutableListOf())
                     created
                 }
             }
