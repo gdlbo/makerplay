@@ -66,7 +66,11 @@ impl AudioPlayback {
 }
 /// Playback collection owned by the native frame loop.
 #[derive(Default)]
-pub struct AudioMixer { voices: Vec<(i32, AudioPlayback, f32, Option<(i32,i32)>)> }
+pub struct AudioMixer {
+    voices: Vec<(i32, AudioPlayback, f32, Option<(i32,i32)>)>,
+    /// Lazily opened deployment archives for BGM/SE stored in `.wolf` files.
+    archives: Option<(std::path::PathBuf, crate::wolfformat::archive::DeploymentArchives)>,
+}
 impl AudioMixer {
     pub fn play(&mut self, root: &std::path::Path, request: &crate::sound_command::SoundRequest) -> Result<(), String> {
         if request.resource_id == 0xFFFF {
@@ -89,10 +93,24 @@ impl AudioMixer {
             return Err("invalid sound volume/frequency".into());
         }
         if self.voices.len() >= 128 { return Err("native audio voice limit reached".into()); }
-        if !crate::deployment_files::file_exists(root, &request.data_path)? {
-            return Err(format!("sound file missing: {}", request.data_path));
-        }
-        let mut decoded = crate::audio::decode_file(&root.join(&request.data_path))?;
+        let mut decoded = if crate::deployment_files::file_exists(root, &request.data_path)? {
+            crate::audio::decode_file(&root.join(&request.data_path))?
+        } else {
+            // Archive-only deployments keep BGM/SE inside `.wolf` files.
+            if self.archives.as_ref().is_none_or(|(cached_root, _)| cached_root != root) {
+                self.archives = Some((
+                    root.to_path_buf(),
+                    crate::wolfformat::archive::DeploymentArchives::open(root, None)?,
+                ));
+            }
+            let (_, archives) = self.archives.as_ref().unwrap();
+            let bytes = archives.read(&request.data_path)
+                .map_err(|_| format!("sound file missing: {}", request.data_path))?;
+            let extension = std::path::Path::new(&request.data_path)
+                .extension()
+                .and_then(|value| value.to_str());
+            crate::audio::decode_bytes(&bytes, extension)?
+        };
         decoded.sample_rate = u32::try_from(u64::from(decoded.sample_rate) * request.frequency_percent as u64 / 100)
             .map_err(|_| "sound frequency overflow")?;
         let voice = AudioPlayback::start(decoded, request.looping, request.volume_percent as f32 / 100.0)?;

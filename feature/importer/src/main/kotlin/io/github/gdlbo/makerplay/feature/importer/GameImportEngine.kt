@@ -3,8 +3,7 @@ package io.github.gdlbo.makerplay.feature.importer
 import io.github.gdlbo.makerplay.model.GameSummary
 import io.github.gdlbo.makerplay.model.defaultBackendId
 import io.github.gdlbo.makerplay.vfs.GameFileIndex
-import io.github.gdlbo.makerplay.wolfformat.WolfArchiveReader
-import io.github.gdlbo.makerplay.wolfformat.WolfFormatException
+import io.github.gdlbo.makerplay.wolfformat.WolfArchiveProbe
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -296,20 +295,23 @@ class GameImportEngine(
         return entries
     }
 
-    /** Rejects deployments whose `.wolf` archives cannot be read without an external key. */
+    /**
+     * Rejects `.wolf` archives in families the runtime reader does not
+     * implement. Header probing only: table/entry decoding happens in the
+     * Rust reader at launch, including custom keys from `Game.dat` and Pro
+     * key archives beside the data archives.
+     */
     private fun validateWolfArchives(root: File) {
-        root.walkTopDown()
+        val archives = root.walkTopDown()
             .filter { it.isFile && it.extension.equals("wolf", true) }
-            .forEach { file ->
-                try {
-                    WolfArchiveReader(file).entries()
-                } catch (e: WolfFormatException) {
-                    throw ImportFailure(
-                        "The game data is stored in encrypted archives; " +
-                            "decryption is not supported.",
-                    )
-                }
-            }
+            .toList()
+        val hasDataArchive = archives.any { !WolfArchiveProbe.isProKeyArchiveName(it.name) }
+        for (file in archives) {
+            val rejection = WolfArchiveProbe.probe(file, hasDataArchive) ?: continue
+            throw ImportFailure(
+                "The game data archive ${file.name} is not supported: $rejection.",
+            )
+        }
     }
 
     private fun validateRelativePath(path: String) {

@@ -1,16 +1,21 @@
 package io.github.gdlbo.makerplay.runtime.wolf
 
+import io.github.gdlbo.makerplay.wolfformat.GameDat
 import io.github.gdlbo.makerplay.wolfformat.GameDataSource
-import io.github.gdlbo.makerplay.wolfformat.WolfArchiveReader
 import io.github.gdlbo.makerplay.wolfformat.WolfFormatException
 import java.io.File
 
 /**
- * Data source for deployments that store everything inside encrypted `.wolf`
- * archives (no loose data files). Plain files still win when present.
+ * Data source for deployments that store data inside `.wolf` archives.
+ * Plain files still win when present; archive entries are read through the
+ * Rust reader, which handles legacy DX3-DX6, classic/modern/ChaCha DX8 and
+ * Pro archives, including LZ/Huffman-compressed entries.
  *
- * Archives are decoded with the format's default key; plain files still win
- * when present.
+ * The custom archive key comes from [archiveKey] when given, otherwise from
+ * `Game.dat`'s encryption key: a loose `Game.dat` first, then one readable
+ * from the archives with the standard keys. If the archive holding
+ * `Game.dat` itself needs an unknown custom key there is no key source, and
+ * reads fail with the archive summaries in the message.
  */
 class WolfArchiveGameDataSource(
     private val gameRoot: File,
@@ -23,21 +28,37 @@ class WolfArchiveGameDataSource(
         }
     }
 
-    private val readers: List<Pair<File, WolfArchiveReader>> by lazy {
-        val archives = mutableListOf<Pair<File, WolfArchiveReader>>()
-        fun scan(dir: File) {
-            dir.listFiles()?.forEach { child ->
-                when {
-                    child.isDirectory -> scan(child)
-                    child.extension.equals("wolf", true) ->
-                        runCatching { WolfArchiveReader(child, archiveKey) }
-                            .getOrNull()
-                            ?.let { archives.add(child to it) }
-                }
-            }
+    private val rootPath: String = gameRoot.canonicalPath
+    private val keysUsed = mutableSetOf<String>()
+
+    private val resolvedKey: String by lazy {
+        val key = archiveKey.ifEmpty { looseGameDatKey() ?: archiveGameDatKey() ?: "" }
+        keysUsed.add(key)
+        key
+    }
+
+    private val archivePaths: List<String> by lazy {
+        WolfArchiveNative.listPaths(rootPath, resolvedKey)
+    }
+
+    private fun looseGameDatKey(): String? {
+        for (candidate in listOf("Game.dat", "Data/BasicData/Game.dat", "BasicData/Game.dat")) {
+            val file = plainFile(candidate) ?: continue
+            val key = runCatching { GameDat.parse(file.readBytes()).encryptionKey }
+                .getOrNull()
+            if (!key.isNullOrEmpty()) return key
         }
-        scan(gameRoot)
-        archives
+        return null
+    }
+
+    private fun archiveGameDatKey(): String? {
+        keysUsed.add("")
+        for (candidate in listOf("Data/BasicData/Game.dat", "Game.dat", "BasicData/Game.dat")) {
+            val bytes = WolfArchiveNative.read(rootPath, "", candidate) ?: continue
+            val key = runCatching { GameDat.parse(bytes).encryptionKey }.getOrNull()
+            if (!key.isNullOrEmpty()) return key
+        }
+        return null
     }
 
     private fun plainFile(relativePath: String): File? {
@@ -57,38 +78,63 @@ class WolfArchiveGameDataSource(
 
     override fun read(relativePath: String): ByteArray {
         plainFile(relativePath)?.let { return it.readBytes() }
-        val wanted = relativePath.lowercase()
-        val suffixes = listOf(wanted, "data/$wanted")
-        for ((archive, reader) in readers) {
-            val entry = reader.entries().firstOrNull { candidate ->
-                val p = candidate.path.lowercase()
-                suffixes.any { p == it || p.endsWith("/$it") }
-            } ?: continue
-            return reader.extract(entry)
+        val candidates = listOf(relativePath, "Data/$relativePath").distinct()
+        for (candidate in candidates) {
+            WolfArchiveNative.read(rootPath, resolvedKey, candidate)?.let { return it }
         }
-        throw WolfFormatException("Missing game data file: $relativePath")
+        if (resolvedKey.isNotEmpty()) {
+            keysUsed.add("")
+            for (candidate in candidates) {
+                WolfArchiveNative.read(rootPath, "", candidate)?.let { return it }
+            }
+        }
+        val summaries = WolfArchiveNative.summaries(rootPath, resolvedKey)
+        throw WolfFormatException(
+            "Missing game data file: $relativePath" +
+                if (summaries.isEmpty()) "" else " (archives: $summaries)",
+        )
     }
 
     override fun list(relativeDir: String): List<String> {
         val names = sortedSetOf(String.CASE_INSENSITIVE_ORDER)
-        val plain = gameRoot.resolve(relativeDir)
-        if (plain.isDirectory) {
-            plain.listFiles()?.forEach { names.add(it.name) }
+        for (dir in listOf(relativeDir, "Data/$relativeDir")) {
+            val plain = gameRoot.resolve(dir)
+            if (plain.isDirectory) {
+                plain.listFiles()?.forEach { names.add(it.name) }
+            }
         }
-        val dataPlain = gameRoot.resolve("Data").resolve(relativeDir)
-        if (dataPlain.isDirectory) {
-            dataPlain.listFiles()?.forEach { names.add(it.name) }
-        }
-        for ((_, reader) in readers) {
-            reader.entries().forEach { entry ->
-                val idx = entry.path.lastIndexOf('/')
-                val parent = if (idx >= 0) entry.path.substring(0, idx) else ""
-                val name = entry.path.substring(idx + 1)
-                if (parent.equals(relativeDir, true)) names.add(name)
+        val wanted = relativeDir.trim('/')
+        val prefixes = listOf(wanted, "Data/$wanted", wanted.removePrefix("Data/"))
+            .map { it.trim('/') }
+            .distinct()
+        for (path in archivePaths) {
+            for (prefix in prefixes) {
+                val remainder = when {
+                    prefix.isEmpty() -> path
+                    path.startsWith("$prefix/", ignoreCase = true) ->
+                        path.substring(prefix.length + 1)
+                    else -> continue
+                }
+                remainder.substringBefore('/').takeIf { it.isNotEmpty() }?.let(names::add)
             }
         }
         return names.toList()
     }
 
-    override fun close() = Unit
+    override fun has(relativePath: String): Boolean {
+        if (plainFile(relativePath) != null) return true
+        val wanted = relativePath.trim('/')
+        return archivePaths.any { path ->
+            path.equals(wanted, ignoreCase = true) ||
+                path.equals("Data/$wanted", ignoreCase = true) ||
+                path.endsWith("/$wanted", ignoreCase = true)
+        }
+    }
+
+    override fun close() {
+        for (key in keysUsed) {
+            WolfArchiveNative.close(rootPath, key)
+        }
+        keysUsed.clear()
+    }
 }

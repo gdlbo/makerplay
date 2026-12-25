@@ -2,3 +2,6 @@
 -keep class io.github.gdlbo.makerplay.runtime.wolf.WolfNativeJni {
     <methods>;
 }
+-keep class io.github.gdlbo.makerplay.runtime.wolf.WolfArchiveNative {
+    <methods>;
+}

@@ -11,7 +11,10 @@
 //! bytes are accounted for, because a silent misparse would surface as wrong
 //! graphics rather than as an error.
 
+pub mod archive;
+pub mod archive_crypt;
 pub mod bounded;
+pub mod dxpress;
 pub mod probe;
 pub mod common_event;
 pub mod container;
