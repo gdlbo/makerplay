@@ -85,42 +85,75 @@ internal object RuntimeSaveBridge {
             MzSaveBridgeScript.OBJECT_NAME,
             rules,
         ) { view, message, sourceOrigin, isMainFrame, replyProxy ->
-            if (
-                !isMainFrame ||
-                !sourceOrigin.sameOrigin(origin) ||
-                message.type != WebMessageCompat.TYPE_STRING
-            ) return@addWebMessageListener
-            val request = message.data ?: return@addWebMessageListener
+            if (!isMainFrame || !sourceOrigin.sameOrigin(origin)) {
+                return@addWebMessageListener
+            }
             if (!attachment.attached.get()) return@addWebMessageListener
             val queue = checkNotNull(attachment.queue)
-            val accepted = queue.submit(
-                weight = request.length,
-                task = {
-                    val response = session.protocol.handle(request)
-                    if (attachment.attached.get()) {
-                        view.post {
-                            if (attachment.attached.get()) replyProxy.postMessage(response)
-                        }
-                    }
-                },
-                rejected = {
-                    if (attachment.attached.get()) {
-                        view.post {
+            when (message.type) {
+                WebMessageCompat.TYPE_STRING -> {
+                    val request = message.data ?: return@addWebMessageListener
+                    val accepted = queue.submit(
+                        weight = request.length,
+                        task = {
+                            val response = session.protocol.handle(request)
                             if (attachment.attached.get()) {
-                                replyProxy.postMessage(session.protocol.busy(request))
+                                view.post {
+                                    if (attachment.attached.get()) {
+                                        replyProxy.postMessage(response)
+                                    }
+                                }
+                            }
+                        },
+                        rejected = {
+                            if (attachment.attached.get()) {
+                                view.post {
+                                    if (attachment.attached.get()) {
+                                        replyProxy.postMessage(session.protocol.busy(request))
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    if (!accepted && attachment.attached.get()) {
+                        replyProxy.postMessage(session.protocol.busy(request))
+                    }
+                }
+
+                WebMessageCompat.TYPE_ARRAY_BUFFER -> {
+                    if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_ARRAY_BUFFER)) {
+                        return@addWebMessageListener
+                    }
+                    val request = message.arrayBuffer
+                    fun reply(response: ByteArray) {
+                        if (attachment.attached.get()) {
+                            view.post {
+                                if (attachment.attached.get()) {
+                                    replyProxy.postMessage(response)
+                                }
                             }
                         }
                     }
-                },
-            )
-            if (!accepted && attachment.attached.get()) {
-                replyProxy.postMessage(session.protocol.busy(request))
-                return@addWebMessageListener
+                    val accepted = queue.submit(
+                        weight = request.size,
+                        task = { reply(session.protocol.handleBinary(request)) },
+                        rejected = { reply(session.protocol.busyBinary(request)) },
+                    )
+                    if (!accepted && attachment.attached.get()) {
+                        replyProxy.postMessage(session.protocol.busyBinary(request))
+                    }
+                }
+
+                else -> return@addWebMessageListener
             }
         }
         WebViewCompat.addDocumentStartJavaScript(
             webView,
-            MzSaveBridgeScript.source(scriptTemplate),
+            MzSaveBridgeScript.source(
+                scriptTemplate,
+                arrayBufferSupported =
+                    WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_ARRAY_BUFFER),
+            ),
             rules
         )
     }
@@ -164,12 +197,31 @@ internal class MvSynchronousSaveBridge(
 ) {
     private val expectedToken = token.toByteArray(Charsets.UTF_8)
 
+    private fun authorized(token: String): Boolean =
+        java.security.MessageDigest.isEqual(expectedToken, token.toByteArray(Charsets.UTF_8))
+
     @JavascriptInterface
     fun transact(token: String, request: String): String {
-        val suppliedToken = token.toByteArray(Charsets.UTF_8)
-        if (!java.security.MessageDigest.isEqual(expectedToken, suppliedToken)) {
+        if (!authorized(token)) {
             return protocol.busy("")
         }
         return protocol.handle(request)
     }
+
+    /** Raw save JSON in, LZ-String codec on this side; see SaveBridgeProtocol.writeMvText. */
+    @JavascriptInterface
+    fun writeText(token: String, key: String, json: String): String =
+        if (authorized(token)) protocol.writeMvText(key, json)
+        else RawBridgeSentinel.error("forbidden")
+
+    @JavascriptInterface
+    fun readText(token: String, key: String): String =
+        if (authorized(token)) protocol.readMvText(key)
+        else RawBridgeSentinel.error("forbidden")
+
+    /** Native backup/restore copy of the stored bytes, without a decode round trip. */
+    @JavascriptInterface
+    fun copySave(token: String, sourceKey: String, targetKey: String): String =
+        if (authorized(token)) protocol.copySave(sourceKey, targetKey)
+        else RawBridgeSentinel.error("forbidden")
 }

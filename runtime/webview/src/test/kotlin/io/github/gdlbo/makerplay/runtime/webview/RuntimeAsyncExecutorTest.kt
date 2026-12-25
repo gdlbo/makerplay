@@ -22,6 +22,61 @@ class RuntimeAsyncExecutorTest {
     }
 
     @Test
+    fun concurrentEntriesOverlapButExclusiveEntryIsABarrier() {
+        val executor = Executors.newFixedThreadPool(4)
+        val queue = RuntimeSerialQueue(executor, capacity = 8, maxWeight = 100, maxConcurrent = 2)
+        val readsStarted = CountDownLatch(2)
+        val releaseReads = CountDownLatch(1)
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        val done = CountDownLatch(1)
+        try {
+            repeat(2) { index ->
+                assertTrue(
+                    queue.submit(
+                        weight = 1,
+                        exclusive = false,
+                        task = {
+                            readsStarted.countDown()
+                            releaseReads.await()
+                            events += "read$index"
+                        },
+                        rejected = {},
+                    )
+                )
+            }
+            // Both reads run at once; the exclusive write waits for them and
+            // the read submitted after it waits for the write.
+            assertTrue(readsStarted.await(2, TimeUnit.SECONDS))
+            assertTrue(
+                queue.submit(
+                    weight = 1,
+                    task = { events += "write" },
+                    rejected = {},
+                )
+            )
+            assertTrue(
+                queue.submit(
+                    weight = 1,
+                    exclusive = false,
+                    task = {
+                        events += "after"
+                        done.countDown()
+                    },
+                    rejected = {},
+                )
+            )
+            releaseReads.countDown()
+            assertTrue(done.await(2, TimeUnit.SECONDS))
+            assertEquals(listOf("write", "after"), events.takeLast(2))
+            assertEquals(setOf("read0", "read1"), events.take(2).toSet())
+        } finally {
+            releaseReads.countDown()
+            queue.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
     fun serialQueuePreservesOrderAndDropsPendingWorkOnClose() {
         val executor = Executors.newFixedThreadPool(2)
         val queue = RuntimeSerialQueue(executor, capacity = 3, maxWeight = 2)

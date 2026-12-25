@@ -197,6 +197,72 @@ class SaveBridgeProtocolTest {
         }
     }
 
+
+    @Test
+    fun mvTextRunsTheCodecNativelyAndKeepsTheStoredFormat() {
+        val store = MemoryStore()
+        val protocol = SaveBridgeProtocol("game", store)
+        val json = "{\"name\":\"\u0414\u0430\u043D\u043D\u044B\u0435\",\"gold\":1234}"
+
+        assertEquals(RawBridgeSentinel.ABSENT, protocol.readMvText("file1"))
+        assertEquals(RawBridgeSentinel.ok(), protocol.writeMvText("file1", json))
+        // Stored bytes stay the engine's ASCII LZ-String Base64, so the
+        // string protocol (and the .rpgsave file) sees the same payload
+        // the in-page codec used to write.
+        val stored = store.read("game", "file1")!!
+        assertTrue(stored.all { it.toInt() in 0..0x7f })
+        assertEquals(RawBridgeSentinel.ok(json), protocol.readMvText("file1"))
+
+        // Backup/restore copy the stored bytes without a codec round trip.
+        assertEquals(RawBridgeSentinel.ok(), protocol.copySave("file1", "file1-engine-backup"))
+        assertArrayEquals(stored, store.read("game", "file1-engine-backup"))
+        assertEquals(RawBridgeSentinel.ABSENT, protocol.copySave("file9", "file9-engine-backup"))
+
+        // A corrupt stored save reports corrupt instead of throwing, and
+        // invalid keys are rejected before reaching the store.
+        store.write("game", "file2", "not lz-string!!".toByteArray(Charsets.US_ASCII))
+        assertEquals(RawBridgeSentinel.error("corrupt"), protocol.readMvText("file2"))
+        assertEquals(RawBridgeSentinel.error("invalid"), protocol.writeMvText("../escape", json))
+    }
+
+    @Test
+    fun binaryFramesCarryMzPayloadsAndAbsentSaves() {
+        val store = MemoryStore()
+        val protocol = SaveBridgeProtocol("game", store)
+        val payload = byteArrayOf(0, 1, 10, -1, -128)
+
+        fun frame(header: String, body: ByteArray = byteArrayOf()): ByteArray =
+            header.toByteArray(Charsets.UTF_8) + byteArrayOf(10) + body
+
+        fun split(frame: ByteArray): Pair<String, ByteArray> {
+            val end = frame.indexOf(10.toByte())
+            return String(frame, 0, end, Charsets.UTF_8) to
+                frame.copyOfRange(end + 1, frame.size)
+        }
+
+        val absent = protocol.handleBinary(
+            frame("""{"v":2,"id":"s1","op":"read","key":"file1"}"""),
+        )
+        assertTrue(split(absent).first.contains("\"absent\":true"))
+        assertEquals(0, split(absent).second.size)
+
+        val written = protocol.handleBinary(
+            frame("""{"v":2,"id":"s2","op":"write","key":"file1"}""", payload),
+        )
+        assertTrue(split(written).first.contains("\"ok\":true"))
+        assertArrayEquals(payload, store.read("game", "file1"))
+
+        val read = protocol.handleBinary(
+            frame("""{"v":2,"id":"s3","op":"read","key":"file1"}"""),
+        )
+        assertArrayEquals(payload, split(read).second)
+
+        val busy = protocol.busyBinary(
+            frame("""{"v":2,"id":"s4","op":"read","key":"file1"}"""),
+        )
+        assertTrue(split(busy).first.contains("\"error\":\"busy\""))
+    }
+
     private fun request(op: String, key: String, payload: ByteArray? = null): String {
         val data =
             payload?.let { ",\"data\":\"${Base64.getEncoder().encodeToString(it)}\"" }.orEmpty()

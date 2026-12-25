@@ -42,12 +42,29 @@
     return response.data === undefined ? null : response.data;
   }
 
-  function encodeAscii(value) {
-    return btoa(value);
+  // Raw-text surface: save JSON crosses as a plain string and the
+  // LZ-String codec runs natively. Responses carry a sentinel prefix so
+  // JSON that itself starts with the prefix stays unambiguous; ABSENT is
+  // a missing save, distinct from an empty one.
+  var RAW_OK = "\uffffmp1:ok:";
+  var RAW_ERROR = "\uffffmp1:err:";
+  var RAW_ABSENT = "\uffffmp1:absent";
+  function rawResult(value) {
+    if (typeof value === "string") {
+      if (value === RAW_ABSENT) return null;
+      if (value.indexOf(RAW_OK) === 0) return value.slice(RAW_OK.length);
+      if (value.indexOf(RAW_ERROR) === 0) {
+        var error = new Error("Native save operation failed: " + value.slice(RAW_ERROR.length));
+        error.code = value.slice(RAW_ERROR.length);
+        throw error;
+      }
+    }
+    throw new Error("Native save operation failed: invalid-response");
   }
-
-  function decodeAscii(value) {
-    return atob(value);
+  function nativeBridge() {
+    var bridge = window.__MAKERPLAY_OBJECT_NAME__;
+    if (!bridge) throw new Error("Native save bridge unavailable");
+    return bridge;
   }
 
   function refreshKnownKeys() {
@@ -84,13 +101,19 @@
     if (knownKeys && !knownKeys.has(key)) return "";
     var cached = cacheGet(key);
     if (cached !== undefined) return cached;
-    var data = transaction("read", key);
-    if (data === null) {
+    var json;
+    try {
+      json = rawResult(nativeBridge().readText(token, key));
+    } catch (error) {
+      // A corrupt save loads as empty, as it did when the in-page
+      // decompression returned null; other failures still throw.
+      if (error && error.code === "corrupt") return "";
+      throw error;
+    }
+    if (json === null) {
       if (knownKeys) knownKeys.delete(key);
       return "";
     }
-    var json = LZString.decompressFromBase64(decodeAscii(data));
-    if (typeof json !== "string") return "";
     cachePut(key, json);
     return json;
   }
@@ -147,7 +170,7 @@
   }
 
   function install() {
-    if (!window.StorageManager || !window.LZString) {
+    if (!window.StorageManager) {
       if (++installAttempts < 1000) setTimeout(install, 10);
       return;
     }
@@ -159,8 +182,7 @@
 
     storage.save = function (savefileId, json) {
       var key = keyFor(savefileId);
-      var compressed = LZString.compressToBase64(json);
-      transaction("write", key, encodeAscii(compressed));
+      rawResult(nativeBridge().writeText(token, key, json));
       knownKeys.add(key);
       cachePut(key, json);
     };
@@ -179,9 +201,8 @@
     storage.backup = function (savefileId) {
       var sourceKey = keyFor(savefileId);
       var targetKey = backupKey(savefileId);
-      var data = transaction("read", sourceKey);
-      if (data !== null) {
-        transaction("write", targetKey, data);
+      // Native copy of the stored bytes; no decode/re-encode round trip.
+      if (rawResult(nativeBridge().copySave(token, sourceKey, targetKey)) !== null) {
         knownKeys.add(targetKey);
         var cached = cacheGet(sourceKey);
         if (cached !== undefined) cachePut(targetKey, cached);
@@ -199,9 +220,7 @@
     storage.restoreBackup = function (savefileId) {
       var sourceKey = backupKey(savefileId);
       var targetKey = keyFor(savefileId);
-      var data = transaction("read", sourceKey);
-      if (data !== null) {
-        transaction("write", targetKey, data);
+      if (rawResult(nativeBridge().copySave(token, sourceKey, targetKey)) !== null) {
         transaction("delete", sourceKey);
         knownKeys.add(targetKey);
         knownKeys.delete(sourceKey);

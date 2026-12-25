@@ -12,6 +12,7 @@ import io.github.gdlbo.makerplay.vfs.GameFileIndex
 import io.github.gdlbo.makerplay.vfs.GameFileSystem
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -248,10 +249,81 @@ class RuntimeProfileInspectionTest {
         assertEquals(RuntimeEngineMode.MV, profile.selectedEngine)
         assertTrue(profile.useMvNativeSaves)
         assertEquals("enabled:deployment=WWW", profile.moduleDecisions["layout"])
-        assertEquals("required:detected-commonjs", profile.moduleDecisions["common-js"])
+        assertEquals(
+            "enabled:commonjs=required,nw=not_detected,desktop=unknown,package=false",
+            profile.moduleDecisions["common-js"],
+        )
         assertEquals("required:detected-native-addon", profile.moduleDecisions["native-addons"])
         assertEquals("required:detected-process-api", profile.moduleDecisions["unsupported-process"])
         assertEquals("disabled:user-setting", profile.moduleDecisions["legacy"])
+    }
+
+    @Test
+    fun `commonjs bundle gate skips only a positively scanned plain web game`() = runBlocking {
+        val plain = fixtureRoot(RpgMakerFixtureGenerator.mz())
+        val desktop = fixtureRoot(
+            RpgMakerFixtureGenerator.mz() + mapOf(
+                "package.json" to """{"main":"index.html"}""".encodeToByteArray(),
+            ),
+        )
+        val fsOnly = fixtureRoot(
+            RpgMakerFixtureGenerator.mz() + mapOf(
+                "js/plugins/FixturePlugin.js" to "require('fs');".encodeToByteArray(),
+            ),
+        )
+        val electron = fixtureRoot(
+            RpgMakerFixtureGenerator.mz() + mapOf(
+                "js/plugins/FixturePlugin.js" to "require('electron');".encodeToByteArray(),
+            ),
+        )
+        val mainRequire = fixtureRoot(
+            RpgMakerFixtureGenerator.mz() + mapOf(
+                "js/main.js" to "require('fs');".encodeToByteArray(),
+            ),
+        )
+        try {
+            val plainPrint = inspector.inspect(fileSystem(plain))
+            assertEquals(RequirementStatus.NOT_DETECTED, plainPrint.commonJs)
+            assertEquals(RequirementStatus.NOT_DETECTED, plainPrint.desktopModules)
+            assertFalse(plainPrint.needsCommonJsBundle())
+            assertFalse(plainPrint.needsDesktopShims())
+
+            val desktopPrint = inspector.inspect(fileSystem(desktop))
+            assertTrue(desktopPrint.needsCommonJsBundle())
+            assertTrue(desktopPrint.needsDesktopShims())
+
+            // fs-only plugin: bundle yes, desktop shims no.
+            val fsPrint = inspector.inspect(fileSystem(fsOnly))
+            assertTrue(fsPrint.needsCommonJsBundle())
+            assertFalse(fsPrint.needsDesktopShims())
+
+            val electronPrint = inspector.inspect(fileSystem(electron))
+            assertEquals(RequirementStatus.REQUIRED, electronPrint.desktopModules)
+            assertTrue(electronPrint.needsDesktopShims())
+
+            // require() in the entry script counts even with clean plugins.
+            val mainPrint = inspector.inspect(fileSystem(mainRequire))
+            assertEquals(RequirementStatus.REQUIRED, mainPrint.commonJs)
+            assertTrue(mainPrint.needsCommonJsBundle())
+        } finally {
+            listOf(plain, desktop, fsOnly, electron, mainRequire).forEach { it.deleteRecursively() }
+        }
+    }
+
+    @Test
+    fun `commonjs gate keeps the bundle when the scan is unknown`() {
+        // Default fingerprint: everything UNKNOWN, as for smoke/unavailable.
+        assertTrue(EngineFingerprint().needsCommonJsBundle())
+        assertTrue(EngineFingerprint().needsDesktopShims())
+        val unknownManifest = EngineFingerprint(
+            commonJs = RequirementStatus.UNKNOWN,
+            nwJs = RequirementStatus.NOT_DETECTED,
+            nativeAddons = RequirementStatus.NOT_DETECTED,
+            unsupportedProcessApis = RequirementStatus.NOT_DETECTED,
+            desktopModules = RequirementStatus.NOT_DETECTED,
+        )
+        assertTrue(unknownManifest.needsCommonJsBundle())
+        assertFalse(unknownManifest.needsDesktopShims())
     }
 
     private fun fileSystem(root: File) = GameFileSystem(GameFileIndex.build(root))

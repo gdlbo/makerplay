@@ -39,6 +39,14 @@ class MvSaveBridgeScriptTest {
         assertTrue(source.contains("StorageManager.load(0)"))
         assertTrue(source.contains("return original.call(this)"))
         assertTrue(source.contains("installAttempts < 1000"))
+        // Raw JSON crosses to the native codec; the page no longer runs
+        // LZString or Base64 for saves.
+        assertTrue(source.contains("writeText(token, key, json)"))
+        assertTrue(source.contains("readText(token, key)"))
+        assertTrue(source.contains("copySave(token, sourceKey, targetKey)"))
+        assertFalse(source.contains("LZString"))
+        assertFalse(source.contains("btoa"))
+        assertFalse(source.contains("atob"))
     }
 
     @Test

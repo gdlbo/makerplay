@@ -31,24 +31,38 @@ internal object RuntimeCheatBridge {
     private const val MAX_ACTOR_ENTRIES = 16
     private const val MAX_CATALOG_MESSAGE_CHARS = 512_000
 
-    internal class Session internal constructor(internal val token: String)
+    internal class Session internal constructor(
+        internal val token: String,
+        internal val scriptTemplate: String = "",
+    ) {
+        /** True once the full bridge script ran in the current document. */
+        internal var injected: Boolean = false
+    }
 
     internal fun source(template: String, session: Session): String = renderRuntimeScript(
         template,
         "__MAKERPLAY_SESSION_TOKEN__" to JsonPrimitive(session.token).toString(),
     )
 
+    /**
+     * Registers the catalog listener and the tiny dialog-skip stub, but
+     * not the full bridge: its 39 KiB only compile on the first cheat
+     * command (see [apply]), which is also when the cheat menu opens
+     * (it requests a catalog refresh). Hold-to-skip-dialog, the one
+     * default-on flag, lives in the stub so it works from boot.
+     */
     fun install(
         webView: WebView,
         allowedOrigin: String,
         scriptTemplate: String,
+        dialogSkipScript: String,
         onCatalogChanged: (CheatCatalog) -> Unit = {},
     ): Session? {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return null
         require(Uri.parse(allowedOrigin).scheme.equals("https", ignoreCase = true)) {
             "Cheat bridge requires an HTTPS origin"
         }
-        val session = Session(UUID.randomUUID().toString())
+        val session = Session(UUID.randomUUID().toString(), scriptTemplate)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             WebViewCompat.addWebMessageListener(
                 webView,
@@ -64,7 +78,7 @@ internal object RuntimeCheatBridge {
         }
         WebViewCompat.addDocumentStartJavaScript(
             webView,
-            source(scriptTemplate, session),
+            dialogSkipScript,
             setOf(allowedOrigin),
         )
         return session
@@ -77,7 +91,23 @@ internal object RuntimeCheatBridge {
     }
 
     fun apply(webView: WebView, session: Session, command: CheatCommand) {
-        webView.evaluateJavascript(script(session, command), null)
+        val commandScript = script(session, command)
+        if (session.injected || session.scriptTemplate.isEmpty()) {
+            webView.evaluateJavascript(commandScript, null)
+        } else {
+            // First use in this document: compile the bridge and run the
+            // command in the same evaluation, so no command is dropped.
+            session.injected = true
+            webView.evaluateJavascript(source(session.scriptTemplate, session) + "\n" + commandScript, null)
+        }
+    }
+
+    /** Syncs only the dialog-skip stub, without loading the full bridge. */
+    fun applyHoldToSkipDialog(webView: WebView, enabled: Boolean) {
+        webView.evaluateJavascript(
+            "globalThis.__makerplayHoldToSkipDialog=$enabled;",
+            null,
+        )
     }
 
     internal fun script(session: Session, command: CheatCommand): String {

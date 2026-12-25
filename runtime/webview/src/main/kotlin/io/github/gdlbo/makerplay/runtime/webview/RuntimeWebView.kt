@@ -34,6 +34,7 @@ import io.github.gdlbo.makerplay.runtime.api.RuntimeMemoryCleaner
 import io.github.gdlbo.makerplay.runtime.api.RuntimeProfile
 import io.github.gdlbo.makerplay.runtime.api.RuntimeSettings
 import io.github.gdlbo.makerplay.runtime.webview.internal.assets.RuntimeScriptAssets
+import io.github.gdlbo.makerplay.runtime.webview.internal.assets.commonJsSource
 import io.github.gdlbo.makerplay.runtime.webview.internal.bridge.RuntimeCheatBridge
 import io.github.gdlbo.makerplay.runtime.webview.internal.bridge.RuntimeDiagnosticsBridge
 import io.github.gdlbo.makerplay.runtime.webview.internal.bridge.RuntimeKeyboardBridge
@@ -114,11 +115,20 @@ fun RuntimeWebView(
             modifier = modifier,
             factory = { context ->
                 val baseScripts = RuntimeScriptAssets.load(context.assets)
+                // Fingerprint gate: a positively scanned game with no Node
+                // surface skips the 211 KiB CommonJS bundle entirely, and a
+                // non-desktop build skips the desktop shims inside it. No
+                // profile (direct callers, smoke) keeps the full bundle.
+                val fingerprint = runtimeProfile?.fingerprint
+                val needsCommonJsBundle = fingerprint?.needsCommonJsBundle() ?: true
+                val commonJsSource = if (needsCommonJsBundle) {
+                    profileSettings.configScript("") +
+                        baseScripts.commonJsSource(fingerprint?.needsDesktopShims() ?: true)
+                } else {
+                    ""
+                }
                 val runtimeScripts = baseScripts.copy(
                     layout = profileSettings.configScript(baseScripts.disableVibration) + baseScripts.layout,
-                    // CommonJS runs before the layout script, so it needs the
-                    // same config up front for the NW/external-module gates.
-                    commonJs = profileSettings.configScript("") + baseScripts.commonJs,
                     steamCompatibility = baseScripts.steamCompatibility.takeIf {
                         profileSettings.modules.steamCompatibility
                     }.orEmpty(),
@@ -160,7 +170,7 @@ fun RuntimeWebView(
                     // Session URLs are unique per launch, so the HTTP cache can
                     // never hit across sessions; skip its disk writes entirely.
                     settings.cacheMode = WebSettings.LOAD_NO_CACHE
-                    settings.geolocationEnabled = false
+                    settings.setGeolocationEnabled(false)
                     settings.javaScriptCanOpenWindowsAutomatically = false
                     settings.setSupportMultipleWindows(false)
                     settings.builtInZoomControls = false
@@ -217,8 +227,14 @@ fun RuntimeWebView(
                     val allowedOrigin = Uri.parse(startUrl).origin()
                     val commonJsAttachment = commonJs?.let {
                         check(it.allowedOrigin == allowedOrigin) { "CommonJS origin does not match the runtime page" }
-                        val attachment =
-                            RuntimeCommonJsBridge.install(this, it, runtimeScripts.commonJs)
+                        // Gated out: no document-start bundle and no native
+                        // bridge interfaces; the file protocol still serves
+                        // the overlay for previously written files.
+                        val attachment = if (needsCommonJsBundle) {
+                            RuntimeCommonJsBridge.install(this, it, commonJsSource)
+                        } else {
+                            null
+                        }
                         val activityManager = context.getSystemService(ActivityManager::class.java)
                         val workerBudget = RuntimeWorkerCompatibility.recommendedWorkerCount(
                             availableProcessors = Runtime.getRuntime().availableProcessors(),
@@ -324,7 +340,8 @@ fun RuntimeWebView(
                         RuntimeCheatBridge.install(
                             this,
                             allowedOrigin,
-                            runtimeScripts.cheatBridge
+                            runtimeScripts.cheatBridge,
+                            runtimeScripts.dialogSkipBridge,
                         ) { catalog ->
                             latestCheatCatalogChanged.value(catalog)
                         }
@@ -442,17 +459,14 @@ fun RuntimeWebView(
                             // Scene_Title is already running underneath.
                             pageReady.value = false
                             appliedCheatFlags.value = null
+                            cheatSession?.injected = false
                         },
                         onPageReady = { view ->
                             pageReady.value = true
                             latestReadyChanged.value(true)
                             cheatSessions[view]?.let { cheatSession ->
                                 val flags = latestCheatFlags.value
-                                RuntimeCheatBridge.apply(
-                                    view,
-                                    cheatSession,
-                                    CheatCommand(Long.MIN_VALUE, flags.toSetFlags()),
-                                )
+                                applyCheatFlags(view, cheatSession, flags)
                                 appliedCheatFlags.value = flags
                                 latestCheatCommand.value?.takeIf { it.sequence != appliedCheatSequence.value }
                                     ?.let {
@@ -488,11 +502,7 @@ fun RuntimeWebView(
                 cheatSessions[webView]?.let { cheatSession ->
                     val flags = latestCheatFlags.value
                     if (flags != appliedCheatFlags.value) {
-                        RuntimeCheatBridge.apply(
-                            webView,
-                            cheatSession,
-                            CheatCommand(Long.MIN_VALUE, flags.toSetFlags()),
-                        )
+                        applyCheatFlags(webView, cheatSession, flags)
                         appliedCheatFlags.value = flags
                     }
                     latestCheatCommand.value?.takeIf { it.sequence != appliedCheatSequence.value }
@@ -524,6 +534,7 @@ internal fun RuntimeSettings.configScript(disableVibrationScript: String): Strin
             "vibrationEnabled:${vibrationEnabled}," +
             "webGlEnabled:${webGlEnabled}," +
             "forceWebGl2:${forceWebGl2}," +
+            "forceWillReadFrequently:${forceWillReadFrequently}," +
             "nwJsApiEnabled:${nwJsApiEnabled}," +
             "externalModulesEnabled:${externalModulesEnabled}," +
             "desktopMode:${desktopMode}," +
@@ -556,3 +567,29 @@ private fun reportTeardownFailure(step: String, error: Throwable) {
 private const val DESKTOP_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
         "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+/**
+ * Applies cheat flags without loading the full bridge for the one
+ * default-on flag: hold-to-skip-dialog alone syncs the tiny stub, any
+ * other flag (or an already injected bridge) goes through the bridge.
+ */
+private fun applyCheatFlags(
+    webView: WebView,
+    session: RuntimeCheatBridge.Session,
+    flags: CheatFlags,
+) {
+    if (session.injected || flags.requiresCheatBridge()) {
+        RuntimeCheatBridge.apply(
+            webView,
+            session,
+            CheatCommand(Long.MIN_VALUE, flags.toSetFlags()),
+        )
+    } else {
+        RuntimeCheatBridge.applyHoldToSkipDialog(webView, flags.holdToSkipDialog)
+    }
+}
+
+private fun CheatFlags.requiresCheatBridge(): Boolean =
+    godMode || infiniteHp || infiniteMp ||
+        playerSpeedMultiplier != 1.0 || gameSpeedMultiplier != 1.0 ||
+        noClip || noEncounters || oneHitKill || infiniteItems

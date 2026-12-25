@@ -12,11 +12,17 @@ internal data class RuntimeScripts(
     val visualBoosts: String,
     val networkFallbacks: List<RuntimeNetworkFallback>,
     val frameRate: String,
-    val commonJs: String,
+    /** CommonJS bundle before the desktop shims (bootstrap..compat-shims). */
+    val commonJsCore: String,
+    /** Steam/Electron/localforage/adm-zip shims, gated by fingerprint. */
+    val commonJsDesktopShims: String,
+    /** CommonJS loader, closes the bundle IIFE. */
+    val commonJsLoader: String,
     val workerBudget: String,
     val disableVibration: String,
     val diagnosticsBridge: String,
     val cheatBridge: String,
+    val dialogSkipBridge: String,
     val translatorBridge: String,
     val inputBridge: String,
     val mvSaveBridge: String,
@@ -54,11 +60,14 @@ internal object RuntimeScriptAssets {
                 )
             },
             frameRate = assets.readUtf8("runtime/frame-rate.js"),
-            commonJs = COMMON_JS_PARTS.joinToString(separator = "") { assets.readUtf8(it) },
+            commonJsCore = COMMON_JS_CORE_PARTS.joinToString(separator = "") { assets.readUtf8(it) },
+            commonJsDesktopShims = assets.readUtf8("runtime/commonjs/desktop-shims.js"),
+            commonJsLoader = assets.readUtf8("runtime/commonjs/loader.js"),
             workerBudget = assets.readUtf8("runtime/worker-budget.js"),
             disableVibration = assets.readUtf8("runtime/disable-vibration.js"),
             diagnosticsBridge = assets.readUtf8("runtime/bridges/diagnostics-bridge.js"),
             cheatBridge = assets.readUtf8("runtime/bridges/cheat-bridge.js"),
+            dialogSkipBridge = assets.readUtf8("runtime/bridges/dialog-skip-bridge.js"),
             translatorBridge = assets.readUtf8("runtime/bridges/translator-bridge.js"),
             inputBridge = assets.readUtf8("runtime/bridges/input-bridge.js"),
             mvSaveBridge = assets.readUtf8("runtime/bridges/mv-save-bridge.js"),
@@ -71,8 +80,11 @@ internal object RuntimeScriptAssets {
 
     // Concatenated into a single IIFE in this exact order: bootstrap.js opens the scope and
     // loader.js closes it, and every entry before a user of a `var`-initialised module
-    // (bootstrap -> registry, process -> loader, ...) must come first.
-    private val COMMON_JS_PARTS = listOf(
+    // (bootstrap -> registry, process -> loader, ...) must come first. desktop-shims.js
+    // sits between compat-shims.js and loader.js when the fingerprint asks for it (see
+    // RuntimeScripts.commonJsSource); it uses compat-shims helpers and registers builtins
+    // the loader then exposes.
+    private val COMMON_JS_CORE_PARTS = listOf(
         "runtime/commonjs/bootstrap.js",
         "runtime/commonjs/buffer.js",
         "runtime/commonjs/path.js",
@@ -88,7 +100,6 @@ internal object RuntimeScriptAssets {
         "runtime/commonjs/unsupported.js",
         "runtime/commonjs/nw.js",
         "runtime/commonjs/compat-shims.js",
-        "runtime/commonjs/loader.js",
     )
 
     private val NETWORK_FALLBACK_ASSETS = listOf(
@@ -109,6 +120,11 @@ internal object RuntimeScriptAssets {
         val assetPath: String,
     )
 }
+
+/** The full CommonJS bundle, with or without the desktop shims. */
+internal fun RuntimeScripts.commonJsSource(includeDesktopShims: Boolean): String =
+    if (includeDesktopShims) commonJsCore + commonJsDesktopShims + commonJsLoader
+    else commonJsCore + commonJsLoader
 
 internal fun renderRuntimeScript(
     template: String,

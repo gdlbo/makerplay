@@ -44,6 +44,32 @@ class FileGameSaveStore(
         return null
     }
 
+    override fun size(gameId: String, key: String): Long? = operation(gameId, key, "size") {
+        val files = files(gameId, key, createGameDirectory = false) ?: return null
+        var found = false
+        for (candidate in listOf(files.primary, files.backup1, files.backup2)) {
+            if (!candidate.exists()) continue
+            found = true
+            // Header only: the checksum is not verified, so a payload-corrupt
+            // primary reports its own size where read() would serve a backup.
+            headerSize(candidate)?.let { return it }
+        }
+        if (found) throw GameSaveCorruptionException(gameId, key)
+        return null
+    }
+
+    override fun exists(gameId: String, key: String): Boolean =
+        operation(gameId, key, "exists") {
+            validateIdentifier(key, "key")
+            val directory = gameDirectory(gameId, create = false) ?: return false
+            listOf(PRIMARY_SUFFIX, BACKUP_1_SUFFIX, BACKUP_2_SUFFIX).any { suffix ->
+                Files.isRegularFile(
+                    File(directory, key + suffix).toPath(),
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+            }
+        }
+
     override fun write(gameId: String, key: String, payload: ByteArray) =
         operation(gameId, key, "write") {
             validatePayload(payload)
@@ -149,7 +175,6 @@ class FileGameSaveStore(
             rejectSymbolicLink(directory)
             require(directory.isDirectory) { "Save game path is not a directory" }
         }
-        require(directory.canonicalFile.parentFile == root.canonicalFile) { "Save game path escapes the store" }
         return directory
     }
 
@@ -189,6 +214,23 @@ class FileGameSaveStore(
             output.write(payload)
         }
         return bytes.toByteArray()
+    }
+
+    private fun headerSize(file: File): Long? = try {
+        rejectSymbolicLink(file)
+        if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
+        val length = file.length()
+        if (length < HEADER_BYTES || length > HEADER_BYTES.toLong() + maxPayloadBytes) return null
+        DataInputStream(BufferedInputStream(FileInputStream(file))).use { input ->
+            if (input.readInt() != MAGIC || input.readUnsignedByte() != FORMAT_VERSION) return null
+            val size = input.readInt()
+            if (size < 0 || size > maxPayloadBytes || length != HEADER_BYTES.toLong() + size) {
+                return null
+            }
+            size.toLong()
+        }
+    } catch (_: EOFException) {
+        null
     }
 
     private fun decode(file: File): ByteArray? = try {

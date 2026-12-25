@@ -16,11 +16,11 @@
     "performance-optimization",
     "input-bridge",
     "diagnostics-bridge",
-    "cheat-bridge",
+    "dialog-skip-bridge",
     "save-bridge"
   ],
   "settings": [
-    "engineMode", "webGlEnabled", "forceWebGl2", "nwJsApiEnabled",
+    "engineMode", "webGlEnabled", "forceWebGl2", "forceWillReadFrequently", "nwJsApiEnabled",
     "externalModulesEnabled", "desktopMode", "bitmapDownscaleEnabled",
     "usePixi5", "replaceCoreScript", "legacyCompatibility", "ignoreMissingFiles",
     "fpsLimit", "showFpsCounter", "pauseOnBackground", "module settings"

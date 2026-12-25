@@ -16,9 +16,12 @@
       }
       if (type !== "2d") return nativeGetContext.apply(this, arguments);
       // willReadFrequently forces a CPU canvas: worth it for small readback
-      // bitmaps, harmful for the fullscreen game canvas renderer.
+      // bitmaps, harmful for the fullscreen game canvas renderer, so by
+      // default only canvases up to 512x512 get it. The per-game setting
+      // forces it on every 2D canvas regardless of size.
       const area = (this.width || 0) * (this.height || 0);
-      if (area > 512 * 512) return nativeGetContext.apply(this, arguments);
+      if (!config.forceWillReadFrequently && area > 512 * 512)
+        return nativeGetContext.apply(this, arguments);
       return nativeGetContext.call(this, type, {
         ...(attributes || {}),
         willReadFrequently: true,
@@ -80,6 +83,20 @@
     graphics.__makerplayCanvasCoordinateMapping = true;
     return true;
   };
+  // Writing a style property the element already has still invalidates
+  // style/layout in Chromium, so every write below goes through a
+  // compare first; a coalesced re-apply over an unchanged page is free.
+  const setStyle = (element, property, value) => {
+    if (
+      element.style.getPropertyValue(property) !== value ||
+      element.style.getPropertyPriority(property) !== "important"
+    ) {
+      element.style.setProperty(property, value, "important");
+    }
+  };
+  const setPlainStyle = (element, property, value) => {
+    if (element.style[property] !== value) element.style[property] = value;
+  };
   const fitGameElements = () => {
     const viewportWidth = document.documentElement?.clientWidth || window.innerWidth;
     const viewportHeight = document.documentElement?.clientHeight || window.innerHeight;
@@ -90,21 +107,21 @@
       const fitScale = Math.min(viewportWidth / sourceWidth, viewportHeight / sourceHeight);
       const integerScale = Math.floor(fitScale);
       const scale = config.scaleMode === "INTEGER" && integerScale >= 1 ? integerScale : fitScale;
-      element.style.setProperty("position", "fixed", "important");
-      element.style.setProperty("left", "50%", "important");
-      element.style.setProperty("top", "50%", "important");
-      element.style.setProperty("right", "auto", "important");
-      element.style.setProperty("bottom", "auto", "important");
-      element.style.setProperty("margin", "0", "important");
-      element.style.setProperty("transform", "translate(-50%, -50%)", "important");
+      setStyle(element, "position", "fixed");
+      setStyle(element, "left", "50%");
+      setStyle(element, "top", "50%");
+      setStyle(element, "right", "auto");
+      setStyle(element, "bottom", "auto");
+      setStyle(element, "margin", "0px");
+      setStyle(element, "transform", "translate(-50%, -50%)");
       const width = config.scaleMode === "STRETCH" ? viewportWidth : sourceWidth * scale;
       const height = config.scaleMode === "STRETCH" ? viewportHeight : sourceHeight * scale;
-      element.style.setProperty("width", `${width}px`, "important");
-      element.style.setProperty("height", `${height}px`, "important");
-      element.style.setProperty(
+      setStyle(element, "width", `${width}px`);
+      setStyle(element, "height", `${height}px`);
+      setStyle(
+        element,
         "image-rendering",
         config.pixelSmoothing === false ? "pixelated" : "auto",
-        "important",
       );
     });
   };
@@ -119,23 +136,60 @@
     if (viewport && viewport.content !== content) viewport.content = content;
     const root = document.documentElement;
     if (root) {
-      root.style.width = "100%";
-      root.style.height = "100%";
-      root.style.margin = "0";
-      root.style.overflow = "hidden";
+      setPlainStyle(root, "width", "100%");
+      setPlainStyle(root, "height", "100%");
+      setPlainStyle(root, "margin", "0px");
+      setPlainStyle(root, "overflow", "hidden");
     }
     if (document.body) {
-      document.body.style.width = "100%";
-      document.body.style.height = "100%";
-      document.body.style.margin = "0";
-      document.body.style.overflow = "hidden";
+      setPlainStyle(document.body, "width", "100%");
+      setPlainStyle(document.body, "height", "100%");
+      setPlainStyle(document.body, "margin", "0px");
+      setPlainStyle(document.body, "overflow", "hidden");
     }
     fitGameElements();
   };
+  // Mutation bursts (plugin DOM churn, picture elements) coalesce into a
+  // single apply on the next frame instead of one full pass per record.
+  let applyScheduled = false;
+  const scheduleApply = () => {
+    if (applyScheduled) return;
+    applyScheduled = true;
+    requestAnimationFrame(() => {
+      applyScheduled = false;
+      applyViewport();
+    });
+  };
+  // Only mutations that can change the fit matter: a game element (or a
+  // subtree containing one) appearing/leaving, the viewport meta or body
+  // arriving, or a game element's width/height attributes changing. Our
+  // own style writes are not observed at all (no "style" in the filter).
+  const nodeAffectsLayout = node => {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.matches(gameElements)) return true;
+    if (node.tagName === "BODY" || node.tagName === "HEAD") return true;
+    if (node.tagName === "META" && node.getAttribute("name") === "viewport") return true;
+    return node.querySelector(gameElements) !== null;
+  };
+  const mutationAffectsLayout = mutation => {
+    if (mutation.type === "attributes") {
+      return mutation.target.matches(gameElements);
+    }
+    for (const node of mutation.addedNodes) if (nodeAffectsLayout(node)) return true;
+    for (const node of mutation.removedNodes) if (nodeAffectsLayout(node)) return true;
+    return false;
+  };
   applyViewport();
   if (!globalThis.__makerplayViewportObserver) {
-    const observer = new MutationObserver(applyViewport);
-    observer.observe(document, { childList: true, subtree: true });
+    const observer = new MutationObserver(mutations => {
+      if (mutations.some(mutationAffectsLayout)) scheduleApply();
+    });
+    observer.observe(document, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["width", "height"],
+    });
     globalThis.__makerplayViewportObserver = observer;
     window.addEventListener(
       "DOMContentLoaded",
@@ -148,9 +202,7 @@
       },
       { once: true },
     );
-    window.addEventListener("resize", () => requestAnimationFrame(fitGameElements), {
-      passive: true,
-    });
+    window.addEventListener("resize", scheduleApply, { passive: true });
   } else {
     requestAnimationFrame(() => {
       window.dispatchEvent(new Event("resize"));

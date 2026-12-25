@@ -30,6 +30,32 @@ class FileGameSaveStoreTest {
     }
 
     @Test
+    fun `size and exists answer without reading the payload`() {
+        val root = temporaryFolder.newFolder("saves")
+        val store = FileGameSaveStore(root)
+        assertNull(store.size("game", "file1"))
+        assertFalse(store.exists("game", "file1"))
+
+        store.write("game", "file1", "progress!".encodeToByteArray())
+        assertEquals(9L, store.size("game", "file1"))
+        assertTrue(store.exists("game", "file1"))
+
+        // Corrupting a payload byte breaks the checksum but not the header:
+        // size still reports the stored length, read falls back or fails.
+        val primary = File(root, "game/file1.sav")
+        val bytes = primary.readBytes()
+        bytes[bytes.lastIndex] = (bytes[bytes.lastIndex] + 1).toByte()
+        primary.writeBytes(bytes)
+        assertEquals(9L, store.size("game", "file1"))
+        assertTrue(store.exists("game", "file1"))
+        assertThrows(GameSaveCorruptionException::class.java) { store.read("game", "file1") }
+
+        assertTrue(store.delete("game", "file1"))
+        assertNull(store.size("game", "file1"))
+        assertFalse(store.exists("game", "file1"))
+    }
+
+    @Test
     fun `games and keys remain isolated`() {
         val store = FileGameSaveStore(temporaryFolder.newFolder("saves"))
         store.write("game-a", "file1", byteArrayOf(1))

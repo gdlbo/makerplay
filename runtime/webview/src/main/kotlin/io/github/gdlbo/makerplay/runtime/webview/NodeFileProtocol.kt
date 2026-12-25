@@ -6,6 +6,7 @@ import io.github.gdlbo.makerplay.vfs.GameFileSystem
 import io.github.gdlbo.makerplay.vfs.GamePath
 import io.github.gdlbo.makerplay.vfs.VfsOpenResult
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -24,6 +25,7 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
@@ -72,9 +74,11 @@ internal class NodeFileProtocol(
             is VirtualPath.Game -> when {
                 isGameDeleted(path) -> OverlayAsset.Deleted
                 else -> gameOverlayFile(path, allowRoot = false).let { file ->
-                    if (file.isFile && !Files.isSymbolicLink(file.toPath())) {
-                        if (metadataOnly) OverlayAsset.Metadata(file.length(), file.lastModified())
-                        else OverlayAsset.Present(file.readBytes(), file.lastModified())
+                    val attributes = file.attributesOrNull()
+                    if (attributes != null && attributes.isRegularFile) {
+                        val modified = attributes.lastModifiedTime().toMillis()
+                        if (metadataOnly) OverlayAsset.Metadata(attributes.size(), modified)
+                        else OverlayAsset.Present(file.readBytes(), modified)
                     } else {
                         OverlayAsset.Missing
                     }
@@ -92,6 +96,20 @@ internal class NodeFileProtocol(
     private val gameDeletedRoot: File
     private val contentRootAlias: String?
     private val lock = Any()
+
+    // Parent directories already verified link-free, by root-relative path,
+    // mirroring GameFileIndex.verifiedDirectories: a directory swapped for a
+    // link after its first verification is not rechecked, but the final path
+    // component and the root itself are checked on every call. All protocol
+    // entry points hold [lock] while touching these, so plain maps suffice.
+    private val verifiedDataDirectories = HashMap<String, File>()
+    private val verifiedOverlayDirectories = HashMap<String, File>()
+    private val verifiedDeletedDirectories = HashMap<String, File>()
+
+    // Deletion markers loaded once from disk, then maintained by this
+    // instance (the sole writer of the reserved deletion index during a
+    // session), so the common no-deletion case costs no stat per segment.
+    private var deletedMarkers: MutableSet<String>? = null
 
     init {
         require((gameId == null) == (saveStore == null)) {
@@ -172,13 +190,7 @@ internal class NodeFileProtocol(
         val requestId = request.primitiveContentOrNull("id") ?: return false
         if (request.primitiveContentOrNull("op") != "read") return false
         val rawPath = request.primitiveContentOrNull("path") ?: return false
-        val absolute = synchronized(lock) {
-            val path = runCatching { virtualPath(rawPath) }.getOrNull() ?: return@synchronized null
-            if (path !is VirtualPath.Game) return@synchronized null
-            if (isGameDeleted(path)) return@synchronized null
-            if (gameOverlayFile(path, allowRoot = false).exists()) return@synchronized null
-            gameFileSystem.absoluteFile(path.path)?.absolutePath
-        } ?: return false
+        val absolute = nativeReadTarget(rawPath) ?: return false
         io.github.gdlbo.makerplay.runtime.webview.nativebridge.RpgmNative.nativeReadFileAsync(
             absolute,
             object : io.github.gdlbo.makerplay.runtime.webview.nativebridge.RpgmNative.BytesCallback {
@@ -203,28 +215,245 @@ internal class NodeFileProtocol(
         return true
     }
 
+    /** Absolute path of a plain game file eligible for non-blocking native reads, if any. */
+    private fun nativeReadTarget(rawPath: String): String? = synchronized(lock) {
+        val path = runCatching { virtualPath(rawPath) }.getOrNull() ?: return@synchronized null
+        if (path !is VirtualPath.Game) return@synchronized null
+        if (isGameDeleted(path)) return@synchronized null
+        if (gameOverlayFile(path, allowRoot = false).exists()) return@synchronized null
+        gameFileSystem.absoluteFile(path.path)?.absolutePath
+    }
+
+    /**
+     * Raw-text synchronous bridge surface: the file content crosses as a
+     * plain string framed by [RawBridgeSentinel], with no JSON envelope and
+     * no Base64. UTF-8 decoding replaces malformed sequences, matching
+     * Node's readFileSync(path, "utf8").
+     */
+    fun readText(rawPath: String): String = try {
+        val bytes = synchronized(lock) { read(rawPath) }
+        RawBridgeSentinel.ok(String(bytes, Charsets.UTF_8))
+    } catch (error: ProtocolFailure) {
+        RawBridgeSentinel.error(error.reason)
+    } catch (_: Exception) {
+        RawBridgeSentinel.error("invalid")
+    }
+
+    fun writeText(rawPath: String, text: String, append: Boolean): String = try {
+        // UTF-8 bytes are never fewer than the char count, so this bounds
+        // the encode allocation before the payload limit check in write().
+        require(text.length <= MAX_PAYLOAD_BYTES) { "File is too large" }
+        // Unpaired surrogates become U+FFFD, as in Node's Buffer.from(text);
+        // String.toByteArray would substitute '?' instead.
+        val encoder = Charsets.UTF_8.newEncoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
+            .replaceWith(byteArrayOf(0xEF.toByte(), 0xBF.toByte(), 0xBD.toByte()))
+        val buffer = encoder.encode(java.nio.CharBuffer.wrap(text))
+        val payload = ByteArray(buffer.remaining()).also(buffer::get)
+        synchronized(lock) { write(rawPath, payload, append) }
+        RawBridgeSentinel.ok()
+    } catch (error: ProtocolFailure) {
+        RawBridgeSentinel.error(error.reason)
+    } catch (_: Exception) {
+        RawBridgeSentinel.error("invalid")
+    }
+
+    /** 1 when the path exists, 0 when it does not, -1 when the check itself failed. */
+    fun existsPath(rawPath: String): Int = try {
+        if (synchronized(lock) { exists(rawPath) }) 1 else 0
+    } catch (_: Exception) {
+        -1
+    }
+
+    /**
+     * Binary asynchronous bridge surface (WebMessage ArrayBuffer): a frame
+     * is a one-line JSON header, a '\n' byte, then the raw payload bytes.
+     * Only operations with a byte payload in or out use it; everything else
+     * stays on the string protocol. The response frame mirrors the shape,
+     * with the payload present for read/readRange/hash/zlib.
+     */
+    fun handleBinary(message: ByteArray): ByteArray {
+        var requestId = INVALID_ID
+        return try {
+            val frame = BinaryBridgeFrame.parse(message, MAX_PAYLOAD_BYTES)
+            requestId = frame.id
+            val payload = when (frame.op) {
+                "read" -> synchronized(lock) { read((frame.stringOrNull("path") ?: "")) }
+                "readRange" -> synchronized(lock) {
+                    readRange((frame.stringOrNull("path") ?: ""), frame.int("position"), frame.int("size"))
+                }
+
+                "write" -> {
+                    synchronized(lock) { write((frame.stringOrNull("path") ?: ""), frame.payload, append = false) }
+                    byteArrayOf()
+                }
+
+                "append" -> {
+                    synchronized(lock) { write((frame.stringOrNull("path") ?: ""), frame.payload, append = true) }
+                    byteArrayOf()
+                }
+
+                "writeRange" -> {
+                    synchronized(lock) {
+                        writeRange(
+                            (frame.stringOrNull("path") ?: ""),
+                            position = frame.int("position"),
+                            payload = frame.payload,
+                            append = frame.boolean("append"),
+                        )
+                    }
+                    byteArrayOf()
+                }
+
+                // Pure transforms over the payload; no filesystem state, so
+                // they stay off the protocol lock like the read fast path.
+                "hash" -> NodeHashSupport.digest(frame.string("algo"), frame.payload)
+                "zlib" -> NodeZlibSupport.transform(
+                    format = frame.string("format"),
+                    level = frame.intOr("level", -1),
+                    payload = frame.payload,
+                )
+
+                else -> throw ProtocolFailure("unsupported")
+            }
+            BinaryBridgeFrame.build(requestId, ok = true, payload = payload)
+        } catch (error: ProtocolFailure) {
+            BinaryBridgeFrame.build(requestId, ok = false, error = error.reason)
+        } catch (_: Exception) {
+            BinaryBridgeFrame.build(requestId, ok = false, error = "invalid")
+        }
+    }
+
+    /**
+     * Binary counterpart of [handleReadAsyncIfPossible]: plain game-file
+     * reads keep the non-blocking native IO path and reply with a binary
+     * frame instead of a Base64 JSON response.
+     */
+    fun handleBinaryReadAsyncIfPossible(message: ByteArray, onResult: (ByteArray) -> Unit): Boolean {
+        if (!io.github.gdlbo.makerplay.runtime.webview.nativebridge.RpgmNative.isAvailable()) {
+            return false
+        }
+        val frame = runCatching { BinaryBridgeFrame.parse(message, MAX_PAYLOAD_BYTES) }.getOrNull() ?: return false
+        if (frame.op != "read") return false
+        val absolute = nativeReadTarget((frame.stringOrNull("path") ?: "")) ?: return false
+        io.github.gdlbo.makerplay.runtime.webview.nativebridge.RpgmNative.nativeReadFileAsync(
+            absolute,
+            object : io.github.gdlbo.makerplay.runtime.webview.nativebridge.RpgmNative.BytesCallback {
+                override fun onSuccess(bytes: ByteArray) {
+                    val response = try {
+                        require(bytes.size <= MAX_PAYLOAD_BYTES) { "File is too large" }
+                        BinaryBridgeFrame.build(frame.id, ok = true, payload = bytes)
+                    } catch (_: Throwable) {
+                        BinaryBridgeFrame.build(frame.id, ok = false, error = "invalid")
+                    }
+                    onResult(response)
+                }
+
+                override fun onError(message: String) {
+                    onResult(BinaryBridgeFrame.build(frame.id, ok = false, error = "missing"))
+                }
+            },
+        )
+        return true
+    }
+
+    fun busyBinary(message: ByteArray): ByteArray =
+        BinaryBridgeFrame.busy(message, MAX_PAYLOAD_BYTES)
+
+    internal fun isConcurrentSafeBinaryRequest(message: ByteArray): Boolean {
+        val frame = runCatching { BinaryBridgeFrame.parse(message, MAX_PAYLOAD_BYTES) }.getOrNull()
+            ?: return false
+        return frame.op in CONCURRENT_SAFE_OPS
+    }
+
     fun handle(message: String): String {
         // One scan (or, for messages the scanner declines, one DOM parse)
         // feeds both the read fast path and the locked dispatch; the
         // payload string is never tree-parsed on the scanned path.
         if (message.length <= MAX_MESSAGE_CHARS) {
             scanBridgeRequest(message, PAYLOAD_KEYS)?.let { request ->
-                readOperation(request)?.let { operation ->
-                    return handleReadOperation(operation)
-                }
-                return synchronized(lock) { handleLocked(request) }
+                return handleRequest(request)
             }
             val request = runCatching {
                 JsonObjectBridgeRequest(Json.parseToJsonElement(message).jsonObject)
             }.getOrNull()
             if (request != null) {
-                runCatching { readOperation(request) }.getOrNull()?.let { operation ->
-                    return handleReadOperation(operation)
-                }
-                return synchronized(lock) { handleLocked(request) }
+                return handleRequest(request)
             }
         }
         return synchronized(lock) { handleLocked(message) }
+    }
+
+    /**
+     * Whether [message] is a read-only operation that may run concurrently
+     * with other read-only operations in the async queue. Anything the
+     * scanner declines (or a mutation) stays exclusive, so ordering between
+     * a write and every other operation is preserved.
+     */
+    internal fun isConcurrentSafeRequest(message: String): Boolean {
+        if (message.length > MAX_MESSAGE_CHARS) return false
+        val request = scanBridgeRequest(message, PAYLOAD_KEYS) ?: return false
+        return request.stringOrNull("op") in CONCURRENT_SAFE_OPS
+    }
+
+    private fun handleRequest(request: BridgeRequestFields): String {
+        runCatching { readOperation(request) }.getOrNull()?.let { operation ->
+            return handleReadOperation(operation)
+        }
+        val requestId = request.stringOrNull("id")?.takeIf(ID::matches)
+        if (requestId != null && request.intOrNull("v") == VERSION) {
+            try {
+                // Pure CPU work (hash/zlib) and Base64 payload decoding run
+                // outside the lock; only the filesystem mutation is locked.
+                when (request.stringOrNull("op")) {
+                    "hash" -> return success(
+                        requestId,
+                        JsonPrimitive(
+                            Base64.getEncoder().encodeToString(
+                                NodeHashSupport.digest(request.string("algo"), request.payload()),
+                            ),
+                        ),
+                    )
+
+                    "hmac" -> return success(
+                        requestId,
+                        JsonPrimitive(
+                            Base64.getEncoder().encodeToString(
+                                NodeHashSupport.hmac(
+                                    request.string("algo"),
+                                    request.base64("key"),
+                                    request.payload(),
+                                ),
+                            ),
+                        ),
+                    )
+
+                    "zlib" -> return success(
+                        requestId,
+                        JsonPrimitive(
+                            Base64.getEncoder().encodeToString(
+                                NodeZlibSupport.transform(
+                                    format = request.string("format"),
+                                    level = request.intOr("level", -1),
+                                    payload = request.payload(),
+                                ),
+                            ),
+                        ),
+                    )
+
+                    "write", "append", "writeRange" -> {
+                        val payload = request.payload()
+                        return synchronized(lock) { handleLocked(request, payload) }
+                    }
+                }
+            } catch (error: ProtocolFailure) {
+                return failure(requestId, error.reason)
+            } catch (_: Exception) {
+                return failure(requestId, "invalid")
+            }
+        }
+        return synchronized(lock) { handleLocked(request, preparedPayload = null) }
     }
 
     /**
@@ -267,12 +496,15 @@ internal class NodeFileProtocol(
      */
     private fun handleLocked(message: String): String = try {
         require(message.length <= MAX_MESSAGE_CHARS) { "Message is too large" }
-        handleLocked(JsonObjectBridgeRequest(Json.parseToJsonElement(message).jsonObject))
+        handleLocked(
+            JsonObjectBridgeRequest(Json.parseToJsonElement(message).jsonObject),
+            preparedPayload = null,
+        )
     } catch (_: Exception) {
         failure(INVALID_ID, "invalid")
     }
 
-    private fun handleLocked(request: BridgeRequestFields): String {
+    private fun handleLocked(request: BridgeRequestFields, preparedPayload: ByteArray?): String {
         var requestId = INVALID_ID
         return try {
             requestId = request.string("id")
@@ -286,12 +518,12 @@ internal class NodeFileProtocol(
                 )
 
                 "write" -> {
-                    write(request.string("path"), request.payload(), append = false)
+                    write(request.string("path"), preparedPayload ?: request.payload(), append = false)
                     success(requestId)
                 }
 
                 "append" -> {
-                    write(request.string("path"), request.payload(), append = true)
+                    write(request.string("path"), preparedPayload ?: request.payload(), append = true)
                     success(requestId)
                 }
 
@@ -334,23 +566,7 @@ internal class NodeFileProtocol(
                     )
                 }
 
-                "readdirStat" -> {
-                    val path = request.string("path")
-                    val entries = list(path)
-                    success(
-                        requestId,
-                        buildJsonArray {
-                            entries.forEach { name ->
-                                val value = stat(joinVirtualPath(path, name))
-                                add(buildJsonObject {
-                                    put("name", JsonPrimitive(name))
-                                    put("file", value.getValue("file"))
-                                    put("directory", value.getValue("directory"))
-                                })
-                            }
-                        },
-                    )
-                }
+                "readdirStat" -> success(requestId, readdirStat(request.string("path")))
 
                 "copy" -> {
                     copyFile(request.string("path"), request.string("target"))
@@ -375,7 +591,7 @@ internal class NodeFileProtocol(
                     val written = writeRange(
                         request.string("path"),
                         position = request.int("position"),
-                        payload = request.payload(),
+                        payload = preparedPayload ?: request.payload(),
                         append = request.boolean("append", false),
                     )
                     success(requestId, JsonPrimitive(written))
@@ -451,10 +667,10 @@ internal class NodeFileProtocol(
 
     private fun exists(rawPath: String): Boolean = when (val path = virtualPath(rawPath)) {
         VirtualPath.GameRoot -> true
-        is VirtualPath.Game -> {
-            val overlayExists = gameOverlayFile(path, allowRoot = false).exists()
-            val nativeExists = nativeSaveKey(path)?.let(::nativeSaveExists) == true
-            overlayExists || nativeExists || !isGameDeleted(path) &&
+        is VirtualPath.Game -> when {
+            gameOverlayFile(path, allowRoot = false).exists() -> true
+            nativeSaveKey(path)?.let(::nativeSaveExists) == true -> true
+            else -> !isGameDeleted(path) &&
                     (gameFileSystem.resolve(path.path) != null || gameFileSystem.list(path.path) != null)
         }
 
@@ -893,22 +1109,18 @@ internal class NodeFileProtocol(
 
         is VirtualPath.Game -> {
             nativeSaveKey(path)?.let { key ->
-                nativeSaveRead(key)?.let { payload ->
-                    return statResult(
-                        isFile = true,
-                        isDirectory = false,
-                        size = payload.size.toLong(),
-                    )
+                nativeSaveSize(key)?.let { size ->
+                    return statResult(isFile = true, isDirectory = false, size = size)
                 }
             }
             val overlay = gameOverlayFile(path, allowRoot = false)
-            if (overlay.exists()) {
-                if (Files.isSymbolicLink(overlay.toPath())) missing()
+            val overlayAttributes = overlay.attributesOrNull()
+            if (overlayAttributes != null) {
                 statResult(
-                    overlay.isFile,
-                    overlay.isDirectory,
-                    overlay.length(),
-                    overlay.lastModified(),
+                    overlayAttributes.isRegularFile,
+                    overlayAttributes.isDirectory,
+                    overlayAttributes.size(),
+                    overlayAttributes.lastModifiedTime().toMillis(),
                 )
             } else {
                 if (isGameDeleted(path)) missing()
@@ -934,8 +1146,89 @@ internal class NodeFileProtocol(
 
         is VirtualPath.Data -> {
             val file = writableFile(path, allowRoot = false)
-            if (!file.exists() || Files.isSymbolicLink(file.toPath())) missing()
-            statResult(file.isFile, file.isDirectory, file.length(), file.lastModified())
+            val attributes = file.attributesOrNull() ?: missing()
+            statResult(
+                attributes.isRegularFile,
+                attributes.isDirectory,
+                attributes.size(),
+                attributes.lastModifiedTime().toMillis(),
+            )
+        }
+    }
+
+    /**
+     * [list] plus per-entry file/directory flags, resolving the parent once
+     * instead of running a full [stat] (path parse, overlay/deleted walks,
+     * native-save lookup) for every entry. Precedence matches [stat]:
+     * native save, then overlay, then the indexed game files.
+     */
+    private fun readdirStat(rawPath: String): JsonArray {
+        val entries = list(rawPath)
+        val kinds = when (val path = virtualPath(rawPath)) {
+            VirtualPath.GameRoot -> gameEntryKinds("", entries)
+            is VirtualPath.Game -> gameEntryKinds(path.path, entries)
+            VirtualPath.DataRoot -> dataEntryKinds(dataRoot, entries)
+            is VirtualPath.Data -> dataEntryKinds(writableFile(path, allowRoot = true), entries)
+        }
+        return buildJsonArray {
+            entries.forEach { name ->
+                val (isFile, isDirectory) = kinds.getValue(name)
+                add(buildJsonObject {
+                    put("name", JsonPrimitive(name))
+                    put("file", JsonPrimitive(isFile))
+                    put("directory", JsonPrimitive(isDirectory))
+                })
+            }
+        }
+    }
+
+    private fun gameEntryKinds(
+        parentPath: String,
+        entries: List<String>,
+    ): Map<String, Pair<Boolean, Boolean>> {
+        val overlayDirectory = if (parentPath.isEmpty()) {
+            gameOverlayRoot
+        } else {
+            gameOverlayFile(VirtualPath.Game(parentPath), allowRoot = false)
+        }
+        val overlayChildren = overlayDirectory.listFiles().orEmpty().associateBy(File::getName)
+        val nativeNames = if (parentPath == "save") {
+            nativeSaveEntries(VirtualPath.Game(parentPath)).toSet()
+        } else {
+            emptySet()
+        }
+        return entries.associateWith { name ->
+            when {
+                name in nativeNames -> true to false
+                else -> {
+                    val overlayChild = overlayChildren[name]
+                    if (overlayChild != null) {
+                        require(!Files.isSymbolicLink(overlayChild.toPath())) {
+                            "Symbolic links are not allowed"
+                        }
+                        overlayChild.isFile to overlayChild.isDirectory
+                    } else {
+                        val childPath = if (parentPath.isEmpty()) name else "$parentPath/$name"
+                        when {
+                            gameFileSystem.resolve(childPath) != null -> true to false
+                            gameFileSystem.list(childPath) != null -> false to true
+                            else -> missing()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun dataEntryKinds(
+        directory: File,
+        entries: List<String>,
+    ): Map<String, Pair<Boolean, Boolean>> {
+        val children = directory.listFiles().orEmpty().associateBy(File::getName)
+        return entries.associateWith { name ->
+            val child = children[name] ?: missing()
+            require(!Files.isSymbolicLink(child.toPath())) { "Symbolic links are not allowed" }
+            child.isFile to child.isDirectory
         }
     }
 
@@ -998,7 +1291,10 @@ internal class NodeFileProtocol(
         nativeSaveStore().read(nativeGameId(), key)
 
     private fun nativeSaveExists(key: String): Boolean =
-        key in nativeSaveStore().keys(nativeGameId())
+        nativeSaveStore().exists(nativeGameId(), key)
+
+    private fun nativeSaveSize(key: String): Long? =
+        nativeSaveStore().size(nativeGameId(), key)
 
     private fun nativeSaveStore(): GameSaveStore = checkNotNull(saveStore)
 
@@ -1026,85 +1322,187 @@ internal class NodeFileProtocol(
             return File(path.path).canonicalFile
         }
         require(!isReservedDataPath(path.path)) { "Path is reserved for runtime internals" }
-        val unresolved = File(dataRoot, path.path).absoluteFile
-        requireNoSymbolicLinkComponents(dataRoot, unresolved)
-        val candidate = unresolved.canonicalFile
-        require(candidate.toPath().startsWith(dataRoot.toPath())) { "Path escapes the data root" }
-        require(allowRoot || candidate != dataRoot) { "The data root is not a file" }
+        return confinedFile(
+            dataRoot,
+            path.path,
+            allowRoot,
+            verifiedDataDirectories,
+            "The data root is not a file",
+        )
+    }
+
+    private fun gameOverlayFile(path: VirtualPath.Game, allowRoot: Boolean): File =
+        confinedFile(
+            gameOverlayRoot,
+            path.path,
+            allowRoot,
+            verifiedOverlayDirectories,
+            "The game root is not a file",
+        )
+
+    private fun gameDeletedFile(path: VirtualPath.Game): File =
+        confinedFile(
+            gameDeletedRoot,
+            path.path + DELETED_SUFFIX,
+            allowRoot = false,
+            verifiedDeletedDirectories,
+            "The deletion index is not a file",
+        )
+
+    /**
+     * Resolves a normalized root-relative path without canonicalizing it:
+     * [GamePath] already rejects `..`/`.` segments, the root is canonical
+     * from setup, and every existing component is verified not to be a
+     * symbolic link, so the lexical candidate cannot escape [root]. Parent
+     * directories are verified once and cached (see the cache fields); the
+     * root and the final component are rechecked on every call.
+     */
+    private fun confinedFile(
+        root: File,
+        relativePath: String,
+        allowRoot: Boolean,
+        verifiedDirectories: MutableMap<String, File>,
+        rootNotFileMessage: String,
+    ): File {
+        require(allowRoot || relativePath.isNotEmpty()) { rootNotFileMessage }
+        requireNotSymbolicLink(root)
+        if (relativePath.isEmpty()) return root
+        val separator = relativePath.lastIndexOf('/')
+        val parent = when {
+            separator < 0 -> root
+            else -> {
+                val parentPath = relativePath.substring(0, separator)
+                verifiedDirectories[parentPath]
+                    ?: verifyParentDirectory(root, parentPath, verifiedDirectories)
+            }
+        }
+        val candidate = File(parent, relativePath.substring(separator + 1))
+        requireNotSymbolicLink(candidate)
         return candidate
     }
 
-    private fun gameOverlayFile(path: VirtualPath.Game, allowRoot: Boolean): File {
-        val unresolved = File(gameOverlayRoot, path.path).absoluteFile
-        requireNoSymbolicLinkComponents(gameOverlayRoot, unresolved)
-        val candidate = unresolved.canonicalFile
-        require(
-            candidate.toPath().startsWith(gameOverlayRoot.toPath())
-        ) { "Path escapes the game overlay" }
-        require(allowRoot || candidate != gameOverlayRoot) { "The game root is not a file" }
-        return candidate
+    private fun verifyParentDirectory(
+        root: File,
+        parentPath: String,
+        verifiedDirectories: MutableMap<String, File>,
+    ): File {
+        var directory = root
+        var cacheable = true
+        for (segment in parentPath.split('/')) {
+            directory = File(directory, segment)
+            if (!cacheable) continue
+            val attributes = directory.attributesOrNull()
+            when {
+                attributes == null -> cacheable = false
+                attributes.isSymbolicLink ->
+                    throw IllegalArgumentException("Symbolic links are not allowed")
+
+                !attributes.isDirectory -> cacheable = false
+            }
+        }
+        if (cacheable) {
+            if (verifiedDirectories.size >= MAX_VERIFIED_DIRECTORIES) {
+                verifiedDirectories.clear()
+            }
+            verifiedDirectories[parentPath] = directory
+        }
+        return directory
     }
 
-    private fun gameDeletedFile(path: VirtualPath.Game): File {
-        val unresolved = File(gameDeletedRoot, path.path + DELETED_SUFFIX).absoluteFile
-        requireNoSymbolicLinkComponents(gameDeletedRoot, unresolved)
-        val candidate = unresolved.canonicalFile
-        require(
-            candidate.toPath().startsWith(gameDeletedRoot.toPath())
-        ) { "Path escapes deletion index" }
-        return candidate
+    private fun requireNotSymbolicLink(file: File) {
+        val attributes = file.attributesOrNull() ?: return
+        require(!attributes.isSymbolicLink) { "Symbolic links are not allowed" }
+    }
+
+    private fun File.attributesOrNull(): BasicFileAttributes? = try {
+        Files.readAttributes(toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    } catch (_: NoSuchFileException) {
+        null
     }
 
     private fun isGameDeleted(path: VirtualPath.Game): Boolean {
-        // Checking the lexical marker first keeps the common no-deletion case at one stat per
-        // path segment; the hardened lookup only runs for a marker that actually exists.
-        var prefix = ""
-        path.path.split('/').forEach { segment ->
-            prefix = if (prefix.isEmpty()) segment else "$prefix/$segment"
-            val marker = File(gameDeletedRoot, prefix + DELETED_SUFFIX)
-            if (Files.isRegularFile(marker.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                return gameDeletedFile(VirtualPath.Game(prefix)).isFile
-            }
+        val markers = deletedMarkers()
+        if (markers.isEmpty()) return false
+        var candidate = path.path
+        while (true) {
+            if (candidate in markers) return true
+            val separator = candidate.lastIndexOf('/')
+            if (separator < 0) return false
+            candidate = candidate.substring(0, separator)
         }
-        return false
     }
 
     private fun markGameDeleted(path: VirtualPath.Game) {
+        val markers = deletedMarkers()
         val marker = gameDeletedFile(path)
         marker.parentFile?.let { require(it.mkdirs() || it.isDirectory) { "Unable to update deletion index" } }
         require(!Files.isSymbolicLink(marker.toPath())) { "Symbolic links are not allowed" }
         if (!marker.exists()) check(marker.createNewFile()) { "Unable to update deletion index" }
+        markers += path.path
     }
 
     private fun clearGameDeleted(path: VirtualPath.Game) {
-        val segments = path.path.split('/')
-        segments.indices.forEach { index ->
-            Files.deleteIfExists(
-                gameDeletedFile(
-                    VirtualPath.Game(
-                        segments.take(index + 1).joinToString("/")
-                    )
-                ).toPath(),
-            )
+        val markers = deletedMarkers()
+        if (markers.isEmpty()) return
+        var candidate = path.path
+        while (true) {
+            if (candidate in markers) {
+                Files.deleteIfExists(gameDeletedFile(VirtualPath.Game(candidate)).toPath())
+                markers -= candidate
+            }
+            val separator = candidate.lastIndexOf('/')
+            if (separator < 0) return
+            candidate = candidate.substring(0, separator)
         }
     }
 
     private fun deletedEntries(path: VirtualPath.Game): Set<String> {
-        val unresolved = File(gameDeletedRoot, path.path).absoluteFile
-        requireNoSymbolicLinkComponents(gameDeletedRoot, unresolved)
-        val directory = unresolved.canonicalFile
-        require(
-            directory.toPath().startsWith(gameDeletedRoot.toPath())
-        ) { "Path escapes deletion index" }
-        return directory.listFiles().orEmpty()
-            .asSequence()
-            .filter {
-                it.isFile && !Files.isSymbolicLink(it.toPath()) && it.name.endsWith(
-                    DELETED_SUFFIX
-                )
-            }
-            .map { it.name.removeSuffix(DELETED_SUFFIX) }
+        val markers = deletedMarkers()
+        if (markers.isEmpty()) return emptySet()
+        val prefix = if (path.path.isEmpty()) "" else path.path + "/"
+        return markers.asSequence()
+            .filter { it.startsWith(prefix) }
+            .map { it.removePrefix(prefix) }
+            .filter { it.isNotEmpty() && '/' !in it }
             .toSet()
+    }
+
+    private fun deletedMarkers(): MutableSet<String> =
+        deletedMarkers ?: loadDeletedMarkers().also { deletedMarkers = it }
+
+    private fun loadDeletedMarkers(): MutableSet<String> {
+        val markers = HashSet<String>()
+        if (!gameDeletedRoot.isDirectory) return markers
+        val rootPath = gameDeletedRoot.toPath()
+        // A failed scan leaves deletions unapplied rather than failing every
+        // operation; markers written later in the session are still tracked.
+        runCatching {
+            Files.walkFileTree(
+                rootPath,
+                object : SimpleFileVisitor<Path>() {
+                    override fun visitFile(
+                        file: Path,
+                        attributes: BasicFileAttributes,
+                    ): FileVisitResult {
+                        val name = file.fileName.toString()
+                        if (attributes.isRegularFile && !attributes.isSymbolicLink &&
+                            name.endsWith(DELETED_SUFFIX)
+                        ) {
+                            val relative = rootPath.relativize(file).toString()
+                                .replace(File.separatorChar, '/')
+                            markers += relative.removeSuffix(DELETED_SUFFIX)
+                        }
+                        return FileVisitResult.CONTINUE
+                    }
+
+                    override fun visitFileFailed(
+                        file: Path,
+                        error: java.io.IOException,
+                    ): FileVisitResult = FileVisitResult.CONTINUE
+                },
+            )
+        }
+        return markers
     }
 
     private fun dataPath(rawPath: String): VirtualPath.Data {
@@ -1118,20 +1516,6 @@ internal class NodeFileProtocol(
 
     private fun isReservedDataEntry(name: String): Boolean =
         name.lowercase(Locale.ROOT) in RESERVED_DATA_ENTRIES
-
-    private fun requireNoSymbolicLinkComponents(root: File, candidate: File) {
-        val rootPath = root.toPath().toAbsolutePath().normalize()
-        var current: Path? = candidate.toPath().toAbsolutePath().normalize()
-        require(current?.startsWith(rootPath) == true) { "Path escapes its writable root" }
-        while (current != null) {
-            if (Files.exists(current, LinkOption.NOFOLLOW_LINKS)) {
-                require(!Files.isSymbolicLink(current)) { "Symbolic links are not allowed" }
-            }
-            if (current == rootPath) return
-            current = current.parent
-        }
-        throw IllegalArgumentException("Path escapes its writable root")
-    }
 
     private fun deleteTree(directory: File): Boolean {
         val root = directory.toPath()
@@ -1226,9 +1610,6 @@ internal class NodeFileProtocol(
         data?.let { put("data", it) }
         error?.let { put("error", JsonPrimitive(it)) }
     }.toString()
-
-    private fun joinVirtualPath(parent: String, child: String): String =
-        parent.trimEnd('/') + "/" + child
 
     private fun cleanupManagedGarbage(now: Long = System.currentTimeMillis()) {
         val marker = File(dataRoot, CLEANUP_MARKER)
@@ -1341,6 +1722,11 @@ internal class NodeFileProtocol(
         const val CLEANUP_MARKER = ".makerplay-last-cleanup"
         const val CLEANUP_INTERVAL_MILLIS = 6 * 60 * 60 * 1000L
         const val MAX_CLEANUP_ENTRIES = 2048
+        const val MAX_VERIFIED_DIRECTORIES = 4096
+        val CONCURRENT_SAFE_OPS = setOf(
+            "read", "readRange", "exists", "stat", "readdir", "readdirStat",
+            "hash", "hmac", "zlib",
+        )
         // Fields whose Base64 string may be arbitrarily long in a scanned
         // request: the payload itself and the HMAC key.
         val PAYLOAD_KEYS = setOf("data", "key")
@@ -1401,19 +1787,19 @@ internal interface BridgeRequestFields {
 /** DOM-backed [BridgeRequestFields]; the fallback for anything the scanner declines. */
 internal class JsonObjectBridgeRequest(private val request: JsonObject) : BridgeRequestFields {
     override fun string(name: String): String =
-        request[name]?.jsonPrimitive?.takeIf { it.isString }?.content
-            ?: throw IllegalArgumentException("Missing field")
+        stringOrNull(name) ?: throw IllegalArgumentException("Missing field")
 
     override fun stringOrNull(name: String): String? =
-        request[name]?.jsonPrimitive?.takeIf { it.isString }?.content
+        (request[name] as? JsonPrimitive)?.takeIf { it.isString }?.content
 
     override fun primitiveContentOrNull(name: String): String? =
-        request[name]?.jsonPrimitive?.contentOrNull
+        (request[name] as? JsonPrimitive)?.contentOrNull
 
-    override fun intOrNull(name: String): Int? = request[name]?.jsonPrimitive?.intOrNull
+    override fun intOrNull(name: String): Int? =
+        (request[name] as? JsonPrimitive)?.intOrNull
 
     override fun booleanOrNull(name: String): Boolean? =
-        request[name]?.jsonPrimitive?.booleanOrNull
+        (request[name] as? JsonPrimitive)?.booleanOrNull
 }
 
 /**

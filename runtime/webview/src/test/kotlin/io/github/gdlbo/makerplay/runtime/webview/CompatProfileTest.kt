@@ -52,6 +52,7 @@ class CompatProfileTest {
         val script = RuntimeSettings(
             webGlEnabled = false,
             forceWebGl2 = true,
+            forceWillReadFrequently = true,
             nwJsApiEnabled = false,
             externalModulesEnabled = false,
             desktopMode = true,
@@ -60,6 +61,7 @@ class CompatProfileTest {
 
         assertTrue(script.contains("webGlEnabled:false"))
         assertTrue(script.contains("forceWebGl2:true"))
+        assertTrue(script.contains("forceWillReadFrequently:true"))
         assertTrue(script.contains("nwJsApiEnabled:false"))
         assertTrue(script.contains("externalModulesEnabled:false"))
         assertTrue(script.contains("desktopMode:true"))
@@ -68,6 +70,7 @@ class CompatProfileTest {
         val defaults = RuntimeSettings().configScript("")
         assertTrue(defaults.contains("webGlEnabled:true"))
         assertTrue(defaults.contains("forceWebGl2:false"))
+        assertTrue(defaults.contains("forceWillReadFrequently:false"))
         assertTrue(defaults.contains("nwJsApiEnabled:true"))
         assertTrue(defaults.contains("externalModulesEnabled:true"))
         assertTrue(defaults.contains("desktopMode:false"))
@@ -84,6 +87,10 @@ class CompatProfileTest {
         assertTrue(layout.contains("config.webGlEnabled === false"))
         assertTrue(layout.contains("config.forceWebGl2"))
         assertTrue(layout.contains("\"webgl2\""))
+        // Behaviour is exercised by src/test/js/runtime-layout.test.cjs;
+        // this gate keeps the shipped asset wired to the same flag/threshold.
+        assertTrue(layout.contains("config.forceWillReadFrequently"))
+        assertTrue(layout.contains("512 * 512"))
     }
 
     private companion object {

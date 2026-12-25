@@ -516,6 +516,8 @@ class AppGraph(context: Context) {
         engineMode = preferences.enum(prefix + ENGINE_MODE, RuntimeEngineMode.AUTO),
         webGlEnabled = preferences.getBoolean(prefix + WEBGL_ENABLED, true),
         forceWebGl2 = preferences.getBoolean(prefix + FORCE_WEBGL2, false),
+        forceWillReadFrequently =
+            preferences.getBoolean(prefix + FORCE_WILL_READ_FREQUENTLY, false),
         nwJsApiEnabled = preferences.getBoolean(prefix + NWJS_API_ENABLED, true),
         externalModulesEnabled = preferences.getBoolean(prefix + EXTERNAL_MODULES_ENABLED, true),
         desktopMode = preferences.getBoolean(prefix + DESKTOP_MODE, false),
@@ -557,6 +559,7 @@ class AppGraph(context: Context) {
             putString(prefix + ENGINE_MODE, value.engineMode.name)
             putBoolean(prefix + WEBGL_ENABLED, value.webGlEnabled)
             putBoolean(prefix + FORCE_WEBGL2, value.forceWebGl2)
+            putBoolean(prefix + FORCE_WILL_READ_FREQUENTLY, value.forceWillReadFrequently)
             putBoolean(prefix + NWJS_API_ENABLED, value.nwJsApiEnabled)
             putBoolean(prefix + EXTERNAL_MODULES_ENABLED, value.externalModulesEnabled)
             putBoolean(prefix + DESKTOP_MODE, value.desktopMode)
@@ -626,6 +629,7 @@ class AppGraph(context: Context) {
         const val ENGINE_MODE = "runtime_engine_mode"
         const val WEBGL_ENABLED = "runtime_webgl_enabled"
         const val FORCE_WEBGL2 = "runtime_force_webgl2"
+        const val FORCE_WILL_READ_FREQUENTLY = "runtime_force_will_read_frequently"
         const val NWJS_API_ENABLED = "runtime_nwjs_api_enabled"
         const val EXTERNAL_MODULES_ENABLED = "runtime_external_modules_enabled"
         const val DESKTOP_MODE = "runtime_desktop_mode"
@@ -675,6 +679,7 @@ class AppGraph(context: Context) {
             ENGINE_MODE,
             WEBGL_ENABLED,
             FORCE_WEBGL2,
+            FORCE_WILL_READ_FREQUENTLY,
             NWJS_API_ENABLED,
             EXTERNAL_MODULES_ENABLED,
             DESKTOP_MODE,

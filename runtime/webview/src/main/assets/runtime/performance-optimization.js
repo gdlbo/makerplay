@@ -125,25 +125,55 @@
         !variables.GetFire() &&
         !moving;
       if (!staticLighting) {
-        this.__makerplayTerraxMaskKey = null;
+        this.__makerplayTerraxMaskFields = null;
         return original.apply(this, arguments);
       }
-      const key = [
-        map.mapId(),
-        map.displayX(),
-        map.displayY(),
+      // Field-wise compare: joining a key string every frame allocates for
+      // a value that almost never changes.
+      const mapId = map.mapId();
+      const displayX = map.displayX();
+      const displayY = map.displayY();
+      const radius = variables.GetRadius();
+      const playerColor = variables.GetPlayerColor && variables.GetPlayerColor();
+      const flashlight = variables.GetFlashlight && variables.GetFlashlight();
+      const flashlightLength =
+        variables.GetFlashlightLength && variables.GetFlashlightLength();
+      const flashlightWidth =
+        variables.GetFlashlightWidth && variables.GetFlashlightWidth();
+      const playerBrightness =
+        variables.GetPlayerBrightness && variables.GetPlayerBrightness();
+      const previous = this.__makerplayTerraxMaskFields;
+      if (
+        previous &&
+        previous[0] === mapId &&
+        previous[1] === displayX &&
+        previous[2] === displayY &&
+        previous[3] === player._realX &&
+        previous[4] === player._realY &&
+        previous[5] === player._direction &&
+        previous[6] === radius &&
+        previous[7] === playerColor &&
+        previous[8] === flashlight &&
+        previous[9] === flashlightLength &&
+        previous[10] === flashlightWidth &&
+        previous[11] === playerBrightness
+      ) {
+        return;
+      }
+      this.__makerplayTerraxMaskFields = [
+        mapId,
+        displayX,
+        displayY,
         player._realX,
         player._realY,
         player._direction,
-        variables.GetRadius(),
-        variables.GetPlayerColor && variables.GetPlayerColor(),
-        variables.GetFlashlight && variables.GetFlashlight(),
-        variables.GetFlashlightLength && variables.GetFlashlightLength(),
-        variables.GetFlashlightWidth && variables.GetFlashlightWidth(),
-        variables.GetPlayerBrightness && variables.GetPlayerBrightness(),
-      ].join("|");
-      if (this.__makerplayTerraxMaskKey === key) return;
-      this.__makerplayTerraxMaskKey = key;
+        radius,
+        playerColor,
+        flashlight,
+        flashlightLength,
+        flashlightWidth,
+        playerBrightness,
+      ];
       return original.apply(this, arguments);
     };
     Object.defineProperty(lightmask.prototype, "__makerplayTerraxMaskCache", { value: true });
@@ -161,17 +191,51 @@
     };
   }
 
-  function stateKey(pictures) {
+  // Field-wise compare against the snapshot taken when the original check
+  // last ran; joining a key string (and the actor's state list) every frame
+  // allocates for a value that almost never changes. The state list is
+  // copied into the snapshot because the game mutates it in place.
+  function pictureState(pictures) {
     const actor = pictures._actor;
-    return [
-      stateRevision,
-      actor ? actor.hp : "",
-      actor ? actor.mp : "",
-      actor ? actor.tp : "",
-      actor ? actor._states.join(",") : "",
-      globalThis.$gameMessage && $gameMessage.isBusy(),
-      globalThis.SceneManager && SceneManager._scene && SceneManager._scene.constructor.name,
-    ].join("|");
+    return {
+      revision: stateRevision,
+      hp: actor ? actor.hp : "",
+      mp: actor ? actor.mp : "",
+      tp: actor ? actor.tp : "",
+      states: actor && actor._states ? actor._states.slice() : null,
+      messageBusy: globalThis.$gameMessage && $gameMessage.isBusy(),
+      sceneName:
+        globalThis.SceneManager &&
+        SceneManager._scene &&
+        SceneManager._scene.constructor.name,
+    };
+  }
+
+  function pictureStateChanged(pictures, previous) {
+    if (!previous || previous.revision !== stateRevision) return true;
+    const actor = pictures._actor;
+    if (
+      previous.hp !== (actor ? actor.hp : "") ||
+      previous.mp !== (actor ? actor.mp : "") ||
+      previous.tp !== (actor ? actor.tp : "") ||
+      previous.messageBusy !==
+        (globalThis.$gameMessage && $gameMessage.isBusy()) ||
+      previous.sceneName !==
+        (globalThis.SceneManager &&
+          SceneManager._scene &&
+          SceneManager._scene.constructor.name)
+    ) {
+      return true;
+    }
+    const previousStates = previous.states;
+    const currentStates = actor && actor._states ? actor._states : null;
+    if (previousStates === currentStates) return false;
+    if (!previousStates || !currentStates) return true;
+    if (previousStates.length !== currentStates.length) return true;
+    for (let i = 0; i < previousStates.length; i++) {
+      if (previousStates[i] !== currentStates[i]) return true;
+    }
+    return false;
   }
 
   function installStandPictureOptimization() {
@@ -189,13 +253,12 @@
         if (typeof originalNeedUpdate === "function") {
           pictures.__makerplayPerformanceOptimization = true;
           pictures.isNeedUpdatePicture = function () {
-            const key = stateKey(this);
             const frame = globalThis.Graphics ? Graphics.frameCount : 0;
             if (
-              key !== this.__makerplayPerformanceState ||
+              pictureStateChanged(this, this.__makerplayPerformanceState) ||
               frame - (this.__makerplayPerformanceFrame || 0) >= intervalFrames
             ) {
-              this.__makerplayPerformanceState = key;
+              this.__makerplayPerformanceState = pictureState(this);
               this.__makerplayPerformanceFrame = frame;
               return originalNeedUpdate.apply(this, arguments);
             }
@@ -286,30 +349,62 @@
       tilemap._mapHeight || (map && typeof map.height === "function" ? map.height() : 0);
     if (!data || !width || !height || data.length < width * height * 4) return true;
     const layerSize = width * height;
-    for (let z = 0; z < 4; z++) {
+    // Layers 2-3 draw above characters; star-flagged tiles do too. Scan the
+    // upper layers first: a hit there skips the star-flag pass entirely.
+    for (let z = 2; z < 4; z++) {
+      const base = z * layerSize;
+      for (let i = 0; i < layerSize; i++) {
+        if (data[base + i] > 0) return true;
+      }
+    }
+    if (!flags) return false;
+    for (let z = 0; z < 2; z++) {
       const base = z * layerSize;
       for (let i = 0; i < layerSize; i++) {
         const tileId = data[base + i];
-        // Layers 2-3 draw above characters; star-flagged tiles do too.
-        if (tileId > 0 && (z >= 2 || (flags && flags[tileId] & 0x10))) return true;
+        if (tileId > 0 && flags[tileId] & 0x10) return true;
       }
     }
     return false;
   }
 
+  // A full scan of a large map is a visible frame spike, so the result is
+  // cached against the map data/flags identity: loading another map (or a
+  // tileset change) replaces those arrays and rescans immediately, while an
+  // unchanged map is only rescanned periodically in case a plugin rewrote
+  // the data in place.
+  const upperLayerRescanFrames = 600;
+
   function updateUpperLayerVisibility(tilemap, frame) {
     const upper = tilemap._upperLayer;
     if (!upper) return;
-    // Plugins can rewrite map data at runtime, so recheck periodically
-    // instead of trusting the first scan for the whole map visit.
+    const cache = tilemap.__makerplayUpperCache;
+    const data = tilemap._mapData;
+    const flags = tilemap._flags || tilemap.flags;
     if (
-      tilemap.__makerplayUpperCheckedFrame != null &&
-      frame - tilemap.__makerplayUpperCheckedFrame < 60
+      cache &&
+      cache.data === data &&
+      cache.flags === flags &&
+      cache.upper === upper &&
+      cache.width === tilemap._mapWidth &&
+      cache.height === tilemap._mapHeight &&
+      frame - cache.checkedFrame < upperLayerRescanFrames
     ) {
+      // Re-apply the cached verdict cheaply; only the scan is skipped.
+      if (!cache.hasTiles && upper.visible) upper.visible = false;
       return;
     }
-    tilemap.__makerplayUpperCheckedFrame = frame;
-    if (!upperLayerHasTiles(tilemap)) {
+    const hasTiles = upperLayerHasTiles(tilemap);
+    tilemap.__makerplayUpperCache = {
+      data,
+      flags,
+      upper,
+      width: tilemap._mapWidth,
+      height: tilemap._mapHeight,
+      hasTiles,
+      checkedFrame: frame,
+    };
+    if (!hasTiles) {
       if (!tilemap.__makerplayUpperHidden) perfStats.hiddenUpperLayers++;
       upper.visible = false;
       tilemap.__makerplayUpperHidden = true;
@@ -574,20 +669,38 @@
     return true;
   }
 
-  let attempts = 0;
-  const timer = globalThis.setInterval(function () {
-    installFrameTextCache();
-    installTextColorCache();
-    installWebGlCapabilityCache();
-    installStaticTerraxMaskCache();
-    installStandPictureOptimization();
-    installTextureGc();
-    installTilemapOptimization();
-    installCharacterCulling();
-    installAudioErrorThrottle();
-    installWeatherCap();
-    installDownscaledBitmapCompensation();
-    attempts++;
-    if (attempts >= 400) globalThis.clearInterval(timer);
-  }, 50);
+  // Each installer reports success once its class exists and the hook is
+  // in; succeeded installers drop out of the poll and the timer stops as
+  // soon as none are left. Classes a game never defines keep the poll
+  // alive only until the attempt cap, at one cheap check per installer.
+  let pendingInstallers = [
+    installFrameTextCache,
+    installTextColorCache,
+    installWebGlCapabilityCache,
+    installStaticTerraxMaskCache,
+    installStandPictureOptimization,
+    installTextureGc,
+    installTilemapOptimization,
+    installCharacterCulling,
+    installAudioErrorThrottle,
+    installWeatherCap,
+    installDownscaledBitmapCompensation,
+  ];
+  const runInstallers = () => {
+    pendingInstallers = pendingInstallers.filter(install => {
+      try {
+        return !install();
+      } catch (error) {
+        return true; // retry next tick; one broken class must not kill the poll
+      }
+    });
+    return pendingInstallers.length === 0;
+  };
+  if (!runInstallers()) {
+    let attempts = 0;
+    const timer = globalThis.setInterval(function () {
+      attempts++;
+      if (runInstallers() || attempts >= 400) globalThis.clearInterval(timer);
+    }, 50);
+  }
 })();

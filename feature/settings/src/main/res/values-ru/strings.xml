@@ -42,6 +42,8 @@
     <string name="webgl_description">Ускоряет графику. Отключите, если изображение мерцает или пропадает</string>
     <string name="force_webgl2">Принудительный WebGL2</string>
     <string name="force_webgl2_description">Использовать контекст WebGL2, когда игра просит WebGL. Одним MV-играм помогает, другие может сломать</string>
+    <string name="force_will_read_frequently">Принудительный willReadFrequently</string>
+    <string name="force_will_read_frequently_description">Использовать программные 2D-канвасы любого размера для быстрого чтения пикселей. Может помочь играм, которые часто читают пиксели, но может замедлить отрисовку</string>
     <string name="nwjs_api">NW.js API</string>
     <string name="nwjs_api_description">Давать игре доступ к NW.js. Отключите, если игра ведёт себя как настольное приложение и ломается</string>
     <string name="external_modules">Внешние модули</string>

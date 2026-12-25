@@ -39,6 +39,24 @@ internal class GameFolderSaveStore(
         }
     }
 
+    override fun size(gameId: String, key: String): Long? = synchronized(lock) {
+        // MZ payloads are re-encoded on disk, so only the raw MV format can
+        // answer from the file length; the rest uses the reading default.
+        if (extension != ".rpgsave") return super.size(gameId, key)
+        val file = fileFor(key)
+        if (!file.exists()) return null
+        try {
+            requireRegular(file)
+            file.length()
+        } catch (error: Exception) {
+            throw GameSaveStorageException(gameId, key, "read save data")
+        }
+    }
+
+    override fun exists(gameId: String, key: String): Boolean = synchronized(lock) {
+        runCatching { fileFor(key).isFile }.getOrDefault(false)
+    }
+
     override fun write(gameId: String, key: String, payload: ByteArray) {
         synchronized(lock) {
             require(payload.size <= SaveBridgeProtocol.MAX_PAYLOAD_BYTES) { "Save payload is too large" }

@@ -25,10 +25,27 @@ class MvSynchronousSaveBridgeTest {
         assertEquals("save", store.values.getValue("game-a" to "file1").decodeToString())
         assertFalse(store.values.keys.any { it.first != "game-a" })
 
+        // Raw JSON surface: codec runs natively, token still gates it.
+        assertEquals(
+            RawBridgeSentinel.error("forbidden"),
+            bridge.writeText("wrong", "file2", "{\"hp\":1}"),
+        )
+        assertEquals(RawBridgeSentinel.ok(), bridge.writeText("secret", "file2", "{\"hp\":1}"))
+        assertEquals(RawBridgeSentinel.ok("{\"hp\":1}"), bridge.readText("secret", "file2"))
+        assertEquals(RawBridgeSentinel.ABSENT, bridge.readText("secret", "file9"))
+        assertEquals(RawBridgeSentinel.ok(), bridge.copySave("secret", "file2", "file2-engine-backup"))
+        assertEquals(
+            RawBridgeSentinel.ok("{\"hp\":1}"),
+            bridge.readText("secret", "file2-engine-backup"),
+        )
+
         val exposed = MvSynchronousSaveBridge::class.java.declaredMethods.filter {
             it.getAnnotation(JavascriptInterface::class.java) != null
         }
-        assertEquals(listOf("transact"), exposed.map { it.name })
+        assertEquals(
+            listOf("copySave", "readText", "transact", "writeText"),
+            exposed.map { it.name }.sorted(),
+        )
     }
 
     private class MemoryStore : GameSaveStore {

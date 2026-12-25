@@ -577,6 +577,14 @@ private fun ColumnScope.RuntimeSettingsOptions(
                 onCheckedChange = { onRuntimeSettingsChange(runtimeSettings.copy(forceWebGl2 = it)) },
             )
             ToggleSetting(
+                title = stringResource(R.string.force_will_read_frequently),
+                description = stringResource(R.string.force_will_read_frequently_description),
+                checked = runtimeSettings.forceWillReadFrequently,
+                onCheckedChange = {
+                    onRuntimeSettingsChange(runtimeSettings.copy(forceWillReadFrequently = it))
+                },
+            )
+            ToggleSetting(
                 title = stringResource(R.string.nwjs_api),
                 description = stringResource(R.string.nwjs_api_description),
                 checked = runtimeSettings.nwJsApiEnabled,

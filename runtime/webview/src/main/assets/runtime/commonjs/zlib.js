@@ -61,12 +61,12 @@ function zlibAsync(format, chunk, options, callback) {
     options = undefined;
   }
   var bytes = zlibInput(chunk, typeof options === "string" ? options : undefined);
-  return asyncTransact("zlib", "", bytes.toString("base64"), undefined, {
+  return asyncBinaryTransact("zlib", "", bytes, {
     format: format,
     level: zlibLevel(options),
   }).then(
     function (encoded) {
-      var result = Buffer.from(encoded, "base64");
+      var result = asBuffer(encoded);
       if (callback) callback(null, result);
       return result;
     },

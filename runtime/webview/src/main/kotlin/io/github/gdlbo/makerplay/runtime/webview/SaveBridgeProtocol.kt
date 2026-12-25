@@ -1,5 +1,7 @@
 package io.github.gdlbo.makerplay.runtime.webview
 
+import io.github.gdlbo.makerplay.codec.MvLzStringSaveCodec
+import io.github.gdlbo.makerplay.codec.SaveCodecException
 import io.github.gdlbo.makerplay.runtime.api.GameSaveCorruptionException
 import io.github.gdlbo.makerplay.runtime.api.GameSaveLimitException
 import io.github.gdlbo.makerplay.runtime.api.GameSaveStorageException
@@ -16,6 +18,13 @@ class SaveBridgeProtocol(
     private val store: GameSaveStore,
     private val onFailure: (code: String, failureClass: String?) -> Unit = { _, _ -> },
 ) {
+    // Encoded side capped at the store payload limit; decoded JSON gets the
+    // codec's own ceiling, which the previous in-page decompression lacked.
+    private val mvCodec = MvLzStringSaveCodec(
+        maxEncodedBytes = MAX_PAYLOAD_BYTES,
+        maxDecodedBytes = MAX_MV_TEXT_CHARS,
+    )
+
     fun handle(message: String): String {
         var requestId = INVALID_ID
         return try {
@@ -70,6 +79,116 @@ class SaveBridgeProtocol(
         } catch (error: Exception) {
             reportedFailure(requestId, "invalid", error)
         }
+    }
+
+    /**
+     * MV raw-text surface: JavaScript sends and receives the save JSON
+     * itself, framed by [RawBridgeSentinel], and the LZ-String codec runs
+     * here instead of in the page. The stored bytes are unchanged (the
+     * ASCII LZ-String Base64 the engine writes to .rpgsave files), so
+     * existing saves, imported saves and the Node fs view of save/ all keep
+     * working. Backup/restore copy the stored bytes natively and never
+     * decode or re-encode.
+     */
+    fun writeMvText(key: String, json: String): String = try {
+        require(SAVE_KEY.matches(key)) { "Invalid save key" }
+        store.write(gameId, key, mvCodec.encodeText(json))
+        RawBridgeSentinel.ok()
+    } catch (error: Exception) {
+        sentinelFailure(error)
+    }
+
+    fun readMvText(key: String): String = try {
+        require(SAVE_KEY.matches(key)) { "Invalid save key" }
+        val payload = store.read(gameId, key)
+        if (payload == null) RawBridgeSentinel.ABSENT
+        else RawBridgeSentinel.ok(mvCodec.decodeText(payload))
+    } catch (error: Exception) {
+        sentinelFailure(error)
+    }
+
+    /** Copies one stored save onto another; ABSENT when the source is missing. */
+    fun copySave(sourceKey: String, targetKey: String): String = try {
+        require(SAVE_KEY.matches(sourceKey) && SAVE_KEY.matches(targetKey)) { "Invalid save key" }
+        val payload = store.read(gameId, sourceKey)
+        if (payload == null) {
+            RawBridgeSentinel.ABSENT
+        } else {
+            store.write(gameId, targetKey, payload)
+            RawBridgeSentinel.ok()
+        }
+    } catch (error: Exception) {
+        sentinelFailure(error)
+    }
+
+    private fun sentinelFailure(error: Exception): String {
+        val code = when (error) {
+            is GameSaveLimitException -> "limit"
+            is GameSaveCorruptionException -> "corrupt"
+            is GameSaveStorageException -> "storage"
+            is SaveCodecException ->
+                if (error.message?.contains("limit") == true) "limit" else "corrupt"
+
+            else -> "invalid"
+        }
+        runCatching { onFailure(code, error.javaClass.name) }
+        return RawBridgeSentinel.error(code)
+    }
+
+    /**
+     * MZ binary surface (WebMessage ArrayBuffer): save payloads cross as
+     * raw bytes in a [BinaryBridgeFrame] instead of Base64 inside JSON.
+     * Only read/write use it; delete/list/exists stay on the string
+     * protocol. An absent save is an ok frame with "absent":true and no
+     * payload, distinct from a present empty save.
+     */
+    fun handleBinary(message: ByteArray): ByteArray {
+        var requestId = INVALID_ID
+        return try {
+            val frame = BinaryBridgeFrame.parse(message, MAX_PAYLOAD_BYTES)
+            requestId = frame.id
+            when (frame.op) {
+                "write" -> {
+                    store.write(gameId, frame.string("key"), frame.payload)
+                    BinaryBridgeFrame.build(requestId, ok = true)
+                }
+
+                "read" -> {
+                    val payload = store.read(gameId, frame.string("key"))
+                    if (payload == null) {
+                        BinaryBridgeFrame.build(
+                            requestId,
+                            ok = true,
+                            extraHeader = ",\"absent\":true",
+                        )
+                    } else {
+                        BinaryBridgeFrame.build(requestId, ok = true, payload = payload)
+                    }
+                }
+
+                else -> reportedBinaryFailure(requestId, "invalid")
+            }
+        } catch (error: GameSaveLimitException) {
+            reportedBinaryFailure(requestId, "limit", error)
+        } catch (error: GameSaveCorruptionException) {
+            reportedBinaryFailure(requestId, "corrupt", error)
+        } catch (error: GameSaveStorageException) {
+            reportedBinaryFailure(requestId, "storage", error)
+        } catch (error: Exception) {
+            reportedBinaryFailure(requestId, "invalid", error)
+        }
+    }
+
+    fun busyBinary(message: ByteArray): ByteArray =
+        BinaryBridgeFrame.busy(message, MAX_PAYLOAD_BYTES)
+
+    private fun reportedBinaryFailure(
+        id: String,
+        code: String,
+        error: Exception? = null,
+    ): ByteArray {
+        runCatching { onFailure(code, error?.javaClass?.name) }
+        return BinaryBridgeFrame.build(id, ok = false, error = code)
     }
 
     fun busy(message: String): String {
@@ -137,6 +256,8 @@ class SaveBridgeProtocol(
     companion object {
         const val VERSION = 1
         const val MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
+        const val MAX_MV_TEXT_CHARS = 16 * 1024 * 1024
+        private val SAVE_KEY = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
         private const val MAX_BASE64_CHARS = ((MAX_PAYLOAD_BYTES + 2) / 3) * 4
         private const val MAX_MESSAGE_CHARS = MAX_BASE64_CHARS + 1024
         private const val INVALID_ID = "invalid"

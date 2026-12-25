@@ -66,7 +66,8 @@ internal class DeploymentInspector(
             read(fileSystem, "${prefix}js/plugins/$name.js").text
         }
         val packageResult = read(fileSystem, "${prefix}package.json")
-        val inspectedSources = listOfNotNull(core, packageResult.text) + pluginSources
+        val mainScript = read(fileSystem, "${prefix}js/main.js")
+        val inspectedSources = listOfNotNull(core, packageResult.text, mainScript.text) + pluginSources
         return EngineFingerprint(
             engine = engine,
             deploymentLayout = layout,
@@ -92,6 +93,9 @@ internal class DeploymentInspector(
             unsupportedProcessApis = inspectedSources.requirement(UNSUPPORTED_PROCESS_PATTERN, pluginManifestUnknown) { source ->
                 UNSUPPORTED_PROCESS_MARKERS.any { containsWord(source, it) } ||
                     UNSUPPORTED_PROCESS_CALLS.any { containsAtWordStart(source, it) }
+            },
+            desktopModules = inspectedSources.requirement(DESKTOP_MODULE_PATTERN, pluginManifestUnknown) { source ->
+                DESKTOP_MODULE_MARKERS.any { source.contains(it) }
             },
         )
     }
@@ -270,13 +274,50 @@ internal class DeploymentInspector(
         val NATIVE_ADDON_MARKERS = listOf(".node", "bindings", "node-gyp-build", "prebuild-install")
         val UNSUPPORTED_PROCESS_MARKERS = listOf("child_process", "worker_threads", "cluster")
         val UNSUPPORTED_PROCESS_CALLS = listOf("process.spawn", "process.kill", "process.binding")
+        val DESKTOP_MODULE_MARKERS =
+            listOf("electron", "greenworks", "steamworks", "localforage", "adm-zip")
         val STORAGE_PATTERN = Regex("\\b(localStorage|indexedDB|StorageManager|DataManager)\\b")
         val COMMON_JS_PATTERN = Regex("\\brequire\\s*\\(|\\bmodule\\.exports\\b")
         val NW_JS_PATTERN = Regex("\\bnw\\.")
         val NATIVE_ADDON_PATTERN = Regex("\\.node[\\\"']|[\\\"']bindings[\\\"']|\\bbindings\\s*\\(|node-gyp-build|prebuild-install")
         val UNSUPPORTED_PROCESS_PATTERN = Regex("\\b(child_process|worker_threads|cluster)\\b|\\bprocess\\.(spawn|kill|binding)")
+        // Quoted module ids only: a bare word in a comment or string does
+        // not pull the desktop shims in, a require('electron') does.
+        val DESKTOP_MODULE_PATTERN =
+            Regex("['\"`](electron|greenworks|steamworks(\\.js)?|localforage|adm-zip)['\"`]")
     }
 }
+
+/**
+ * Whether the CommonJS bundle (211 KiB of document-start compile) is
+ * injected at all. Only a fingerprint that positively scanned the core,
+ * main.js, package.json and the enabled plugins and found no Node surface
+ * skips it; UNKNOWN (unreadable manifest, oversized sources) keeps the
+ * bundle, because a wrong skip breaks the game at boot while a wrong
+ * keep only costs compile time. A package.json alone keeps it: that is
+ * an NW.js desktop build whose entry may require() outside the scan.
+ */
+internal fun EngineFingerprint.needsCommonJsBundle(): Boolean =
+    commonJs != RequirementStatus.NOT_DETECTED ||
+        nwJs != RequirementStatus.NOT_DETECTED ||
+        nativeAddons != RequirementStatus.NOT_DETECTED ||
+        unsupportedProcessApis != RequirementStatus.NOT_DETECTED ||
+        desktopModules != RequirementStatus.NOT_DETECTED ||
+        packageMetadata != null ||
+        "nw" in requiredGlobals ||
+        "process" in requiredGlobals
+
+/**
+ * Whether the desktop shims (Steam/Electron/localforage/adm-zip, ~54 KiB)
+ * are concatenated into the bundle. A game that only require()s fs/path
+ * from a plugin, with no package.json and no desktop module or nw.*
+ * usage in the scan, skips them; require('electron') there then fails
+ * with MODULE_NOT_FOUND, which is the branch a web build already takes.
+ */
+internal fun EngineFingerprint.needsDesktopShims(): Boolean =
+    packageMetadata != null ||
+        nwJs != RequirementStatus.NOT_DETECTED ||
+        desktopModules != RequirementStatus.NOT_DETECTED
 
 internal object RuntimeProfileResolver {
     fun resolve(
@@ -313,13 +354,27 @@ internal object RuntimeProfileResolver {
                 put("legacy", if (settings.legacyCompatibility) "enabled:setting+pixi=${fingerprint.pixiMajor}" else "disabled:user-setting")
                 put("performance", if (settings.modules.performanceOptimization) "enabled:setting+plugins=${fingerprint.plugins.size}" else "disabled:user-setting")
                 put("visual-boosts", if (settings.modules.visualBoosts) "enabled:user-setting" else "disabled:user-setting")
-                put("common-js", "${fingerprint.commonJs.name.lowercase()}:detected-commonjs")
+                put(
+                    "common-js",
+                    if (fingerprint.needsCommonJsBundle()) {
+                        "enabled:commonjs=${fingerprint.commonJs.name.lowercase()}" +
+                            ",nw=${fingerprint.nwJs.name.lowercase()}" +
+                            ",desktop=${fingerprint.desktopModules.name.lowercase()}" +
+                            ",package=${fingerprint.packageMetadata != null}"
+                    } else {
+                        "disabled:not-detected"
+                    },
+                )
+                put(
+                    "desktop-shims",
+                    if (fingerprint.needsDesktopShims()) "enabled:desktop-build" else "disabled:not-detected",
+                )
                 put("nw-js", "${fingerprint.nwJs.name.lowercase()}:detected-nwjs")
                 put("native-addons", "${fingerprint.nativeAddons.name.lowercase()}:detected-native-addon")
                 put("unsupported-process", "${fingerprint.unsupportedProcessApis.name.lowercase()}:detected-process-api")
                 put("worker-budget", if (settings.modules.limitWorkerCount) "enabled:user-setting" else "disabled:user-setting")
                 put("diagnostics", if (settings.modules.diagnosticsBridge) "enabled:user-setting" else "disabled:user-setting")
-                put("cheats", if (settings.modules.cheatBridge) "enabled:user-setting" else "disabled:user-setting")
+                put("cheats", if (settings.modules.cheatBridge) "enabled:lazy-on-first-command" else "disabled:user-setting")
                 put("save-mz", "${fingerprint.mzNativeSaves.name.lowercase()}:detected-mz-save-manager")
                 put("save-mv", "${fingerprint.mvNativeSaves.name.lowercase()}:detected-mv-save-manager")
             }),

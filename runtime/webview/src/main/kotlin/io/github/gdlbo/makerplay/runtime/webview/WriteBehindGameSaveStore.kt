@@ -77,6 +77,28 @@ internal class WriteBehindGameSaveStore(
         }
     }
 
+    override fun size(gameId: String, key: String): Long? {
+        requireGame(gameId)
+        synchronized(lock) {
+            when (val mutation = pending[key]) {
+                is Mutation.Write -> return mutation.payload.size.toLong()
+                Mutation.Delete -> return null
+                null -> when (val active = inFlight[key]) {
+                    is Mutation.Write -> return active.payload.size.toLong()
+                    Mutation.Delete -> return null
+                    null -> cache[key]?.let { return it.size.toLong() }
+                }
+            }
+            if (key !in knownKeys) return null
+        }
+        return delegate.size(gameId, key)
+    }
+
+    override fun exists(gameId: String, key: String): Boolean {
+        requireGame(gameId)
+        return synchronized(lock) { key in knownKeys }
+    }
+
     override fun write(gameId: String, key: String, payload: ByteArray) {
         requireGame(gameId)
         val copy = payload.copyOf()

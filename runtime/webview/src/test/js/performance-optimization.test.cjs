@@ -86,9 +86,25 @@ test("tile animation advances every second frame, upper layer hides when empty",
   assert.equal(tilemap.animationCount, 5);
   assert.equal(tilemap._upperLayer.visible, false);
 
-  // An upper tile appearing later (plugin rewrite) shows the layer again.
-  tilemap._mapData[2 * 4] = 200;
+  // Loading another map replaces the data array: the cached verdict is
+  // dropped and the layer shows again on the next update, not after a
+  // periodic recheck.
+  const nextMap = new Array(2 * 2 * 6).fill(0);
+  nextMap[2 * 4] = 200;
+  tilemap._mapData = nextMap;
+  tilemap.update();
+  assert.equal(tilemap._upperLayer.visible, true);
+
+  // An in-place plugin rewrite of the same array is picked up by the
+  // periodic rescan instead of a full scan every minute of frames.
+  const rewritten = new Array(2 * 2 * 6).fill(0);
+  tilemap._mapData = rewritten;
+  tilemap.update();
+  assert.equal(tilemap._upperLayer.visible, false);
+  rewritten[2 * 4] = 200;
   for (let i = 0; i < 61; i++) tilemap.update();
+  assert.equal(tilemap._upperLayer.visible, false);
+  for (let i = 0; i < 600; i++) tilemap.update();
   assert.equal(tilemap._upperLayer.visible, true);
 });
 
@@ -298,4 +314,87 @@ test("small and spritesheet bitmaps load without a HEAD request", async () => {
   assert.equal(fetchCalls, 0);
   assert.equal(small.loaded, true);
   assert.equal(sheet.loaded, true);
+});
+
+test("static Terrax mask redraws only when a lighting field changes", () => {
+  let redraws = 0;
+  class Lightmask {
+    _updateMask() {
+      redraws++;
+    }
+  }
+  const variables = {
+    radius: 100,
+    GetDaynightSpeed: () => 0,
+    GetRadius() {
+      return this.radius;
+    },
+    GetRadiusTarget() {
+      return this.radius;
+    },
+    GetFire: () => false,
+    GetPlayerColor: () => "#ffffff",
+  };
+  const player = { _realX: 3, _realY: 4, _direction: 2, isMoving: () => false };
+  const { tick } = loadAsset({
+    Lightmask,
+    $gameVariables: variables,
+    $gameMap: {
+      mapId: () => 1,
+      displayX: () => 0,
+      displayY: () => 0,
+      events: () => [],
+    },
+    $gamePlayer: player,
+  });
+  tick();
+  const mask = new Lightmask();
+  mask._updateMask();
+  mask._updateMask();
+  mask._updateMask();
+  assert.equal(redraws, 1);
+  variables.radius = 120;
+  mask._updateMask();
+  assert.equal(redraws, 2);
+  player._direction = 4;
+  mask._updateMask();
+  assert.equal(redraws, 3);
+  mask._updateMask();
+  assert.equal(redraws, 3);
+});
+
+test("stand picture check throttles until actor state changes in place", () => {
+  let checks = 0;
+  class Sprite_StandPicture {
+    constructor() {
+      this._pictures = {
+        _actor: { hp: 10, mp: 5, tp: 0, _states: [1] },
+        isNeedUpdatePicture() {
+          checks++;
+          return true;
+        },
+      };
+    }
+    update() {
+      return this._pictures.isNeedUpdatePicture();
+    }
+  }
+  const graphics = { frameCount: 0 };
+  const { tick } = loadAsset({ Sprite_StandPicture, Graphics: graphics });
+  tick();
+  const sprite = new Sprite_StandPicture();
+  assert.equal(sprite.update(), true);
+  graphics.frameCount = 1;
+  assert.equal(sprite.update(), false);
+  // In-place state list mutation is a change, not a cache hit.
+  sprite._pictures._actor._states.push(2);
+  assert.equal(sprite.update(), true);
+  graphics.frameCount = 2;
+  assert.equal(sprite.update(), false);
+  sprite._pictures._actor.hp = 9;
+  assert.equal(sprite.update(), true);
+  // Unchanged state still rechecks after the throttle interval.
+  graphics.frameCount = 12;
+  assert.equal(sprite.update(), true);
+  assert.equal(checks, 4);
 });

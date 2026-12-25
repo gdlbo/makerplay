@@ -45,6 +45,28 @@ class SaveCodecTest {
         assertArrayEquals(json, codec.decode(codec.encode(json)))
     }
 
+
+    @Test
+    fun mvTextApiMatchesTheByteApiAndPreservesCodeUnits() {
+        val codec = MvLzStringSaveCodec()
+        assertEquals(
+            "BIUwNmD2AEDukCcwBMg=",
+            String(codec.encodeText("Hello world"), StandardCharsets.US_ASCII),
+        )
+        assertEquals("Hello world", codec.decodeText(codec.encodeText("Hello world")))
+        assertEquals("", codec.decodeText(codec.encodeText("")))
+
+        // Unpaired surrogates survive the text API exactly, as they did
+        // through the engine's in-page LZString.
+        val json = "{\"note\":\"a\uD800b\"}"
+        assertEquals(json, codec.decodeText(codec.encodeText(json)))
+
+        // The text decoder tolerates the non-canonical form the strict
+        // byte decoder rejects, mirroring decompressFromBase64.
+        val nonCanonical = "BIUwNmD2AEDukCcwBMh=".toByteArray(StandardCharsets.US_ASCII)
+        assertEquals("Hello world", codec.decodeText(nonCanonical))
+    }
+
     @Test
     fun mvRejectsMalformedTransportTextAndNonCanonicalData() {
         val codec = MvLzStringSaveCodec()

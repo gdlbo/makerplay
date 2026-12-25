@@ -22,7 +22,7 @@ class RuntimeBaselineTest {
             listOf(
                 "common-js", "layout", "steam-compatibility", "legacy-compatibility",
                 "frame-rate", "frame-resilience", "performance-optimization", "input-bridge",
-                "diagnostics-bridge", "cheat-bridge", "save-bridge",
+                "diagnostics-bridge", "dialog-skip-bridge", "save-bridge",
             ),
             order,
         )

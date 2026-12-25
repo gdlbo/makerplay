@@ -31,18 +31,13 @@
       maintainPartyResources();
       maintainPlayerFlags();
       if (state.pending.length > 0) flush();
-      const flagsActive =
-        state.godMode ||
-        state.infiniteHp ||
-        state.infiniteMp ||
-        state.playerSpeedMultiplier !== 1 ||
-        state.gameSpeedMultiplier !== 1 ||
-        state.noClip ||
-        state.noEncounters ||
-        state.oneHitKill ||
-        state.infiniteItems ||
-        state.holdToSkipDialog;
-      if (state.pending.length === 0 && !flagsActive && (hooksReady || idleAttempts >= 200)) {
+      // Only god/infinite resources and noClip need periodic upkeep.
+      // Every other flag (speed, encounters, one-hit, items and the
+      // default-on holdToSkipDialog) lives entirely in the installed
+      // hooks, so it must not keep this interval alive forever.
+      const upkeepActive =
+        state.godMode || state.infiniteHp || state.infiniteMp || state.noClip;
+      if (state.pending.length === 0 && !upkeepActive && (hooksReady || idleAttempts >= 200)) {
         clearInterval(flushTimer);
         flushTimer = null;
       }
@@ -479,10 +474,10 @@
   const install = () => {
     const battlerReady = installBattlerHooks();
     const playerReady = installPlayerHooks();
-    installGameSpeedHooks();
-    installDialogHooks();
-    installPartyHooks();
-    return battlerReady && playerReady;
+    const gameSpeedReady = installGameSpeedHooks();
+    const dialogReady = installDialogHooks();
+    const partyReady = installPartyHooks();
+    return battlerReady && playerReady && gameSpeedReady && dialogReady && partyReady;
   };
   const maintainPlayerFlags = () => {
     if (!globalThis.$gamePlayer) return;
@@ -859,6 +854,7 @@
       state.gameSpeedMultiplier = clampSpeed(payload.gameSpeedMultiplier);
       state.noClip = payload.noClip === true;
       state.holdToSkipDialog = payload.holdToSkipDialog === true;
+      globalThis.__makerplayHoldToSkipDialog = state.holdToSkipDialog;
       state.noEncounters = payload.noEncounters === true;
       state.oneHitKill = payload.oneHitKill === true;
       state.infiniteItems = payload.infiniteItems === true;

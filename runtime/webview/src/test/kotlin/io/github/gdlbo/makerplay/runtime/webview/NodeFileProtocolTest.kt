@@ -281,7 +281,97 @@ class NodeFileProtocolTest {
         val exposed = SynchronousNodeBridge::class.java.declaredMethods.filter {
             it.getAnnotation(JavascriptInterface::class.java) != null
         }
-        assertEquals(listOf("transact"), exposed.map { it.name })
+        assertEquals(listOf("exists", "readText", "transact", "writeText"), exposed.map { it.name }.sorted())
+    }
+
+
+    @Test
+    fun rawTextBridgeRoundTripsSentinelLikeContentAndReportsErrors() {
+        val gameRoot = temporaryFolder.newFolder("game")
+        val protocol = protocol(gameRoot)
+        val bridge = SynchronousNodeBridge("secret", protocol)
+        val tricky = "\uFFFFmp1:ok:not a frame \u0414\u0430\u043D\u043D\u044B\u0435"
+
+        assertEquals(
+            RawBridgeSentinel.error("forbidden"),
+            bridge.writeText("wrong", "/game/note.txt", tricky, false),
+        )
+        assertEquals(RawBridgeSentinel.ok(), bridge.writeText("secret", "/game/note.txt", tricky, false))
+        assertEquals(RawBridgeSentinel.ok(tricky), bridge.readText("secret", "/game/note.txt"))
+        assertEquals(
+            RawBridgeSentinel.ok(),
+            bridge.writeText("secret", "/game/note.txt", " tail", true),
+        )
+        assertEquals(RawBridgeSentinel.ok(tricky + " tail"), bridge.readText("secret", "/game/note.txt"))
+        assertEquals(
+            RawBridgeSentinel.error("missing"),
+            bridge.readText("secret", "/game/absent.txt"),
+        )
+        assertEquals(1, bridge.exists("secret", "/game/note.txt"))
+        assertEquals(0, bridge.exists("secret", "/game/absent.txt"))
+        assertEquals(-1, bridge.exists("wrong", "/game/note.txt"))
+
+        // An unpaired surrogate is stored as U+FFFD, matching Node.
+        assertEquals(
+            RawBridgeSentinel.ok(),
+            bridge.writeText("secret", "/game/surrogate.txt", "a\uD800b", false),
+        )
+        assertEquals(
+            RawBridgeSentinel.ok("a\uFFFDb"),
+            bridge.readText("secret", "/game/surrogate.txt"),
+        )
+    }
+
+    @Test
+    fun binaryBridgeFramesCarryRawPayloads() {
+        val gameRoot = temporaryFolder.newFolder("game")
+        val protocol = protocol(gameRoot)
+        val payload = byteArrayOf(0, 1, 2, 10, 13, -6, -5)
+
+        fun frame(header: String, body: ByteArray = byteArrayOf()): ByteArray =
+            header.toByteArray(Charsets.UTF_8) + byteArrayOf(10) + body
+
+        fun split(frame: ByteArray): Pair<String, ByteArray> {
+            val end = frame.indexOf(10.toByte())
+            return String(frame, 0, end, Charsets.UTF_8) to
+                frame.copyOfRange(end + 1, frame.size)
+        }
+
+        val written = protocol.handleBinary(
+            frame(
+                """{"v":2,"id":"b1","op":"write","path":"/game/blob.bin"}""",
+                payload,
+            ),
+        )
+        assertTrue(split(written).first.contains("\"ok\":true"))
+
+        val read = protocol.handleBinary(
+            frame("""{"v":2,"id":"b2","op":"read","path":"/game/blob.bin"}"""),
+        )
+        val (readHeader, readPayload) = split(read)
+        assertTrue(readHeader.contains("\"id\":\"b2\""))
+        assertArrayEquals(payload, readPayload)
+
+        val ranged = protocol.handleBinary(
+            frame(
+                """{"v":2,"id":"b3","op":"readRange","path":"/game/blob.bin","position":2,"size":3}""",
+            ),
+        )
+        assertArrayEquals(payload.copyOfRange(2, 5), split(ranged).second)
+
+        val missing = protocol.handleBinary(
+            frame("""{"v":2,"id":"b4","op":"read","path":"/game/absent.bin"}"""),
+        )
+        assertTrue(split(missing).first.contains("\"error\":\"missing\""))
+
+        val busy = protocol.busyBinary(
+            frame("""{"v":2,"id":"b5","op":"read","path":"/game/blob.bin"}"""),
+        )
+        assertTrue(split(busy).first.contains("\"error\":\"busy\""))
+
+        // Malformed frames fail closed instead of throwing across the bridge.
+        val malformed = protocol.handleBinary(byteArrayOf(1, 2, 3))
+        assertTrue(split(malformed).first.contains("\"ok\":false"))
     }
 
     @Test
@@ -678,6 +768,127 @@ class NodeFileProtocolTest {
             key = key,
         ).jsonObject.getValue("data").jsonPrimitive.content,
     )
+
+    @Test
+    fun statNativeSaveUsesSizeWithoutReadingPayload() {
+        val backing = FileGameSaveStore(temporaryFolder.newFolder("saves"))
+        backing.write("game", "file1", "slot-one".encodeToByteArray())
+        var reads = 0
+        val counting = object : GameSaveStore by backing {
+            override fun read(gameId: String, key: String): ByteArray? {
+                reads++
+                return backing.read(gameId, key)
+            }
+        }
+        val protocol = protocol(temporaryFolder.newFolder("game"), saveStore = counting)
+
+        val stat = response(protocol, "stat", "/game/save/file1.rpgsave").jsonObject
+        assertTrue(stat.ok())
+        assertEquals(
+            "8",
+            stat.getValue("data").jsonObject.getValue("size").jsonPrimitive.content,
+        )
+        assertTrue(response(protocol, "exists", "/game/save/file1.rpgsave").dataBoolean())
+        assertEquals(0, reads)
+    }
+
+    @Test
+    fun readdirStatReportsKindsForGameDataAndSaveEntries() {
+        val gameRoot = temporaryFolder.newFolder("game")
+        File(gameRoot, "img").mkdirs()
+        File(gameRoot, "img/picture.png").writeText("png")
+        File(gameRoot, "index.html").writeText("<html/>")
+        val saveStore = FileGameSaveStore(temporaryFolder.newFolder("saves"))
+        saveStore.write("game", "file1", "slot".encodeToByteArray())
+        val protocol = protocol(gameRoot, saveStore = saveStore)
+        val encoded = Base64.getEncoder().encodeToString("x".encodeToByteArray())
+        assertTrue(response(protocol, "write", "/game/img/overlay.txt", encoded).ok())
+        assertTrue(response(protocol, "write", "/data/folder/note.txt", encoded).ok())
+        assertTrue(response(protocol, "mkdir", "/data/folder/sub").ok())
+
+        fun kinds(path: String): Map<String, Pair<Boolean, Boolean>> {
+            val data = response(protocol, "readdirStat", path).jsonObject
+                .getValue("data").toString()
+            val entries = Json.parseToJsonElement(data) as kotlinx.serialization.json.JsonArray
+            return entries.associate { entry ->
+                val obj = entry.jsonObject
+                obj.getValue("name").jsonPrimitive.content to
+                    (obj.getValue("file").jsonPrimitive.content.toBoolean() to
+                        obj.getValue("directory").jsonPrimitive.content.toBoolean())
+            }
+        }
+
+        assertEquals(
+            mapOf(
+                "overlay.txt" to (true to false),
+                "picture.png" to (true to false),
+            ),
+            kinds("/game/img"),
+        )
+        assertEquals(mapOf("file1.rpgsave" to (true to false)), kinds("/game/save"))
+        assertEquals(
+            mapOf("note.txt" to (true to false), "sub" to (false to true)),
+            kinds("/data/folder"),
+        )
+        val rootKinds = kinds("/game")
+        assertEquals(true to false, rootKinds["index.html"])
+        assertEquals(false to true, rootKinds["img"])
+    }
+
+    @Test
+    fun deletedMarkersPersistAcrossInstancesAndClearOnWrite() {
+        val gameRoot = temporaryFolder.newFolder("game")
+        File(gameRoot, "data").mkdirs()
+        File(gameRoot, "data/actors.json").writeText("[]")
+        File(gameRoot, "data/items.json").writeText("[]")
+        val dataRoot = temporaryFolder.newFolder("data")
+
+        val first = protocol(gameRoot, dataRoot)
+        assertTrue(response(first, "unlink", "/game/data/actors.json").ok())
+        assertFalse(response(first, "exists", "/game/data/actors.json").dataBoolean())
+        assertTrue(response(first, "exists", "/game/data/items.json").dataBoolean())
+
+        // A new session loads the on-disk deletion index once.
+        val second = protocol(gameRoot, dataRoot)
+        assertFalse(response(second, "exists", "/game/data/actors.json").dataBoolean())
+        val entries = response(second, "readdir", "/game/data").jsonObject
+            .getValue("data").toString()
+        assertFalse(entries.contains("actors.json"))
+        assertTrue(entries.contains("items.json"))
+
+        val encoded = Base64.getEncoder().encodeToString("[1]".encodeToByteArray())
+        assertTrue(response(second, "write", "/game/data/actors.json", encoded).ok())
+        assertTrue(response(second, "exists", "/game/data/actors.json").dataBoolean())
+        assertEquals("[1]", readText(second, "/game/data/actors.json"))
+    }
+
+    @Test
+    fun concurrentSafeClassificationKeepsMutationsExclusive() {
+        val protocol = protocol(temporaryFolder.newFolder("game"))
+        fun message(op: String, data: String? = null) = buildJsonObject {
+            put("v", JsonPrimitive(1))
+            put("id", JsonPrimitive("c1"))
+            put("op", JsonPrimitive(op))
+            put("path", JsonPrimitive("/game/file.txt"))
+            data?.let { put("data", JsonPrimitive(it)) }
+        }.toString()
+
+        val safe = listOf(
+            "read", "readRange", "exists", "stat", "readdir", "readdirStat", "hash", "zlib",
+        )
+        for (op in safe) {
+            assertTrue(op, protocol.isConcurrentSafeRequest(message(op)))
+        }
+        val mutations = listOf(
+            "write", "append", "writeRange", "unlink", "mkdir", "rename", "rm", "copy",
+            "truncate",
+        )
+        for (op in mutations) {
+            assertFalse(op, protocol.isConcurrentSafeRequest(message(op, data = "eA==")))
+        }
+        assertFalse(protocol.isConcurrentSafeRequest("not json"))
+        assertFalse(protocol.isConcurrentSafeRequest("{\"op\":{\"nested\":1}}"))
+    }
 
     private fun failureReason(
         protocol: NodeFileProtocol,

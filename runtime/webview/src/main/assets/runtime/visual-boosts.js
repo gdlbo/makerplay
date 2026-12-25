@@ -16,7 +16,7 @@
       style.id = STYLE_ID;
       (document.head || document.documentElement).appendChild(style);
     }
-    style.textContent = [
+    const css = [
       "canvas#GameCanvas, canvas.game-canvas, #GameCanvas, .MakerPlayGameCanvas {",
       "  image-rendering: -webkit-optimize-contrast !important;",
       "  image-rendering: pixelated !important;",
@@ -26,15 +26,19 @@
       "  image-rendering: pixelated !important;",
       "}",
     ].join("\n");
-    document.documentElement.classList.add("makerplay-visual-boosts");
-    if (document.body) document.body.classList.add("makerplay-visual-boosts");
+    if (style.textContent !== css) style.textContent = css;
+    if (!document.documentElement.classList.contains("makerplay-visual-boosts")) {
+      document.documentElement.classList.add("makerplay-visual-boosts");
+    }
+    if (document.body && !document.body.classList.contains("makerplay-visual-boosts")) {
+      document.body.classList.add("makerplay-visual-boosts");
+    }
   }
 
   function sharpenBitmapBlit() {
     const bitmap = globalThis.Bitmap;
-    if (!bitmap || !bitmap.prototype || bitmap.prototype.__makerplayVisualBoostBlit) {
-      return false;
-    }
+    if (!bitmap || !bitmap.prototype) return false;
+    if (bitmap.prototype.__makerplayVisualBoostBlit) return true;
     const proto = bitmap.prototype;
     if (typeof proto.blt !== "function") return false;
     const original = proto.blt;
@@ -51,7 +55,8 @@
 
   function installPixiNearest() {
     const pixi = globalThis.PIXI;
-    if (!pixi || pixi.__makerplayNearest) return false;
+    if (!pixi) return false;
+    if (pixi.__makerplayNearest) return true;
     try {
       if (pixi.settings) {
         if (pixi.SCALE_MODES && pixi.SCALE_MODES.NEAREST != null) {
@@ -74,7 +79,8 @@
 
   function keepPixelatedCanvas() {
     const graphics = globalThis.Graphics;
-    if (!graphics || graphics.__makerplayVisualBoostRes) return false;
+    if (!graphics) return false;
+    if (graphics.__makerplayVisualBoostRes) return true;
     if (typeof graphics._width !== "number" || typeof graphics._height !== "number") {
       return false;
     }
@@ -93,10 +99,9 @@
         Object.defineProperty(graphics, "__makerplayScaleHook", { value: true });
       }
       const canvas = graphics._canvas || document.getElementById("GameCanvas");
-      if (canvas && canvas.style) {
-        canvas.style.imageRendering = "pixelated";
-        canvas.style.filter = FILTER;
-      }
+      if (!canvas || !canvas.style) return false;
+      canvas.style.imageRendering = "pixelated";
+      canvas.style.filter = FILTER;
     } catch (_) {
       return false;
     }
@@ -106,9 +111,10 @@
 
   function install() {
     ensureStyle();
-    sharpenBitmapBlit();
-    installPixiNearest();
-    keepPixelatedCanvas();
+    const blit = sharpenBitmapBlit();
+    const pixi = installPixiNearest();
+    const canvas = keepPixelatedCanvas();
+    const done = blit && pixi && canvas;
     if (!globalThis.__makerplayVisualBoostsLogged) {
       globalThis.__makerplayVisualBoostsLogged = true;
       if (globalThis.console && console.info) {
@@ -117,13 +123,23 @@
         );
       }
     }
+    return done;
   }
 
-  install();
-  let attempts = 0;
-  const timer = setInterval(function () {
-    attempts += 1;
-    install();
-    if (attempts >= 300) clearInterval(timer);
-  }, 16);
+  // Poll only until every hook is in; classes that never appear (no Pixi
+  // in a canvas-renderer game) still give up at the attempt cap.
+  const tryInstall = () => {
+    try {
+      return install();
+    } catch (error) {
+      return false;
+    }
+  };
+  if (!tryInstall()) {
+    let attempts = 0;
+    const timer = setInterval(function () {
+      attempts += 1;
+      if (tryInstall() || attempts >= 300) clearInterval(timer);
+    }, 16);
+  }
 })();

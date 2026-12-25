@@ -965,9 +965,93 @@ class CommonJsNodeFsScriptTest {
         )
     }
 
-    private fun runHarness(body: String, config: String = "") {
+    @Test
+    fun `raw text sync bridge and binary async bridge bypass base64`() {
+        runHarness(
+            """
+            const fs = globalThis.require("fs");
+
+            // UTF-8 reads/writes and exists use the raw bridge methods, and
+            // payload text starting with the sentinel prefix round-trips.
+            const tricky = "\uFFFFmp1:ok:not a frame \u0414\u0430\u043D\u043D\u044B\u0435";
+            responses.set("read /game/data/tricky.txt", {
+              ok: true,
+              data: Buffer.from(tricky, "utf8").toString("base64"),
+            });
+            assert.equal(fs.readFileSync("/game/data/tricky.txt", "utf8"), tricky);
+            assert.equal(calls[calls.length - 1].op, "readText");
+
+            responses.set("write /game/data/out.txt", { ok: true });
+            fs.writeFileSync("/game/data/out.txt", tricky);
+            assert.equal(calls[calls.length - 1].op, "writeText");
+            assert.equal(calls[calls.length - 1].text, tricky);
+            fs.appendFileSync("/game/data/out.txt", "tail");
+            assert.equal(calls[calls.length - 1].op, "appendText");
+
+            // Sentinel errors map onto node error codes.
+            responses.set("read /game/data/missing.txt", { ok: false, error: "missing" });
+            assert.throws(
+              () => fs.readFileSync("/game/data/missing.txt", "utf8"),
+              (error) => error.code === "ENOENT",
+            );
+            responses.set("exists /game/data/out.txt", { ok: true, data: true });
+            assert.equal(fs.existsSync("/game/data/out.txt"), true);
+            assert.equal(fs.existsSync("/game/data/never.txt"), false);
+
+            // Non-UTF-8 encodings and Buffer reads stay on the transaction.
+            assert.equal(
+              fs.readFileSync("/game/data/tricky.txt").toString("utf8"),
+              tricky,
+            );
+            assert.equal(calls[calls.length - 1].op, "read");
+
+            // Async reads/writes cross as ArrayBuffer frames with raw bytes.
+            const payload = Buffer.from([0, 1, 2, 250, 251, 252, 10, 13]);
+            responses.set("read /game/data/blob.bin", {
+              ok: true,
+              data: payload.toString("base64"),
+            });
+            const readBack = await fs.promises.readFile("/game/data/blob.bin");
+            assert.deepEqual([...readBack], [...payload]);
+            assert.equal(asyncCalls[asyncCalls.length - 1].binary, true);
+
+            responses.set("write /game/data/blob-out.bin", { ok: true });
+            await fs.promises.writeFile("/game/data/blob-out.bin", payload);
+            const writeCall = asyncCalls[asyncCalls.length - 1];
+            assert.equal(writeCall.binary, true);
+            assert.deepEqual([...Buffer.from(writeCall.data, "base64")], [...payload]);
+            """,
+        )
+    }
+
+    @Test
+    fun `async binary calls fall back to the string protocol without ArrayBuffer`() {
+        runHarness(
+            """
+            const fs = globalThis.require("fs");
+            const payload = Buffer.from([9, 8, 7, 0, 255]);
+            responses.set("read /game/data/blob.bin", {
+              ok: true,
+              data: payload.toString("base64"),
+            });
+            const readBack = await fs.promises.readFile("/game/data/blob.bin");
+            assert.deepEqual([...readBack], [...payload]);
+            assert.equal(asyncCalls[asyncCalls.length - 1].binary, undefined);
+
+            responses.set("write /game/data/blob-out.bin", { ok: true });
+            await fs.promises.writeFile("/game/data/blob-out.bin", payload);
+            const writeCall = asyncCalls[asyncCalls.length - 1];
+            assert.equal(writeCall.binary, undefined);
+            assert.deepEqual([...Buffer.from(writeCall.data, "base64")], [...payload]);
+            """,
+            arrayBuffer = false,
+        )
+    }
+
+    private fun runHarness(body: String, config: String = "", arrayBuffer: Boolean = true) {
         val bundle = COMMON_JS_PARTS.joinToString(separator = "") { runtimeAsset(it) }
             .replace("__MAKERPLAY_NODE_TOKEN__", "\"test-token\"")
+            .replace("__MAKERPLAY_ARRAY_BUFFER__", arrayBuffer.toString())
         val harness = """
             const assert = require("node:assert/strict");
             const responses = new Map();
@@ -1004,8 +1088,40 @@ class CommonJsNodeFsScriptTest {
               return null;
             };
             globalThis.makerplayNodeAsyncNative = {
-              postMessage(text) {
-                const value = JSON.parse(text);
+              postMessage(message) {
+                if (message instanceof ArrayBuffer) {
+                  // Binary frame: one-line JSON header, newline, raw payload.
+                  const bytes = Buffer.from(message);
+                  const headerEnd = bytes.indexOf(10);
+                  const header = JSON.parse(bytes.subarray(0, headerEnd).toString("utf8"));
+                  const payload = bytes.subarray(headerEnd + 1);
+                  asyncCalls.push(Object.assign({}, header, {
+                    binary: true,
+                    data: payload.toString("base64"),
+                  }));
+                  const value = Object.assign({}, header, { data: payload.toString("base64") });
+                  const canned = responses.get(header.op + " " + header.path) ||
+                    bridgeTransform(value) ||
+                    { ok: true, data: Buffer.from("async").toString("base64") };
+                  setTimeout(() => {
+                    if (!this.onmessage) return;
+                    const replyHeader = Buffer.from(JSON.stringify(Object.assign(
+                      { v: 2, id: header.id },
+                      canned.ok
+                        ? { ok: true }
+                        : { ok: false, error: canned.error || "invalid" },
+                    )) + "\n", "utf8");
+                    const replyPayload = canned.ok && typeof canned.data === "string"
+                      ? Buffer.from(canned.data, "base64")
+                      : Buffer.alloc(0);
+                    const frame = Buffer.concat([replyHeader, replyPayload]);
+                    this.onmessage({
+                      data: frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.length),
+                    });
+                  }, 0);
+                  return;
+                }
+                const value = JSON.parse(message);
                 asyncCalls.push(value);
                 const canned = responses.get(value.op + " " + value.path) || bridgeTransform(value) ||
                   { ok: true, data: Buffer.from("async").toString("base64") };
@@ -1016,7 +1132,32 @@ class CommonJsNodeFsScriptTest {
                 }, 0);
               },
             };
+            const RAW_OK = "\uFFFFmp1:ok:";
+            const RAW_ERROR = "\uFFFFmp1:err:";
             globalThis.makerplayNodeNative = {
+              readText(token, path) {
+                assert.equal(token, "test-token");
+                calls.push({ op: "readText", path });
+                const response = responses.get("read " + path);
+                if (response && response.ok)
+                  return RAW_OK + Buffer.from(response.data || "", "base64").toString("utf8");
+                if (response) return RAW_ERROR + (response.error || "invalid");
+                return RAW_ERROR + "invalid-response";
+              },
+              writeText(token, path, text, append) {
+                assert.equal(token, "test-token");
+                calls.push({ op: append ? "appendText" : "writeText", path, text });
+                const response = responses.get((append ? "append " : "write ") + path);
+                if (response && !response.ok) return RAW_ERROR + (response.error || "invalid");
+                return RAW_OK;
+              },
+              exists(token, path) {
+                assert.equal(token, "test-token");
+                calls.push({ op: "exists", path });
+                const response = responses.get("exists " + path);
+                if (!response) return -1;
+                return response.ok && response.data ? 1 : 0;
+              },
               transact(token, request) {
                 assert.equal(token, "test-token");
                 const value = JSON.parse(request);
@@ -1079,6 +1220,7 @@ class CommonJsNodeFsScriptTest {
             "commonjs/unsupported.js",
             "commonjs/nw.js",
             "commonjs/compat-shims.js",
+            "commonjs/desktop-shims.js",
             "commonjs/loader.js",
         )
     }

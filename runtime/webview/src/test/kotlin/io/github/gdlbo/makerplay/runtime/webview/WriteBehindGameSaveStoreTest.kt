@@ -52,6 +52,29 @@ class WriteBehindGameSaveStoreTest {
         assertArrayEquals("third".encodeToByteArray(), delegate.read("game", "file1"))
     }
 
+    @Test
+    fun `size and exists come from cache state without delegate reads`() {
+        val delegate = BlockingStore().apply {
+            seed("game", "file1", "loaded".encodeToByteArray())
+        }
+        val store = WriteBehindGameSaveStore("game", delegate)
+        store.preload()
+        delegate.failReads = true
+
+        assertEquals(6L, store.size("game", "file1"))
+        assertEquals(true, store.exists("game", "file1"))
+        assertEquals(null, store.size("game", "missing"))
+        assertEquals(false, store.exists("game", "missing"))
+
+        store.write("game", "file2", "pending-value".encodeToByteArray())
+        assertEquals(13L, store.size("game", "file2"))
+        store.delete("game", "file1")
+        assertEquals(null, store.size("game", "file1"))
+        assertEquals(false, store.exists("game", "file1"))
+        delegate.allowWrites.countDown()
+        store.close()
+    }
+
     private class BlockingStore : GameSaveStore {
         private val values = linkedMapOf<Pair<String, String>, ByteArray>()
         val writes = mutableListOf<ByteArray>()

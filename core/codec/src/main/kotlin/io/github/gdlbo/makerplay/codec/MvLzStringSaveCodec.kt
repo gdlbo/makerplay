@@ -22,6 +22,32 @@ class MvLzStringSaveCodec(
         return encoded.toByteArray(StandardCharsets.US_ASCII)
     }
 
+    /**
+     * Compresses save JSON text directly. LZ-String works on UTF-16 code
+     * units, so this preserves the exact string (including unpaired
+     * surrogates a plugin may have stored) where the byte API would first
+     * have to encode it as UTF-8. The result is the same ASCII Base64 text
+     * the engine's LZString.compressToBase64 produces.
+     */
+    fun encodeText(text: String): ByteArray {
+        requireWithinLimit(text.length, maxDecodedBytes, "Decoded save")
+        val encoded = LzStringBase64.compress(text, maxEncodedBytes)
+        return encoded.toByteArray(StandardCharsets.US_ASCII)
+    }
+
+    /**
+     * Decompresses stored save bytes back to JSON text, mirroring the
+     * engine's LZString.decompressFromBase64 tolerance: unlike [decode] it
+     * does not require the canonical form, so saves written by the engine
+     * itself (or imported .rpgsave files) load exactly as they did when the
+     * decompression ran in JavaScript.
+     */
+    fun decodeText(encoded: ByteArray): String {
+        requireWithinLimit(encoded.size, maxEncodedBytes, "Encoded save")
+        val value = decodeAscii(encoded)
+        return LzStringBase64.decompress(value, maxDecodedBytes)
+    }
+
     override fun decode(encoded: ByteArray): ByteArray {
         requireWithinLimit(encoded.size, maxEncodedBytes, "Encoded save")
         val value = decodeAscii(encoded)

@@ -249,33 +249,27 @@ function readInto(fd, buffer, offset, length, position) {
 var fsModule = {
   existsSync: function (path) {
     try {
-      return !!transact("exists", pathModule.resolve(path));
+      return existsSyncRaw(pathModule.resolve(path));
     } catch (_) {
       return false;
     }
   },
   readFileSync: function (path, options) {
-    var value = Buffer.from(transact("read", pathModule.resolve(path)), "base64");
+    var resolved = pathModule.resolve(path);
     var encoding = encodingOf(options);
+    // UTF-8 text crosses the raw bridge as a plain string; other
+    // encodings and Buffer results keep the base64 transaction.
+    if (encoding && isUtf8Encoding(encoding)) return readTextSync(resolved);
+    var value = Buffer.from(transact("read", resolved), "base64");
     return encoding ? value.toString(encoding) : value;
   },
   writeFileSync: function (path, data, options) {
-    var op =
-      options && typeof options === "object" && String(options.flag || "w").charAt(0) === "a"
-        ? "append"
-        : "write";
-    transact(
-      op,
-      pathModule.resolve(path),
-      Buffer.from(data, encodingOf(options)).toString("base64"),
-    );
+    var append =
+      options && typeof options === "object" && String(options.flag || "w").charAt(0) === "a";
+    writeFileSyncRaw(pathModule.resolve(path), data, options, append);
   },
   appendFileSync: function (path, data, options) {
-    transact(
-      "append",
-      pathModule.resolve(path),
-      Buffer.from(data, encodingOf(options)).toString("base64"),
-    );
+    writeFileSyncRaw(pathModule.resolve(path), data, options, true);
   },
   unlinkSync: function (path) {
     transact("unlink", pathModule.resolve(path));
@@ -531,12 +525,6 @@ function settle(promise, callback, transform) {
     },
   );
 }
-// Decode a base64 bridge payload into a Buffer or a string.
-function decodedFile(value, options) {
-  var bytes = Buffer.from(value, "base64"),
-    encoding = encodingOf(options);
-  return encoding ? bytes.toString(encoding) : bytes;
-}
 // Map readdirStat rows to Dirents when withFileTypes was requested.
 function decodedEntries(value, options, parentPath) {
   return options && options.withFileTypes
@@ -573,7 +561,7 @@ fsModule.open = function (path, flags, mode, callback) {
       return;
     }
     var initialize = !exists || flags.charAt(0) === "w";
-    var ready = initialize ? asyncTransact("write", resolved, "") : Promise.resolve();
+    var ready = initialize ? asyncBinaryTransact("write", resolved, new Uint8Array(0)) : Promise.resolve();
     ready.then(function () {
       var position =
         flags.charAt(0) === "a" && exists
@@ -657,10 +645,11 @@ fsModule.write = function (fd, data, offset, length, position, callback) {
     result = data;
   }
   var append = descriptor.flags.charAt(0) === "a";
-  asyncTransact("writeRange", descriptor.path, chunk.toString("base64"), undefined, {
+  asyncBinaryTransact("writeRange", descriptor.path, chunk, {
     position: targetPosition,
     append: append,
-  }).then(function (bytesWritten) {
+  }).then(function () {
+    var bytesWritten = chunk.length;
     if (!append && (typeof data === "string" || position == null))
       descriptor.position = targetPosition + bytesWritten;
     callback(null, bytesWritten, result);
@@ -702,7 +691,7 @@ fsModule.read = function (fd, buffer, offset, length, position, callback) {
     callback(error);
     return;
   }
-  asyncTransact("readRange", descriptor.path, undefined, undefined, {
+  asyncBinaryTransact("readRange", descriptor.path, null, {
     position: sourcePosition,
     size: window.length,
   }).then(
@@ -710,7 +699,7 @@ fsModule.read = function (fd, buffer, offset, length, position, callback) {
       if (finished) return;
       finished = true;
       stop();
-      var chunk = Buffer.from(value, "base64");
+      var chunk = value;
       if (chunk.length > window.length) chunk = chunk.subarray(0, window.length);
       args.buffer.set(chunk, window.offset);
       if (!explicit) descriptor.position += chunk.length;
@@ -750,8 +739,8 @@ fsModule.readFile = function (path, options, callback) {
     callback(abortError());
     return;
   }
-  settle(asyncTransact("read", pathModule.resolve(path)), callback, function (value) {
-    return decodedFile(value, options);
+  settle(asyncBinaryTransact("read", pathModule.resolve(path), null), callback, function (value) {
+    return decodedBytes(value, options);
   });
 };
 fsModule.readdir = function (path, options, callback) {
@@ -792,11 +781,7 @@ fsModule.realpath = function (path, options, callback) {
         ? "append"
         : "write";
     settle(
-      asyncTransact(
-        op,
-        pathModule.resolve(path),
-        Buffer.from(data, encodingOf(options)).toString("base64"),
-      ),
+      asyncBinaryTransact(op, pathModule.resolve(path), Buffer.from(data, encodingOf(options))),
       callback,
     );
   };
@@ -855,8 +840,8 @@ fsModule.access = function (path, mode, callback) {
 // callback and promise surfaces cannot drift apart.
 fsModule.promises = {
   readFile: function (path, options) {
-    return asyncTransact("read", pathModule.resolve(path)).then(function (value) {
-      return decodedFile(value, options);
+    return asyncBinaryTransact("read", pathModule.resolve(path), null).then(function (value) {
+      return decodedBytes(value, options);
     });
   },
   writeFile: function (path, data, options) {
@@ -864,18 +849,10 @@ fsModule.promises = {
       options && typeof options === "object" && String(options.flag || "w").charAt(0) === "a"
         ? "append"
         : "write";
-    return asyncTransact(
-      op,
-      pathModule.resolve(path),
-      Buffer.from(data, encodingOf(options)).toString("base64"),
-    );
+    return asyncBinaryTransact(op, pathModule.resolve(path), Buffer.from(data, encodingOf(options)));
   },
   appendFile: function (path, data, options) {
-    return asyncTransact(
-      "append",
-      pathModule.resolve(path),
-      Buffer.from(data, encodingOf(options)).toString("base64"),
-    );
+    return asyncBinaryTransact("append", pathModule.resolve(path), Buffer.from(data, encodingOf(options)));
   },
   readdir: function (path, options) {
     var resolved = pathModule.resolve(path);
@@ -1046,11 +1023,7 @@ fsModule.writeFile = function (path, data, options, callback) {
       ? "append"
       : "write";
   settle(
-    asyncTransact(
-      op,
-      pathModule.resolve(path),
-      Buffer.from(data, encodingOf(options)).toString("base64"),
-    ),
+    asyncBinaryTransact(op, pathModule.resolve(path), Buffer.from(data, encodingOf(options))),
     callback,
     function () {},
   );
@@ -1061,11 +1034,7 @@ fsModule.appendFile = function (path, data, options, callback) {
     options = undefined;
   }
   settle(
-    asyncTransact(
-      "append",
-      pathModule.resolve(path),
-      Buffer.from(data, encodingOf(options)).toString("base64"),
-    ),
+    asyncBinaryTransact("append", pathModule.resolve(path), Buffer.from(data, encodingOf(options))),
     callback,
     function () {},
   );
@@ -1167,20 +1136,12 @@ fsModule.promises.writeFile =
       options && typeof options === "object" && String(options.flag || "w").charAt(0) === "a"
         ? "append"
         : "write";
-    return asyncTransact(
-      op,
-      pathModule.resolve(path),
-      Buffer.from(data, encodingOf(options)).toString("base64"),
-    );
+    return asyncBinaryTransact(op, pathModule.resolve(path), Buffer.from(data, encodingOf(options)));
   };
 fsModule.promises.appendFile =
   fsModule.promises.appendFile ||
   function (path, data, options) {
-    return asyncTransact(
-      "append",
-      pathModule.resolve(path),
-      Buffer.from(data, encodingOf(options)).toString("base64"),
-    );
+    return asyncBinaryTransact("append", pathModule.resolve(path), Buffer.from(data, encodingOf(options)));
   };
 fsModule.promises.cp = function (source, target, options) {
   options = options || {};
@@ -1213,6 +1174,30 @@ fsModule.promises.cp = function (source, target, options) {
 
 function encodingOf(options) {
   return typeof options === "string" ? options : options && options.encoding;
+}
+function isUtf8Encoding(encoding) {
+  var name = String(encoding).toLowerCase();
+  return name === "utf8" || name === "utf-8";
+}
+// String data in UTF-8 (the Node default) crosses the raw bridge directly;
+// anything else keeps the base64 transaction.
+function writeFileSyncRaw(resolved, data, options, append) {
+  var encoding = encodingOf(options);
+  if (typeof data === "string" && (encoding == null || encoding === "" || isUtf8Encoding(encoding))) {
+    writeTextSync(resolved, data, append);
+    return;
+  }
+  transact(
+    append ? "append" : "write",
+    resolved,
+    Buffer.from(data, encoding).toString("base64"),
+  );
+}
+// Binary bridge payload into a Buffer or a string.
+function decodedBytes(bytes, options) {
+  var buffer = asBuffer(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+  var encoding = encodingOf(options);
+  return encoding ? buffer.toString(encoding) : buffer;
 }
 function asyncCall(action, callback) {
   callback = typeof callback === "function" ? callback : function () {};

@@ -5,8 +5,9 @@ import io.github.gdlbo.makerplay.runtime.webview.internal.assets.renderRuntimeSc
 internal object MzSaveBridgeScript {
     const val OBJECT_NAME = "makerplaySaveNative"
 
-    fun source(template: String): String = renderRuntimeScript(
+    fun source(template: String, arrayBufferSupported: Boolean): String = renderRuntimeScript(
         template,
         "__MAKERPLAY_OBJECT_NAME__" to OBJECT_NAME,
+        "__MAKERPLAY_ARRAY_BUFFER__" to arrayBufferSupported.toString(),
     )
 }

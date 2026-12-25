@@ -51,6 +51,8 @@ data class EngineFingerprint(
     val nwJs: RequirementStatus = RequirementStatus.UNKNOWN,
     val nativeAddons: RequirementStatus = RequirementStatus.UNKNOWN,
     val unsupportedProcessApis: RequirementStatus = RequirementStatus.UNKNOWN,
+    /** Desktop-only require() targets: electron, Steam, localforage, adm-zip. */
+    val desktopModules: RequirementStatus = RequirementStatus.UNKNOWN,
 )
 
 data class RuntimeProfile(
@@ -84,6 +86,11 @@ data class RuntimeSettings(
     val webGlEnabled: Boolean = true,
     /** Prefer a WebGL2 context when the game asks for WebGL1. */
     val forceWebGl2: Boolean = false,
+    /**
+     * Force willReadFrequently on every 2D canvas. Off by default: only small
+     * canvases (up to 512x512) get it, since it forces a CPU canvas.
+     */
+    val forceWillReadFrequently: Boolean = false,
     /** Expose the NW.js surface (`nw` global, `require("nw")`). */
     val nwJsApiEnabled: Boolean = true,
     /** Resolve bare require() ids from the game's node_modules folders. */
