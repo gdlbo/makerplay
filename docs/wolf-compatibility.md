@@ -99,6 +99,10 @@ Runtime (`runtime/wolf`):
 - MIDI BGM/SE rendered by a built-in Rust synth (no soundfont, so timbre
   differs from the Windows GS synth; pitch bend and channel controls are
   captured at note-on)
+- Video pictures (`mp4`/`ogv`/`avi`/`mpg` through the Picture command,
+  `_loop.` names loop) played over the game surface with Android's
+  MediaPlayer, loose or from `.wolf` archives; actual codec coverage is
+  the device's, so AVI/MPG only play where a device codec exists
 - MakerPlay's own save format in the per-game sandbox; official WOLF save
   files are not a compatibility target yet
 
@@ -108,10 +112,9 @@ Runtime (`runtime/wolf`):
   `Game.dat` encryption key, or derivable from a sibling Pro key archive
   cannot be read; neither can files with separate Pro inner protection
   stored inside an otherwise readable Pro archive
-- Video playback is not implemented: WOLF plays video (`mpg`/`avi`/`ogv`/
-  `mp4`) through the Picture command, and there is no movie decoder in the
-  runtime yet, so games that play video files will skip or fail those
-  scenes
+- Video uses platform codecs only: there is no bundled Theora/H.264/MPEG
+  decoder, picture blend modes/rotation do not apply to the video overlay,
+  and only one video picture plays at a time
 - WOLF 1.x games are not recognised
 - `SysDataBaseBasic.dat` record bodies are not decoded (no runtime consumer
   needs them)

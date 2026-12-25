@@ -407,6 +407,14 @@ class WolfRuntimeBackend(
                     surface.loopGameHeight = virtualHeight
                 },
             )
+            uiState.video?.let { video ->
+                WolfVideoOverlay(
+                    request = video,
+                    virtualWidth = virtualWidth,
+                    virtualHeight = virtualHeight,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         } else {
             Box(
                 modifier = modifier.background(Color.Black),
@@ -634,6 +642,7 @@ class WolfRuntimeBackend(
                 val pictureBounds = java.util.concurrent.ConcurrentHashMap<Int, android.graphics.Rect>()
                 engine.onMapReplaced = {
                     pictures.clear()
+                    ui.video = null
                     WolfSceneLoader.clearCache()
                 }
                 stored.pictureCleanup?.close()
@@ -1008,6 +1017,65 @@ class WolfRuntimeBackend(
                             resolved
                         }
                         pictures.apply(expanded)
+                        syncVideoPicture(expanded)
+                    }
+
+                    /**
+                     * WOLF plays video through the Picture command: a show
+                     * with a video file name starts the overlay player, an
+                     * erase of that slot stops it, a move repositions it.
+                     */
+                    fun syncVideoPicture(command: EventCommand) {
+                        val packed = command.params.getOrNull(0) ?: return
+                        val process = packed and 0xF
+                        val slot = command.params.getOrNull(1) ?: return
+                        val fileName = command.strings.firstOrNull()
+                            ?.takeIf { it.isNotBlank() }
+                        when {
+                            process == 2 || process == 3 -> {
+                                if (ui.video?.slot == slot) ui.video = null
+                            }
+                            process == 1 -> {
+                                val current = ui.video
+                                if (current != null && current.slot == slot) {
+                                    val picture = pictures.all()
+                                        .firstOrNull { it.slot == slot }
+                                    if (picture != null) {
+                                        ui.video = current.copy(
+                                            x = picture.x,
+                                            y = picture.y,
+                                            zoom = picture.zoom,
+                                            opacity = picture.opacity,
+                                            anchor = picture.anchor,
+                                        )
+                                    }
+                                }
+                            }
+                            fileName != null && WolfVideo.isVideoFile(fileName) -> {
+                                val path = pictures.resolvePath(source, fileName)
+                                    ?: return
+                                val picture = pictures.all()
+                                    .firstOrNull { it.slot == slot }
+                                val loose = File(stored.gameRoot, path)
+                                ui.video = WolfVideoRequest(
+                                    slot = slot,
+                                    identity = path,
+                                    file = loose.takeIf { it.isFile },
+                                    bytes = if (loose.isFile) {
+                                        null
+                                    } else {
+                                        runCatching { source.read(path) }.getOrNull()
+                                    },
+                                    loop = WolfVideo.isLooping(fileName),
+                                    x = picture?.x ?: 0,
+                                    y = picture?.y ?: 0,
+                                    zoom = picture?.zoom ?: 100,
+                                    opacity = picture?.opacity ?: 255,
+                                    anchor = picture?.anchor ?: 0,
+                                )
+                            }
+                            ui.video?.slot == slot -> ui.video = null
+                        }
                     }
 
                     override fun onScreenEffect(command: EventCommand) {
@@ -2052,4 +2120,6 @@ class WolfRuntimeBackend(
 class WolfUiState {
     var message: String? by mutableStateOf(null)
     var choices: List<String> by mutableStateOf(emptyList())
+    /** Video picture overlay, when a Picture command shows a video file. */
+    var video: WolfVideoRequest? by mutableStateOf(null)
 }
