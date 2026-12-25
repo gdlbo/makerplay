@@ -84,6 +84,9 @@ pub trait Host {
     fn on_file_exists(&mut self, _name: &str) -> bool {
         false
     }
+    fn on_delete_file(&mut self, _name: &str) -> bool {
+        false
+    }
     fn on_write_save_number(&mut self, _name: &str, _field: i32, _value: i32) -> bool { false }
     fn on_read_save_number(&mut self, _name: &str, _field: i32) -> i32 { 0 }
     fn on_save_file(&mut self, _name: &str) -> bool {
@@ -981,8 +984,10 @@ impl Interpreter {
             self.strings.insert(target, value.to_string());
             return;
         }
-        if expanded.starts_with("<<DEL_FILE>>") {
-            self.strings.insert(target, "0".to_string());
+        if let Some(rest) = expanded.strip_prefix("<<DEL_FILE>>") {
+            let file = rest.trim();
+            let value = if !file.is_empty() && host.on_delete_file(file) { "1" } else { "0" };
+            self.strings.insert(target, value.to_string());
             return;
         }
         self.strings.insert(target, expanded);
@@ -1086,10 +1091,10 @@ impl Interpreter {
 
     fn loop_count(&mut self, command: &EventCommand) -> i32 {
         // LoopTimes operators may reference a variable (>=1M); resolve it.
-        // 0 runs the body zero times. Cap runaway counts from unread database
-        // slots so New Game init cannot stall.
+        // 0 runs the body zero times. No count cap: the per-tick command
+        // budget yields long loops across frames.
         let raw = command.params.first().copied().unwrap_or(0);
-        self.operand_value(raw).clamp(0, 64)
+        self.operand_value(raw).max(0)
     }
 
     fn begin_loop(&mut self, _command: &EventCommand, remaining: Option<i32>) {

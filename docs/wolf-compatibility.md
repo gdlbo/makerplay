@@ -107,13 +107,18 @@ Runtime (`runtime/wolf`):
 - BGM/SE playback loose or inside `.wolf` archives, including the sound
   command's resource form (per-channel stop, and the volume and frequency
   stored in the system database), decoded in the runtime: Ogg/Vorbis,
-  WAV (PCM and ADPCM), MP3, FLAC, AAC/M4A and MIDI. BGM loops (honouring
-  `LOOPSTART`/`LOOPLENGTH` tags, WAV `smpl` loops and MIDI loop markers
-  when present), volume, frequency (pitch and tempo together) and fade
-  in/out apply, and re-requesting the playing BGM does not restart it.
-  A missing or undecodable sound is skipped, never fatal. Opus and WMA
-  do not decode; a single track is capped at about six minutes of stereo
-  audio
+  Ogg/Opus, WAV (PCM and ADPCM), MP3, FLAC, AAC/M4A, AIFF and MIDI. BGM
+  loops, volume, frequency (pitch and tempo together) and fade in/out
+  apply, and re-requesting the playing BGM does not restart it. Tracks
+  decoded in the runtime honour `LOOPSTART`/`LOOPLENGTH` tags, WAV
+  `smpl` loops and MIDI loop markers, and are capped at about six
+  minutes of stereo audio; tracks handed to the platform player loop
+  whole. When the named file is missing, or its format cannot decode
+  at all, a same-name file in another format plays instead. A missing
+  or undecodable sound is skipped, never fatal. Real WMA does not
+  decode (there is no bundled WMA decoder, and Android has none
+  either), so a WMA track only plays through a same-name file in
+  another format
 - MIDI BGM/SE rendered by a built-in synth (no soundfont, so timbre
   differs from the Windows GS synth; pitch bend with its RPN range,
   modulation, volume, expression, pan and sustain apply continuously over
@@ -126,19 +131,33 @@ Runtime (`runtime/wolf`):
   repositions the running player, and a finished video keeps its last
   frame until erased, as in WOLF. Actual codec coverage is the device's:
   H.264 MP4 and WebM play on typical devices, while OGV (Theora), AVI and
-  MPG only play where a device codec exists. A video that cannot play is
-  dropped (the game stays visible) rather than freezing the screen
+  MPG only play where a device codec exists. A same-name MP4/WebM file
+  is preferred over a named OGV/AVI/MPG and stands in for a missing
+  video; when an OGV's picture cannot play, its Vorbis/Opus audio track
+  still plays alone, decoded in the runtime. A video that cannot play
+  at all is dropped (the game stays visible) rather than freezing the
+  screen
+- Screen tone, flash and transitions: a transition wipes through the
+  mask image registered for its type in the system database (dark areas
+  reveal first), with a procedural pattern or a plain fade when no
+  image loads; tone and
+  transitions apply to the scene under the message/choice box, not to
+  the box itself
 - Basic event commands: messages and choices (including blank-option
   hiding, cancel cases and left/right key cases), variable calculation
   (divide/remainder/bitwise AND/random/angle/sin/cos and the bound
-  assignments), party graphics (leader graphic and transparency; follower
-  graphics are tracked but not drawn yet), map chip settings/switching/
-  overwriting for the current map, input ban and automatic input, return
-  to title and game end
+  assignments), party graphics (leader and followers trailing the hero,
+  transparency, following on/off, warp to hero and walk-animation sync),
+  map chip settings/switching/overwriting for the current map, input ban
+  and automatic input, return to title and game end. Auto-start and
+  parallel common events honour their run-condition operator
 - MakerPlay's own saves in a `MakerPlaySaves/` folder inside the game root
   (so direct installs write into the original folder), including facing,
-  party, chip overrides and banned inputs; the in-game save/load command
-  opens a slot selection. Shipped official
+  party and the saved-members stash, chip overrides, banned inputs,
+  shown pictures (a video picture is not restarted on load), screen
+  tone, hero/scroll/event placement, database mutations and XY arrays,
+  and the looping BGM/BGS tracks with their playback positions; the
+  in-game save/load command opens a slot selection. Shipped official
   `Save/SaveDataNN.sav` files are loaded partially when no MakerPlay save
   exists — map, position, variables and pictures come back, but not every
   piece of state, so treat it as a starting point, not full compatibility
@@ -151,9 +170,9 @@ Runtime (`runtime/wolf`):
   `Game.dat` encryption key, or derivable from a sibling Pro key archive
   cannot be read; neither can files with separate Pro inner protection
   stored inside an otherwise readable Pro archive
-- Video uses platform codecs only: there is no bundled Theora/H.264/MPEG
-  decoder, so the OGV format WOLF recommends usually cannot play.
-  Picture blend modes/rotation do not apply to the video overlay, only
+- Video pictures use platform codecs only: there is no bundled
+  Theora/H.264/MPEG decoder. Picture blend modes/rotation do not apply
+  to the video overlay, only
   one video picture plays at a time, and the Effect command's video
   speed/seek/volume controls are not wired up (their command encoding is
   not yet decoded)
@@ -164,8 +183,12 @@ Runtime (`runtime/wolf`):
   not mean Pro features work
 - Party-member (follower) move routes and teleporting an event to another
   map are not implemented; some move-route steps (graphic/sound/variable
-  changes) are skipped, and move-frequency pauses are approximated
+  changes) are skipped because their step codes are not verified, and
+  move-frequency pauses are approximated. Common-event string arguments and
+  return values are not passed through, and the StopNonPic/ResumeNonPic and
+  move-during-event commands are accepted but have no effect yet
 - Official save loading is partial, as described above
-- Screen tone and transitions run, but transition mask graphics are not
-  loaded: every transition type crossfades instead of wiping through its
-  mask image
+- Screen tone and transition timing/parameter layouts are inferred, not
+  verified against a real game: mask reveal order (dark first) and the
+  procedural patterns used when a transition entry has no loadable image
+  may differ from the original

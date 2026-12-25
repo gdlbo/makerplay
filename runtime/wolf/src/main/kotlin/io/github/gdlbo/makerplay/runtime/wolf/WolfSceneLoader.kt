@@ -26,6 +26,16 @@ object WolfSceneLoader {
 
     data class StaticFrame(val rgba: ByteArray, val width: Int, val height: Int)
 
+    /** One party follower to draw, nearest the leader first. */
+    data class FollowerSprite(
+        val graphic: String,
+        val pixelX: Double,
+        val pixelY: Double,
+        val facing: WolfGameEngine.Direction,
+        val moving: Boolean,
+        val walkFrames: Long,
+    )
+
     /**
      * Largest frame the composer will allocate.
      *
@@ -90,6 +100,8 @@ object WolfSceneLoader {
         onPictureBounds: ((Int, Int, Int, Int, Int) -> Unit)? = null,
         /** Party leader graphic override (270); null keeps the project hero. */
         heroGraphic: String? = null,
+        /** Party followers trailing the hero; drawn in the entity Y-sort. */
+        followers: List<FollowerSprite> = emptyList(),
         /** Chip Management overrides (240/241/242) for this map. */
         chipState: WolfChipState? = null,
     ): StaticFrame {
@@ -299,7 +311,51 @@ object WolfSceneLoader {
             }
         }
 
-        // 2b. Hero Character Sprite
+        // 2b. Party followers. Added farthest-first so the stable Y-sort
+        // keeps nearer followers (and the hero, added after) in front when
+        // the party stacks on one tile.
+        if (heroTile != null) {
+            for (follower in followers.asReversed()) {
+                val fx = follower.pixelX.toInt() - camX
+                val fy = follower.pixelY.toInt() - camY
+                if (fx + tileSize * 2 < 0 || fy + tileSize * 2 < 0 ||
+                    fx - tileSize >= width || fy - tileSize >= height
+                ) {
+                    continue
+                }
+                val rel = follower.graphic.removePrefix("/")
+                val direct = "Data/$rel"
+                val chipPath = if (source.has(direct)) direct else "Data/CharaChip/$rel"
+                val row = when (follower.facing) {
+                    WolfGameEngine.Direction.DOWN -> 0
+                    WolfGameEngine.Direction.LEFT -> 1
+                    WolfGameEngine.Direction.RIGHT -> 2
+                    WolfGameEngine.Direction.UP -> 3
+                }
+                val stepSeq = intArrayOf(1, 0, 1, 2)
+                val col = if (follower.moving) {
+                    stepSeq[((follower.walkFrames / 6) % 4).toInt()]
+                } else {
+                    1
+                }
+                entities.add(EntityDraw(follower.pixelY + tileSize) {
+                    drawCharaChip(
+                        source = source,
+                        path = chipPath,
+                        canvas = canvas,
+                        anchorX = fx,
+                        anchorY = fy + tileSize,
+                        tileSize = tileSize,
+                        row = row,
+                        col = col,
+                        opacity = heroOpacity,
+                        displayType = 0,
+                    )
+                })
+            }
+        }
+
+        // 2c. Hero Character Sprite
         if (heroTile != null) {
             val heroFile = heroGraphic?.takeIf { it.isNotBlank() } ?: startingHeroGraphic(project)
             val px = heroPx - camX
@@ -593,6 +649,51 @@ object WolfSceneLoader {
             )
         }
 
+        drawMessageOverlay(canvas, width, height, messageText, choiceOptions, selectedChoice)
+
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        bitmap.recycle()
+        return StaticFrame(rgbaFromArgb(pixels), width, height)
+    }
+
+    /**
+     * Draws the dialogue/choice overlay over an already composed frame.
+     * The runtime calls this after screen tone and transitions so the
+     * message box is not dimmed or wiped with the scene.
+     */
+    fun drawMessageOverlay(
+        frame: StaticFrame,
+        messageText: String?,
+        choiceOptions: List<String>,
+        selectedChoice: Int,
+    ) {
+        if (messageText.isNullOrEmpty() && choiceOptions.isEmpty()) return
+        val bitmap = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
+        try {
+            bitmap.setPixels(
+                argbFromRgba(frame.rgba), 0, frame.width, 0, 0, frame.width, frame.height,
+            )
+            drawMessageOverlay(
+                Canvas(bitmap), frame.width, frame.height,
+                messageText, choiceOptions, selectedChoice,
+            )
+            val pixels = IntArray(frame.width * frame.height)
+            bitmap.getPixels(pixels, 0, frame.width, 0, 0, frame.width, frame.height)
+            rgbaFromArgb(pixels).copyInto(frame.rgba)
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun drawMessageOverlay(
+        canvas: Canvas,
+        width: Int,
+        height: Int,
+        messageText: String?,
+        choiceOptions: List<String>,
+        selectedChoice: Int,
+    ) {
         // ----------------------------------------------------
         // Pass 5: In-Frame Dialogue & Choice Windows
         // ----------------------------------------------------
@@ -648,11 +749,6 @@ object WolfSceneLoader {
                 canvas.drawText(line, 16f, height - boxH + 28f + idx * lineH, msgPaint)
             }
         }
-
-        val pixels = IntArray(width * height)
-        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-        bitmap.recycle()
-        return StaticFrame(rgbaFromArgb(pixels), width, height)
     }
 
     private fun drawAutotileCell(
@@ -949,6 +1045,28 @@ object WolfSceneLoader {
         val copy = decoded.copy(Bitmap.Config.ARGB_8888, false) ?: return decoded
         if (copy !== decoded) decoded.recycle()
         return copy
+    }
+
+    /** Decodes one deployment image to RGBA, or null when it cannot. */
+    fun decodeImageRgba(source: GameDataSource, path: String): StaticFrame? {
+        val bitmap = runCatching { cachedDecode(source, path) }.getOrNull() ?: return null
+        if (bitmap.width <= 0 || bitmap.height <= 0) return null
+        val pixels = IntArray(bitmap.width * bitmap.height)
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        return StaticFrame(rgbaFromArgb(pixels), bitmap.width, bitmap.height)
+    }
+
+    /** RGBA bytes to ARGB ints for Bitmap.setPixels. */
+    internal fun argbFromRgba(rgba: ByteArray): IntArray {
+        val out = IntArray(rgba.size / 4)
+        for (i in out.indices) {
+            val j = i * 4
+            out[i] = ((rgba[j + 3].toInt() and 0xFF) shl 24) or
+                ((rgba[j].toInt() and 0xFF) shl 16) or
+                ((rgba[j + 1].toInt() and 0xFF) shl 8) or
+                (rgba[j + 2].toInt() and 0xFF)
+        }
+        return out
     }
 
     /** ARGB ints from getPixels() to RGBA byte order for GLES. */

@@ -49,6 +49,24 @@ class WolfPartyState(initialGraphic: String? = null) {
 
     fun heroVisible(): Boolean = leaderGraphic() != null
 
+    /**
+     * Walk graphics trailing the leader, nearest follower first. Blank slots
+     * draw nothing and take no trail spacing; transparency and following-off
+     * hide the whole party trail.
+     */
+    fun followerGraphics(): List<String> {
+        if (transparent || !following) return emptyList()
+        val visible = members.filter { !it.isNullOrBlank() }.filterNotNull()
+        return visible.drop(1)
+    }
+
+    /** True for the 270 special that gathers the party onto the hero. */
+    fun isWarpToHero(command: EventCommand): Boolean {
+        val options = command.params.getOrNull(0) ?: return false
+        return (options and 0x0F) == OP_SPECIAL &&
+            ((options ushr 4) and 0x0F) == SPECIAL_WARP_TO_HERO
+    }
+
     fun reset(initialGraphic: String?) {
         members.clear()
         members += initialGraphic?.takeIf { it.isNotBlank() }
@@ -56,6 +74,17 @@ class WolfPartyState(initialGraphic: String? = null) {
         following = true
         synchro = false
         savedMembers = null
+    }
+
+    /** Members stashed by SPECIAL_SAVE_MEMBERS, or null when never saved. */
+    fun savedSnapshot(): List<String?>? = savedMembers?.toList()
+    fun savedTransparent(): Boolean = savedTransparent
+    fun savedFollowing(): Boolean = savedFollowing
+
+    fun restoreSavedSnapshot(members: List<String?>?, transparent: Boolean, following: Boolean) {
+        savedMembers = members?.toList()
+        savedTransparent = transparent
+        savedFollowing = following
     }
 
     fun restore(saved: List<String?>, transparent: Boolean, following: Boolean, synchro: Boolean) {
@@ -140,7 +169,8 @@ class WolfPartyState(initialGraphic: String? = null) {
             members += null
             true
         }
-        SPECIAL_WARP_TO_HERO -> true // followers already trail the hero; nothing to move
+        // The host resets the follower trail onto the hero for this one.
+        SPECIAL_WARP_TO_HERO -> true
         SPECIAL_SYNCHRO_ON -> { synchro = true; true }
         SPECIAL_SYNCHRO_OFF -> { synchro = false; true }
         SPECIAL_TRANSPARENT_ON -> { transparent = true; true }

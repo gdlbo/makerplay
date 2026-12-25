@@ -80,6 +80,9 @@ class WolfInterpreter(
         /** Probes a runtime file (Save/..) existence for 122 GET_FILE_EXIST. */
         fun onFileExists(name: String): Boolean = false
 
+        /** Deletes a runtime save file for 122 DEL_FILE; true when removed. */
+        fun onDeleteFile(name: String): Boolean = false
+
         /** Writes a named save probe file (System.sav / AUTOn.sav markers). */
         fun onSaveFile(name: String): Boolean = false
 
@@ -638,9 +641,10 @@ class WolfInterpreter(
 
     private fun loopCount(command: EventCommand): Int? {
         // LoopTimes operators may reference a variable (>=1M); resolve it.
-        // 0 runs the body zero times (skip the loop entirely).
-        // Cap runaway counts from unread DB slots so New Game init cannot stall.
-        return operandValue(command.params.firstOrNull() ?: 0).coerceIn(0, 64)
+        // 0 runs the body zero times (skip the loop entirely). No count cap:
+        // the per-tick command budget already yields long loops across
+        // frames, and capping silently truncated legitimate init loops.
+        return operandValue(command.params.firstOrNull() ?: 0).coerceAtLeast(0)
     }
 
     /** True when InputKey options request blocking until a key is pressed. */
@@ -1198,7 +1202,9 @@ class WolfInterpreter(
             return
         }
         if (expanded.startsWith("<<DEL_FILE>>")) {
-            strings[decodeStringRef(p[0])] = "0"
+            val file = expanded.removePrefix("<<DEL_FILE>>").trim()
+            strings[decodeStringRef(p[0])] =
+                if (file.isNotEmpty() && host.onDeleteFile(file)) "1" else "0"
             return
         }
         strings[decodeStringRef(p[0])] = expanded
@@ -1249,7 +1255,10 @@ class WolfInterpreter(
         // The cap must cover a movie-length Wait (an opening video is
         // waited out in frames: 60 s at 60 fps is 3600), while still
         // bounding a malformed duration instead of hanging forever.
-        val frames_ = operandValue(command.params.firstOrNull() ?: 0)
+        val raw = command.params.firstOrNull() ?: 0
+        // References live below 10M; a larger literal is malformed, not a
+        // variable read, and still gets the cap instead of vanishing.
+        val frames_ = (if (raw >= 10_000_000) raw else operandValue(raw))
             .coerceIn(0, MAX_WAIT_FRAMES)
         if (frames_ > 0) {
             val ms = frames_ * 1000L / fps.coerceAtLeast(1)

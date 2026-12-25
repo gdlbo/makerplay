@@ -46,6 +46,9 @@ class WolfGameEngine(
         const val ROUTE_REPEAT = 1 shl 0
         const val ROUTE_SKIP_IMPOSSIBLE = 1 shl 1
         const val ROUTE_WAIT = 1 shl 2
+
+        /** Six party members at most, so five trail behind the leader. */
+        const val MAX_FOLLOWERS = 5
     }
 
     enum class Direction { UP, DOWN, LEFT, RIGHT }
@@ -58,6 +61,15 @@ class WolfGameEngine(
         val eventId: Int,
         val page: MapFile.Page,
         val trigger: Trigger,
+    )
+
+    /** Runtime snapshot of one party follower for presentation. */
+    data class FollowerState(
+        val pixelX: Double,
+        val pixelY: Double,
+        val facing: Direction,
+        val moving: Boolean,
+        val walkFrames: Long,
     )
 
     /** Runtime snapshot of one map event for presentation. */
@@ -119,6 +131,20 @@ class WolfGameEngine(
         initialX * project.tileSize.toDouble(),
         initialY * project.tileSize.toDouble(),
     )
+
+    /** One hero path sample; [distance] is arc length from the trail start. */
+    private class TrailPoint(val pixelX: Double, val pixelY: Double, val distance: Double)
+
+    /**
+     * Hero path the party trails along, oldest first. Followers sit one tile
+     * of arc length apart behind the hero and ignore passability: the hero
+     * already proved the path walkable, and a follower must not get stuck on
+     * a door or NPC that moved onto it since.
+     */
+    private val heroTrail: Deque<TrailPoint> = ArrayDeque()
+    private val followerSlots = Array(MAX_FOLLOWERS) {
+        FollowerState(hero.pixelX, hero.pixelY, Direction.DOWN, moving = false, walkFrames = 0L)
+    }
     private var eventActors: List<EventActor> = emptyList()
     private val random = Random(randomSeed)
 
@@ -140,6 +166,70 @@ class WolfGameEngine(
 
     /** Event whose interpreter is running; move-route target -1 resolves to it. */
     var currentEventId: Int? = null
+
+    /** One map event's runtime placement, for saves. */
+    data class EventPlacement(
+        val eventId: Int, val pixelX: Double, val pixelY: Double,
+        val facing: String, val opacity: Int, val slipThrough: Boolean,
+        val aboveHero: Boolean, val fixedDirection: Boolean,
+        val cooldown: Int, val customRouteDone: Boolean,
+    )
+
+    /** Hero/scroll/event placement that a save must carry besides the tile. */
+    data class PlacementSnapshot(
+        val heroPixelX: Double = -1.0, val heroPixelY: Double = -1.0,
+        val heroOpacity: Int = 255, val heroSlipThrough: Boolean = false,
+        val heroAboveHero: Boolean = false, val heroFixedDirection: Boolean = false,
+        val scrollLocked: Boolean = false, val scrollPixelX: Int = 0,
+        val scrollPixelY: Int = 0,
+        val events: List<EventPlacement> = emptyList(),
+        val completedAutoruns: Map<Int, Int> = emptyMap(),
+    )
+
+    fun placementSnapshot(): PlacementSnapshot = PlacementSnapshot(
+        heroPixelX = hero.pixelX, heroPixelY = hero.pixelY,
+        heroOpacity = hero.opacity, heroSlipThrough = hero.slipThrough,
+        heroAboveHero = hero.aboveHero, heroFixedDirection = hero.fixedDirection,
+        scrollLocked = scrollLocked, scrollPixelX = scrollPixelX,
+        scrollPixelY = scrollPixelY,
+        events = eventActors.map { ea ->
+            EventPlacement(
+                ea.event.eventId, ea.actor.pixelX, ea.actor.pixelY,
+                ea.actor.facing.name, ea.actor.opacity, ea.actor.slipThrough,
+                ea.actor.aboveHero, ea.actor.fixedDirection, ea.cooldown,
+                ea.customRouteDone,
+            )
+        },
+        completedAutoruns = HashMap(completedAutoruns),
+    )
+
+    /** Applies a saved placement after [replaceMap] rebuilt the actors. */
+    fun restorePlacement(snapshot: PlacementSnapshot) {
+        if (snapshot.heroPixelX >= 0) hero.pixelX = snapshot.heroPixelX
+        if (snapshot.heroPixelY >= 0) hero.pixelY = snapshot.heroPixelY
+        hero.opacity = snapshot.heroOpacity.coerceIn(0, 255)
+        hero.slipThrough = snapshot.heroSlipThrough
+        hero.aboveHero = snapshot.heroAboveHero
+        hero.fixedDirection = snapshot.heroFixedDirection
+        scrollLocked = snapshot.scrollLocked
+        scrollPixelX = snapshot.scrollPixelX
+        scrollPixelY = snapshot.scrollPixelY
+        val byId = eventActors.associateBy { it.event.eventId }
+        for (saved in snapshot.events) {
+            val ea = byId[saved.eventId] ?: continue
+            ea.actor.pixelX = saved.pixelX
+            ea.actor.pixelY = saved.pixelY
+            runCatching { ea.actor.facing = Direction.valueOf(saved.facing) }
+            ea.actor.opacity = saved.opacity.coerceIn(0, 255)
+            ea.actor.slipThrough = saved.slipThrough
+            ea.actor.aboveHero = saved.aboveHero
+            ea.actor.fixedDirection = saved.fixedDirection
+            ea.cooldown = saved.cooldown
+            ea.customRouteDone = saved.customRouteDone
+        }
+        completedAutoruns.clear()
+        completedAutoruns.putAll(snapshot.completedAutoruns)
+    }
 
     /** Set when an event transfers; consumed by the host. */
     var pendingTransfer: Pair<Int, Pair<Int, Int>>? = null
@@ -175,6 +265,7 @@ class WolfGameEngine(
     init {
         refreshTilesetState()
         resetEventActors()
+        resetFollowerTrail()
     }
 
     /**
@@ -213,6 +304,8 @@ class WolfGameEngine(
         hero.route = null
         hero.slipThrough = false
         hero.moving = false
+        // Followers gather on the hero; the old map's path means nothing here.
+        resetFollowerTrail()
         pendingTransfer = null
         firedTriggers.clear()
         lastRefusedTouch = null
@@ -270,6 +363,111 @@ class WolfGameEngine(
         )
     }
 
+    /**
+     * First [count] followers, nearest first. Slots are tracked whether or
+     * not a member currently occupies them, so inserting a member mid-map
+     * places it on the trail instead of on the hero.
+     */
+    fun followerStates(count: Int): List<FollowerState> =
+        followerSlots.take(count.coerceIn(0, MAX_FOLLOWERS))
+
+    /** Gathers every follower onto the hero (270 warp-to-hero special). */
+    fun warpFollowersToHero() {
+        resetFollowerTrail()
+    }
+
+    private fun resetFollowerTrail() {
+        heroTrail.clear()
+        heroTrail.addLast(TrailPoint(hero.pixelX, hero.pixelY, 0.0))
+        for (index in followerSlots.indices) {
+            followerSlots[index] = FollowerState(
+                pixelX = hero.pixelX,
+                pixelY = hero.pixelY,
+                facing = hero.facing,
+                moving = false,
+                walkFrames = followerSlots[index].walkFrames,
+            )
+        }
+    }
+
+    /** Records the hero's end-of-frame position and re-seats the followers. */
+    private fun sampleFollowerTrail() {
+        val last = heroTrail.peekLast() ?: run {
+            resetFollowerTrail()
+            return
+        }
+        val dx = hero.pixelX - last.pixelX
+        val dy = hero.pixelY - last.pixelY
+        val step = kotlin.math.hypot(dx, dy)
+        if (step > 0.001) {
+            heroTrail.addLast(TrailPoint(hero.pixelX, hero.pixelY, last.distance + step))
+            // Keep a tile of slack past the last follower so interpolation
+            // at the cutoff still has a segment to sit on.
+            val keepFrom = heroTrail.peekLast().distance -
+                (MAX_FOLLOWERS + 1) * project.tileSize
+            while (heroTrail.size > 2 && heroTrail.elementAt(1).distance <= keepFrom) {
+                heroTrail.pollFirst()
+            }
+        }
+        val total = heroTrail.peekLast().distance
+        for (index in followerSlots.indices) {
+            val target = total - (index + 1) * project.tileSize
+            val (pixelX, pixelY, facing) = trailPointAt(target)
+            val previous = followerSlots[index]
+            val moved = abs(pixelX - previous.pixelX) > 0.001 ||
+                abs(pixelY - previous.pixelY) > 0.001
+            followerSlots[index] = FollowerState(
+                pixelX = pixelX,
+                pixelY = pixelY,
+                facing = facing,
+                moving = moved,
+                walkFrames = previous.walkFrames + if (moved) 1 else 0,
+            )
+        }
+    }
+
+    /** Position and travel direction [distance] along the recorded path. */
+    private fun trailPointAt(distance: Double): Triple<Double, Double, Direction> {
+        val first = heroTrail.peekFirst()
+        if (distance <= first.distance || heroTrail.size == 1) {
+            // Not enough path yet: stacked where the trail began, facing the
+            // way the hero set off (or the hero's facing before any step).
+            val next = heroTrail.elementAtOrNull(1)
+            val facing = if (next == null) {
+                hero.facing
+            } else {
+                directionOf(next.pixelX - first.pixelX, next.pixelY - first.pixelY)
+            }
+            return Triple(first.pixelX, first.pixelY, facing)
+        }
+        var previous = first
+        for (point in heroTrail) {
+            if (point.distance >= distance) {
+                val segment = point.distance - previous.distance
+                val fraction = if (segment > 0.001) {
+                    (distance - previous.distance) / segment
+                } else {
+                    0.0
+                }
+                return Triple(
+                    previous.pixelX + (point.pixelX - previous.pixelX) * fraction,
+                    previous.pixelY + (point.pixelY - previous.pixelY) * fraction,
+                    directionOf(point.pixelX - previous.pixelX, point.pixelY - previous.pixelY),
+                )
+            }
+            previous = point
+        }
+        val last = heroTrail.peekLast()
+        return Triple(last.pixelX, last.pixelY, hero.facing)
+    }
+
+    private fun directionOf(dx: Double, dy: Double): Direction = when {
+        dx == 0.0 && dy == 0.0 -> hero.facing
+        dy != 0.0 && dx == 0.0 -> if (dy > 0) Direction.DOWN else Direction.UP
+        dx < 0 -> Direction.LEFT
+        else -> Direction.RIGHT
+    }
+
     /** Current input state; called once per tick before [tick]. */
     fun setInput(directions: Set<Direction>, confirmPressed: Boolean) {
         heldDirections.clear()
@@ -280,7 +478,7 @@ class WolfGameEngine(
     /** Advances exactly one logical frame. */
     fun tick() {
         if (pendingTransfer != null) return
-        advanceRouteAndEffects()
+        advanceRouteAndEffects(sampleTrail = false)
         val routeBlocksInput = hero.route?.let { it.commandRoute && it.waitUntilDone } == true
         if (!routeBlocksInput && heldDirections.isNotEmpty()) {
             val direction = orderedDirection(heldDirections)
@@ -290,12 +488,13 @@ class WolfGameEngine(
         } else if (!routeBlocksInput) {
             checkActionTrigger()
         }
+        sampleFollowerTrail()
         detectTouchTriggers()
         detectStandingTriggers()
     }
 
     /** Advances routes/NPCs/effects while an event interpreter is active. */
-    fun advanceRouteAndEffects() {
+    fun advanceRouteAndEffects(sampleTrail: Boolean = true) {
         if (pendingTransfer != null) return
         refreshEventPages()
         tickActorRoute(hero, isHero = true)
@@ -316,6 +515,7 @@ class WolfGameEngine(
             }
         }
         if (shakeRemaining > 0) shakeRemaining--
+        if (sampleTrail) sampleFollowerTrail()
         tickCount++
     }
 
@@ -785,6 +985,8 @@ class WolfGameEngine(
         if (destX !in 0 until map.width || destY !in 0 until map.height) return
         actor.pixelX = destX * ts
         actor.pixelY = destY * ts
+        // A jump is not a path followers can walk; they gather on the hero.
+        if (actor === hero) resetFollowerTrail()
     }
 
     private fun opposite(direction: Direction): Direction = when (direction) {

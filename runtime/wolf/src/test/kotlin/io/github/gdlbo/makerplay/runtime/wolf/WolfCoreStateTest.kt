@@ -67,6 +67,29 @@ class WolfCoreStateTest {
     }
 
     @Test
+    fun followerGraphicsSkipLeaderAndBlanksAndHideWithParty() {
+        val party = WolfPartyState("hero.png")
+        party.apply(cmd(270, listOf(1, 1), listOf("a.png"))) { null }
+        party.apply(cmd(270, listOf(1, 2))) { null }
+        party.apply(cmd(270, listOf(1, 3), listOf("b.png"))) { null }
+        assertEquals(listOf("a.png", "b.png"), party.followerGraphics())
+        // Removing the leader promotes the next member; it stops trailing.
+        party.apply(cmd(270, listOf(0, 0))) { null }
+        assertEquals("a.png", party.leaderGraphic())
+        assertEquals(listOf("b.png"), party.followerGraphics())
+        // Following off and transparency both hide the trail.
+        party.apply(cmd(270, listOf(4 or (10 shl 4)))) { null }
+        assertEquals(emptyList<String>(), party.followerGraphics())
+        party.apply(cmd(270, listOf(4 or (9 shl 4)))) { null }
+        party.apply(cmd(270, listOf(4 or (5 shl 4)))) { null }
+        assertEquals(emptyList<String>(), party.followerGraphics())
+        // Warp-to-hero special is recognised for the host trail reset.
+        assertTrue(party.isWarpToHero(cmd(270, listOf(4 or (2 shl 4)))))
+        assertFalse(party.isWarpToHero(cmd(270, listOf(4 or (9 shl 4)))))
+        assertFalse(party.isWarpToHero(cmd(270, listOf(1, 1), listOf("c.png"))))
+    }
+
+    @Test
     fun partyCapsAtSixMembers() {
         val party = WolfPartyState("hero.png")
         repeat(8) { i ->

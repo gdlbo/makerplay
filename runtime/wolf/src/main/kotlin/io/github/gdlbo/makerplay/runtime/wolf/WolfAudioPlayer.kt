@@ -25,6 +25,56 @@ object WolfAudioMath {
 }
 
 /**
+ * Which same-base-name file plays when a game names one format but the
+ * deployment ships another. MediaPlayer decodes Ogg/Vorbis and Ogg/Opus
+ * (Android 5+; the app requires Android 12+), MP3, WAV, AAC/M4A and FLAC;
+ * AIFF and an OGV's audio track go through the Rust decoders to WAV.
+ * WMA has no decoder on Android or in the runtime, so a `.wma` name
+ * ranks below every decodable sibling and only plays when its content
+ * was renamed from a decodable format.
+ */
+object WolfAudioFiles {
+    /** Decodable extensions, best first; mirrors the Rust mixer's list. */
+    val EXTENSIONS = listOf(
+        "ogg", "opus", "mp3", "wav", "flac", "m4a", "aac",
+        "mid", "midi", "oga", "aiff", "aif", "ogv",
+    )
+
+    private val UNDECODABLE = setOf("wma", "asf", "wmv")
+
+    fun extensionOf(fileName: String): String =
+        fileName.replace('\\', '/').substringAfterLast('/')
+            .substringAfterLast('.', "")
+            .lowercase()
+
+    /**
+     * Orders [entries] (file names in one folder) for a request naming
+     * [requestedName]: the exact name first when it can decode, then
+     * same-base-name siblings by [EXTENSIONS] rank, then the exact name
+     * when it cannot decode, then anything else sharing the base name.
+     * Entries with a different base name are dropped.
+     */
+    fun rank(entries: List<String>, requestedName: String): List<String> {
+        val requested = requestedName.replace('\\', '/').substringAfterLast('/')
+        val base = requested.substringBeforeLast('.').lowercase()
+        val siblings = entries.filter {
+            it.substringBeforeLast('.').lowercase() == base
+        }
+        fun rankOf(entry: String): Int {
+            val exact = entry.equals(requested, ignoreCase = true)
+            val extension = extensionOf(entry)
+            return when {
+                exact && extension !in UNDECODABLE -> 0
+                extension in EXTENSIONS -> 1 + EXTENSIONS.indexOf(extension)
+                exact -> 100
+                else -> 101
+            }
+        }
+        return siblings.sortedWith(compareBy({ rankOf(it) }, { it.lowercase() }))
+    }
+}
+
+/**
  * Channel-aware BGM/SE playback for the WOLF runtime, mirroring the Rust
  * `AudioMixer`: channels 0 and 1 hold one looping voice each (a new request
  * replaces it, crossfading when it carries a fade; a repeat of the same file
@@ -54,19 +104,42 @@ class WolfAudioPlayer {
         var fadeTotal: Int = 0,
         var fadeRemaining: Int = 0,
         var removeAtFadeEnd: Boolean = false,
+        val seekMs: Int = 0,
     )
 
     private val voices = ArrayList<Voice>()
 
+    /** A looping channel's live voice, for saves. [identity] is the file
+     *  path or archive identity the request resolved to. */
+    data class LoopingVoice(
+        val channel: Int, val identity: String, val volumePercent: Int,
+        val frequencyPercent: Int, val positionMs: Int,
+    )
+
+    /** Current (not fading-out) looping voices on channels 0 and 1. */
+    @Synchronized
+    fun loopingVoices(): List<LoopingVoice> = voices
+        .filter { it.looping && !it.removeAtFadeEnd }
+        .map { voice ->
+            LoopingVoice(
+                channel = voice.channel,
+                identity = voice.identity,
+                volumePercent = (voice.fadeTo * 100).toInt().coerceIn(0, 100),
+                frequencyPercent = voice.frequencyPercent,
+                positionMs = runCatching { voice.player.currentPosition }.getOrDefault(0)
+                    .coerceAtLeast(0),
+            )
+        }
+
     /** Plays [request] from a loose file; a stop request stops its channel. */
     @Synchronized
-    fun play(request: WolfSoundRequest, file: File) {
+    fun play(request: WolfSoundRequest, file: File, seekMs: Int = 0) {
         if (request.isStop) {
             stopChannel(request.channel, request.fadeFrames)
             return
         }
         if (!file.isFile) return
-        start(request, file.canonicalPath) { it.setDataSource(file.canonicalPath) }
+        start(request, file.canonicalPath, seekMs) { it.setDataSource(file.canonicalPath) }
     }
 
     /**
@@ -74,13 +147,13 @@ class WolfAudioPlayer {
      * by the Rust synth). [identity] deduplicates repeat looping requests.
      */
     @Synchronized
-    fun playBytes(request: WolfSoundRequest, identity: String, data: ByteArray) {
+    fun playBytes(request: WolfSoundRequest, identity: String, data: ByteArray, seekMs: Int = 0) {
         if (request.isStop) {
             stopChannel(request.channel, request.fadeFrames)
             return
         }
         if (data.isEmpty()) return
-        start(request, identity) { it.setDataSource(ByteMediaDataSource(data)) }
+        start(request, identity, seekMs) { it.setDataSource(ByteMediaDataSource(data)) }
     }
 
     /**
@@ -207,6 +280,7 @@ class WolfAudioPlayer {
     private fun start(
         request: WolfSoundRequest,
         identity: String,
+        seekMs: Int = 0,
         setDataSource: (MediaPlayer) -> Unit,
     ) {
         // MediaPlayer gain is 0..1; a corrupt percent clamps instead of
@@ -215,6 +289,7 @@ class WolfAudioPlayer {
         if (request.looping) {
             val existing = dedupeTarget(request.channel, identity)
             if (existing != null) {
+                if (seekMs > 0) runCatching { existing.player.seekTo(seekMs) }
                 // Already playing this file: retarget gain/frequency and
                 // honour a fade-in instead of restarting the track. This
                 // also revives a voice fading out from a stop request.
@@ -280,6 +355,7 @@ class WolfAudioPlayer {
                 fadeTo = targetGain,
                 fadeTotal = if (request.fadeFrames > 0) request.fadeFrames else 0,
                 fadeRemaining = if (request.fadeFrames > 0) request.fadeFrames else 0,
+                seekMs = seekMs,
             )
             created = voice
             // Listeners before prepareAsync: registering after it races the
@@ -308,6 +384,7 @@ class WolfAudioPlayer {
                     // prepared state on, so frequency applies here (and on
                     // retarget, where the player is usually prepared).
                     applyFrequency(it, voice.frequencyPercent)
+                    if (voice.seekMs > 0) runCatching { it.seekTo(voice.seekMs) }
                     runCatching { it.start() }.onFailure {
                         voices.remove(voice)
                         runCatching { voice.player.release() }
@@ -398,11 +475,18 @@ class WolfAudioPlayer {
         override fun close() = Unit
     }
 
-    private companion object {
+    companion object {
+        /**
+         * Channel for a video picture's audio-only fallback, apart from
+         * the BGM channels (0, 1) and one-shot SE (2) so it neither
+         * replaces BGM nor is stolen by sound effects.
+         */
+        const val VIDEO_AUDIO_CHANNEL = 3
+
         /** Simultaneous one-shot voices; the oldest is stolen past this. */
-        const val MAX_SE_VOICES = 16
+        private const val MAX_SE_VOICES = 16
 
         /** Simultaneous voices overall, mirroring the Rust mixer cap. */
-        const val MAX_VOICES = 32
+        private const val MAX_VOICES = 32
     }
 }

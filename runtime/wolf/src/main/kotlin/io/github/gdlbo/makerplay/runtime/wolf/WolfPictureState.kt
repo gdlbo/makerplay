@@ -143,6 +143,14 @@ class WolfPictureState {
         revision++
     }
 
+    /** Replaces all slots with saved pictures (MakerPlay save load). */
+    fun restoreAll(pictures: List<Picture>) {
+        slots.clear()
+        for (picture in pictures) slots[picture.slot] = picture
+        drawnBounds.clear()
+        revision++
+    }
+
     fun clear() {
         if (slots.isNotEmpty()) revision++
         slots.clear()

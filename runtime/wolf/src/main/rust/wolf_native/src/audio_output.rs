@@ -257,6 +257,9 @@ pub struct AudioMixer {
     voices: Vec<Voice>,
     /// Lazily opened deployment archives for BGM/SE stored in `.wolf` files.
     archives: Option<(std::path::PathBuf, crate::wolfformat::archive::DeploymentArchives)>,
+    /// Root whose archives failed to open, so candidate probing for a
+    /// missing track does not rescan the deployment for every extension.
+    archives_failed_root: Option<std::path::PathBuf>,
     /// Recently decoded tracks, oldest first.
     cache: Vec<(String, Arc<DecodedAudio>)>,
 }
@@ -353,28 +356,35 @@ impl AudioMixer {
             self.cache.push(entry);
             return Ok(audio);
         }
-        let decoded = if crate::deployment_files::file_exists(root, data_path)? {
-            // file_exists matched case-insensitively; resolve the real path
-            // the same way instead of assuming the database casing is exact.
-            let path = resolve_case_insensitive(root, data_path)
-                .unwrap_or_else(|| root.join(data_path));
-            crate::audio::decode_file(&path)?
-        } else {
-            // Archive-only deployments keep BGM/SE inside `.wolf` files.
-            if self.archives.as_ref().is_none_or(|(cached_root, _)| cached_root != root) {
-                self.archives = Some((
-                    root.to_path_buf(),
-                    crate::wolfformat::archive::DeploymentArchives::open(root, None)?,
-                ));
+        // The named file first, then the same base name in every decodable
+        // format: a game naming `theme.wma` (no decoder) or a missing
+        // `theme.ogg` still plays when `theme.mp3` sits beside it, loose
+        // or in an archive. An undecodable extension goes last, in case
+        // the content was renamed and actually decodes.
+        let candidates = audio_candidates(data_path);
+        let mut first_error: Option<String> = None;
+        let mut decoded: Option<DecodedAudio> = None;
+        for candidate in &candidates {
+            match self.decode_candidate(root, candidate) {
+                Ok(audio) => {
+                    if candidate != data_path {
+                        eprintln!(
+                            "wolf audio: {data_path} unavailable, playing {candidate} instead"
+                        );
+                    }
+                    decoded = Some(audio);
+                    break;
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
             }
-            let (_, archives) = self.archives.as_ref().unwrap();
-            let bytes = archives.read(data_path)
-                .map_err(|_| format!("sound file missing: {data_path}"))?;
-            let extension = std::path::Path::new(data_path)
-                .extension()
-                .and_then(|value| value.to_str());
-            crate::audio::decode_bytes(&bytes, extension)?
-        };
+        }
+        let decoded = decoded.ok_or_else(|| {
+            first_error.unwrap_or_else(|| format!("sound file missing: {data_path}"))
+        })?;
         let decoded = Arc::new(decoded);
         if decoded.samples.len() <= MAX_CACHED_SAMPLES {
             self.cache.push((data_path.to_string(), Arc::clone(&decoded)));
@@ -384,6 +394,44 @@ impl AudioMixer {
             }
         }
         Ok(decoded)
+    }
+
+    fn decode_candidate(
+        &mut self,
+        root: &std::path::Path,
+        data_path: &str,
+    ) -> Result<DecodedAudio, String> {
+        if crate::deployment_files::file_exists(root, data_path)? {
+            // file_exists matched case-insensitively; resolve the real path
+            // the same way instead of assuming the database casing is exact.
+            let path = resolve_case_insensitive(root, data_path)
+                .unwrap_or_else(|| root.join(data_path));
+            return crate::audio::decode_file(&path);
+        }
+        // Archive-only deployments keep BGM/SE inside `.wolf` files.
+        if self.archives.as_ref().is_none_or(|(cached_root, _)| cached_root != root) {
+            if self.archives_failed_root.as_deref() == Some(root) {
+                return Err(format!("sound file missing: {data_path}"));
+            }
+            match crate::wolfformat::archive::DeploymentArchives::open(root, None) {
+                Ok(opened) => {
+                    self.archives = Some((root.to_path_buf(), opened));
+                    self.archives_failed_root = None;
+                }
+                Err(_) => {
+                    self.archives_failed_root = Some(root.to_path_buf());
+                    return Err(format!("sound file missing: {data_path}"));
+                }
+            }
+        }
+        let (_, archives) = self.archives.as_ref().unwrap();
+        let bytes = archives
+            .read(data_path)
+            .map_err(|_| format!("sound file missing: {data_path}"))?;
+        let extension = std::path::Path::new(data_path)
+            .extension()
+            .and_then(|value| value.to_str());
+        crate::audio::decode_bytes(&bytes, extension)
     }
 
     /// Advances envelopes and refill once per game frame. A failing voice
@@ -405,6 +453,40 @@ impl AudioMixer {
             if alive { index += 1; } else { self.voices.remove(index); }
         }
     }
+}
+
+/// Paths to try for one sound request: the named file, then the same base
+/// name with each decodable extension. A named file whose extension has
+/// no decoder (`.wma`) is tried last instead of first, so a decodable
+/// sibling wins without a doomed decode attempt, while renamed content
+/// still gets its chance.
+pub fn audio_candidates(data_path: &str) -> Vec<String> {
+    let normalized = data_path.replace('\\', "/");
+    let (dir, file) = match normalized.rsplit_once('/') {
+        Some((dir, file)) => (format!("{dir}/"), file),
+        None => (String::new(), normalized.as_str()),
+    };
+    let (stem, extension) = match file.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
+        _ => (file, None),
+    };
+    let alternatives: Vec<String> = crate::audio::AUDIO_EXTENSIONS
+        .iter()
+        .filter(|candidate| {
+            !extension.is_some_and(|extension| extension.eq_ignore_ascii_case(candidate))
+        })
+        .map(|candidate| format!("{dir}{stem}.{candidate}"))
+        .collect();
+    let named_first = !extension.is_some_and(crate::audio::is_unsupported_audio_extension);
+    let mut candidates = Vec::with_capacity(alternatives.len() + 1);
+    if named_first {
+        candidates.push(normalized);
+        candidates.extend(alternatives);
+    } else {
+        candidates.extend(alternatives);
+        candidates.push(normalized);
+    }
+    candidates
 }
 
 /// Resolves a deployment-relative path case-insensitively, mirroring
@@ -559,6 +641,65 @@ mod tests {
         assert_eq!(mixer.voices.len(), 1);
         mixer.tick();
         assert_eq!(mixer.voices.len(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn audio_candidates_try_named_file_then_siblings() {
+        let candidates = audio_candidates("Data/BGM/theme.ogg");
+        assert_eq!(candidates[0], "Data/BGM/theme.ogg");
+        assert_eq!(candidates[1], "Data/BGM/theme.opus");
+        assert!(candidates.contains(&"Data/BGM/theme.mp3".to_string()));
+        assert_eq!(
+            candidates.iter().filter(|path| path.ends_with(".ogg")).count(),
+            1,
+        );
+        // WMA has no decoder: decodable siblings go first, the named file
+        // last in case its content was renamed.
+        let wma = audio_candidates("Data\\BGM\\theme.wma");
+        assert_eq!(wma[0], "Data/BGM/theme.ogg");
+        assert_eq!(wma.last().unwrap(), "Data/BGM/theme.wma");
+        // Dots in the stem and no extension at all both keep working.
+        assert_eq!(audio_candidates("Data/SE/hit.v2.wav")[1], "Data/SE/hit.v2.ogg");
+        assert_eq!(audio_candidates("Data/SE/hit")[0], "Data/SE/hit");
+        assert_eq!(audio_candidates("Data/SE/hit")[1], "Data/SE/hit.ogg");
+    }
+    #[test]
+    fn mixer_falls_back_to_sibling_format() {
+        let root = std::env::temp_dir().join(format!("wolf-audio-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Data/BGM")).unwrap();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&44u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&8u32.to_le_bytes());
+        wav.extend_from_slice(&[0; 8]);
+        std::fs::write(root.join("Data/BGM/theme.wav"), &wav).unwrap();
+        // A real WMA header: undecodable, but the .wav sibling plays.
+        let mut wma = vec![
+            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+            0xCE, 0x6C,
+        ];
+        wma.extend_from_slice(&[0; 64]);
+        std::fs::write(root.join("Data/BGM/theme.wma"), &wma).unwrap();
+        let request = |path: &str| crate::sound_command::SoundRequest {
+            channel: 0, resource_id: 1, data_path: path.into(),
+            volume_percent: 100, frequency_percent: 100, fade_frames: 0, looping: true,
+        };
+        let mut mixer = AudioMixer::default();
+        mixer.play(&root, &request("Data/BGM/theme.wma")).unwrap();
+        assert_eq!(mixer.voices.len(), 1);
+        // Missing named file with a decodable sibling also plays.
+        mixer.play(&root, &request("Data/BGM/theme.ogg")).unwrap();
+        assert_eq!(mixer.voices.len(), 1);
+        // Nothing decodable anywhere is still an error.
+        assert!(mixer.play(&root, &request("Data/BGM/absent.wma")).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

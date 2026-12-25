@@ -55,6 +55,9 @@ pub struct AppState {
     /// Screen tone/transition state (151/160-162); survives map changes
     /// so fade-out, teleport, fade-in keeps its tone.
     pub screen_effects: crate::screen_effect::ScreenEffects,
+    /// Resolved transition masks by id, misses included: parallel events
+    /// re-select the same transition every frame in some games.
+    transition_masks: std::collections::HashMap<i32, Option<crate::screen_effect::MaskSource>>,
     /// Last presented frame, captured by transition prepare (161).
     last_frame: Option<Image>,
     event_opacities: std::collections::HashMap<i32,u8>,
@@ -91,6 +94,7 @@ impl AppState {
             map_transform: crate::map_transform::MapTransform::default(),
             map_shake: crate::map_shake::MapShake::default(),
             screen_effects: crate::screen_effect::ScreenEffects::default(),
+            transition_masks: std::collections::HashMap::new(),
             last_frame: None,
             event_opacities: std::collections::HashMap::new(),
             native_event_specs: Vec::new(),
@@ -209,10 +213,13 @@ impl AppState {
     /// current.
     pub fn render(&mut self, width: i32, height: i32) -> Option<(Image, u64)> {
         let session = self.session.as_mut()?;
-        let (mut image, version) = session.compose(width, height);
-        // Tone/transition post-process on the composed clone; the session
+        let (mut image, version) = session.compose_scene(width, height);
+        // Tone/transition post-process on the scene clone; the session
         // cache stays untoned so the next frame starts from the scene.
+        // The message/choice overlay draws after, so a dark tone or a
+        // transition wipe does not dim dialogue.
         self.screen_effects.apply_to_frame(&mut image);
+        session.draw_message_overlay(&mut image);
         self.last_frame = Some(image.clone());
         Some((image, version.wrapping_add(self.screen_effects.version)))
     }
@@ -299,6 +306,54 @@ impl AppState {
             session.tick();
         }
         self.frames += 1;
+    }
+
+    /// Resolves a 160 mask id through system database type 11: the entry
+    /// name plus its registered image file when one loads. `None` for a
+    /// fade/reuse id or an unresolvable entry, which the screen effects
+    /// turn into a crossfade or a procedural pattern.
+    fn resolve_transition_mask(
+        &mut self,
+        params: &[i32],
+    ) -> Option<crate::screen_effect::MaskSource> {
+        let mask_id = *params.first()?;
+        if mask_id < 0 {
+            return None;
+        }
+        if let Some(cached) = self.transition_masks.get(&mask_id) {
+            return cached.clone();
+        }
+        let resolved = self.load_transition_mask(mask_id);
+        self.transition_masks.insert(mask_id, resolved.clone());
+        resolved
+    }
+
+    fn load_transition_mask(
+        &self,
+        mask_id: i32,
+    ) -> Option<crate::screen_effect::MaskSource> {
+        use crate::interpreter::database::Kind;
+        let database = self.interpreter.database()?;
+        let bank = database.bank(Kind::System)?;
+        let entry_type = bank.type_at(crate::screen_effect::TRANSITION_TYPE_INDEX)?;
+        let entry = usize::try_from(mask_id).ok()?;
+        if entry_type.entries.get(entry).is_none() {
+            return None;
+        }
+        let entry_name = entry_type.entry_names.get(entry).cloned().unwrap_or_default();
+        let file = if entry_type.is_string_field(0) {
+            entry_type.read_string(entry, 0).replace('\\', "/")
+        } else {
+            String::new()
+        };
+        let image = if file.trim().is_empty() {
+            None
+        } else {
+            self.session.as_ref().and_then(|session| {
+                load_mask_image(session.deployment_root(), file.trim())
+            })
+        };
+        Some(crate::screen_effect::MaskSource { image, entry_name })
     }
 
     pub fn step_native(&mut self, events: &[AppEvent]) -> crate::frame_host::LoopHost {
@@ -406,8 +461,17 @@ impl AppState {
             session.set_shake(&self.map_shake);
         }
         for command in &host.screen_effect_commands {
-            self.screen_effects
-                .apply(command.command_type, &command.params, self.last_frame.as_ref());
+            let mask = if command.command_type == 160 {
+                self.resolve_transition_mask(&command.params)
+            } else {
+                None
+            };
+            self.screen_effects.apply(
+                command.command_type,
+                &command.params,
+                self.last_frame.as_ref(),
+                mask,
+            );
         }
         if self.screen_effects.is_animating() {
             self.screen_effects.tick();
@@ -573,6 +637,30 @@ impl AppState {
             StepOutcome::Continue
         }
     }
+}
+
+/// Loads a transition mask image by its database file name. The name is
+/// Data-relative and usually carries its folder; bare names also probe
+/// the standard graphic folders.
+fn load_mask_image(root: &std::path::Path, file: &str) -> Option<Image> {
+    let cleaned = file.trim_start_matches('/');
+    let rel = cleaned.strip_prefix("Data/").unwrap_or(cleaned);
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    let candidates = [
+        format!("Data/{rel}"),
+        rel.to_string(),
+        format!("Data/SystemGraphic/{base}"),
+        format!("Data/Picture/{base}"),
+        format!("Data/SystemFile/{base}"),
+    ];
+    for candidate in candidates {
+        if let Some(bytes) = crate::deployment_files::read_file(root, &candidate) {
+            if let Ok(image) = crate::png::decode_any(&bytes) {
+                return Some(image);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -64,6 +64,9 @@ class WolfInterpreterTest {
         override fun onTeleport(mapId: Int, tileX: Int, tileY: Int) {
             teleports.add(Triple(mapId, tileX, tileY))
         }
+        override fun onTeleportTarget(mapId: Int, tileX: Int, tileY: Int, target: Int) {
+            teleports.add(Triple(mapId, tileX, tileY))
+        }
         override fun onSave(slot: Int): Boolean { saves.add(slot); return true }
         override fun onLoad(slot: Int): Boolean { loads.add(slot); return true }
         override fun onUnhandled(command: EventCommand) { unhandled.add(command) }
@@ -85,6 +88,11 @@ class WolfInterpreterTest {
             return keyWaitResult
         }
         override fun onKeyPoll(): Int = keyPollResult
+        val deletedFiles = mutableListOf<String>()
+        override fun onDeleteFile(name: String): Boolean {
+            deletedFiles.add(name)
+            return name.endsWith(".sav")
+        }
         var pointer: Pair<Int, Int>? = null
         val hovered = mutableListOf<Int>()
         override fun onPointerPosition(): Pair<Int, Int>? = pointer
@@ -518,6 +526,37 @@ class WolfInterpreterTest {
         interpreter.tick()
         assertTrue(interpreter.finished)
         assertEquals(3, interpreter.variables[1])
+    }
+
+    @Test
+    fun loopTimesRunsMoreThan64Iterations() {
+        val interpreter = WolfInterpreter(host())
+        interpreter.start(
+            listOf(
+                cmd(179, params = listOf(200)),
+                cmd(121, params = listOf(1, 1, 0, 0x100)),
+                cmd(498),
+            ),
+        )
+        interpreter.tick()
+        assertTrue(interpreter.finished)
+        assertEquals(200, interpreter.variables[1])
+    }
+
+    @Test
+    fun deleteFileStringCommandReachesHost() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(
+                cmd(122, params = listOf(5), strings = listOf("<<DEL_FILE>>Save/AUTO1.sav")),
+                cmd(122, params = listOf(6), strings = listOf("<<DEL_FILE>>Save/missing.txt")),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(listOf("Save/AUTO1.sav", "Save/missing.txt"), h.deletedFiles)
+        assertEquals("1", interpreter.strings[5])
+        assertEquals("0", interpreter.strings[6])
     }
 
     @Test

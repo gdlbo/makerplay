@@ -183,6 +183,85 @@ class WolfGameEngineTest {
         assertEquals(16.0, fast.playerPixelX, 0.001)
     }
 
+    private fun followerEngine() = WolfGameEngine(
+        project(),
+        map(width = 10, height = 10, layer0 = flatMapLayer(10, 10) { 0 }),
+        initialX = 1,
+        initialY = 1,
+    )
+
+    @Test
+    fun followersTrailOneTileApartAlongHeroPath() {
+        val engine = followerEngine()
+        // Stacked on the hero until the trail is long enough.
+        assertEquals(40.0, engine.followerStates(2)[0].pixelX, 0.001)
+        engine.setInput(setOf(WolfGameEngine.Direction.RIGHT), false)
+        repeat(120) { engine.tick() }
+        val followers = engine.followerStates(2)
+        assertEquals(160.0, engine.playerPixelX, 0.001)
+        assertEquals(120.0, followers[0].pixelX, 0.001)
+        assertEquals(80.0, followers[1].pixelX, 0.001)
+        assertEquals(WolfGameEngine.Direction.RIGHT, followers[0].facing)
+        assertTrue(followers[0].moving)
+        assertTrue(followers[0].walkFrames > 0)
+        // Stopping does not let followers catch up or keep animating.
+        engine.setInput(emptySet(), false)
+        engine.tick()
+        val stopped = engine.followerStates(2)
+        assertEquals(120.0, stopped[0].pixelX, 0.001)
+        assertFalse(stopped[0].moving)
+    }
+
+    @Test
+    fun followersTurnTheCornerInsteadOfCuttingAcross() {
+        val engine = followerEngine()
+        engine.setInput(setOf(WolfGameEngine.Direction.RIGHT), false)
+        repeat(80) { engine.tick() }
+        engine.setInput(setOf(WolfGameEngine.Direction.DOWN), false)
+        repeat(80) { engine.tick() }
+        val followers = engine.followerStates(2)
+        // Hero at (120, 120); nearest follower is one tile up the same leg.
+        assertEquals(120.0, followers[0].pixelX, 0.001)
+        assertEquals(80.0, followers[0].pixelY, 0.001)
+        assertEquals(WolfGameEngine.Direction.DOWN, followers[0].facing)
+        // Second follower is exactly on the corner, still facing along the
+        // leg it travelled to get there.
+        assertEquals(120.0, followers[1].pixelX, 0.001)
+        assertEquals(40.0, followers[1].pixelY, 0.001)
+        assertEquals(WolfGameEngine.Direction.RIGHT, followers[1].facing)
+    }
+
+    @Test
+    fun followersFollowHeroRoutesAndGatherOnWarpAndMapChange() {
+        val engine = followerEngine()
+        engine.queueHeroRoute(
+            steps = listOf(routeStep(2), routeStep(2)),
+            waitUntilDone = true,
+            skipImpossible = true,
+            moveSpeedSetting = 8,
+        )
+        repeat(45) { engine.advanceRouteAndEffects() }
+        assertEquals(120.0, engine.playerPixelX, 0.001)
+        assertEquals(80.0, engine.followerStates(1)[0].pixelX, 0.001)
+
+        engine.warpFollowersToHero()
+        val warped = engine.followerStates(1)[0]
+        assertEquals(engine.playerPixelX, warped.pixelX, 0.001)
+        assertFalse(warped.moving)
+
+        engine.setInput(setOf(WolfGameEngine.Direction.RIGHT), false)
+        repeat(80) { engine.tick() }
+        engine.replaceMap(
+            map(width = 10, height = 10, layer0 = flatMapLayer(10, 10) { 0 }),
+            tileX = 5,
+            tileY = 6,
+        )
+        val gathered = engine.followerStates(2)
+        assertEquals(200.0, gathered[0].pixelX, 0.001)
+        assertEquals(240.0, gathered[0].pixelY, 0.001)
+        assertEquals(gathered[0].pixelX, gathered[1].pixelX, 0.001)
+    }
+
     /** Tileset where chip 0 is fully open and chip 1 blocks left/right. */
     private fun twoChipTileset() = tileset(listOf(passability(), passability("left", "right")))
 

@@ -140,6 +140,24 @@ impl Host for LoopHost {
         match result {Ok(value)=>value,Err(error)=>{self.unsupported(&error);0}}
     }
     fn on_save_file(&mut self, name: &str) -> bool { self.unsupported(&format!("save file {name:?}")); false }
+    fn on_delete_file(&mut self, name: &str) -> bool {
+        let rel = name.trim_start_matches('/').replace('\\', "/");
+        let rel = rel.strip_prefix("Save/").unwrap_or(&rel);
+        let rel = rel.strip_prefix("Data/").unwrap_or(rel);
+        if rel.is_empty() || rel.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.contains(':')) {
+            return false;
+        }
+        let mut deleted = false;
+        if let Some(root) = &self.deployment_root {
+            for dir in ["Data/Save", "Save"] {
+                if std::fs::remove_file(root.join(dir).join(rel)).is_ok() { deleted = true; }
+            }
+        }
+        if let Some(root) = &self.save_root {
+            if std::fs::remove_file(root.join(rel)).is_ok() { deleted = true; }
+        }
+        deleted
+    }
     fn on_auto_input(&mut self, command: &EventCommand) {
         let options=command.params.first().copied().unwrap_or(-1) as u32;
         if options==0x10000000 && command.params.len()==2 && command.params[1]<=100 {

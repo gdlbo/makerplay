@@ -17,6 +17,9 @@ data class CommonEventDat(
         val runCondition: Int,
         val conditionVariableRaw: Int,
         val conditionValue: Int,
+        /** Comparison operator (high nibble): 0 >, 1 >=, 2 ==, 3 <=, 4 <,
+         *  5 !=, 6 bitmask. */
+        val conditionOperator: Int = 1,
         val title: String,
         val commands: List<EventCommand>,
     )
@@ -51,14 +54,31 @@ data class CommonEventDat(
             }
             val id = reader.readS4()
             if (v35) {
-                val conditionRaw = reader.readS4()
-                reader.skip(7, "common event condition block")
+                // Same 11-byte condition block as older revisions: packed
+                // mode/operator byte, variable, value, argument counts.
+                val conditionBits = reader.readU1()
+                val runCondition = conditionBits and 0xF
+                if (runCondition !in 0..3) {
+                    throw WolfFormatException(
+                        "Common event $id has invalid run condition $runCondition",
+                    )
+                }
+                val conditionVariable = reader.readS4()
+                val conditionValue = reader.readS4()
+                val argumentNumberCount = reader.readU1()
+                val argumentStringCount = reader.readU1()
+                if (argumentNumberCount > 64 || argumentStringCount > 64) {
+                    throw WolfFormatException("Common event $id has too many arguments")
+                }
                 val title = reader.readString(v3)
                 val commands = EventCommand.parseList(reader, v3, v35)
                 reader.readString(v3) // editor name
                 reader.readString(v3) // memo
                 requireSeparator(reader, SEPARATOR_ARGS, "arguments", id)
-                return readEventMetadata(reader, v3, id, conditionRaw, title, commands)
+                return readEventMetadata(
+                    reader, v3, id, runCondition, (conditionBits ushr 4) and 0xF,
+                    conditionVariable, conditionValue, title, commands,
+                )
             }
             // One byte of 4-bit fields: operator in the high nibble, run
             // condition in the low nibble.
@@ -106,6 +126,7 @@ data class CommonEventDat(
                 runCondition = runCondition,
                 conditionVariableRaw = conditionVariable,
                 conditionValue = conditionValue,
+                conditionOperator = (conditionBits ushr 4) and 0xF,
                 title = title,
                 commands = commands,
             )
@@ -115,7 +136,10 @@ data class CommonEventDat(
             reader: BoundedReader,
             v3: Boolean,
             id: Int,
-            conditionRaw: Int,
+            runCondition: Int,
+            conditionOperator: Int,
+            conditionVariable: Int,
+            conditionValue: Int,
             title: String,
             commands: List<EventCommand>,
         ): CommonEvent {
@@ -140,7 +164,10 @@ data class CommonEventDat(
             } else if (returnSeparator != SEPARATOR_CSELF) {
                 throw WolfFormatException("Common event $id has invalid return separator")
             }
-            return CommonEvent(id, conditionRaw and 0xF, conditionRaw, 0, title, commands)
+            return CommonEvent(
+                id, runCondition, conditionVariable, conditionValue,
+                conditionOperator, title, commands,
+            )
         }
 
         private fun readV35Payload(reader: BoundedReader): BoundedReader {

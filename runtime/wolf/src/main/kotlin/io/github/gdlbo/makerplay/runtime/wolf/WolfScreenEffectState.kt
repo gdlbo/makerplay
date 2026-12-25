@@ -15,11 +15,15 @@ import io.github.gdlbo.makerplay.wolfformat.EventCommand
  * 160 selects the transition (mask id plus timing, the layout the Rust
  * decoder established from `GamePro.exe` sub_A1F130: duration in params[2]
  * when present, otherwise the low half of params[1], whose 0x10000 bit is
- * a flag), 161 captures the frame currently on screen, and 162 crossfades
- * from that capture to the live frame over the selected duration. Mask
- * graphics themselves are not loaded, so every mask degrades to the same
- * crossfade; mask -2 reuses the previously selected mask. Executing
- * without a capture fades in from black.
+ * the editor's wait flag, not a direction switch), 161 captures the frame
+ * currently on screen, and 162 blends from that capture to the live frame
+ * over the selected duration. A non-negative mask id names an entry of
+ * system database type 11; the host resolves it to a [MaskSource] and
+ * pixels reveal in mask-luminance order, dark first, with a soft edge.
+ * A missing entry image falls back to a procedural pattern picked by the
+ * entry name, then by id. Mask -1 crossfades, mask -2 reuses the
+ * previously selected mask, and executing without a capture blends in
+ * from black. Mirrors Rust `screen_effect.rs`.
  *
  * The exact 151 parameter layout is not recorded in this codebase, so
  * [decodeTone] accepts the shapes the surrounding commands use —
@@ -51,6 +55,123 @@ class WolfScreenEffectState {
 
     data class TransitionConfig(val maskId: Int, val durationFrames: Int, val flag: Boolean)
 
+    /** Host resolution of one mask id: registered image plus entry name. */
+    data class MaskSource(val image: Snapshot?, val entryName: String)
+
+    /** Procedural reveal shapes, used when no mask image is available. */
+    enum class MaskPattern {
+        HORIZONTAL_WIPE, VERTICAL_WIPE, VERTICAL_STRIPES, HORIZONTAL_STRIPES,
+        CHECKER, RADIAL, DIAGONAL, DIAMOND;
+
+        /** Reveal threshold 0..255 at a pixel: low reveals first. */
+        fun threshold(x: Int, y: Int, width: Int, height: Int): Int {
+            val fx = if (width > 1) x.toFloat() / (width - 1) else 0f
+            val fy = if (height > 1) y.toFloat() / (height - 1) else 0f
+            val value = when (this) {
+                HORIZONTAL_WIPE -> fx
+                VERTICAL_WIPE -> fy
+                VERTICAL_STRIPES -> stripes(fx, width)
+                HORIZONTAL_STRIPES -> stripes(fy, height)
+                CHECKER -> {
+                    val cell = maxOf(width / 16, 8)
+                    val within = ((x % cell) + (y % cell)).toFloat() / (2 * cell)
+                    ((x / cell + y / cell) % 2) * 0.5f + within * 0.5f
+                }
+                RADIAL -> {
+                    val dx = fx - 0.5f
+                    val dy = fy - 0.5f
+                    kotlin.math.sqrt(dx * dx + dy * dy) / 0.70710678f
+                }
+                DIAGONAL -> (fx + fy) / 2f
+                DIAMOND -> kotlin.math.abs(fx - 0.5f) + kotlin.math.abs(fy - 0.5f)
+            }
+            return (value.coerceIn(0f, 1f) * 255f).toInt()
+        }
+
+        companion object {
+            private fun stripes(fraction: Float, extent: Int): Float {
+                val count = 12f
+                val scaled = fraction * count
+                val stripe = kotlin.math.floor(scaled)
+                val stagger = if (extent > 1) stripe / (count - 1f) else 0f
+                return (scaled - stripe) * 0.85f + stagger * 0.15f
+            }
+
+            /** Pattern for an entry name, or null for fade/instant/unknown. */
+            fun fromEntryName(name: String): MaskPattern? {
+                val lower = name.lowercase()
+                val stripes = ("じ" in lower && "ま" in lower) || "縞" in lower ||
+                    "stripe" in lower || "blind" in lower
+                val horizontal = "横" in lower || "horizontal" in lower
+                val vertical = "縦" in lower || "vertical" in lower
+                if (stripes) return if (horizontal) HORIZONTAL_STRIPES else VERTICAL_STRIPES
+                if ("チェック" in lower || ("市" in lower && "松" in lower) ||
+                    "checker" in lower || "check" in lower
+                ) return CHECKER
+                if ("円" in lower || "丸" in lower || "radial" in lower ||
+                    "circle" in lower || "iris" in lower
+                ) return RADIAL
+                if ("斜め" in lower || "diagonal" in lower) return DIAGONAL
+                if ("ひし" in lower || "菱" in lower || "diamond" in lower) return DIAMOND
+                if (horizontal) return HORIZONTAL_WIPE
+                if (vertical) return VERTICAL_WIPE
+                return null
+            }
+
+            /** Deterministic fallback; id 0 is the standard horizontal fade. */
+            fun forMaskId(maskId: Int): MaskPattern =
+                entries[Math.floorMod(maskId, entries.size)]
+        }
+    }
+
+    /** Resolved reveal shape for the selected transition. */
+    private sealed interface TransitionMask {
+        data object Fade : TransitionMask
+        data class Pattern(val pattern: MaskPattern) : TransitionMask
+        class Image(val luminance: ByteArray, val width: Int, val height: Int) : TransitionMask
+
+        /** Threshold at a pixel, or null for a plain crossfade. */
+        fun threshold(x: Int, y: Int, width: Int, height: Int): Int? = when (this) {
+            Fade -> null
+            is Pattern -> pattern.threshold(x, y, width, height)
+            is Image -> {
+                val sx = x * this.width / maxOf(width, 1)
+                val sy = y * this.height / maxOf(height, 1)
+                val index = sy * this.width + sx
+                if (index in luminance.indices) luminance[index].toInt() and 0xFF else 0
+            }
+        }
+
+        companion object {
+            fun resolve(maskId: Int, source: MaskSource?): TransitionMask {
+                if (maskId < 0) return Fade
+                if (source != null) {
+                    val image = source.image
+                    if (image != null && image.width > 0 && image.height > 0 &&
+                        image.rgba.size >= image.width * image.height * 4
+                    ) {
+                        val luminance = ByteArray(image.width * image.height)
+                        for (i in luminance.indices) {
+                            val j = i * 4
+                            val lum = ((image.rgba[j].toInt() and 0xFF) * 299 +
+                                (image.rgba[j + 1].toInt() and 0xFF) * 587 +
+                                (image.rgba[j + 2].toInt() and 0xFF) * 114) / 1000
+                            luminance[i] =
+                                (lum * (image.rgba[j + 3].toInt() and 0xFF) / 255).toByte()
+                        }
+                        return Image(luminance, image.width, image.height)
+                    }
+                    MaskPattern.fromEntryName(source.entryName)?.let { return Pattern(it) }
+                    val lower = source.entryName.lowercase()
+                    if ("フェード" in lower || "fade" in lower ||
+                        "瞬間" in lower || "instant" in lower
+                    ) return Fade
+                }
+                return Pattern(MaskPattern.forMaskId(maskId))
+            }
+        }
+    }
+
     /** Decoded 151 request. */
     data class ToneRequest(val tone: Tone, val frames: Int, val flash: Boolean)
 
@@ -73,6 +194,7 @@ class WolfScreenEffectState {
     private var flashRevertTo: Tone = Tone.NEUTRAL
 
     private var snapshot: Snapshot? = null
+    private var mask: TransitionMask? = null
     private var prepared: Boolean = false
     private var transitionFramesLeft: Int = 0
     private var transitionFramesTotal: Int = 0
@@ -92,7 +214,11 @@ class WolfScreenEffectState {
      * (unknown 151 shape, instant transition).
      */
     @Synchronized
-    fun apply(command: EventCommand, capture: () -> Snapshot? = { null }): Boolean {
+    fun apply(
+        command: EventCommand,
+        maskSource: MaskSource? = null,
+        capture: () -> Snapshot? = { null },
+    ): Boolean {
         when (command.commandType) {
             151 -> {
                 val request = decodeTone(command.params) ?: return true
@@ -104,6 +230,10 @@ class WolfScreenEffectState {
                     transitionConfig?.maskId ?: MASK_FADE
                 } else {
                     decoded.maskId
+                }
+                // Reuse keeps the already resolved mask shape.
+                if (decoded.maskId != MASK_REUSE || mask == null) {
+                    mask = TransitionMask.resolve(maskId, maskSource)
                 }
                 transitionConfig = decoded.copy(maskId = maskId)
             }
@@ -153,6 +283,17 @@ class WolfScreenEffectState {
         return changed
     }
 
+    /** Restores a saved tone instantly, dropping any transition/flash. */
+    @Synchronized
+    fun restoreTone(saved: Tone, config: TransitionConfig?) {
+        reset()
+        tone = saved
+        toneFrom = saved
+        toneTo = saved
+        transitionConfig = config
+        version++
+    }
+
     /** Back to neutral tone and no transition (new session, not map change). */
     @Synchronized
     fun reset() {
@@ -163,6 +304,7 @@ class WolfScreenEffectState {
         toneFramesTotal = 0
         flashFramesLeft = 0
         snapshot = null
+        mask = null
         prepared = false
         transitionFramesLeft = 0
         transitionFramesTotal = 0
@@ -181,10 +323,12 @@ class WolfScreenEffectState {
         // the composer runs off the game loop and must not stall tick().
         val currentTone: Tone
         val from: Snapshot?
-        val transitionAlpha: Int // 0..255 live-frame weight, -1 = no transition
+        val currentMask: TransitionMask?
+        val transitionAlpha: Int // 0..255 transition progress, -1 = none
         synchronized(this) {
             currentTone = tone
             from = snapshot
+            currentMask = mask
             transitionAlpha = if (transitionFramesLeft > 0 && transitionFramesTotal > 0) {
                 (transitionFramesTotal - transitionFramesLeft) * 255 / transitionFramesTotal
             } else {
@@ -205,12 +349,17 @@ class WolfScreenEffectState {
             }
         }
         if (transitionAlpha in 0..254) {
-            val live = transitionAlpha
-            val held = 255 - live
             var i = 0
             for (y in 0 until height) {
                 val sy = if (from != null && from.height > 0) y * from.height / height else 0
                 for (x in 0 until width) {
+                    val threshold = currentMask?.threshold(x, y, width, height)
+                    val live = if (threshold != null) {
+                        maskWeight(transitionAlpha, threshold)
+                    } else {
+                        transitionAlpha
+                    }
+                    val held = 255 - live
                     val src = if (from != null && from.width > 0 && from.height > 0) {
                         val sx = x * from.width / width
                         val j = (sy * from.width + sx) * 4
@@ -269,6 +418,24 @@ class WolfScreenEffectState {
         const val MASK_FADE: Int = -1
         const val MASK_REUSE: Int = -2
         const val MAX_FRAMES: Int = 100_000
+
+        /** System database type holding the transition entries. */
+        const val TRANSITION_TYPE_INDEX: Int = 11
+
+        /** Width of the soft reveal edge, in luminance steps. */
+        private const val MASK_SOFT_EDGE: Int = 32
+
+        /**
+         * Live-frame weight 0..255 for one pixel. [progress] is 0..255
+         * over the transition; threshold 0 reveals first, 255 last, and
+         * both endpoints are exact.
+         */
+        fun maskWeight(progress: Int, threshold: Int): Int {
+            val p = progress.coerceIn(0, 255)
+            val t = threshold.coerceIn(0, 255)
+            return ((p * 255 - t * (255 - MASK_SOFT_EDGE)) / MASK_SOFT_EDGE)
+                .coerceIn(0, 255)
+        }
 
         private fun lerp(from: Int, to: Int, done: Int, total: Int): Int =
             from + (to - from) * done / total

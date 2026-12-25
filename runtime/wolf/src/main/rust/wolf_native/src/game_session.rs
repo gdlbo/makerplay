@@ -32,6 +32,55 @@ pub struct EventSprite {
     pub opacity: i32,
 }
 
+/// One party follower sprite, nearest the leader first in the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FollowerSprite {
+    pub pixel_x: i32,
+    pub pixel_y: i32,
+    pub row: u32,
+    pub col: u32,
+    pub opacity: i32,
+}
+
+/// Parses one `fol=<file>|<pixelX>|<pixelY>|<row>|<col>|<opacity>` value.
+fn parse_follower(value: &str) -> Option<(String, FollowerSprite)> {
+    let parts: Vec<&str> = value.split('|').collect();
+    if parts.len() < 6 || parts[0].trim().is_empty() {
+        return None;
+    }
+    let num = |index: usize, fallback: i32| {
+        parts[index].trim().parse().unwrap_or(fallback)
+    };
+    Some((
+        parts[0].to_string(),
+        FollowerSprite {
+            pixel_x: num(1, 0),
+            pixel_y: num(2, 0),
+            row: num(3, 0).max(0) as u32,
+            col: num(4, 1).max(0) as u32,
+            opacity: num(5, 255).clamp(0, 255),
+        },
+    ))
+}
+
+/// Draw-order tie-break at equal Y: farther followers first, then the
+/// leader, then map events (the order this compositor already used for
+/// hero versus events).
+fn entity_order(kind: EntityKind) -> i32 {
+    match kind {
+        EntityKind::Follower(index) => -(index as i32) - 1,
+        EntityKind::Hero => 0,
+        EntityKind::Event => 1,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntityKind {
+    Follower(usize),
+    Hero,
+    Event,
+}
+
 /// Draws the message box: a translucent panel with a light border.
 fn draw_message_box(frame: &mut Image, x: i32, y: i32, w: i32, h: i32) {
     let fill = [16u8, 16, 32, 210];
@@ -128,6 +177,54 @@ mod picture_cell_tests {
         assert_eq!(cell.pixel(1, 1), [3, 3, 0, 255]);
         assert_eq!(picture_cell(&sheet, 2, 2, 99).rgba, cell.rgba);
         assert_eq!(picture_cell(&sheet, 0, 0, -1).rgba, sheet.rgba);
+    }
+}
+
+#[cfg(test)]
+mod follower_tests {
+    use super::*;
+
+    #[test]
+    fn follower_spec_parses_position_cell_and_opacity() {
+        let (name, sprite) = parse_follower("CharaChipA/a.png|80|120|2|0|128").unwrap();
+        assert_eq!(name, "CharaChipA/a.png");
+        assert_eq!(
+            sprite,
+            FollowerSprite {
+                pixel_x: 80,
+                pixel_y: 120,
+                row: 2,
+                col: 0,
+                opacity: 128,
+            }
+        );
+        assert!(parse_follower("|80|120|2|0|128").is_none());
+        assert!(parse_follower("a.png|80|120").is_none());
+        // Out-of-range values clamp instead of rejecting the scene.
+        let (_, sprite) = parse_follower("a.png|-40|0|-1|-2|999").unwrap();
+        assert_eq!((sprite.row, sprite.col, sprite.opacity), (0, 0, 255));
+    }
+
+    #[test]
+    fn equal_y_draws_farther_followers_then_leader_then_events() {
+        let mut kinds = [
+            EntityKind::Event,
+            EntityKind::Hero,
+            EntityKind::Follower(0),
+            EntityKind::Follower(2),
+            EntityKind::Follower(1),
+        ];
+        kinds.sort_by_key(|kind| entity_order(*kind));
+        assert_eq!(
+            kinds,
+            [
+                EntityKind::Follower(2),
+                EntityKind::Follower(1),
+                EntityKind::Follower(0),
+                EntityKind::Hero,
+                EntityKind::Event,
+            ]
+        );
     }
 }
 
@@ -263,6 +360,10 @@ pub struct GameSession {
     events: Vec<EventSprite>,
     /// Decoded event sheets, parallel to `events`.
     event_sheets: Vec<Option<Image>>,
+    /// Party followers to draw, y-sorted with the hero and events.
+    followers: Vec<FollowerSprite>,
+    /// Decoded follower sheets, parallel to `followers`.
+    follower_sheets: Vec<Option<Image>>,
     /// Loaded message font, if the deployment ships one.
     font: Option<Font>,
     /// Message text to draw in-frame, as the original does.
@@ -309,6 +410,8 @@ impl GameSession {
             picture_sheets: Vec::new(),
             events: Vec::new(),
             event_sheets: Vec::new(),
+            followers: Vec::new(),
+            follower_sheets: Vec::new(),
             font: None,
             message: String::new(),
             choices: Vec::new(),
@@ -438,6 +541,8 @@ impl GameSession {
         self.map_name = map_name.to_string();
         self.events.clear();
         self.event_sheets.clear();
+        self.followers.clear();
+        self.follower_sheets.clear();
         self.frame = None;
         self.frame_version = self.frame_version.wrapping_add(1);
         if new_index != self.tileset_index {
@@ -585,6 +690,45 @@ impl GameSession {
         self.events.len()
     }
 
+    /// Sets the party followers to draw, nearest the leader first. Graphic
+    /// names resolve like event graphics: under `Data/` as written, else
+    /// under `Data/CharaChip/`.
+    pub fn set_followers(
+        &mut self,
+        specs: &[(String, FollowerSprite)],
+    ) -> Result<(), String> {
+        let data = self.root.join("Data");
+        let mut followers = Vec::with_capacity(specs.len());
+        let mut sheets = Vec::with_capacity(specs.len());
+        for (name, sprite) in specs {
+            if name.trim().is_empty() {
+                continue;
+            }
+            let rel = strip_data_prefix(name);
+            let direct = rel.to_string();
+            let fallback = format!("CharaChip/{rel}");
+            let sheet = match self.cache.get(&data, &direct).cloned() {
+                Some(image) => Some(image),
+                None => self.cache.get(&data, &fallback).cloned(),
+            };
+            let Some(sheet) = sheet else {
+                let error = format!("follower sheet {direct} could not be decoded");
+                self.last_error = error.clone();
+                return Err(error);
+            };
+            followers.push(*sprite);
+            sheets.push(Some(sheet));
+        }
+        self.followers = followers;
+        self.follower_sheets = sheets;
+        self.invalidate();
+        Ok(())
+    }
+
+    pub fn follower_count(&self) -> usize {
+        self.followers.len()
+    }
+
     /// Sets a free-transform quad on a picture slot (自由変形).
     pub fn set_free_transform(&mut self, slot: i32, quad: FreeTransform) {
         if let Some(draw) = self.pictures.iter_mut().find(|p| p.slot == slot) {
@@ -616,7 +760,9 @@ impl GameSession {
             // A new message means no choice window is open any more.
             self.choices.clear();
             self.selected_choice = 0;
-            self.invalidate();
+            // The cached scene has no message box in it; only the
+            // presented version moves.
+            self.frame_version = self.frame_version.wrapping_add(1);
         }
     }
 
@@ -625,7 +771,7 @@ impl GameSession {
         if self.choices != choices || self.selected_choice != selected {
             self.choices = choices;
             self.selected_choice = selected;
-            self.invalidate();
+            self.frame_version = self.frame_version.wrapping_add(1);
         }
     }
 
@@ -648,6 +794,7 @@ impl GameSession {
     /// pic=<slot>|<file>|<x>|<y>|<option>[|<columns>|<rows>|<pattern>
     ///     [|<opacity>|<zoomX>|<zoomY>|<angle>[|<colourR>|<colourG>|<colourB>|<displayType>]]]
     /// ev=<file>|<x>|<y>|<row>|<col>|<opacity>[|<pixelX>|<pixelY>]
+    /// fol=<file>|<pixelX>|<pixelY>|<row>|<col>|<opacity>
     /// ```
     ///
     /// Unknown lines are ignored rather than rejecting the whole update, so a newer
@@ -655,6 +802,7 @@ impl GameSession {
     pub fn apply_scene(&mut self, spec: &str) -> Result<(), String> {
         let mut pictures: Vec<PictureSpec> = Vec::new();
         let mut events: Vec<(String, i32, i32, u32, u32, i32, i32, i32)> = Vec::new();
+        let mut followers: Vec<(String, FollowerSprite)> = Vec::new();
         let mut message: Option<String> = None;
         let mut choices_spec: Option<String> = None;
         let mut new_map: Option<String> = None;
@@ -732,6 +880,11 @@ impl GameSession {
                         ));
                     }
                 }
+                "fol" => {
+                    if let Some(follower) = parse_follower(value) {
+                        followers.push(follower);
+                    }
+                }
                 _ => {}
             }
         }
@@ -765,6 +918,7 @@ impl GameSession {
         }
         self.set_pictures(&pictures)?;
         self.set_events_px(&events)?;
+        self.set_followers(&followers)?;
         Ok(())
     }
 
@@ -919,9 +1073,18 @@ impl GameSession {
         self.cache.cached_bytes()
     }
 
-    /// Composes the frame for a viewport, reusing the previous one when nothing
-    /// changed. Returns the frame and its version.
+    /// Composes the full frame: scene plus message/choice overlay.
     pub fn compose(&mut self, width: i32, height: i32) -> (Image, u64) {
+        let (mut image, version) = self.compose_scene(width, height);
+        self.draw_message_overlay(&mut image);
+        (image, version)
+    }
+
+    /// Composes the scene without the message/choice overlay, reusing the
+    /// previous one when nothing changed. Screen tone and transitions
+    /// apply to this layer; the overlay draws after them so dialogue
+    /// stays readable under a dark tone. Returns the frame and version.
+    pub fn compose_scene(&mut self, width: i32, height: i32) -> (Image, u64) {
         let reuse = self
             .frame
             .as_ref()
@@ -970,6 +1133,7 @@ impl GameSession {
         // draws in front, which is what makes the original's depth read correctly.
         struct Entity<'a> {
             y_sort: i32,
+            order: i32,
             sheet: &'a Image,
             pixel_x: i32,
             pixel_y: i32,
@@ -981,6 +1145,7 @@ impl GameSession {
         if let Some(sheet) = self.hero_sheet.as_ref().filter(|_| self.hero_visible) {
             entities.push(Entity {
                 y_sort: hero_py + tile as i32,
+                order: entity_order(EntityKind::Hero),
                 sheet,
                 pixel_x: hero_px,
                 pixel_y: hero_py,
@@ -988,6 +1153,27 @@ impl GameSession {
                 col: self.hero_col,
                 opacity: i32::from(self.hero_opacity),
             });
+        }
+        if self.hero_visible {
+            for (index, (follower, sheet)) in self
+                .followers
+                .iter()
+                .zip(self.follower_sheets.iter())
+                .enumerate()
+            {
+                if let Some(sheet) = sheet {
+                    entities.push(Entity {
+                        y_sort: follower.pixel_y + tile as i32,
+                        order: entity_order(EntityKind::Follower(index)),
+                        sheet,
+                        pixel_x: follower.pixel_x,
+                        pixel_y: follower.pixel_y,
+                        row: follower.row,
+                        col: follower.col,
+                        opacity: follower.opacity,
+                    });
+                }
+            }
         }
         for (event, sheet) in self.events.iter().zip(self.event_sheets.iter()) {
             if let Some(sheet) = sheet {
@@ -1003,6 +1189,7 @@ impl GameSession {
                 };
                 entities.push(Entity {
                     y_sort: py + tile as i32,
+                    order: entity_order(EntityKind::Event),
                     sheet,
                     pixel_x: px,
                     pixel_y: py,
@@ -1012,7 +1199,7 @@ impl GameSession {
                 });
             }
         }
-        entities.sort_by_key(|e| e.y_sort);
+        entities.sort_by_key(|e| (e.y_sort, e.order));
         for entity in entities {
             let px = entity.pixel_x - camera.x;
             let py = entity.pixel_y - camera.y;
@@ -1051,6 +1238,16 @@ impl GameSession {
                 } else { picture::draw_picture(&mut image, sheet, draw); }
             }
         }
+        self.frame = Some(image);
+        self.frame_version = self.frame_version.wrapping_add(1);
+        (
+            self.frame.as_ref().expect("just set").clone(),
+            self.frame_version,
+        )
+    }
+
+    /// Draws the message/choice box over a composed scene frame.
+    pub fn draw_message_overlay(&mut self, image: &mut Image) {
         // The message box draws last, in-frame, as the original does.
         let frame_w = image.width as i32;
         let frame_h = image.height as i32;
@@ -1060,7 +1257,7 @@ impl GameSession {
             let margin = 24i32;
             let box_h = (frame_h / 4).max(120);
             let box_y = frame_h - box_h - margin;
-            draw_message_box(&mut image, margin, box_y, frame_w - margin * 2, box_h);
+            draw_message_box(image, margin, box_y, frame_w - margin * 2, box_h);
             if let Some(font) = self.font.as_mut() {
                 let mut text_y = box_y + 14;
                 if !self.message.is_empty() {
@@ -1069,7 +1266,7 @@ impl GameSession {
                         wrap_width: Some((frame_w - margin * 2 - 32) as f32),
                         ..Default::default()
                     };
-                    text::draw_text(&mut image, font, &self.message, margin + 16, text_y, &style);
+                    text::draw_text(image, font, &self.message, margin + 16, text_y, &style);
                     // The message occupies the upper part of the box; choices list
                     // below it, which is how the original lays out a choice window.
                     text_y += (font.line_height() * 2.0) as i32;
@@ -1089,20 +1286,14 @@ impl GameSession {
                         };
                         // A caret marks the active row, as the original does.
                         if is_selected {
-                            text::draw_text(&mut image, font, "▶", margin + 20, text_y, &style);
+                            text::draw_text(image, font, "▶", margin + 20, text_y, &style);
                         }
-                        text::draw_text(&mut image, font, choice, margin + 56, text_y, &style);
+                        text::draw_text(image, font, choice, margin + 56, text_y, &style);
                         text_y += font.line_height() as i32 + 6;
                     }
                 }
             }
         }
-        self.frame = Some(image);
-        self.frame_version = self.frame_version.wrapping_add(1);
-        (
-            self.frame.as_ref().expect("just set").clone(),
-            self.frame_version,
-        )
     }
 
     /// Renders the whole map at its true size. Used by diagnostics and tests.

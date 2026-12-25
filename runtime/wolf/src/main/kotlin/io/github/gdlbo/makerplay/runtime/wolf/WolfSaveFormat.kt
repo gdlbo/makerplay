@@ -21,6 +21,10 @@ import java.io.ByteArrayOutputStream
  *           overrides, banned inputs, random state). Saves written before
  *           it existed decode with defaults, and older readers stop after
  *           the strings section, so the version stays 1.
+ * - extra:  optional section after core (pictures, screen tone, party
+ *           stash, hero/scroll/event placement, database diff and XY
+ *           arrays, looping BGM/BGS with position). Older readers ignore
+ *           trailing sections, so the version stays 1.
  */
 object WolfSaveFormat {
 
@@ -53,6 +57,36 @@ object WolfSaveFormat {
         val bannedInputs: List<Int> = emptyList(),
         /** Interpreter random LCG state; 0 = reseed. */
         val randomState: Int = 0,
+        /** Shown pictures, ascending slot. */
+        val pictures: List<WolfPictureState.Picture> = emptyList(),
+        /** Screen tone channels (100 = neutral). */
+        val toneRed: Int = 100,
+        val toneGreen: Int = 100,
+        val toneBlue: Int = 100,
+        /** 160 transition selection, -1 = none. */
+        val transitionMaskId: Int = -1,
+        val transitionFrames: Int = 0,
+        val transitionFlag: Boolean = false,
+        /** Party members stashed by the save-members special; null = none. */
+        val partySavedMembers: List<String>? = null,
+        val partySavedTransparent: Boolean = false,
+        val partySavedFollowing: Boolean = true,
+        /** Hero/scroll/event placement beyond the header tile. */
+        val placement: WolfGameEngine.PlacementSnapshot =
+            WolfGameEngine.PlacementSnapshot(),
+        /** Database mutations against the pristine load, plus XY arrays. */
+        val database: WolfDatabase.Snapshot = WolfDatabase.Snapshot(),
+        /** Looping BGM/BGS voices with playback position. */
+        val loopingAudio: List<LoopingAudio> = emptyList(),
+    )
+
+    data class LoopingAudio(
+        val channel: Int,
+        /** Game-relative data path of the track. */
+        val path: String,
+        val volumePercent: Int,
+        val frequencyPercent: Int,
+        val positionMs: Int,
     )
 
     fun encode(state: GameState): ByteArray {
@@ -106,6 +140,34 @@ object WolfSaveFormat {
         state.bannedInputs.forEach { writeS32(core, it) }
         writeS32(core, state.randomState)
         writeSection(out, core.toByteArray())
+
+        val extra = ByteArrayOutputStream()
+        writeU32(extra, state.pictures.size.toLong())
+        for (picture in state.pictures) writePicture(extra, picture)
+        writeS32(extra, state.toneRed)
+        writeS32(extra, state.toneGreen)
+        writeS32(extra, state.toneBlue)
+        writeS32(extra, state.transitionMaskId)
+        writeS32(extra, state.transitionFrames)
+        writeU32(extra, if (state.transitionFlag) 1 else 0)
+        writeU32(extra, if (state.partySavedMembers == null) 0 else 1)
+        state.partySavedMembers?.let { members ->
+            writeU32(extra, members.size.toLong())
+            members.forEach { writeString(extra, it) }
+        }
+        writeU32(extra, if (state.partySavedTransparent) 1 else 0)
+        writeU32(extra, if (state.partySavedFollowing) 1 else 0)
+        writePlacement(extra, state.placement)
+        writeDatabase(extra, state.database)
+        writeU32(extra, state.loopingAudio.size.toLong())
+        for (audio in state.loopingAudio) {
+            writeS32(extra, audio.channel)
+            writeString(extra, audio.path)
+            writeS32(extra, audio.volumePercent)
+            writeS32(extra, audio.frequencyPercent)
+            writeS32(extra, audio.positionMs)
+        }
+        writeSection(out, extra.toByteArray())
         return out.toByteArray()
     }
 
@@ -181,6 +243,49 @@ object WolfSaveFormat {
             randomState = core.readS4()
         }
 
+        var pictures: List<WolfPictureState.Picture> = emptyList()
+        var toneRed = 100
+        var toneGreen = 100
+        var toneBlue = 100
+        var transitionMaskId = -1
+        var transitionFrames = 0
+        var transitionFlag = false
+        var partySavedMembers: List<String>? = null
+        var partySavedTransparent = false
+        var partySavedFollowing = true
+        var placement = WolfGameEngine.PlacementSnapshot()
+        var database = WolfDatabase.Snapshot()
+        var loopingAudio: List<LoopingAudio> = emptyList()
+        if (reader.remaining > 0) {
+            val extra = section(reader)
+            val pictureCount = extra.readCount("save picture").coerceAtMost(4096)
+            pictures = List(pictureCount) { readPicture(extra) }
+            toneRed = extra.readS4()
+            toneGreen = extra.readS4()
+            toneBlue = extra.readS4()
+            transitionMaskId = extra.readS4()
+            transitionFrames = extra.readS4()
+            transitionFlag = extra.readU4() != 0L
+            if (extra.readU4() != 0L) {
+                val count = extra.readCount("save party stash").coerceAtMost(64)
+                partySavedMembers = List(count) { extra.readString(true) }
+            }
+            partySavedTransparent = extra.readU4() != 0L
+            partySavedFollowing = extra.readU4() != 0L
+            placement = readPlacement(extra)
+            database = readDatabase(extra)
+            val audioCount = extra.readCount("save audio").coerceAtMost(8)
+            loopingAudio = List(audioCount) {
+                LoopingAudio(
+                    channel = extra.readS4(),
+                    path = extra.readString(true),
+                    volumePercent = extra.readS4(),
+                    frequencyPercent = extra.readS4(),
+                    positionMs = extra.readS4(),
+                )
+            }
+        }
+
         return GameState(
             title = title,
             mapPath = mapPath,
@@ -198,7 +303,206 @@ object WolfSaveFormat {
             overwrittenChips = overwrittenChips,
             bannedInputs = bannedInputs,
             randomState = randomState,
+            pictures = pictures,
+            toneRed = toneRed,
+            toneGreen = toneGreen,
+            toneBlue = toneBlue,
+            transitionMaskId = transitionMaskId,
+            transitionFrames = transitionFrames,
+            transitionFlag = transitionFlag,
+            partySavedMembers = partySavedMembers,
+            partySavedTransparent = partySavedTransparent,
+            partySavedFollowing = partySavedFollowing,
+            placement = placement,
+            database = database,
+            loopingAudio = loopingAudio,
         )
+    }
+
+    private fun writePicture(out: ByteArrayOutputStream, p: WolfPictureState.Picture) {
+        writeS32(out, p.slot)
+        writeString(out, p.fileName)
+        listOf(
+            p.x, p.y, p.anchor, p.opacity, p.divisionWidth, p.divisionHeight,
+            p.pattern, p.zoom, p.zoomY, p.angleTenths, p.blendMode, p.displayType,
+            p.colourR, p.colourG, p.colourB, p.delayFrames,
+            if (p.isText) 1 else 0,
+            p.fillWidth ?: Int.MIN_VALUE, p.fillHeight ?: Int.MIN_VALUE,
+            p.fillColor ?: Int.MIN_VALUE, p.effectFrames,
+            p.tweenOpacityFrom, p.tweenOpacityTo, p.tweenZoomFrom, p.tweenZoomTo,
+            p.tweenPatternStep, p.tweenFramesLeft, p.tweenFramesTotal,
+        ).forEach { writeS32(out, it) }
+    }
+
+    private fun readPicture(reader: BoundedReader): WolfPictureState.Picture {
+        val slot = reader.readS4()
+        val fileName = reader.readString(true)
+        val v = IntArray(28) { reader.readS4() }
+        fun nullable(value: Int): Int? = value.takeIf { it != Int.MIN_VALUE }
+        return WolfPictureState.Picture(
+            slot = slot, fileName = fileName, x = v[0], y = v[1], anchor = v[2],
+            opacity = v[3], divisionWidth = v[4], divisionHeight = v[5],
+            pattern = v[6], zoom = v[7], zoomY = v[8], angleTenths = v[9],
+            blendMode = v[10], displayType = v[11], colourR = v[12],
+            colourG = v[13], colourB = v[14], delayFrames = v[15],
+            isText = v[16] != 0, fillWidth = nullable(v[17]),
+            fillHeight = nullable(v[18]), fillColor = nullable(v[19]),
+            effectFrames = v[20], tweenOpacityFrom = v[21], tweenOpacityTo = v[22],
+            tweenZoomFrom = v[23], tweenZoomTo = v[24], tweenPatternStep = v[25],
+            tweenFramesLeft = v[26], tweenFramesTotal = v[27],
+        )
+    }
+
+    private fun writePlacement(
+        out: ByteArrayOutputStream,
+        p: WolfGameEngine.PlacementSnapshot,
+    ) {
+        writeS32(out, p.heroPixelX.toInt())
+        writeS32(out, p.heroPixelY.toInt())
+        // Sub-pixel remainder in thousandths so half-tile stops survive.
+        writeS32(out, ((p.heroPixelX - p.heroPixelX.toInt()) * 1000).toInt())
+        writeS32(out, ((p.heroPixelY - p.heroPixelY.toInt()) * 1000).toInt())
+        writeS32(out, p.heroOpacity)
+        writeU32(out, listOf(p.heroSlipThrough, p.heroAboveHero, p.heroFixedDirection,
+            p.scrollLocked).foldIndexed(0) { i, acc, flag -> if (flag) acc or (1 shl i) else acc }.toLong())
+        writeS32(out, p.scrollPixelX)
+        writeS32(out, p.scrollPixelY)
+        writeU32(out, p.events.size.toLong())
+        for (event in p.events) {
+            writeS32(out, event.eventId)
+            writeS32(out, event.pixelX.toInt())
+            writeS32(out, event.pixelY.toInt())
+            writeS32(out, ((event.pixelX - event.pixelX.toInt()) * 1000).toInt())
+            writeS32(out, ((event.pixelY - event.pixelY.toInt()) * 1000).toInt())
+            writeString(out, event.facing)
+            writeS32(out, event.opacity)
+            writeU32(out, listOf(event.slipThrough, event.aboveHero, event.fixedDirection,
+                event.customRouteDone).foldIndexed(0) { i, acc, flag ->
+                if (flag) acc or (1 shl i) else acc }.toLong())
+            writeS32(out, event.cooldown)
+        }
+        writeU32(out, p.completedAutoruns.size.toLong())
+        p.completedAutoruns.entries.sortedBy { it.key }.forEach { (id, page) ->
+            writeS32(out, id)
+            writeS32(out, page)
+        }
+    }
+
+    private fun readPlacement(reader: BoundedReader): WolfGameEngine.PlacementSnapshot {
+        val heroX = reader.readS4()
+        val heroY = reader.readS4()
+        val heroXSub = reader.readS4()
+        val heroYSub = reader.readS4()
+        val heroOpacity = reader.readS4()
+        val flags = reader.readU4().toInt()
+        val scrollX = reader.readS4()
+        val scrollY = reader.readS4()
+        val eventCount = reader.readCount("save event placement").coerceAtMost(100_000)
+        val events = List(eventCount) {
+            val id = reader.readS4()
+            val x = reader.readS4()
+            val y = reader.readS4()
+            val xSub = reader.readS4()
+            val ySub = reader.readS4()
+            val facing = reader.readString(true)
+            val opacity = reader.readS4()
+            val eventFlags = reader.readU4().toInt()
+            val cooldown = reader.readS4()
+            WolfGameEngine.EventPlacement(
+                eventId = id,
+                pixelX = x + xSub / 1000.0,
+                pixelY = y + ySub / 1000.0,
+                facing = facing,
+                opacity = opacity,
+                slipThrough = eventFlags and 1 != 0,
+                aboveHero = eventFlags and 2 != 0,
+                fixedDirection = eventFlags and 4 != 0,
+                cooldown = cooldown,
+                customRouteDone = eventFlags and 8 != 0,
+            )
+        }
+        val autorunCount = reader.readCount("save autorun").coerceAtMost(100_000)
+        val autoruns = HashMap<Int, Int>()
+        repeat(autorunCount) { autoruns[reader.readS4()] = reader.readS4() }
+        return WolfGameEngine.PlacementSnapshot(
+            heroPixelX = if (heroX < 0 && heroXSub == 0) -1.0 else heroX + heroXSub / 1000.0,
+            heroPixelY = if (heroY < 0 && heroYSub == 0) -1.0 else heroY + heroYSub / 1000.0,
+            heroOpacity = heroOpacity,
+            heroSlipThrough = flags and 1 != 0,
+            heroAboveHero = flags and 2 != 0,
+            heroFixedDirection = flags and 4 != 0,
+            scrollLocked = flags and 8 != 0,
+            scrollPixelX = scrollX,
+            scrollPixelY = scrollY,
+            events = events,
+            completedAutoruns = autoruns,
+        )
+    }
+
+    private fun writeDatabase(out: ByteArrayOutputStream, db: WolfDatabase.Snapshot) {
+        writeU32(out, db.cells.size.toLong())
+        for (cell in db.cells) {
+            writeS32(out, cell.bank)
+            writeS32(out, cell.type)
+            writeS32(out, cell.entry)
+            writeS32(out, cell.slot)
+            writeU32(out, if (cell.text == null) 0 else 1)
+            if (cell.text == null) writeS32(out, cell.number) else writeString(out, cell.text)
+        }
+        writeU32(out, db.shapes.size.toLong())
+        for (shape in db.shapes) {
+            writeS32(out, shape.bank)
+            writeS32(out, shape.type)
+            writeS32(out, shape.entryCount)
+            writeU32(out, shape.entryNames.size.toLong())
+            shape.entryNames.forEach { writeString(out, it) }
+        }
+        writeU32(out, db.xyArrays.size.toLong())
+        for ((index, cells) in db.xyArrays.entries.sortedBy { it.key }) {
+            writeS32(out, index)
+            writeU32(out, cells.size.toLong())
+            for ((x, y, value) in cells) {
+                writeS32(out, x)
+                writeS32(out, y)
+                writeS32(out, value)
+            }
+        }
+    }
+
+    private fun readDatabase(reader: BoundedReader): WolfDatabase.Snapshot {
+        val cellCount = reader.readCount("save database cell")
+        val cells = List(cellCount) {
+            val bank = reader.readS4()
+            val type = reader.readS4()
+            val entry = reader.readS4()
+            val slot = reader.readS4()
+            if (reader.readU4() == 0L) {
+                WolfDatabase.CellChange(bank, type, entry, slot, reader.readS4(), null)
+            } else {
+                WolfDatabase.CellChange(bank, type, entry, slot, 0, reader.readString(true))
+            }
+        }
+        val shapeCount = reader.readCount("save database shape").coerceAtMost(100_000)
+        val shapes = List(shapeCount) {
+            val bank = reader.readS4()
+            val type = reader.readS4()
+            val entryCount = reader.readS4()
+            val nameCount = reader.readCount("save database entry name").coerceAtMost(1_000_000)
+            WolfDatabase.TypeShape(
+                bank, type, entryCount,
+                List(nameCount) { reader.readString(true) },
+            )
+        }
+        val xyCount = reader.readCount("save xy array").coerceAtMost(100_000)
+        val xy = HashMap<Int, List<Triple<Int, Int, Int>>>()
+        repeat(xyCount) {
+            val index = reader.readS4()
+            val count = reader.readCount("save xy cell")
+            xy[index] = List(count) {
+                Triple(reader.readS4(), reader.readS4(), reader.readS4())
+            }
+        }
+        return WolfDatabase.Snapshot(cells, shapes, xy)
     }
 
     private fun section(reader: BoundedReader): BoundedReader {

@@ -119,4 +119,38 @@ private fun command(
     }
 
 
+
+    @Test
+    fun `snapshot diff restores mutations and xy arrays`() {
+        val type = WolfDatabase.TypeState(
+            name = "items",
+            fieldNames = listOf("count", "label"),
+            entryNames = mutableListOf("a", "b"),
+            positions = intArrayOf(1000, 2000),
+            entries = mutableListOf(
+                WolfDatabase.EntryState(intArrayOf(1), mutableListOf("x")),
+                WolfDatabase.EntryState(intArrayOf(2), mutableListOf("y")),
+            ),
+        )
+        val database = WolfDatabase.forTestSystem(listOf(type))
+        type.writeNumber(0, 0, 41, 0x10)
+        type.writeString(1, 1, "z")
+        run(database, command(255, intArrayOf(3, 4, 5, writeFlags(), 99)))
+        val snapshot = database.snapshot()
+        assertEquals(2, snapshot.cells.size)
+        assertEquals(listOf(Triple(4, 5, 99)), snapshot.xyArrays[3])
+
+        type.writeNumber(0, 0, 0, 0)
+        type.writeString(1, 1, "gone")
+        run(database, command(255, intArrayOf(3, 4, 5, writeFlags(), 1)))
+        database.restoreSnapshot(snapshot)
+        assertEquals(42, type.readNumber(0, 0))
+        assertEquals("z", type.readString(1, 1))
+        assertEquals(99, readCell(database, 3, 4, 5, 2_000_005))
+
+        database.restoreSnapshot(WolfDatabase.Snapshot())
+        assertEquals(1, type.readNumber(0, 0))
+        assertEquals("y", type.readString(1, 1))
+        assertEquals(0, readCell(database, 3, 4, 5, 2_000_005))
+    }
 }
