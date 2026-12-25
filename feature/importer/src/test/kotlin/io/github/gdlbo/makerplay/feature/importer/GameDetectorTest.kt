@@ -93,6 +93,77 @@ class GameDetectorTest {
         assertEquals(emptyList<String>(), game.plugins)
     }
 
+    @Test
+    fun invalidPluginsScriptDoesNotBlockImport() {
+        val files = RpgMakerFixtureGenerator.mz() +
+            ("js/plugins.js" to "var \$plugins = [{\"name\": broken,,,}];;;".toByteArray())
+
+        val game = detector.detect(files.asImportSource().entries())
+
+        assertEquals(GameEngine.MZ, game.engine)
+        assertEquals(emptyList<String>(), game.plugins)
+    }
+
+    @Test
+    fun recoversPluginNamesFromHandEditedPluginsScript() {
+        val script = """
+            // hand-edited plugin list
+            var ${'$'}plugins =
+            [
+              { name: 'AlphaPlugin', status: true, description: 'a', parameters: {}, },
+              { "name": "BetaPlugin", "status": false, },
+              /* disabled below */
+              { name: "GammaPlugin", status: 'false', parameters: { nested: 'x' } },
+              { name: 'DeltaPlugin', status: true, parameters: { label: "it's fine", }, },
+            ];
+        """.trimIndent()
+        val files = RpgMakerFixtureGenerator.mz() +
+            ("js/plugins.js" to script.toByteArray())
+
+        val game = detector.detect(files.asImportSource().entries())
+
+        assertEquals(listOf("AlphaPlugin", "DeltaPlugin"), game.plugins)
+    }
+
+    @Test
+    fun recoversPluginNamesFromTruncatedPluginsScript() {
+        val script = "var \$plugins = [{\"name\":\"KeptPlugin\",\"status\":true},{\"name\":\"Cut"
+        val files = RpgMakerFixtureGenerator.mz() +
+            ("js/plugins.js" to script.toByteArray())
+
+        val game = detector.detect(files.asImportSource().entries())
+
+        assertEquals(listOf("KeptPlugin"), game.plugins)
+    }
+
+    @Test
+    fun invalidSystemMetadataFallsBackToFolderTitle() {
+        val files = RpgMakerFixtureGenerator.mz() +
+            ("data/System.json" to "{not json at all".toByteArray())
+
+        val game = detector.detect(files.asImportSource().entries(), fallbackTitle = "Folder Name")
+
+        assertEquals("Folder Name", game.title)
+        assertEquals(listOf("FixturePlugin"), game.plugins)
+    }
+
+    @Test
+    fun recoversTitleFromHandEditedSystemMetadata() {
+        val system = """
+            {
+              // hand-edited
+              'gameTitle': 'Hand Edited Title',
+              'hasEncryptedImages': false,
+            }
+        """.trimIndent()
+        val files = RpgMakerFixtureGenerator.mz() +
+            ("data/System.json" to system.toByteArray())
+
+        val game = detector.detect(files.asImportSource().entries(), fallbackTitle = "Folder Name")
+
+        assertEquals("Hand Edited Title", game.title)
+    }
+
     @Test(expected = ImportFailure::class)
     fun rejectsDeploymentWithoutSystemMetadata() {
         val files = RpgMakerFixtureGenerator.mz().filterKeys { it != "data/System.json" }

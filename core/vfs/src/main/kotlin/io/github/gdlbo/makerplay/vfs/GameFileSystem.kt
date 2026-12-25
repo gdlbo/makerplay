@@ -8,6 +8,7 @@ import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardOpenOption
+import java.text.Normalizer
 
 enum class ResolutionKind {
     EXACT,
@@ -17,6 +18,7 @@ enum class ResolutionKind {
     CUSTOM_ALIAS,
     MEDIA_FORMAT_FALLBACK,
     MISSING_SEPARATOR_FALLBACK,
+    NAME_VARIANT_FALLBACK,
 }
 
 data class AssetAlias(
@@ -216,6 +218,12 @@ class GameFileSystem(
         encryptedCandidates(path, MV_SUFFIXES).firstNotNullOfOrNull { candidate ->
             findCandidate(candidate)?.resolved(path, ResolutionKind.MV_ENCRYPTED, STANDARD_CODEC_ID)
         }?.let { return it }
+        underscoreBeforeExtension(path)?.let { candidate ->
+            findCandidate(candidate)
+                ?.resolved(path, ResolutionKind.MZ_ENCRYPTED, STANDARD_CODEC_ID)
+                ?.let { return it }
+        }
+        resolveNameVariant(path)?.let { return it }
 
         (exactAliases[path.value] ?: foldedAliases[path.folded])?.let { alias ->
             findCandidate(alias.storedPath)?.let { entry ->
@@ -230,6 +238,112 @@ class GameFileSystem(
 
     private fun findCandidate(path: GamePath): IndexedGameFile? =
         index.exact(path) ?: index.folded(path)
+
+    /**
+     * Games reference assets by a name that differs from the stored file only in
+     * spacing or character width: full-width space (U+3000) vs space, spaces
+     * before the extension, collapsed space runs, full-width alphanumerics.
+     * Try those spellings, including their encrypted and media-format forms.
+     */
+    private fun resolveNameVariant(path: GamePath): CachedResolution.Found? {
+        for (variant in nameVariants(path)) {
+            findCandidate(variant)?.let { entry ->
+                return entry.resolved(path, ResolutionKind.NAME_VARIANT_FALLBACK)
+            }
+            findCandidate(GamePath.parse("${variant.value}_"))?.let { entry ->
+                return entry.resolved(
+                    path,
+                    ResolutionKind.NAME_VARIANT_FALLBACK,
+                    STANDARD_CODEC_ID,
+                )
+            }
+            encryptedCandidates(variant, MV_SUFFIXES).firstNotNullOfOrNull { candidate ->
+                findCandidate(candidate)?.resolved(
+                    path,
+                    ResolutionKind.NAME_VARIANT_FALLBACK,
+                    STANDARD_CODEC_ID,
+                )
+            }?.let { return it }
+            underscoreBeforeExtension(variant)?.let { candidate ->
+                findCandidate(candidate)?.resolved(
+                    path,
+                    ResolutionKind.NAME_VARIANT_FALLBACK,
+                    STANDARD_CODEC_ID,
+                )?.let { return it }
+            }
+            mediaFormatFallbacks(variant).firstNotNullOfOrNull { fallback ->
+                resolveMediaFallback(path, fallback)?.let { found ->
+                    CachedResolution.Found(
+                        found.asset.copy(kind = ResolutionKind.NAME_VARIANT_FALLBACK),
+                    )
+                }
+            }?.let { return it }
+        }
+        return null
+    }
+
+    private fun underscoreBeforeExtension(path: GamePath): GamePath? {
+        val fileName = path.value.substringAfterLast('/')
+        val dot = fileName.lastIndexOf('.')
+        if (dot <= 0 || dot == fileName.lastIndex) return null
+        if (fileName.endsWith("_")) return null
+        val directory = path.value.dropLast(fileName.length)
+        return runCatching {
+            GamePath.parse(
+                directory + fileName.substring(0, dot) + "_" + fileName.substring(dot),
+            )
+        }.getOrNull()
+    }
+
+    private fun nameVariants(path: GamePath): List<GamePath> {
+        val seen = linkedSetOf(path.value)
+        var frontier = listOf(path.value)
+        repeat(2) {
+            val next = ArrayList<String>()
+            for (value in frontier) {
+                for (variant in spellingVariants(value)) {
+                    if (seen.add(variant)) next += variant
+                }
+            }
+            frontier = next
+            if (seen.size >= MAX_NAME_VARIANTS) return@repeat
+        }
+        return seen.drop(1).take(MAX_NAME_VARIANTS)
+            .mapNotNull { runCatching { GamePath.parse(it) }.getOrNull() }
+            .filter { it.value != path.value }
+            .distinctBy { it.folded }
+    }
+
+    private fun spellingVariants(value: String): List<String> {
+        val variants = ArrayList<String>()
+        fun add(variant: String) {
+            if (variant != value && variant.isNotBlank()) variants += variant
+        }
+        add(value.replace(FULL_WIDTH_SPACE, ' '))
+        add(value.replace(' ', FULL_WIDTH_SPACE))
+        add(PERCENT_FULL_WIDTH_SPACE.replace(value) { " " })
+        add(PERCENT_FULL_WIDTH_SPACE.replace(value) { FULL_WIDTH_SPACE.toString() })
+        add(value.replace("%20", " "))
+        add(value.replace("%20", FULL_WIDTH_SPACE.toString()))
+        // Spaces stored before the extension, or referenced but not stored.
+        add(TRAILING_SPACES_BEFORE_EXTENSION.replace(value, ""))
+        add(TRAILING_SPACES_AT_END.replace(value, ""))
+        add(SPACE_BEFORE_EXTENSION.replace(value) { match ->
+            match.value.substring(0, match.value.length - match.groupValues[1].length) +
+                " " + match.groupValues[1]
+        })
+        add(SPACE_BEFORE_EXTENSION.replace(value) { match ->
+            match.value.substring(0, match.value.length - match.groupValues[1].length) +
+                FULL_WIDTH_SPACE + match.groupValues[1]
+        })
+        add(SPACE_RUN.replace(value, " "))
+        add(SPACE_RUN.replace(value, FULL_WIDTH_SPACE.toString()))
+        add(SPACE_RUN.replace(value, ""))
+        add(value.replace(" ", "  "))
+        add(value.replace(FULL_WIDTH_SPACE.toString(), "$FULL_WIDTH_SPACE$FULL_WIDTH_SPACE"))
+        add(Normalizer.normalize(value, Normalizer.Form.NFKC))
+        return variants
+    }
 
     private fun mediaFormatFallbacks(path: GamePath): List<GamePath> {
         val suffixes = when {
@@ -321,7 +435,14 @@ class GameFileSystem(
 
     private companion object {
         const val MAX_CACHE_ENTRIES = 1024
+        const val MAX_NAME_VARIANTS = 64
+        const val FULL_WIDTH_SPACE = '\u3000'
         const val STANDARD_CODEC_ID = "rpg-maker-standard"
+        val PERCENT_FULL_WIDTH_SPACE = Regex("%E3%80%80", RegexOption.IGNORE_CASE)
+        val TRAILING_SPACES_BEFORE_EXTENSION = Regex("[ \u3000]+(?=\\.[^/.]+_?$)")
+        val TRAILING_SPACES_AT_END = Regex("[ \u3000]+$")
+        val SPACE_BEFORE_EXTENSION = Regex("[^/ \u3000](\\.[^/.]+_?)$")
+        val SPACE_RUN = Regex("[ \u3000]{2,}")
         val MV_SUFFIXES = mapOf(
             "png" to ".rpgmvp",
             "ogg" to ".rpgmvo",
