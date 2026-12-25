@@ -30,7 +30,11 @@
     var resolved;
     if (id.charAt(0) === "/") resolved = fileCandidate(normalize(id));
     else if (id.indexOf("./") === 0 || id.indexOf("../") === 0) resolved = fileCandidate(pathModule.resolve(parentDirectory, id));
-    else {
+    else if (!externalModulesEnabled) {
+      var externalError = new Error("Cannot find module '" + id + "'");
+      externalError.code = "MODULE_NOT_FOUND";
+      throw externalError;
+    } else {
       var current = parentDirectory;
       while (current.indexOf("/game") === 0) {
         resolved = fileCandidate(pathModule.join(current, "node_modules", id));
@@ -75,6 +79,7 @@
     function require(id) { return load(id, parent); }
     require.resolve = function(id) { return resolveRequest(id, parent && parent.filename); };
     require.resolve.paths = function(id) {
+      if (!externalModulesEnabled) return [];
       if (Object.prototype.hasOwnProperty.call(builtins, String(id).replace(/^node:/, ""))) return null;
       var paths = [], current = parent && parent.filename ? pathModule.dirname(parent.filename) : "/game";
       while (current.indexOf("/game") === 0) {
@@ -102,7 +107,7 @@
   root.require = globalRequire;
   root.process = root.process || processModule;
   root.Buffer = root.Buffer || Buffer;
-  root.nw = root.nw || nwGui;
+  if (nwJsApiEnabled) root.nw = root.nw || nwGui;
   root.global = root;
   root.__dirname = root.__dirname || "/game";
   root.__filename = root.__filename || "/game/index.html";

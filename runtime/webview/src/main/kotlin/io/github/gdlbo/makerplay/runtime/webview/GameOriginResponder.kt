@@ -34,7 +34,10 @@ class GameOriginResponder(
     private val prefetchLookup: ((String) -> ByteArray?)? = null,
     private val overlayMetadata: ((String) -> OverlayAsset)? = null,
     private val bitmapDownscaler: BitmapDownscaler? = null,
+    scriptOverrides: Map<String, ByteArray> = emptyMap(),
 ) {
+    private val scriptOverrides: Map<String, ByteArray> =
+        scriptOverrides.mapKeys { it.key.lowercase(Locale.ROOT) }
     init {
         require(HOST.matches(host)) { "Invalid runtime origin host" }
         require(SESSION_ID.matches(sessionId)) { "Invalid runtime session ID" }
@@ -51,6 +54,9 @@ class GameOriginResponder(
             ParsedRange.None -> null
             ParsedRange.Invalid -> return unsatisfied(path)
             is ParsedRange.Valid -> parsed.range
+        }
+        scriptOverrides[path.lowercase(Locale.ROOT)]?.let { bytes ->
+            return foundOverlay(method, path, requestedRange, bytes, bytes.size.toLong(), 0L)
         }
         val overlay = if (method == "HEAD" && overlayMetadata != null) {
             overlayMetadata.invoke(path)

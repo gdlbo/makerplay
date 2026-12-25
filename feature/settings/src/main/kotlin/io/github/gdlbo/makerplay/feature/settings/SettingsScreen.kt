@@ -511,6 +511,54 @@ private fun ColumnScope.RuntimeSettingsOptions(
                 onCheckedChange = { onRuntimeSettingsChange(runtimeSettings.copy(webGlEnabled = it)) },
             )
             ToggleSetting(
+                title = stringResource(R.string.force_webgl2),
+                description = stringResource(R.string.force_webgl2_description),
+                checked = runtimeSettings.forceWebGl2,
+                onCheckedChange = { onRuntimeSettingsChange(runtimeSettings.copy(forceWebGl2 = it)) },
+            )
+            ToggleSetting(
+                title = stringResource(R.string.nwjs_api),
+                description = stringResource(R.string.nwjs_api_description),
+                checked = runtimeSettings.nwJsApiEnabled,
+                onCheckedChange = { onRuntimeSettingsChange(runtimeSettings.copy(nwJsApiEnabled = it)) },
+            )
+            ToggleSetting(
+                title = stringResource(R.string.external_modules),
+                description = stringResource(R.string.external_modules_description),
+                checked = runtimeSettings.externalModulesEnabled,
+                onCheckedChange = {
+                    onRuntimeSettingsChange(runtimeSettings.copy(externalModulesEnabled = it))
+                },
+            )
+            ToggleSetting(
+                title = stringResource(R.string.desktop_mode),
+                description = stringResource(R.string.desktop_mode_description),
+                checked = runtimeSettings.desktopMode,
+                onCheckedChange = { onRuntimeSettingsChange(runtimeSettings.copy(desktopMode = it)) },
+            )
+            ToggleSetting(
+                title = stringResource(R.string.bitmap_downscale),
+                description = stringResource(R.string.bitmap_downscale_description),
+                checked = runtimeSettings.bitmapDownscaleEnabled,
+                onCheckedChange = {
+                    onRuntimeSettingsChange(runtimeSettings.copy(bitmapDownscaleEnabled = it))
+                },
+            )
+            ToggleSetting(
+                title = stringResource(R.string.use_pixi5),
+                description = stringResource(R.string.use_pixi5_description),
+                checked = runtimeSettings.usePixi5,
+                onCheckedChange = { onRuntimeSettingsChange(runtimeSettings.copy(usePixi5 = it)) },
+            )
+            ToggleSetting(
+                title = stringResource(R.string.replace_core_script),
+                description = stringResource(R.string.replace_core_script_description),
+                checked = runtimeSettings.replaceCoreScript,
+                onCheckedChange = {
+                    onRuntimeSettingsChange(runtimeSettings.copy(replaceCoreScript = it))
+                },
+            )
+            ToggleSetting(
                 title = stringResource(R.string.legacy_compatibility),
                 description = stringResource(R.string.legacy_compatibility_description),
                 checked = runtimeSettings.legacyCompatibility,

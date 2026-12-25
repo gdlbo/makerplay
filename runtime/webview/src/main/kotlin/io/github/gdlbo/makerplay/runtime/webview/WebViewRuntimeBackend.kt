@@ -16,6 +16,7 @@ import io.github.gdlbo.makerplay.runtime.api.RuntimeBackendDescriptor
 import io.github.gdlbo.makerplay.runtime.api.RuntimeEngineMode
 import io.github.gdlbo.makerplay.runtime.api.RuntimeEvent
 import io.github.gdlbo.makerplay.runtime.api.RuntimeMemoryCleaner
+import io.github.gdlbo.makerplay.runtime.api.RuntimeSettings
 import io.github.gdlbo.makerplay.runtime.webview.nativebridge.NativeAssetPrefetch
 import io.github.gdlbo.makerplay.vfs.GameFileSystem
 import io.github.gdlbo.makerplay.vfs.RpgMakerGameMount
@@ -35,6 +36,9 @@ class WebViewRuntimeBackend(
     private val gameLoggerFactory: ((File) -> RuntimeLogger)? = null,
     private val commonJsDataDirectory: (String) -> File? = { null },
     private val gameDirectory: (String) -> File? = { null },
+    private val scriptOverrideProvider:
+        (RuntimeSettings) -> Map<String, ByteArray> =
+        { emptyMap() },
 ) : GameRuntimeBackend {
     private val deploymentInspector = DeploymentInspector()
     private val sessions = ConcurrentHashMap<String, RuntimeSession>()
@@ -194,7 +198,10 @@ class WebViewRuntimeBackend(
                 "runtime.native.prefetch",
                 mapOf("gameId" to request.gameId, "candidates" to prefetchPaths.size.toString()),
             )
-            val bitmapDownscaler = if (runtimeProfile.settings.modules.performanceOptimization) {
+            val bitmapDownscaler = if (
+                runtimeProfile.settings.modules.performanceOptimization &&
+                runtimeProfile.settings.bitmapDownscaleEnabled
+            ) {
                 BitmapDownscaler(
                     engine = AndroidBitmapDownscaleEngine(),
                     cacheDirectory = filesRoot?.resolve(
@@ -240,6 +247,21 @@ class WebViewRuntimeBackend(
                 overlayMetadata = nodeProtocol?.let { protocol -> protocol::overlayMetadata },
                 prefetchLookup = stagedPrefetch::get,
                 bitmapDownscaler = bitmapDownscaler,
+                scriptOverrides = scriptOverrideProvider(request.settings).also { overrides ->
+                    if (
+                        (request.settings.usePixi5 || request.settings.replaceCoreScript) &&
+                        overrides.isEmpty()
+                    ) {
+                        gameLogger.info(
+                            "runtime.compat.script_override_missing",
+                            mapOf(
+                                "gameId" to request.gameId,
+                                "pixi5" to request.settings.usePixi5.toString(),
+                                "coreScript" to request.settings.replaceCoreScript.toString(),
+                            ),
+                        )
+                    }
+                },
             )
             val commonJs = nodeProtocol?.let {
                 CommonJsRuntimeConfiguration(

@@ -82,6 +82,20 @@ data class RuntimeSettings(
     val vibrationEnabled: Boolean = true,
     val engineMode: RuntimeEngineMode = RuntimeEngineMode.AUTO,
     val webGlEnabled: Boolean = true,
+    /** Prefer a WebGL2 context when the game asks for WebGL1. */
+    val forceWebGl2: Boolean = false,
+    /** Expose the NW.js surface (`nw` global, `require("nw")`). */
+    val nwJsApiEnabled: Boolean = true,
+    /** Resolve bare require() ids from the game's node_modules folders. */
+    val externalModulesEnabled: Boolean = true,
+    /** Present a desktop browser identity to the game. */
+    val desktopMode: Boolean = false,
+    /** Shrink oversized bitmaps; only effective with performanceOptimization. */
+    val bitmapDownscaleEnabled: Boolean = true,
+    /** Serve a bundled PixiJS v5 instead of the game's pixi.js when present. */
+    val usePixi5: Boolean = false,
+    /** Serve bundled MV core scripts instead of the game's when present. */
+    val replaceCoreScript: Boolean = false,
     val legacyCompatibility: Boolean = true,
     val ignoreMissingFiles: Boolean = true,
     val fileSystemSandboxEnabled: Boolean = true,

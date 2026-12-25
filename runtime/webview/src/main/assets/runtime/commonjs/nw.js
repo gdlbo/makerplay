@@ -184,5 +184,7 @@ var nwGui = {
     Object.assign(this, options || {});
   },
 };
-defineBuiltin("nw.gui", nwGui);
-defineBuiltin("nw", nwGui);
+if (nwJsApiEnabled) {
+  defineBuiltin("nw.gui", nwGui);
+  defineBuiltin("nw", nwGui);
+}

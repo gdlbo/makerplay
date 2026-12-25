@@ -20,7 +20,9 @@
     "save-bridge"
   ],
   "settings": [
-    "engineMode", "webGlEnabled", "legacyCompatibility", "ignoreMissingFiles",
+    "engineMode", "webGlEnabled", "forceWebGl2", "nwJsApiEnabled",
+    "externalModulesEnabled", "desktopMode", "bitmapDownscaleEnabled",
+    "usePixi5", "replaceCoreScript", "legacyCompatibility", "ignoreMissingFiles",
     "fpsLimit", "showFpsCounter", "pauseOnBackground", "module settings"
   ],
   "fallbacks": ["case-folded VFS", "missing resource fallback", "document-start feature fallback"],

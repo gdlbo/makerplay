@@ -113,6 +113,9 @@ fun RuntimeWebView(
                 val baseScripts = RuntimeScriptAssets.load(context.assets)
                 val runtimeScripts = baseScripts.copy(
                     layout = profileSettings.configScript(baseScripts.disableVibration) + baseScripts.layout,
+                    // CommonJS runs before the layout script, so it needs the
+                    // same config up front for the NW/external-module gates.
+                    commonJs = profileSettings.configScript("") + baseScripts.commonJs,
                     steamCompatibility = baseScripts.steamCompatibility.takeIf {
                         profileSettings.modules.steamCompatibility
                     }.orEmpty(),
@@ -151,6 +154,9 @@ fun RuntimeWebView(
                     settings.useWideViewPort = true
                     settings.loadWithOverviewMode = false
                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                    if (profileSettings.desktopMode) {
+                        settings.userAgentString = DESKTOP_USER_AGENT
+                    }
                     if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_VIEW_RENDERER_CLIENT_BASIC_USAGE)) {
                         var rendererUnresponsive = false
                         WebViewCompat.setWebViewRenderProcessClient(
@@ -488,8 +494,17 @@ internal fun RuntimeSettings.configScript(disableVibrationScript: String): Strin
             "fpsLimit:${fpsLimit ?: "null"}," +
             "showFpsCounter:${showFpsCounter}," +
             "vibrationEnabled:${vibrationEnabled}," +
+            "webGlEnabled:${webGlEnabled}," +
+            "forceWebGl2:${forceWebGl2}," +
+            "nwJsApiEnabled:${nwJsApiEnabled}," +
+            "externalModulesEnabled:${externalModulesEnabled}," +
+            "desktopMode:${desktopMode}," +
             "bitmapDownscaleCap:${
-                if (modules.performanceOptimization) BitmapDownscalePolicy.MAX_DIMENSION else 0
+                if (modules.performanceOptimization && bitmapDownscaleEnabled) {
+                    BitmapDownscalePolicy.MAX_DIMENSION
+                } else {
+                    0
+                }
             }" +
             "};\n" +
             if (vibrationEnabled) "" else disableVibrationScript
@@ -509,3 +524,7 @@ internal fun runTeardownStage(
 private fun reportTeardownFailure(step: String, error: Throwable) {
     android.util.Log.w("MakerPlay", "runtime.webview.release_failed step=$step", error)
 }
+
+private const val DESKTOP_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"

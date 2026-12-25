@@ -11,6 +11,9 @@
   if (!bridge || typeof bridge.transact !== "function") return;
   var asyncBridge = root.makerplayNodeAsyncNative;
   var token = __MAKERPLAY_NODE_TOKEN__;
+  var compatConfig = root.__makerplayRuntimeConfig || {};
+  var nwJsApiEnabled = compatConfig.nwJsApiEnabled !== false;
+  var externalModulesEnabled = compatConfig.externalModulesEnabled !== false;
   var nextRequestId = 1;
   var pendingAsync = new Map();
   var queuedAsync = [];

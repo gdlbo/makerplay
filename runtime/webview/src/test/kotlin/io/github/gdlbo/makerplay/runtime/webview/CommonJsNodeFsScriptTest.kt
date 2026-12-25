@@ -6,6 +6,29 @@ import java.nio.file.Files
 
 class CommonJsNodeFsScriptTest {
     @Test
+    fun `nw api and external modules can be disabled per game`() {
+        runHarness(
+            """
+            assert.equal(globalThis.nw, undefined);
+            assert.throws(() => globalThis.require("nw"), /Cannot find module/);
+            assert.throws(() => globalThis.require("nw.gui"), /Cannot find module/);
+            assert.throws(() => globalThis.require("some-package"), /Cannot find module/);
+            assert.deepEqual(globalThis.require.resolve.paths("some-package"), []);
+            // Builtins and relative game modules keep working.
+            assert.equal(typeof globalThis.require("fs").readFileSync, "function");
+            """,
+            config = "globalThis.__makerplayRuntimeConfig = " +
+                "{ nwJsApiEnabled: false, externalModulesEnabled: false };",
+        )
+        runHarness(
+            """
+            assert.equal(typeof globalThis.nw, "object");
+            assert.equal(globalThis.require("nw"), globalThis.nw);
+            """,
+        )
+    }
+
+    @Test
     fun `maps dirents, path resolution and error codes through the native bridge`() {
         runHarness(
             """
@@ -942,7 +965,7 @@ class CommonJsNodeFsScriptTest {
         )
     }
 
-    private fun runHarness(body: String) {
+    private fun runHarness(body: String, config: String = "") {
         val bundle = COMMON_JS_PARTS.joinToString(separator = "") { runtimeAsset(it) }
             .replace("__MAKERPLAY_NODE_TOKEN__", "\"test-token\"")
         val harness = """
@@ -1009,6 +1032,7 @@ class CommonJsNodeFsScriptTest {
               },
             };
 
+            $config
             $bundle
 
             (async () => {

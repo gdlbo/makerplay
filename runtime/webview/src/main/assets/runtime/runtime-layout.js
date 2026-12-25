@@ -1,9 +1,19 @@
 (() => {
+  const config = globalThis.__makerplayRuntimeConfig || {};
   const patchCanvasReadback = prototype => {
     const nativeGetContext = prototype?.getContext;
     if (typeof nativeGetContext !== "function" || nativeGetContext.__makerplayWillReadFrequently)
       return;
     const getContext = function (type, attributes) {
+      if (type === "webgl" || type === "webgl2" || type === "experimental-webgl") {
+        // Returning null makes MV/Pixi fall back to the canvas renderer.
+        if (config.webGlEnabled === false) return null;
+        if (config.forceWebGl2 && type !== "webgl2") {
+          return nativeGetContext.call(this, "webgl2", attributes) ||
+            nativeGetContext.apply(this, arguments);
+        }
+        return nativeGetContext.apply(this, arguments);
+      }
       if (type !== "2d") return nativeGetContext.apply(this, arguments);
       return nativeGetContext.call(this, type, {
         ...(attributes || {}),
@@ -16,7 +26,6 @@
   patchCanvasReadback(globalThis.HTMLCanvasElement?.prototype);
   patchCanvasReadback(globalThis.OffscreenCanvas?.prototype);
 
-  const config = globalThis.__makerplayRuntimeConfig || {};
   const content =
     "width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no";
   const gameElements =

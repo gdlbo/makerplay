@@ -70,7 +70,32 @@ class AppGraph(context: Context) {
         gameLoggerFactory = { gameRoot ->
             PersistentRuntimeLogger(gameRoot, AndroidRuntimeLogger("MakerPlay"))
         },
+        scriptOverrideProvider = ::scriptOverrides,
     )
+
+    /**
+     * Replacement scripts shipped with the app, keyed by game-relative path.
+     * No PixiJS v5 or MV core script is bundled yet, so the toggles stay
+     * inert until those files (with their licenses) land in assets.
+     */
+    private fun scriptOverrides(settings: RuntimeSettings): Map<String, ByteArray> {
+        val overrides = mutableMapOf<String, ByteArray>()
+        fun add(assetPath: String, vararg gamePaths: String) {
+            val bytes = runCatching {
+                appContext.assets.open(assetPath).use { it.readBytes() }
+            }.getOrNull() ?: return
+            gamePaths.forEach { overrides[it] = bytes }
+        }
+        if (settings.usePixi5) {
+            add("runtime/pixi5/pixi.js", "js/libs/pixi.js", "www/js/libs/pixi.js")
+        }
+        if (settings.replaceCoreScript) {
+            for (name in MV_CORE_SCRIPTS) {
+                add("runtime/corescript-mv/js/$name", "js/$name", "www/js/$name")
+            }
+        }
+        return overrides
+    }
 
     var defaultGameFolder: String
         get() = preferences.getString(DEFAULT_GAME_FOLDER, defaultDownloadsFolder()).orEmpty()
@@ -239,6 +264,13 @@ class AppGraph(context: Context) {
         vibrationEnabled = preferences.getBoolean(prefix + VIBRATION_ENABLED, true),
         engineMode = preferences.enum(prefix + ENGINE_MODE, RuntimeEngineMode.AUTO),
         webGlEnabled = preferences.getBoolean(prefix + WEBGL_ENABLED, true),
+        forceWebGl2 = preferences.getBoolean(prefix + FORCE_WEBGL2, false),
+        nwJsApiEnabled = preferences.getBoolean(prefix + NWJS_API_ENABLED, true),
+        externalModulesEnabled = preferences.getBoolean(prefix + EXTERNAL_MODULES_ENABLED, true),
+        desktopMode = preferences.getBoolean(prefix + DESKTOP_MODE, false),
+        bitmapDownscaleEnabled = preferences.getBoolean(prefix + BITMAP_DOWNSCALE_ENABLED, true),
+        usePixi5 = preferences.getBoolean(prefix + USE_PIXI5, false),
+        replaceCoreScript = preferences.getBoolean(prefix + REPLACE_CORE_SCRIPT, false),
         legacyCompatibility = preferences.getBoolean(prefix + LEGACY_COMPATIBILITY, true),
         ignoreMissingFiles = preferences.getBoolean(prefix + IGNORE_MISSING_FILES, true),
         fileSystemSandboxEnabled = preferences.getBoolean(prefix + FILE_SYSTEM_SANDBOX_ENABLED, true),
@@ -270,6 +302,13 @@ class AppGraph(context: Context) {
             putBoolean(prefix + VIBRATION_ENABLED, value.vibrationEnabled)
             putString(prefix + ENGINE_MODE, value.engineMode.name)
             putBoolean(prefix + WEBGL_ENABLED, value.webGlEnabled)
+            putBoolean(prefix + FORCE_WEBGL2, value.forceWebGl2)
+            putBoolean(prefix + NWJS_API_ENABLED, value.nwJsApiEnabled)
+            putBoolean(prefix + EXTERNAL_MODULES_ENABLED, value.externalModulesEnabled)
+            putBoolean(prefix + DESKTOP_MODE, value.desktopMode)
+            putBoolean(prefix + BITMAP_DOWNSCALE_ENABLED, value.bitmapDownscaleEnabled)
+            putBoolean(prefix + USE_PIXI5, value.usePixi5)
+            putBoolean(prefix + REPLACE_CORE_SCRIPT, value.replaceCoreScript)
             putBoolean(prefix + LEGACY_COMPATIBILITY, value.legacyCompatibility)
             putBoolean(prefix + IGNORE_MISSING_FILES, value.ignoreMissingFiles)
             putBoolean(prefix + FILE_SYSTEM_SANDBOX_ENABLED, value.fileSystemSandboxEnabled)
@@ -329,6 +368,13 @@ class AppGraph(context: Context) {
         const val VIBRATION_ENABLED = "runtime_vibration_enabled"
         const val ENGINE_MODE = "runtime_engine_mode"
         const val WEBGL_ENABLED = "runtime_webgl_enabled"
+        const val FORCE_WEBGL2 = "runtime_force_webgl2"
+        const val NWJS_API_ENABLED = "runtime_nwjs_api_enabled"
+        const val EXTERNAL_MODULES_ENABLED = "runtime_external_modules_enabled"
+        const val DESKTOP_MODE = "runtime_desktop_mode"
+        const val BITMAP_DOWNSCALE_ENABLED = "runtime_bitmap_downscale_enabled"
+        const val USE_PIXI5 = "runtime_use_pixi5"
+        const val REPLACE_CORE_SCRIPT = "runtime_replace_core_script"
         const val LEGACY_COMPATIBILITY = "runtime_legacy_compatibility"
         const val IGNORE_MISSING_FILES = "runtime_ignore_missing_files"
         const val FILE_SYSTEM_SANDBOX_ENABLED = "runtime_file_system_sandbox_enabled"
@@ -352,6 +398,13 @@ class AppGraph(context: Context) {
             VIBRATION_ENABLED,
             ENGINE_MODE,
             WEBGL_ENABLED,
+            FORCE_WEBGL2,
+            NWJS_API_ENABLED,
+            EXTERNAL_MODULES_ENABLED,
+            DESKTOP_MODE,
+            BITMAP_DOWNSCALE_ENABLED,
+            USE_PIXI5,
+            REPLACE_CORE_SCRIPT,
             LEGACY_COMPATIBILITY,
             IGNORE_MISSING_FILES,
             FILE_SYSTEM_SANDBOX_ENABLED,
@@ -364,6 +417,15 @@ class AppGraph(context: Context) {
             MODULE_VISUAL_BOOSTS,
             MODULE_CHEATS,
             MODULE_DIAGNOSTICS,
+        )
+
+        val MV_CORE_SCRIPTS = listOf(
+            "rpg_core.js",
+            "rpg_managers.js",
+            "rpg_objects.js",
+            "rpg_scenes.js",
+            "rpg_sprites.js",
+            "rpg_windows.js",
         )
 
         fun defaultDownloadsFolder(): String =
