@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cleartext is allowed so the translator can reach a local LLM server
+     (LM Studio / Ollama on localhost or the LAN). The translator client
+     itself rejects plain http:// for non-local hosts, and game WebViews
+     block network loads entirely. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

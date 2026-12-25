@@ -108,6 +108,13 @@ data class RuntimeSettings(
     /** Graphics/EGL trim threshold for this game. 0 disables the graphics check. */
     val graphicsTrimBytes: Long = 0L,
     val recordLogs: Boolean = false,
+    /**
+     * Translate text at draw time through the configured OpenAI-compatible
+     * endpoint. Off by default: enabling it sends game text to that endpoint.
+     */
+    val translatorRuntimeEnabled: Boolean = false,
+    /** Serve a generated translation mod (overlay data files) when one exists. */
+    val translatorModEnabled: Boolean = true,
     val modules: RuntimeModuleSettings = RuntimeModuleSettings(),
 ) {
     init {

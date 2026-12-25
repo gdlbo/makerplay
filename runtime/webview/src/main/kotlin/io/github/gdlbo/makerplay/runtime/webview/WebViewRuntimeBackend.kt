@@ -39,6 +39,7 @@ class WebViewRuntimeBackend(
     private val scriptOverrideProvider:
         (RuntimeSettings) -> Map<String, ByteArray> =
         { emptyMap() },
+    private val translatorHost: TranslatorHost? = null,
 ) : GameRuntimeBackend {
     private val deploymentInspector = DeploymentInspector()
     private val sessions = ConcurrentHashMap<String, RuntimeSession>()
@@ -93,6 +94,7 @@ class WebViewRuntimeBackend(
         var prefetch: NativeAssetPrefetch? = null
         var prefetchTrim: AutoCloseable? = null
         var downscaleTrim: AutoCloseable? = null
+        var pendingTranslatorSession: TranslatorSession? = null
         try {
             gameLogger.info(
                 "runtime.prepare",
@@ -240,6 +242,55 @@ class WebViewRuntimeBackend(
             downscaleTrim = bitmapDownscaler?.let {
                 RuntimeMemoryCleaner.register(it::trimMemory)
             }
+            val translatorConfig = translatorHost?.config()?.takeIf { it.isUsable() }
+            val translationOverlay = if (
+                request.settings.translatorModEnabled && translatorConfig != null
+            ) {
+                io.github.gdlbo.makerplay.translator.loadTranslationOverlay(
+                    translatorHost.modDirectory(
+                        request.gameId,
+                        translatorConfig.targetLanguage,
+                    ),
+                    io.github.gdlbo.makerplay.translator.RpgmDataTranslator
+                        .dataPrefix(importedRoot),
+                )
+            } else {
+                emptyMap()
+            }
+            val translatorSession = if (
+                request.settings.translatorRuntimeEnabled && translatorConfig != null
+            ) {
+                TranslatorSession(
+                    config = translatorConfig,
+                    cache = io.github.gdlbo.makerplay.translator.TranslationCache(
+                        translatorHost.cacheFile(
+                            request.gameId,
+                            translatorConfig.targetLanguage,
+                        ),
+                        translatorConfig.targetLanguage,
+                    ),
+                    onError = { message ->
+                        gameLogger.error(
+                            "runtime.translator.failed",
+                            mapOf("gameId" to request.gameId, "error" to message),
+                        )
+                    },
+                )
+            } else {
+                null
+            }
+            pendingTranslatorSession = translatorSession
+            if (translationOverlay.isNotEmpty() || translatorSession != null) {
+                gameLogger.info(
+                    "runtime.translator",
+                    mapOf(
+                        "gameId" to request.gameId,
+                        "target" to translatorConfig?.targetLanguage.orEmpty(),
+                        "overlayFiles" to translationOverlay.size.toString(),
+                        "runtime" to (translatorSession != null).toString(),
+                    ),
+                )
+            }
             val responder = GameOriginResponder(
                 host = gameOrigin.removePrefix("https://"),
                 sessionId = sessionId,
@@ -259,6 +310,7 @@ class WebViewRuntimeBackend(
                 overlayMetadata = nodeProtocol?.let { protocol -> protocol::overlayMetadata },
                 prefetchLookup = stagedPrefetch::get,
                 bitmapDownscaler = bitmapDownscaler,
+                translationOverlay = translationOverlay,
                 scriptOverrides = scriptOverrideProvider(request.settings).also { overrides ->
                     if (
                         (request.settings.usePixi5 || request.settings.replaceCoreScript) &&
@@ -292,6 +344,7 @@ class WebViewRuntimeBackend(
                 prefetch = stagedPrefetch,
                 prefetchTrim = prefetchTrim,
                 downscaleTrim = downscaleTrim,
+                translatorSession = translatorSession,
             )
             synchronized(sessions) {
                 check(sessions.size < MAX_ACTIVE_SESSIONS) { "Too many active runtime sessions" }
@@ -312,6 +365,7 @@ class WebViewRuntimeBackend(
             )
         } finally {
             if (!sessionRegistered) {
+                pendingTranslatorSession?.close()
                 downscaleTrim?.close()
                 prefetchTrim?.close()
                 prefetch?.close()
@@ -397,6 +451,7 @@ class WebViewRuntimeBackend(
             onCheatAvailabilityChanged = { available ->
                 onEvent(RuntimeEvent.CheatAvailabilityChanged(session.sessionId, available))
             },
+            translatorSession = runtimeSession?.translatorSession,
             cheatFlags = cheatFlags,
             cheatCommand = cheatCommand,
             onCheatCommandConsumed = onCheatCommandConsumed,
@@ -421,6 +476,7 @@ class WebViewRuntimeBackend(
             removed to orphanedStore
         }
         storeToClose?.close()
+        session?.translatorSession?.close()
         session?.downscaleTrim?.close()
         session?.prefetchTrim?.close()
         session?.prefetch?.close()
@@ -474,6 +530,7 @@ class WebViewRuntimeBackend(
         val prefetch: NativeAssetPrefetch? = null,
         val prefetchTrim: AutoCloseable? = null,
         val downscaleTrim: AutoCloseable? = null,
+        val translatorSession: TranslatorSession? = null,
     )
 }
 

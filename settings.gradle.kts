@@ -25,6 +25,7 @@ include(
     ":core:diagnostics",
     ":core:input",
     ":core:model",
+    ":core:translator",
     ":core:vfs",
     ":core:wolfformat",
     ":feature:importer",

@@ -86,6 +86,7 @@ dependencies {
     implementation(project(":core:codec"))
     implementation(project(":core:compatpatch"))
     implementation(project(":core:diagnostics"))
+    implementation(project(":core:translator"))
     implementation(project(":core:input"))
     implementation(project(":core:vfs"))
     implementation(project(":runtime:api"))

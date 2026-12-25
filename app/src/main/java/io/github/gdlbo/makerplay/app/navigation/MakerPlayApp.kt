@@ -61,6 +61,7 @@ import io.github.gdlbo.makerplay.feature.player.runtime.RuntimeHostScreen
 import io.github.gdlbo.makerplay.feature.settings.GameSettingsScreen
 import io.github.gdlbo.makerplay.feature.settings.PluginEditorScreen
 import io.github.gdlbo.makerplay.feature.settings.R.string
+import io.github.gdlbo.makerplay.feature.settings.GameTranslationState
 import io.github.gdlbo.makerplay.feature.settings.SettingsScreen
 import io.github.gdlbo.makerplay.model.GameEngine
 import io.github.gdlbo.makerplay.model.GameSummary
@@ -91,6 +92,7 @@ fun MakerPlayApp(graph: AppGraph) {
     var runtimeSettings by remember { mutableStateOf(graph.runtimeSettings) }
     var themeMode by remember { mutableStateOf(graph.themeMode) }
     var themeAccent by remember { mutableStateOf(graph.themeAccent) }
+    var translatorConfig by remember { mutableStateOf(graph.translatorConfig) }
     var defaultControllerRevision by remember { mutableIntStateOf(0) }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -329,6 +331,12 @@ fun MakerPlayApp(graph: AppGraph) {
                             graph.clearDefaultControllerLayout()
                             defaultControllerRevision++
                         },
+                        translatorConfig = translatorConfig,
+                        onTranslatorConfigChange = { config ->
+                            translatorConfig = config
+                            graph.translatorConfig = config
+                        },
+                        onTestTranslator = { config -> graph.testTranslator(config) },
                         onBack = navController::popBackStack,
                     )
                 }
@@ -369,6 +377,30 @@ fun MakerPlayApp(graph: AppGraph) {
                     }
                     val folderPath = graph.addedFromLocation(gameId)
                         ?: graph.browseableGameFolder(gameId)?.path
+                    var translationRevision by remember(gameId) { mutableIntStateOf(0) }
+                    var translationProgress by remember(gameId) {
+                        mutableStateOf<io.github.gdlbo.makerplay.translator.TranslationProgress?>(null)
+                    }
+                    var translationError by remember(gameId) { mutableStateOf<String?>(null) }
+                    var translationJob by remember(gameId) {
+                        mutableStateOf<kotlinx.coroutines.Job?>(null)
+                    }
+                    val translationManifest = remember(gameId, translationRevision) {
+                        graph.translationModManifest(gameId)
+                    }
+                    val translationState = GameTranslationState(
+                        configured = translatorConfig.isUsable(),
+                        modTranslatedCount = translationManifest?.translatedCount,
+                        modStringCount = translationManifest?.stringCount,
+                        modTargetLanguage = translationManifest?.targetLanguage,
+                        cacheSize = remember(gameId, translationRevision) {
+                            graph.translationCacheSize(gameId)
+                        },
+                        progress = translationProgress?.fraction,
+                        progressCompleted = translationProgress?.completed ?: 0,
+                        progressTotal = translationProgress?.total ?: 0,
+                        error = translationError,
+                    )
                     GameSettingsScreen(
                         gameTitle = game?.title ?: gameId,
                         isWolfGame = game?.engine == GameEngine.WOLF,
@@ -419,6 +451,37 @@ fun MakerPlayApp(graph: AppGraph) {
                         },
                         onOpenPlugins = {
                             navController.navigate("game-plugins/$gameId")
+                        },
+                        translationState = translationState,
+                        onGenerateTranslation = {
+                            translationError = null
+                            translationProgress = null
+                            translationJob = scope.launch {
+                                try {
+                                    graph.generateTranslationMod(gameId) { progress ->
+                                        translationProgress = progress
+                                    }
+                                    translationRevision++
+                                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                    throw cancelled
+                                } catch (failure: Exception) {
+                                    translationError =
+                                        failure.message ?: failure.javaClass.simpleName
+                                } finally {
+                                    translationProgress = null
+                                    translationJob = null
+                                }
+                            }
+                        },
+                        onCancelTranslation = { translationJob?.cancel() },
+                        onExportTranslation = {
+                            if (game != null) {
+                                shareExportedGame(game, graph.exportTranslationMod(game))
+                            }
+                        },
+                        onClearTranslation = {
+                            graph.clearTranslation(gameId)
+                            translationRevision++
                         },
                         onBack = navController::popBackStack,
                     )

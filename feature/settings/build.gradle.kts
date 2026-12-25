@@ -7,6 +7,7 @@ android { namespace = "io.github.gdlbo.makerplay.feature.settings" }
 
 dependencies {
     implementation(project(":core:model"))
+    implementation(project(":core:translator"))
     implementation(project(":runtime:api"))
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.activity.compose)

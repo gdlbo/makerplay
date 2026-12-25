@@ -34,6 +34,8 @@ class GameOriginResponder(
     private val prefetchLookup: ((String) -> ByteArray?)? = null,
     private val overlayMetadata: ((String) -> OverlayAsset)? = null,
     private val bitmapDownscaler: BitmapDownscaler? = null,
+    /** Generated translation-mod files, keyed by lowercase logical path. */
+    private val translationOverlay: Map<String, ByteArray> = emptyMap(),
     scriptOverrides: Map<String, ByteArray> = emptyMap(),
 ) {
     private val scriptOverrides: Map<String, ByteArray> =
@@ -62,6 +64,13 @@ class GameOriginResponder(
             overlayMetadata.invoke(path)
         } else overlayAsset?.invoke(path)
         if (overlay is OverlayAsset.Deleted) return missing(path, method, requestedRange)
+        if (overlay == null || overlay is OverlayAsset.Missing) {
+            translationOverlay[path.lowercase(Locale.ROOT)]?.let { bytes ->
+                return foundOverlay(
+                    method, path, requestedRange, bytes, bytes.size.toLong(), 0L,
+                )
+            }
+        }
         return when (overlay) {
             is OverlayAsset.Present -> foundOverlay(method, path, requestedRange, overlay.bytes, overlay.bytes.size.toLong(), overlay.lastModifiedMillis)
             is OverlayAsset.Metadata -> foundOverlay(method, path, requestedRange, null, overlay.length, overlay.lastModifiedMillis)

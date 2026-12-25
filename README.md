@@ -20,6 +20,9 @@
 - Safe folder import with the option to copy a game into private storage or run it directly from its original folder
 - On-screen controls with customizable layouts, plus keyboard and physical gamepad support
 - Per-game display, performance, compatibility, and runtime settings
+- Built-in machine translation through any OpenAI-compatible API (including
+  local LLM servers): pre-translate a game into an overlay mod ahead of
+  time, with optional runtime translation for leftovers; see [Translator](docs/translator.md)
 
 ## Build
 

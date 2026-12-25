@@ -31,7 +31,18 @@ import io.github.gdlbo.makerplay.runtime.api.RuntimeSettings
 import io.github.gdlbo.makerplay.runtime.api.SUPPORTED_FPS_LIMITS
 import io.github.gdlbo.makerplay.runtime.wolf.WolfRuntimeBackend
 import io.github.gdlbo.makerplay.runtime.webview.NativeGameTools
+import io.github.gdlbo.makerplay.runtime.webview.TranslatorHost
 import io.github.gdlbo.makerplay.runtime.webview.WebViewRuntimeBackend
+import io.github.gdlbo.makerplay.translator.OpenAiCompatibleClient
+import io.github.gdlbo.makerplay.translator.TranslationCache
+import io.github.gdlbo.makerplay.translator.TranslationEngine
+import io.github.gdlbo.makerplay.translator.TranslationModGenerator
+import io.github.gdlbo.makerplay.translator.TranslationModManifest
+import io.github.gdlbo.makerplay.translator.TranslationProgress
+import io.github.gdlbo.makerplay.translator.TranslatorConfig
+import io.github.gdlbo.makerplay.translator.formatGlossary
+import io.github.gdlbo.makerplay.translator.parseGlossary
+import io.github.gdlbo.makerplay.translator.readTranslationManifest
 import java.io.File
 import java.nio.file.Files
 
@@ -56,6 +67,53 @@ class AppGraph(context: Context) {
             else -> webViewRuntimeBackend
         }
     }
+    private val translatorApiKeyStore = SecretStore(preferences, TRANSLATOR_API_KEY)
+
+    /** OpenAI-compatible translator settings; the API key is Keystore-encrypted. */
+    var translatorConfig: TranslatorConfig
+        get() = TranslatorConfig(
+            baseUrl = preferences.getString(TRANSLATOR_BASE_URL, TranslatorConfig.DEFAULT_BASE_URL)
+                ?: TranslatorConfig.DEFAULT_BASE_URL,
+            apiKey = translatorApiKeyStore.get(),
+            model = preferences.getString(TRANSLATOR_MODEL, TranslatorConfig.DEFAULT_MODEL)
+                ?: TranslatorConfig.DEFAULT_MODEL,
+            sourceLanguage = preferences.getString(
+                TRANSLATOR_SOURCE_LANGUAGE,
+                TranslatorConfig.SOURCE_AUTO,
+            ) ?: TranslatorConfig.SOURCE_AUTO,
+            targetLanguage = preferences.getString(TRANSLATOR_TARGET_LANGUAGE, "ru") ?: "ru",
+            glossary = parseGlossary(preferences.getString(TRANSLATOR_GLOSSARY, "") ?: ""),
+            customPrompt = preferences.getString(TRANSLATOR_CUSTOM_PROMPT, "") ?: "",
+        )
+        set(value) {
+            preferences.edit {
+                putString(TRANSLATOR_BASE_URL, value.baseUrl)
+                putString(TRANSLATOR_MODEL, value.model)
+                putString(TRANSLATOR_SOURCE_LANGUAGE, value.sourceLanguage)
+                putString(TRANSLATOR_TARGET_LANGUAGE, value.targetLanguage)
+                putString(TRANSLATOR_GLOSSARY, formatGlossary(value.glossary))
+                putString(TRANSLATOR_CUSTOM_PROMPT, value.customPrompt)
+            }
+            translatorApiKeyStore.set(value.apiKey)
+        }
+
+    private val translatorHost = object : TranslatorHost {
+        override fun config(): TranslatorConfig = translatorConfig
+
+        override fun cacheFile(gameId: String, targetLanguage: String): File =
+            translationDirectory(gameId, targetLanguage).resolve("cache.json")
+
+        override fun modDirectory(gameId: String, targetLanguage: String): File =
+            translationDirectory(gameId, targetLanguage).resolve("mod")
+    }
+
+    private fun translationDirectory(gameId: String, targetLanguage: String): File =
+        File(
+            appContext.filesDir,
+            "translations/${WebViewRuntimeBackend.gameStorageKey(gameId)}/$targetLanguage",
+        )
+
+
     private val wolfRuntimeBackend: GameRuntimeBackend = WolfRuntimeBackend(
         logger = logger,
         gameDirectory = ::resolveGameDirectory,
@@ -79,7 +137,92 @@ class AppGraph(context: Context) {
             )
         },
         scriptOverrideProvider = ::scriptOverrides,
+        translatorHost = translatorHost,
     )
+
+    /** Reachability/auth check for the settings screen; returns model ids. */
+    suspend fun testTranslator(config: TranslatorConfig): List<String> =
+        OpenAiCompatibleClient().testConnection(config)
+
+    fun translationModManifest(gameId: String): TranslationModManifest? =
+        readTranslationManifest(
+            translatorHost.modDirectory(gameId, translatorConfig.targetLanguage),
+        )
+
+    fun translationCacheSize(gameId: String): Int {
+        val config = translatorConfig
+        return TranslationCache(
+            translatorHost.cacheFile(gameId, config.targetLanguage),
+            config.targetLanguage,
+        ).size
+    }
+
+    /**
+     * Translates the game's data files into an overlay mod. The game folder
+     * is never modified; already-translated strings come from the cache, so
+     * re-running after an interruption only pays for what is missing.
+     */
+    suspend fun generateTranslationMod(
+        gameId: String,
+        onProgress: (TranslationProgress) -> Unit = {},
+    ): TranslationModManifest {
+        val config = translatorConfig
+        config.validationProblems().firstOrNull()?.let { problem ->
+            throw IllegalArgumentException(problem)
+        }
+        val gameRoot = resolveGameDirectory(gameId)
+            ?: throw IllegalArgumentException("The imported game is unavailable.")
+        val cache = TranslationCache(
+            translatorHost.cacheFile(gameId, config.targetLanguage),
+            config.targetLanguage,
+        )
+        val engine = TranslationEngine(OpenAiCompatibleClient(), cache)
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            TranslationModGenerator(engine).generate(
+                gameRoot = gameRoot,
+                modRoot = translatorHost.modDirectory(gameId, config.targetLanguage),
+                config = config,
+                onProgress = onProgress,
+            )
+        }
+    }
+
+    fun clearTranslation(gameId: String) {
+        File(
+            appContext.filesDir,
+            "translations/${WebViewRuntimeBackend.gameStorageKey(gameId)}",
+        ).deleteRecursively()
+    }
+
+    /**
+     * Zips the generated mod (overlay data, dictionary, standalone plugin)
+     * into cache/exports for sharing or use in a desktop copy of the game.
+     */
+    fun exportTranslationMod(game: GameSummary): File? {
+        val config = translatorConfig
+        val modRoot = translatorHost.modDirectory(game.id, config.targetLanguage)
+        if (readTranslationManifest(modRoot) == null) return null
+        val exportRoot = File(appContext.cacheDir, EXPORT_CACHE_DIRECTORY).apply { mkdirs() }
+        val output = File(
+            exportRoot,
+            CopiedGameExporter.sanitizeFileName(game.title, game.id)
+                .removeSuffix(".zip") + "-translation-${config.targetLanguage}.zip",
+        )
+        return runCatching {
+            java.util.zip.ZipOutputStream(output.outputStream().buffered()).use { zip ->
+                modRoot.walkTopDown().filter { it.isFile }.forEach { file ->
+                    val entryName = file.relativeTo(modRoot).path.replace(File.separatorChar, '/')
+                    zip.putNextEntry(java.util.zip.ZipEntry(entryName))
+                    file.inputStream().use { it.copyTo(zip) }
+                    zip.closeEntry()
+                }
+                zip.putNextEntry(java.util.zip.ZipEntry("README.txt"))
+                zip.write(TRANSLATION_MOD_README.toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+            }
+            output
+        }.getOrNull()
+    }
 
     /**
      * Replacement scripts shipped with the app, keyed by game-relative path.
@@ -220,6 +363,7 @@ class AppGraph(context: Context) {
         if (deleted) {
             runCatching { saveStore.deleteGame(gameId) }
             runCatching { commonJsDataDirectory(gameId).deleteRecursively() }
+            runCatching { clearTranslation(gameId) }
             clearGameRuntimeSettings(gameId)
         }
         return deleted
@@ -369,6 +513,9 @@ class AppGraph(context: Context) {
             .takeIf { it in SUPPORTED_FPS_LIMITS },
         showFpsCounter = preferences.getBoolean(prefix + SHOW_FPS_COUNTER, false),
         recordLogs = preferences.getBoolean(prefix + RECORD_LOGS, false),
+        translatorRuntimeEnabled =
+            preferences.getBoolean(prefix + TRANSLATOR_RUNTIME_ENABLED, false),
+        translatorModEnabled = preferences.getBoolean(prefix + TRANSLATOR_MOD_ENABLED, true),
         modules = RuntimeModuleSettings(
             steamCompatibility = preferences.getBoolean(prefix + MODULE_STEAM, true),
             limitWorkerCount = preferences.getBoolean(prefix + LIMIT_BACKGROUND_LOAD, false),
@@ -406,6 +553,8 @@ class AppGraph(context: Context) {
             putInt(prefix + FPS_LIMIT, value.fpsLimit ?: FPS_AUTO)
             putBoolean(prefix + SHOW_FPS_COUNTER, value.showFpsCounter)
             putBoolean(prefix + RECORD_LOGS, value.recordLogs)
+            putBoolean(prefix + TRANSLATOR_RUNTIME_ENABLED, value.translatorRuntimeEnabled)
+            putBoolean(prefix + TRANSLATOR_MOD_ENABLED, value.translatorModEnabled)
             putBoolean(prefix + MODULE_STEAM, value.modules.steamCompatibility)
             putBoolean(prefix + LIMIT_BACKGROUND_LOAD, value.modules.limitWorkerCount)
             putBoolean(prefix + MODULE_PERFORMANCE, value.modules.performanceOptimization)
@@ -473,6 +622,15 @@ class AppGraph(context: Context) {
         const val FPS_LIMIT = "runtime_fps_limit"
         const val SHOW_FPS_COUNTER = "runtime_show_fps_counter"
         const val RECORD_LOGS = "runtime_record_logs"
+        const val TRANSLATOR_RUNTIME_ENABLED = "runtime_translator_runtime_enabled"
+        const val TRANSLATOR_MOD_ENABLED = "runtime_translator_mod_enabled"
+        const val TRANSLATOR_BASE_URL = "translator_base_url"
+        const val TRANSLATOR_API_KEY = "translator_api_key_encrypted"
+        const val TRANSLATOR_MODEL = "translator_model"
+        const val TRANSLATOR_SOURCE_LANGUAGE = "translator_source_language"
+        const val TRANSLATOR_TARGET_LANGUAGE = "translator_target_language"
+        const val TRANSLATOR_GLOSSARY = "translator_glossary"
+        const val TRANSLATOR_CUSTOM_PROMPT = "translator_custom_prompt"
         const val MODULE_STEAM = "runtime_module_steam"
         const val LIMIT_BACKGROUND_LOAD = "runtime_limit_background_load"
         const val MODULE_PERFORMANCE = "runtime_module_performance"
@@ -510,6 +668,8 @@ class AppGraph(context: Context) {
             FPS_LIMIT,
             SHOW_FPS_COUNTER,
             RECORD_LOGS,
+            TRANSLATOR_RUNTIME_ENABLED,
+            TRANSLATOR_MOD_ENABLED,
             MODULE_STEAM,
             LIMIT_BACKGROUND_LOAD,
             MODULE_PERFORMANCE,
@@ -538,3 +698,21 @@ private inline fun <reified T : Enum<T>> SharedPreferences.enum(
 ): T = getString(key, null)?.let { value ->
     enumValues<T>().firstOrNull { it.name == value }
 } ?: fallback
+
+private const val TRANSLATION_MOD_README = """
+MakerPlay translation mod
+=========================
+
+data/                       Translated copies of the game's data files.
+                            Copy them over the game's data folder (www/data
+                            for MV) to use the translation outside MakerPlay.
+                            Keep a backup of the originals first.
+MakerPlayTranslator.js      Standalone MV/MZ plugin with the same dictionary;
+                            add it to js/plugins.js after other plugins if
+                            you prefer not to replace data files.
+dictionary.json             Source -> translation map used to build the mod.
+manifest.json               Target language, model and string counts.
+
+Generated by MakerPlay with a machine-translation model. Expect mistakes;
+names and terms can be fixed through the glossary and regenerated.
+"""

@@ -70,6 +70,7 @@ import io.github.gdlbo.makerplay.runtime.api.RuntimeOrientation
 import io.github.gdlbo.makerplay.runtime.api.RuntimeScaleMode
 import io.github.gdlbo.makerplay.runtime.api.RuntimeSettings
 import io.github.gdlbo.makerplay.runtime.api.SUPPORTED_FPS_LIMITS
+import io.github.gdlbo.makerplay.translator.TranslatorConfig
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -88,6 +89,9 @@ fun SettingsScreen(
     hasCustomDefaultControllerLayout: Boolean = false,
     onEditDefaultControllerLayout: () -> Unit = {},
     onResetDefaultControllerLayout: () -> Unit = {},
+    translatorConfig: TranslatorConfig = TranslatorConfig(),
+    onTranslatorConfigChange: (TranslatorConfig) -> Unit = {},
+    onTestTranslator: suspend (TranslatorConfig) -> List<String> = { emptyList() },
     onBack: () -> Unit,
 ) {
     var confirmResetDefaultController by remember { mutableStateOf(false) }
@@ -277,6 +281,11 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 RuntimeSettingsOptions(runtimeSettings, onRuntimeSettingsChange)
+                TranslatorSettingsSection(
+                    config = translatorConfig,
+                    onConfigChange = onTranslatorConfigChange,
+                    onTestConnection = onTestTranslator,
+                )
             }
         }
     }
@@ -319,6 +328,11 @@ fun GameSettingsScreen(
     onShowInFileManager: () -> Unit = {},
     onOpenInExternalFileManager: () -> Unit = {},
     onOpenPlugins: () -> Unit = {},
+    translationState: GameTranslationState? = null,
+    onGenerateTranslation: () -> Unit = {},
+    onCancelTranslation: () -> Unit = {},
+    onExportTranslation: () -> Unit = {},
+    onClearTranslation: () -> Unit = {},
     onBack: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
@@ -408,6 +422,15 @@ fun GameSettingsScreen(
                             trailingContent = { SettingsChevron() },
                         )
                     }
+                }
+                if (!isWolfGame && translationState != null) {
+                    GameTranslationSection(
+                        state = translationState,
+                        onGenerate = onGenerateTranslation,
+                        onCancelGenerate = onCancelTranslation,
+                        onExport = onExportTranslation,
+                        onClear = onClearTranslation,
+                    )
                 }
                 SettingsCard {
                     ToggleSetting(
@@ -602,6 +625,22 @@ private fun ColumnScope.RuntimeSettingsOptions(
                 onCheckedChange = { onRuntimeSettingsChange(runtimeSettings.copy(fileSystemSandboxEnabled = it)) },
             )
             ToggleSetting(
+                title = stringResource(R.string.translator_mod),
+                description = stringResource(R.string.translator_mod_description),
+                checked = runtimeSettings.translatorModEnabled,
+                onCheckedChange = {
+                    onRuntimeSettingsChange(runtimeSettings.copy(translatorModEnabled = it))
+                },
+            )
+            ToggleSetting(
+                title = stringResource(R.string.translator_runtime),
+                description = stringResource(R.string.translator_runtime_description),
+                checked = runtimeSettings.translatorRuntimeEnabled,
+                onCheckedChange = {
+                    onRuntimeSettingsChange(runtimeSettings.copy(translatorRuntimeEnabled = it))
+                },
+            )
+            ToggleSetting(
                 title = stringResource(R.string.ignore_missing_files),
                 description = stringResource(R.string.ignore_missing_files_description),
                 checked = runtimeSettings.ignoreMissingFiles,
@@ -728,7 +767,7 @@ private fun ColumnScope.RuntimeSettingsOptions(
 }
 
 @Composable
-private fun SettingsCard(
+internal fun SettingsCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Surface(
@@ -746,7 +785,7 @@ private fun SettingsCard(
 }
 
 @Composable
-private fun SettingsSection(title: String) {
+internal fun SettingsSection(title: String) {
     Text(
         title,
         modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 4.dp),
@@ -757,7 +796,7 @@ private fun SettingsSection(title: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun <T> ChoiceSetting(
+internal fun <T> ChoiceSetting(
     title: String,
     values: List<T>,
     selected: T,
@@ -844,7 +883,7 @@ private fun <T> ChoiceSetting(
 }
 
 @Composable
-private fun ToggleSetting(
+internal fun ToggleSetting(
     title: String,
     description: String,
     checked: Boolean,

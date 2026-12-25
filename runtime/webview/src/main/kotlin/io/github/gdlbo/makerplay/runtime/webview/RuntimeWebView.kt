@@ -36,6 +36,7 @@ import io.github.gdlbo.makerplay.runtime.webview.internal.assets.RuntimeScriptAs
 import io.github.gdlbo.makerplay.runtime.webview.internal.bridge.RuntimeCheatBridge
 import io.github.gdlbo.makerplay.runtime.webview.internal.bridge.RuntimeDiagnosticsBridge
 import io.github.gdlbo.makerplay.runtime.webview.internal.bridge.RuntimeKeyboardBridge
+import io.github.gdlbo.makerplay.runtime.webview.internal.bridge.RuntimeTranslatorBridge
 import io.github.gdlbo.makerplay.runtime.webview.internal.bridge.WebGlContextEvent
 import io.github.gdlbo.makerplay.runtime.webview.internal.input.EMPTY_INPUT
 import io.github.gdlbo.makerplay.runtime.webview.internal.input.RuntimeInputFrameBridge
@@ -55,6 +56,7 @@ fun RuntimeWebView(
     responder: GameOriginResponder?,
     commonJs: CommonJsRuntimeConfiguration? = null,
     saveBridge: RuntimeSaveBridgeConfiguration? = null,
+    translatorSession: TranslatorSession? = null,
     onRuntimeError: (String, Map<String, String>) -> Unit = { _, _ -> },
     onRendererGone: (Boolean) -> Unit = {},
     onCloseRequested: () -> Unit = {},
@@ -313,6 +315,14 @@ fun RuntimeWebView(
                         cheatSessions[this] = cheatSession
                         post { latestCheatAvailability.value(true) }
                     } ?: post { latestCheatAvailability.value(false) }
+                    if (translatorSession != null) {
+                        RuntimeTranslatorBridge.install(
+                            this,
+                            allowedOrigin,
+                            runtimeScripts.translatorBridge,
+                            translatorSession,
+                        )
+                    }
                     val saveBridgeAttachment =
                         saveBridge?.let {
                             RuntimeSaveBridge.install(
@@ -353,6 +363,7 @@ fun RuntimeWebView(
                                 RuntimeKeyboardBridge.uninstall(this)
                                 RuntimeDiagnosticsBridge.uninstall(this)
                                 RuntimeCheatBridge.uninstall(this)
+                                RuntimeTranslatorBridge.uninstall(this)
                                 commonJsAttachment?.let { RuntimeCommonJsBridge.uninstall(this, it) }
                                 saveBridgeAttachment?.let { RuntimeSaveBridge.uninstall(this, it) }
                             }

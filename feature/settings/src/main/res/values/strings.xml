@@ -126,4 +126,43 @@
     <string name="theme_accent_amber">Amber</string>
     <string name="theme_accent_rose">Rose</string>
     <string name="theme_accent_amoled">AMOLED black</string>
+
+    <string name="translator_section">Translator</string>
+    <string name="translator_description">Machine translation through any OpenAI-compatible API. Game text is sent to the endpoint you choose; nothing is sent until you enable translation for a game or generate a translation mod</string>
+    <string name="translator_preset">Provider preset</string>
+    <string name="translator_base_url">API base URL</string>
+    <string name="translator_api_key">API key</string>
+    <string name="translator_api_key_hint">Stored encrypted on this device</string>
+    <string name="translator_model">Model</string>
+    <string name="translator_source_language">Game language</string>
+    <string name="translator_target_language">Translate into</string>
+    <string name="translator_language_auto">Detect automatically</string>
+    <string name="translator_glossary">Glossary</string>
+    <string name="translator_glossary_hint">One pair per line: original = translation. Names and terms the model must keep consistent</string>
+    <string name="translator_custom_prompt">Extra instructions</string>
+    <string name="translator_custom_prompt_hint">Optional style notes for the model</string>
+    <string name="translator_test">Test connection</string>
+    <string name="translator_testing">Testing…</string>
+    <string name="translator_test_ok">Connected. Models available: %1$d</string>
+    <string name="translator_test_ok_no_models">Connected</string>
+    <string name="translator_test_failed">Connection failed: %1$s</string>
+    <string name="translator_not_configured">Set an API key and model to use the translator</string>
+    <string name="translator_runtime">Runtime translation (optional)</string>
+    <string name="translator_runtime_description">Extra for plugin-generated text the mod cannot reach: translate as the game draws it. New lines appear in the original first, then switch</string>
+    <string name="translator_mod">Translation mod (pre-translate)</string>
+    <string name="translator_mod_description">Main mode: serve the mod generated ahead of time instead of the game data files. The game folder is never modified</string>
+    <string name="translator_game_section">Translation</string>
+    <string name="translator_generate">Generate translation mod</string>
+    <string name="translator_regenerate">Update translation mod</string>
+    <string name="translator_generate_description">Translates dialogues, choices, items and menus ahead of time into an overlay mod. Already translated strings are reused from cache</string>
+    <string name="translator_generating">Translating %1$d of %2$d strings…</string>
+    <string name="translator_cancel">Cancel</string>
+    <string name="translator_mod_ready">Mod ready: %1$d of %2$d strings in %3$s</string>
+    <string name="translator_cache_size">Cached translations: %1$d</string>
+    <string name="translator_export">Export mod as ZIP</string>
+    <string name="translator_clear">Delete translation and cache</string>
+    <string name="translator_clear_title">Delete translation?</string>
+    <string name="translator_clear_message">The generated mod and cached translations for this game will be removed</string>
+    <string name="translator_failed">Translation failed: %1$s</string>
+    <string name="translator_done">Translation mod generated</string>
 </resources>

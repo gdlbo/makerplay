@@ -27,6 +27,7 @@ android {
 
 dependencies {
     implementation(project(":core:diagnostics"))
+    implementation(project(":core:translator"))
     implementation(project(":feature:library"))
     implementation(project(":feature:importer"))
     implementation(project(":feature:player"))

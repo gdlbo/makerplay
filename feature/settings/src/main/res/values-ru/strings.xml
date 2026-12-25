@@ -125,4 +125,43 @@
     <string name="theme_accent_amber">Янтарный</string>
     <string name="theme_accent_rose">Розовый</string>
     <string name="theme_accent_amoled">AMOLED чёрный</string>
+
+    <string name="translator_section">Переводчик</string>
+    <string name="translator_description">Машинный перевод через любой OpenAI-совместимый API. Текст игры отправляется на выбранный тобой эндпоинт; ничего не отправляется, пока не включишь перевод для игры или не сгенерируешь мод перевода</string>
+    <string name="translator_preset">Пресет провайдера</string>
+    <string name="translator_base_url">Базовый URL API</string>
+    <string name="translator_api_key">API-ключ</string>
+    <string name="translator_api_key_hint">Хранится на устройстве в зашифрованном виде</string>
+    <string name="translator_model">Модель</string>
+    <string name="translator_source_language">Язык игры</string>
+    <string name="translator_target_language">Переводить на</string>
+    <string name="translator_language_auto">Определять автоматически</string>
+    <string name="translator_glossary">Глоссарий</string>
+    <string name="translator_glossary_hint">Одна пара на строку: оригинал = перевод. Имена и термины, которые модель должна держать единообразно</string>
+    <string name="translator_custom_prompt">Дополнительные инструкции</string>
+    <string name="translator_custom_prompt_hint">Необязательные заметки о стиле для модели</string>
+    <string name="translator_test">Проверить соединение</string>
+    <string name="translator_testing">Проверка…</string>
+    <string name="translator_test_ok">Подключено. Доступно моделей: %1$d</string>
+    <string name="translator_test_ok_no_models">Подключено</string>
+    <string name="translator_test_failed">Не удалось подключиться: %1$s</string>
+    <string name="translator_not_configured">Укажи API-ключ и модель, чтобы пользоваться переводчиком</string>
+    <string name="translator_runtime">Перевод в рантайме (необязательно)</string>
+    <string name="translator_runtime_description">Довесок для текста плагинов, который мод не достаёт: переводить по мере отрисовки. Новые строки сначала в оригинале, потом переключаются</string>
+    <string name="translator_mod">Мод перевода (заранее)</string>
+    <string name="translator_mod_description">Основной режим: отдавать заранее сгенерированный мод вместо файлов данных игры. Папка игры никогда не изменяется</string>
+    <string name="translator_game_section">Перевод</string>
+    <string name="translator_generate">Сгенерировать мод перевода</string>
+    <string name="translator_regenerate">Обновить мод перевода</string>
+    <string name="translator_generate_description">Заранее переводит диалоги, выборы, предметы и меню в overlay-мод. Уже переведённые строки берутся из кэша</string>
+    <string name="translator_generating">Переведено строк: %1$d из %2$d…</string>
+    <string name="translator_cancel">Отмена</string>
+    <string name="translator_mod_ready">Мод готов: %1$d из %2$d строк, язык %3$s</string>
+    <string name="translator_cache_size">Переводов в кэше: %1$d</string>
+    <string name="translator_export">Экспортировать мод в ZIP</string>
+    <string name="translator_clear">Удалить перевод и кэш</string>
+    <string name="translator_clear_title">Удалить перевод?</string>
+    <string name="translator_clear_message">Сгенерированный мод и кэш переводов этой игры будут удалены</string>
+    <string name="translator_failed">Перевод не удался: %1$s</string>
+    <string name="translator_done">Мод перевода сгенерирован</string>
 </resources>
