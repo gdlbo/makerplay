@@ -13,6 +13,9 @@ data class ImportRequest(
 enum class ImportSourceKind {
     SAF_TREE,
     FILE_DIRECTORY,
+
+    /** Folder extracted from a ZIP/7z archive into the app cache. */
+    ARCHIVE_DIRECTORY,
 }
 
 enum class GameInstallMode {

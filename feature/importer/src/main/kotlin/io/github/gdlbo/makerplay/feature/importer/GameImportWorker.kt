@@ -56,6 +56,13 @@ class GameImportWorker(
                         allowedRoots = StorageRoots.available(applicationContext),
                     )
                 }
+
+                ImportSourceKind.ARCHIVE_DIRECTORY -> FileImportSource(
+                    root = File(sourceLocation),
+                    allowedRoots = listOf(
+                        File(applicationContext.cacheDir, ARCHIVE_IMPORT_DIRECTORY),
+                    ),
+                )
             }
             val progressReporter: suspend (ImportProgress) -> Unit = { progress ->
                 setProgress(
@@ -148,6 +155,7 @@ class GameImportWorker(
         const val TAG = "game-import"
         const val UNIQUE_WORK_NAME = "game-import-active"
         const val GAMES_DIRECTORY = "games"
+        const val ARCHIVE_IMPORT_DIRECTORY = "import-archive"
         const val IMPORT_CHANNEL_ID = "game_imports"
         const val KEY_SOURCE_KIND = "sourceKind"
         const val KEY_SOURCE_LOCATION = "sourceLocation"

@@ -9,7 +9,12 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -50,6 +55,7 @@ import io.github.gdlbo.makerplay.app.openFolderExternally
 import io.github.gdlbo.makerplay.app.ui.MakerPlayTheme
 import io.github.gdlbo.makerplay.feature.importer.StorageRoots
 import io.github.gdlbo.makerplay.feature.importer.GameInstallMode
+import io.github.gdlbo.makerplay.model.GameSummary
 import io.github.gdlbo.makerplay.feature.importer.ui.StorageBrowserScreen
 import io.github.gdlbo.makerplay.feature.library.LibraryScreen
 import io.github.gdlbo.makerplay.feature.library.R
@@ -123,6 +129,48 @@ fun MakerPlayApp(graph: AppGraph) {
             }
     }
 
+    var pendingArchiveUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var archivePassword by remember { mutableStateOf("") }
+    val archivePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+        onResult = { uri ->
+            if (uri != null) {
+                archivePassword = ""
+                pendingArchiveUri = uri
+            }
+        },
+    )
+    fun shareExportedGame(game: GameSummary, archive: File?) {
+        val appContext = context.applicationContext
+        if (archive == null) {
+            Toast.makeText(
+                context,
+                appContext.getString(R.string.export_game_failed),
+                Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.export",
+            archive,
+        )
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "application/zip"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(
+                Intent.EXTRA_SUBJECT,
+                appContext.getString(R.string.export_game_share_title, game.title),
+            )
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(
+            Intent.createChooser(
+                share,
+                appContext.getString(R.string.export_game_share_title, game.title),
+            ),
+        )
+    }
     val directoryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
         onResult = { uri ->
@@ -198,45 +246,13 @@ fun MakerPlayApp(graph: AppGraph) {
                         onExport = { game ->
                             scope.launch(Dispatchers.IO) {
                                 val archive = graph.exportCopiedGame(game)
-                                val appContext = context.applicationContext
-                                launch(Dispatchers.Main) {
-                                    if (archive == null) {
-                                        Toast.makeText(
-                                            context,
-                                            appContext.getString(
-                                                R.string.export_game_failed,
-                                            ),
-                                            Toast.LENGTH_SHORT,
-                                        ).show()
-                                        return@launch
-                                    }
-                                    val uri = FileProvider.getUriForFile(
-                                        context,
-                                        "${context.packageName}.export",
-                                        archive,
-                                    )
-                                    val share = Intent(Intent.ACTION_SEND).apply {
-                                        type = "application/zip"
-                                        putExtra(Intent.EXTRA_STREAM, uri)
-                                        putExtra(
-                                            Intent.EXTRA_SUBJECT,
-                                            appContext.getString(
-                                                R.string.export_game_share_title,
-                                                game.title,
-                                            ),
-                                        )
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    context.startActivity(
-                                        Intent.createChooser(
-                                            share,
-                                            appContext.getString(
-                                                R.string.export_game_share_title,
-                                                game.title,
-                                            ),
-                                        ),
-                                    )
-                                }
+                                launch(Dispatchers.Main) { shareExportedGame(game, archive) }
+                            }
+                        },
+                        onExportDecrypted = { game ->
+                            scope.launch(Dispatchers.IO) {
+                                val archive = graph.exportDecryptedGame(game)
+                                launch(Dispatchers.Main) { shareExportedGame(game, archive) }
                             }
                         },
                         onReorderGames = graph.catalog::reorderGames,
@@ -254,6 +270,15 @@ fun MakerPlayApp(graph: AppGraph) {
                         initialInstallMode = defaultInstallMode,
                         onRequestFullStorageAccess = ::requestFullStorageAccess,
                         onUseSystemPicker = { directoryPicker.launch(null) },
+                        onUseArchivePicker = {
+                            archivePicker.launch(
+                                arrayOf(
+                                    "application/zip",
+                                    "application/x-7z-compressed",
+                                    "application/octet-stream",
+                                ),
+                            )
+                        },
                         onInstallDirectory = { directory, installMode ->
                             requestNotificationPermissionIfNeeded()
                             graph.importCoordinator.enqueueFile(directory, installMode)
@@ -478,6 +503,99 @@ fun MakerPlayApp(graph: AppGraph) {
                 }
             }
         }
+    pendingArchiveUri?.let { archiveUri ->
+        AlertDialog(
+            onDismissRequest = { pendingArchiveUri = null },
+            title = {
+                Text(
+                    stringResource(
+                        io.github.gdlbo.makerplay.feature.importer.R.string.archive_password_title,
+                    ),
+                )
+            },
+            text = {
+                androidx.compose.foundation.layout.Column {
+                    Text(
+                        stringResource(
+                            io.github.gdlbo.makerplay.feature.importer.R.string.archive_password_hint,
+                        ),
+                    )
+                    OutlinedTextField(
+                        value = archivePassword,
+                        onValueChange = { archivePassword = it },
+                        label = {
+                            Text(
+                                stringResource(
+                                    io.github.gdlbo.makerplay.feature.importer.R.string
+                                        .archive_password_label,
+                                ),
+                            )
+                        },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val password = archivePassword
+                        pendingArchiveUri = null
+                        archivePassword = ""
+                        requestNotificationPermissionIfNeeded()
+                        scope.launch(Dispatchers.IO) {
+                            val appContext = context.applicationContext
+                            val extracted = runCatching {
+                                val spool = File(
+                                    appContext.cacheDir,
+                                    "import-archive-spool-${System.nanoTime()}",
+                                )
+                                appContext.contentResolver.openInputStream(archiveUri)
+                                    ?.use { input ->
+                                        spool.outputStream().use { output ->
+                                            input.copyTo(output)
+                                        }
+                                    } ?: error("archive is unreadable")
+                                try {
+                                    graph.extractArchiveForImport(spool, password)
+                                } finally {
+                                    spool.delete()
+                                }
+                            }
+                            launch(Dispatchers.Main) {
+                                extracted.onSuccess { directory ->
+                                    graph.importCoordinator.enqueueArchiveDirectory(directory)
+                                    navController.popBackStack()
+                                }.onFailure { failure ->
+                                    Toast.makeText(
+                                        context,
+                                        failure.message ?: appContext.getString(
+                                            io.github.gdlbo.makerplay.feature.importer.R.string
+                                                .archive_import_failed,
+                                        ),
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                }
+                            }
+                        }
+                    },
+                ) {
+                    Text(
+                        stringResource(
+                            io.github.gdlbo.makerplay.feature.importer.R.string
+                                .archive_import_confirm,
+                        ),
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingArchiveUri = null }) {
+                    Text(stringResource(android.R.string.cancel))
+                }
+            },
+        )
+    }
+
     }
 }
 

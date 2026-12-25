@@ -62,6 +62,7 @@ internal fun GameCard(
     onClearWebData: () -> Unit,
     canExport: Boolean = false,
     onExport: () -> Unit = {},
+    onExportDecrypted: () -> Unit = {},
     canShowFolder: Boolean = false,
     onShowInFileManager: () -> Unit = {},
     onOpenInExternalFileManager: () -> Unit = {},
@@ -168,6 +169,7 @@ internal fun GameCard(
                     onSettings = onSettings,
                     canExport = canExport,
                     onExport = onExport,
+                    onExportDecrypted = onExportDecrypted,
                     canShowFolder = canShowFolder,
                     onShowInFileManager = onShowInFileManager,
                     onOpenInExternalFileManager = onOpenInExternalFileManager,
@@ -250,6 +252,7 @@ private fun GameActionsMenu(
     onSettings: () -> Unit,
     canExport: Boolean,
     onExport: () -> Unit,
+    onExportDecrypted: () -> Unit,
     canShowFolder: Boolean,
     onShowInFileManager: () -> Unit,
     onOpenInExternalFileManager: () -> Unit,
@@ -306,6 +309,16 @@ private fun GameActionsMenu(
                     onClick = {
                         onExpandedChange(false)
                         onExport()
+                    },
+                )
+            }
+            if (canExport) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.export_decrypted_game)) },
+                    leadingIcon = { Icon(Icons.Default.Share, contentDescription = null) },
+                    onClick = {
+                        onExpandedChange(false)
+                        onExportDecrypted()
                     },
                 )
             }

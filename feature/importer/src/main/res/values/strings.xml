@@ -21,6 +21,12 @@
     <string name="no_storage_locations_description">No readable shared storage is available</string>
     <string name="open_this_folder_directly">Add this folder</string>
     <string name="use_system_picker">Use system folder picker</string>
+    <string name="import_archive">Import ZIP/7z archive</string>
+    <string name="archive_password_title">Archive password</string>
+    <string name="archive_password_hint">Leave empty if the archive has no password</string>
+    <string name="archive_password_label">Password</string>
+    <string name="archive_import_confirm">Extract and import</string>
+    <string name="archive_import_failed">Could not extract this archive</string>
     <string name="storage_access_title">Find your game folder</string>
     <string name="storage_access_description">Allow storage access to browse RPG Maker folders directly. Imported games are copied into private app storage; originals are never changed</string>
     <string name="open_storage_settings">Open storage access settings</string>

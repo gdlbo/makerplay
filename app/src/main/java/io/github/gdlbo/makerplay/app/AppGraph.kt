@@ -29,6 +29,7 @@ import io.github.gdlbo.makerplay.runtime.api.RuntimeScaleMode
 import io.github.gdlbo.makerplay.runtime.api.RuntimeSettings
 import io.github.gdlbo.makerplay.runtime.api.SUPPORTED_FPS_LIMITS
 import io.github.gdlbo.makerplay.runtime.wolf.WolfRuntimeBackend
+import io.github.gdlbo.makerplay.runtime.webview.NativeGameTools
 import io.github.gdlbo.makerplay.runtime.webview.WebViewRuntimeBackend
 import java.io.File
 import java.nio.file.Files
@@ -255,6 +256,65 @@ class AppGraph(context: Context) {
         }.getOrNull()
     }
 
+    /**
+     * Extracts a ZIP/7z game archive into cache and returns the extracted
+     * folder for the regular folder-import pipeline. The password is used in
+     * memory only. Throws IllegalArgumentException with the native reason
+     * (unsupported format, wrong password, unsafe entry paths).
+     */
+    fun extractArchiveForImport(archive: File, password: String?): File {
+        val destination = File(
+            appContext.cacheDir,
+            "import-archive/${java.util.UUID.randomUUID()}",
+        )
+        try {
+            NativeGameTools.extractArchive(archive, destination, password)
+        } catch (failure: Throwable) {
+            destination.deleteRecursively()
+            throw failure
+        }
+        return destination
+    }
+
+    /**
+     * Exports a copy of the game with encrypted MV/MZ assets decrypted to
+     * plain .png/.ogg/.m4a names. The installed game is never modified.
+     */
+    fun exportDecryptedGame(game: GameSummary): File? {
+        if (!canExportGame(game.id)) return null
+        val gameDirectory = gameStore.findIndexDirectory(game.id) ?: return null
+        val key = readEncryptionKey(gameDirectory) ?: EMPTY_ENCRYPTION_KEY
+        val decryptedRoot = File(appContext.cacheDir, "decrypted/${game.id}")
+        val decryptedGame = File(decryptedRoot, "game")
+        val savesDirectory = File(appContext.filesDir, "saves/${game.id}")
+            .takeIf { it.isDirectory }
+        val exportRoot = File(appContext.cacheDir, EXPORT_CACHE_DIRECTORY).apply { mkdirs() }
+        val fileName = CopiedGameExporter.sanitizeFileName(game.title, game.id)
+            .removeSuffix(".zip") + "-decrypted.zip"
+        val output = File(exportRoot, fileName)
+        return runCatching {
+            decryptedRoot.deleteRecursively()
+            NativeGameTools.decryptCopyTree(gameDirectory, decryptedGame, key)
+            CopiedGameExporter.packageZip(decryptedGame, savesDirectory, output)
+        }.getOrNull()
+    }
+
+    private fun readEncryptionKey(gameDirectory: File): String? {
+        val candidates = listOf(
+            "www/data/System.json",
+            "data/System.json",
+            "www/System.json",
+            "System.json",
+        )
+        for (relative in candidates) {
+            val file = File(gameDirectory, relative)
+            if (!file.isFile || file.length() > MAX_SYSTEM_JSON_BYTES) continue
+            val text = runCatching { file.readText() }.getOrNull() ?: continue
+            ENCRYPTION_KEY_PATTERN.find(text)?.groupValues?.getOrNull(1)?.let { return it }
+        }
+        return null
+    }
+
     private fun readRuntimeSettings(prefix: String = ""): RuntimeSettings = RuntimeSettings(
         orientation = preferences.enum(prefix + ORIENTATION, RuntimeOrientation.LANDSCAPE),
         scaleMode = preferences.enum(prefix + SCALE_MODE, RuntimeScaleMode.FIT),
@@ -389,6 +449,13 @@ class AppGraph(context: Context) {
         const val MODULE_DIAGNOSTICS = "runtime_module_diagnostics"
         const val USE_COMMON_SETTINGS = "use_common_settings"
         const val FPS_AUTO = -1
+        const val MAX_SYSTEM_JSON_BYTES = 4L * 1024 * 1024
+
+        // MD5 of the empty string: the key RPG Maker uses when the project
+        // encryption key was left blank.
+        const val EMPTY_ENCRYPTION_KEY = "d41d8cd98f00b204e9800998ecf8427e"
+        val ENCRYPTION_KEY_PATTERN =
+            Regex("\"encryptionKey\"\\s*:\\s*\"([0-9a-fA-F]{32})\"")
         val RUNTIME_SETTING_KEYS = listOf(
             ORIENTATION,
             SCALE_MODE,

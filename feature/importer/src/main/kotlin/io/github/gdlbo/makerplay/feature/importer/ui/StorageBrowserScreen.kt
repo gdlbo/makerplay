@@ -56,6 +56,7 @@ fun StorageBrowserScreen(
     initialDirectoryPath: String,
     onRequestFullStorageAccess: () -> Unit,
     onUseSystemPicker: () -> Unit,
+    onUseArchivePicker: (() -> Unit)? = null,
     onInstallDirectory: (File, GameInstallMode) -> Unit,
     onSelectDirectory: ((File) -> Unit)? = null,
     initialInstallMode: GameInstallMode = GameInstallMode.COPY,
@@ -245,6 +246,21 @@ fun StorageBrowserScreen(
                             stringResource(R.string.use_system_picker),
                             Modifier.padding(start = 8.dp)
                         )
+                    }
+                    if (onUseArchivePicker != null) {
+                        FilledTonalButton(
+                            onClick = onUseArchivePicker,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(bottom = 8.dp),
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null)
+                            Text(
+                                stringResource(R.string.import_archive),
+                                Modifier.padding(start = 8.dp)
+                            )
+                        }
                     }
                 }
             }

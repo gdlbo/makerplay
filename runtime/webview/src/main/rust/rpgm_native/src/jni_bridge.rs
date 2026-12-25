@@ -366,3 +366,81 @@ pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_webview_nativebrid
     })
     .resolve::<ThrowRuntimeExAndDefault>()
 }
+
+fn string_result(
+    env: &mut Env,
+    result: Result<String, &'static str>,
+) -> jni::sys::jstring {
+    match result {
+        Ok(value) => match env.new_string(&value) {
+            Ok(text) => text.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        },
+        Err(message) => {
+            throw_illegal_argument(env, message);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Extracts a ZIP/7z archive (password may be empty) into a destination
+/// folder. Returns `files:writtenBytes`.
+#[no_mangle]
+pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_webview_nativebridge_RpgmNative_nativeExtractArchive<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    archive_path: JString<'local>,
+    destination_path: JString<'local>,
+    password: JString<'local>,
+) -> jni::sys::jstring {
+    env.with_env(|env| -> jni::errors::Result<jni::sys::jstring> {
+        let archive = archive_path.try_to_string(env).unwrap_or_default();
+        let destination = destination_path.try_to_string(env).unwrap_or_default();
+        let password = password.try_to_string(env).unwrap_or_default();
+        let result = crate::archive::extract_archive(
+            std::path::Path::new(&archive),
+            std::path::Path::new(&destination),
+            Some(password.as_str()),
+        )
+        .map(|report| format!("{}:{}", report.files, report.written_bytes))
+        .map_err(|err| err.message);
+        Ok(string_result(env, result))
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// Copies a game tree with MV/MZ assets decrypted; originals are untouched.
+/// Returns `decrypted:copied:skipped:writtenBytes`.
+#[no_mangle]
+pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_webview_nativebridge_RpgmNative_nativeDecryptCopyTree<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    root_path: JString<'local>,
+    destination_path: JString<'local>,
+    hex_key: JString<'local>,
+) -> jni::sys::jstring {
+    env.with_env(|env| -> jni::errors::Result<jni::sys::jstring> {
+        let root = root_path.try_to_string(env).unwrap_or_default();
+        let destination = destination_path.try_to_string(env).unwrap_or_default();
+        let hex = hex_key.try_to_string(env).unwrap_or_default();
+        let result = parse_hex_key(&hex).and_then(|key| {
+            crate::decrypt_copy::decrypt_copy_tree(
+                std::path::Path::new(&root),
+                std::path::Path::new(&destination),
+                &key,
+            )
+            .map(|report| {
+                format!(
+                    "{}:{}:{}:{}",
+                    report.decrypted_files,
+                    report.copied_files,
+                    report.skipped_files,
+                    report.written_bytes
+                )
+            })
+            .map_err(|err| err.message)
+        });
+        Ok(string_result(env, result))
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}

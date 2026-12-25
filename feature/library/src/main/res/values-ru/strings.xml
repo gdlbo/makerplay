@@ -11,6 +11,7 @@
     <string name="open_in_file_manager">Открыть в файлах</string>
     <string name="open_folder_failed">Не удалось открыть эту папку</string>
     <string name="export_game">Экспорт игры</string>
+    <string name="export_decrypted_game">Экспорт расшифрованной копии</string>
     <string name="export_game_share_title">Экспорт %1$s</string>
     <string name="export_game_failed">Не удалось экспортировать игру</string>
     <string name="game_artwork">Обложка %1$s</string>

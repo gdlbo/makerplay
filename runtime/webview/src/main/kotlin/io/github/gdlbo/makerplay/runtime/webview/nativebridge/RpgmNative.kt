@@ -82,6 +82,22 @@ internal object RpgmNative {
     @JvmStatic
     external fun nativeListFiles(rootPath: String): Array<String>
 
+    /** Extracts ZIP/7z (password may be empty). Returns `files:writtenBytes`. */
+    @JvmStatic
+    external fun nativeExtractArchive(
+        archivePath: String,
+        destinationPath: String,
+        password: String,
+    ): String
+
+    /** Decrypt-copies a game tree. Returns `decrypted:copied:skipped:writtenBytes`. */
+    @JvmStatic
+    external fun nativeDecryptCopyTree(
+        rootPath: String,
+        destinationPath: String,
+        hexKey: String,
+    ): String
+
     /**
      * Area-average downscale of premultiplied RGBA pixels, split across
      * native worker threads. Returns null when the library is unavailable

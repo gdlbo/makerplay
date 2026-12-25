@@ -12,6 +12,7 @@
     <string name="open_in_file_manager">Open in Files</string>
     <string name="open_folder_failed">Could not open this folder</string>
     <string name="export_game">Export game</string>
+    <string name="export_decrypted_game">Export decrypted copy</string>
     <string name="export_game_share_title">Export %1$s</string>
     <string name="export_game_failed">Could not export this game</string>
     <string name="game_artwork">Artwork for %1$s</string>

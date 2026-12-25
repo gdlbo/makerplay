@@ -56,6 +56,20 @@ class ImportCoordinator(
             .onFailure { reportFailure(appContext.getString(R.string.selected_folder_unavailable)) }
     }
 
+    /** Imports a folder already extracted from an archive into the app cache. */
+    fun enqueueArchiveDirectory(directory: File) {
+        runCatching { directory.canonicalPath }
+            .onSuccess { path ->
+                enqueue(
+                    sourceKind = ImportSourceKind.ARCHIVE_DIRECTORY,
+                    sourceLocation = path,
+                    persistedUri = null,
+                    installMode = GameInstallMode.COPY,
+                )
+            }
+            .onFailure { reportFailure(appContext.getString(R.string.selected_folder_unavailable)) }
+    }
+
     private fun rejectDuplicate(location: String): Boolean {
         catalog.refresh()
         val existing = catalog.findGameBySource(location) ?: return false

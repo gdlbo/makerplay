@@ -20,6 +20,12 @@
     <string name="no_storage_locations_description">Нет доступного общего хранилища для чтения</string>
     <string name="open_this_folder_directly">Добавить эту папку</string>
     <string name="use_system_picker">Открыть системный выбор папки</string>
+    <string name="import_archive">Импорт ZIP/7z архива</string>
+    <string name="archive_password_title">Пароль архива</string>
+    <string name="archive_password_hint">Оставьте пустым, если архив без пароля</string>
+    <string name="archive_password_label">Пароль</string>
+    <string name="archive_import_confirm">Распаковать и импортировать</string>
+    <string name="archive_import_failed">Не удалось распаковать этот архив</string>
     <string name="storage_access_title">Найдите папку с игрой</string>
     <string name="storage_access_description">Разрешите доступ к хранилищу, чтобы открывать папки RPG Maker. Импортированные игры копируются в хранилище приложения, исходные файлы не изменяются</string>
     <string name="open_storage_settings">Открыть настройки доступа к хранилищу</string>
