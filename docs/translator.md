@@ -1,12 +1,24 @@
 # Built-in translator
 
 MakerPlay can machine-translate RPG Maker MV/MZ games through any
-OpenAI-compatible chat-completions endpoint (OpenAI, OpenRouter, DeepSeek,
-Groq, or a local LM Studio / Ollama / llama.cpp server). Configure it in
-Settings → Translator: provider preset or a custom base URL, API key
-(stored encrypted with an Android Keystore key), model, game language
-(auto-detect by default), target language, an optional glossary
-(`original = translation` per line) and extra style instructions.
+OpenAI-compatible endpoint (OpenAI, OpenRouter, DeepSeek, Groq, or a local
+LM Studio / Ollama / llama.cpp server). Requests use the Responses API by
+default (`store=false`; batches are independent, no conversation is kept)
+and fall back to chat completions on endpoints that do not implement it.
+Presets default to current cheap models (`gpt-6-luna`, `deepseek-flash`,
+`openai/gpt-oss-20b` on Groq). Configure it in Settings → Translator:
+provider preset or a custom base URL, API key (stored encrypted with an
+Android Keystore key), model, context limit and output limit in tokens,
+reasoning effort (off by default; provider default, minimal, low, medium,
+high, xhigh and max are offered, clamped or stepped down to what the
+endpoint and model accept), game language (auto-detect by default),
+target language, an optional
+glossary (`original = translation` per line) and extra style instructions.
+Batches are sized from the limits: estimated prompt + batch input +
+reserved output must fit the context window, the expected answer must fit
+the output cap, and the cap is sent to the provider
+(`max_output_tokens`); a batch that still hits a provider limit is split
+and retried smaller.
 "Test connection" checks the endpoint and lists its models.
 
 Nothing is sent anywhere until translation is enabled for a game or a

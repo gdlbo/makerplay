@@ -65,6 +65,8 @@ internal fun ColumnScope.TranslatorSettingsSection(
                     config.copy(
                         baseUrl = preset.baseUrl.ifBlank { config.baseUrl },
                         model = preset.defaultModel.ifBlank { config.model },
+                        contextLimitTokens = preset.contextLimitTokens,
+                        maxOutputTokens = preset.maxOutputTokens,
                     ),
                 )
             },
@@ -85,6 +87,46 @@ internal fun ColumnScope.TranslatorSettingsSection(
             title = stringResource(R.string.translator_model),
             value = config.model,
             onValueChange = { onConfigChange(config.copy(model = it)) },
+        )
+        TextSetting(
+            title = stringResource(R.string.translator_context_limit),
+            value = config.contextLimitTokens.toString(),
+            description = stringResource(R.string.translator_context_limit_hint),
+            onValueChange = { value ->
+                value.filter { it.isDigit() }.toIntOrNull()
+                    ?.coerceIn(2_048, 4_000_000)
+                    ?.let { onConfigChange(config.copy(contextLimitTokens = it)) }
+            },
+        )
+        TextSetting(
+            title = stringResource(R.string.translator_output_limit),
+            value = config.maxOutputTokens.toString(),
+            description = stringResource(R.string.translator_output_limit_hint),
+            onValueChange = { value ->
+                value.filter { it.isDigit() }.toIntOrNull()
+                    ?.coerceIn(256, 1_000_000)
+                    ?.let { onConfigChange(config.copy(maxOutputTokens = it)) }
+            },
+        )
+        ChoiceSetting(
+            title = stringResource(R.string.translator_reasoning),
+            values = TranslatorConfig.REASONING_EFFORTS,
+            selected = config.reasoningEffort,
+            label = { effort ->
+                stringResource(
+                    when (effort) {
+                        "default" -> R.string.translator_reasoning_default
+                        "none" -> R.string.translator_reasoning_none
+                        "minimal" -> R.string.translator_reasoning_minimal
+                        "low" -> R.string.translator_reasoning_low
+                        "medium" -> R.string.translator_reasoning_medium
+                        "high" -> R.string.translator_reasoning_high
+                        "xhigh" -> R.string.translator_reasoning_xhigh
+                        else -> R.string.translator_reasoning_max
+                    },
+                )
+            },
+            onSelected = { onConfigChange(config.copy(reasoningEffort = it)) },
         )
         ChoiceSetting(
             title = stringResource(R.string.translator_source_language),

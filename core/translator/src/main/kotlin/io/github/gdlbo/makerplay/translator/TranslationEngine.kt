@@ -146,6 +146,18 @@ class TranslationEngine(
             ) {
                 throw failure
             }
+            // Estimate was off and the provider hit a context/output limit:
+            // split and retry smaller instead of losing the whole batch.
+            if (batch.size > 1 && isLimitFailure(failure)) {
+                val half = batch.size / 2
+                val first = translateBatch(batch.subList(0, half), config, contexts)
+                val second = translateBatch(batch.subList(half, batch.size), config, contexts)
+                return BatchOutcome(
+                    first.translations + second.translations,
+                    first.translated + second.translated,
+                    first.failed + second.failed,
+                )
+            }
             return BatchOutcome(batch.associateWith { it }, translated = 0, failed = batch.size)
         }
         val translations = HashMap<String, String>(batch.size)
@@ -168,24 +180,61 @@ class TranslationEngine(
         return BatchOutcome(translations, translated, failed)
     }
 
+    private fun isLimitFailure(failure: TranslatorException): Boolean {
+        val message = failure.message.orEmpty().lowercase()
+        return listOf(
+            "context", "too long", "maximum", "token limit", "output token",
+            "max_output_tokens", "max_tokens", "length",
+        ).any { it in message }
+    }
+
     private fun chunk(texts: List<String>, config: TranslatorConfig): List<List<String>> {
+        // A batch must fit the context window (prompt + input + reserved
+        // output) and produce an answer inside the output cap: translated
+        // text is roughly the source size, plus JSON overhead per item.
+        val inputBudget = config.batchInputTokenBudget()
+        // Reasoning tokens come out of the same output cap as the answer.
+        val answerShare = when (config.reasoningEffort) {
+            "none", "default" -> 0.9
+            "minimal", "low" -> 0.75
+            "medium" -> 0.6
+            "high" -> 0.45
+            else -> 0.3
+        }
+        val outputBudget = (config.maxOutputTokens * answerShare).toInt()
         val batches = mutableListOf<List<String>>()
         var current = mutableListOf<String>()
         var currentChars = 0
+        var currentInputTokens = 0
+        var currentOutputTokens = 0
         for (text in texts) {
             val length = text.length
+            val inputTokens = TranslatorConfig.estimateTokens(text) + ITEM_OVERHEAD_TOKENS
+            val outputTokens = (TranslatorConfig.estimateTokens(text) * 1.4).toInt() +
+                ITEM_OVERHEAD_TOKENS
             if (current.isNotEmpty() &&
                 (current.size >= config.batchSize ||
-                    currentChars + length > config.maxCharsPerBatch)
+                    currentChars + length > config.maxCharsPerBatch ||
+                    currentInputTokens + inputTokens > inputBudget ||
+                    currentOutputTokens + outputTokens > outputBudget)
             ) {
                 batches += current
                 current = mutableListOf()
                 currentChars = 0
+                currentInputTokens = 0
+                currentOutputTokens = 0
             }
             current += text
             currentChars += length
+            currentInputTokens += inputTokens
+            currentOutputTokens += outputTokens
         }
         if (current.isNotEmpty()) batches += current
         return batches
+    }
+
+    private companion object {
+        /** JSON wrapper, id and context hint around one string. */
+        const val ITEM_OVERHEAD_TOKENS = 16
     }
 }

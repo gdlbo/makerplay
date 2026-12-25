@@ -5,9 +5,11 @@ import java.net.URI
 /**
  * Connection and behaviour settings for the built-in translator.
  *
- * The provider is any OpenAI-compatible chat-completions endpoint: OpenAI,
- * OpenRouter, DeepSeek, a local LM Studio / Ollama / llama.cpp server, and so
- * on. [baseUrl] is the API root (`https://api.openai.com/v1`); a trailing
+ * The provider is any OpenAI-compatible endpoint: OpenAI, OpenRouter,
+ * DeepSeek, a local LM Studio / Ollama / llama.cpp server, and so on.
+ * Requests go to the Responses API first and fall back to chat completions
+ * on endpoints that do not implement it. [baseUrl] is the API root
+ * (`https://api.openai.com/v1`); a trailing `/responses` or
  * `/chat/completions` pasted by the user is stripped during normalization.
  */
 data class TranslatorConfig(
@@ -19,12 +21,25 @@ data class TranslatorConfig(
     /** ISO code of the language to translate into. */
     val targetLanguage: String = "ru",
     val temperature: Double = 0.2,
-    /** Maximum strings per chat-completions request. */
+    /** Maximum strings per request. */
     val batchSize: Int = 40,
     /** Maximum source characters per request; batches split earlier when hit. */
     val maxCharsPerBatch: Int = 12_000,
     /** Requests in flight at once during a bulk (mod generation) run. */
     val parallelBatches: Int = 2,
+    /**
+     * Model context window in tokens. Batches are sized so the estimated
+     * prompt + batch + reserved output stays inside it.
+     */
+    val contextLimitTokens: Int = DEFAULT_CONTEXT_LIMIT_TOKENS,
+    /** Hard cap on generated tokens per request, sent to the provider. */
+    val maxOutputTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS,
+    /**
+     * Reasoning effort: one of [REASONING_EFFORTS]. Translation rarely needs
+     * thinking, so the default is off; providers that cannot disable it get
+     * their lowest level, and unsupported levels step down automatically.
+     */
+    val reasoningEffort: String = DEFAULT_REASONING_EFFORT,
     /** Exact source -> translation overrides, also sent to the model as a glossary. */
     val glossary: Map<String, String> = emptyMap(),
     /** Extra user instructions appended to the system prompt. */
@@ -35,16 +50,28 @@ data class TranslatorConfig(
         require(maxCharsPerBatch in 500..200_000) { "maxCharsPerBatch is out of range" }
         require(parallelBatches in 1..8) { "parallelBatches must be between 1 and 8" }
         require(temperature in 0.0..2.0) { "temperature must be between 0 and 2" }
+        require(contextLimitTokens in 2_048..4_000_000) {
+            "contextLimitTokens is out of range"
+        }
+        require(maxOutputTokens in 256..1_000_000) { "maxOutputTokens is out of range" }
+        require(reasoningEffort in REASONING_EFFORTS) {
+            "reasoningEffort must be one of $REASONING_EFFORTS"
+        }
     }
 
-    /** API root without a trailing slash or `/chat/completions` suffix. */
+    /** API root without a trailing slash or endpoint suffix. */
     fun normalizedBaseUrl(): String {
         var url = baseUrl.trim().trimEnd('/')
-        if (url.endsWith("/chat/completions", ignoreCase = true)) {
-            url = url.dropLast("/chat/completions".length).trimEnd('/')
+        for (suffix in listOf("/chat/completions", "/responses")) {
+            if (url.endsWith(suffix, ignoreCase = true)) {
+                url = url.dropLast(suffix.length).trimEnd('/')
+                break
+            }
         }
         return url
     }
+
+    fun responsesUrl(): String = normalizedBaseUrl() + "/responses"
 
     fun chatCompletionsUrl(): String = normalizedBaseUrl() + "/chat/completions"
 
@@ -69,6 +96,9 @@ data class TranslatorConfig(
                 problems += "Plain http:// is only allowed for local servers " +
                     "(localhost or a private network address)"
         }
+        if (maxOutputTokens >= contextLimitTokens) {
+            problems += "Output token limit must be smaller than the context limit"
+        }
         if (model.isBlank()) problems += "Model name is empty"
         if (targetLanguage.isBlank()) problems += "Target language is not selected"
         if (apiKey.isBlank() && uri != null && !isLocalHost(uri.host.orEmpty())) {
@@ -79,10 +109,53 @@ data class TranslatorConfig(
 
     fun isUsable(): Boolean = validationProblems().isEmpty()
 
+    /**
+     * Estimated input-token budget for one batch: the context window minus
+     * the reserved output and the static prompt (instructions, glossary,
+     * custom prompt), with headroom for estimate error.
+     */
+    fun batchInputTokenBudget(): Int {
+        val promptTokens = estimateTokens(customPrompt) +
+            glossary.entries.sumOf { estimateTokens(it.key) + estimateTokens(it.value) + 4 } +
+            PROMPT_RESERVE_TOKENS
+        return (contextLimitTokens - maxOutputTokens - promptTokens)
+            .coerceAtLeast(MIN_BATCH_INPUT_TOKENS)
+    }
+
     companion object {
         const val DEFAULT_BASE_URL = "https://api.openai.com/v1"
-        const val DEFAULT_MODEL = "gpt-4o-mini"
+        const val DEFAULT_MODEL = "gpt-6-luna"
         const val SOURCE_AUTO = "auto"
+        const val DEFAULT_CONTEXT_LIMIT_TOKENS = 128_000
+        const val DEFAULT_MAX_OUTPUT_TOKENS = 8_192
+        const val DEFAULT_REASONING_EFFORT = "none"
+
+        /** Effort ladder, lowest first; "default" sends nothing. */
+        val REASONING_EFFORTS = listOf(
+            "default", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+        )
+        private const val PROMPT_RESERVE_TOKENS = 2_048
+        private const val MIN_BATCH_INPUT_TOKENS = 512
+
+        /**
+         * Conservative token estimate without a tokenizer: CJK characters
+         * are about one token each, everything else about three to four
+         * characters per token. Overestimating is the safe direction here.
+         */
+        fun estimateTokens(text: String): Int {
+            var tokens = 0.0
+            for (char in text) {
+                tokens += if (char.code in 0x2E80..0x9FFF ||
+                    char.code in 0xF900..0xFAFF ||
+                    char.code in 0xAC00..0xD7AF
+                ) {
+                    1.0
+                } else {
+                    0.34
+                }
+            }
+            return kotlin.math.ceil(tokens).toInt()
+        }
 
         /** True for loopback and RFC1918 / link-local hosts (local LLM servers). */
         fun isLocalHost(host: String): Boolean {
@@ -111,22 +184,28 @@ data class TranslatorPreset(
     val baseUrl: String,
     val defaultModel: String,
     val requiresApiKey: Boolean = true,
+    /** Context window of the preset's default model, in tokens. */
+    val contextLimitTokens: Int = TranslatorConfig.DEFAULT_CONTEXT_LIMIT_TOKENS,
+    /** Per-request output cap applied with the preset. */
+    val maxOutputTokens: Int = TranslatorConfig.DEFAULT_MAX_OUTPUT_TOKENS,
 )
 
 val TRANSLATOR_PRESETS: List<TranslatorPreset> = listOf(
-    TranslatorPreset("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
+    TranslatorPreset("openai", "OpenAI", "https://api.openai.com/v1", "gpt-6-luna", contextLimitTokens = 1_050_000),
     TranslatorPreset(
         "openrouter",
         "OpenRouter",
         "https://openrouter.ai/api/v1",
-        "openai/gpt-4o-mini",
+        "openai/gpt-6-luna",
+        contextLimitTokens = 1_050_000,
     ),
-    TranslatorPreset("deepseek", "DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
+    TranslatorPreset("deepseek", "DeepSeek", "https://api.deepseek.com/v1", "deepseek-flash", contextLimitTokens = 1_000_000),
     TranslatorPreset(
         "groq",
         "Groq",
         "https://api.groq.com/openai/v1",
-        "llama-3.3-70b-versatile",
+        "openai/gpt-oss-20b",
+        contextLimitTokens = 131_072,
     ),
     TranslatorPreset(
         "lmstudio",
@@ -134,6 +213,8 @@ val TRANSLATOR_PRESETS: List<TranslatorPreset> = listOf(
         "http://127.0.0.1:1234/v1",
         "",
         requiresApiKey = false,
+        contextLimitTokens = 32_768,
+        maxOutputTokens = 4_096,
     ),
     TranslatorPreset(
         "ollama",
@@ -141,6 +222,8 @@ val TRANSLATOR_PRESETS: List<TranslatorPreset> = listOf(
         "http://127.0.0.1:11434/v1",
         "",
         requiresApiKey = false,
+        contextLimitTokens = 32_768,
+        maxOutputTokens = 4_096,
     ),
     TranslatorPreset("custom", "Custom", "", ""),
 )

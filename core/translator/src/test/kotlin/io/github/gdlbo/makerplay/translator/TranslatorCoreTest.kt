@@ -27,6 +27,16 @@ class TranslatorConfigTest {
             "http://127.0.0.1:1234/v1/chat/completions",
             TranslatorConfig(baseUrl = "http://127.0.0.1:1234/v1").chatCompletionsUrl(),
         )
+        assertEquals(
+            "https://api.openai.com/v1",
+            TranslatorConfig(
+                baseUrl = "https://api.openai.com/v1/responses",
+            ).normalizedBaseUrl(),
+        )
+        assertEquals(
+            "https://api.openai.com/v1/responses",
+            TranslatorConfig().responsesUrl(),
+        )
     }
 
     @Test
@@ -46,6 +56,22 @@ class TranslatorConfigTest {
         assertTrue(TranslatorConfig.isLocalHost("172.16.0.5"))
         assertFalse(TranslatorConfig.isLocalHost("172.32.0.5"))
         assertFalse(TranslatorConfig.isLocalHost("8.8.8.8"))
+    }
+
+    @Test
+    fun `presets use current cheap models and limits`() {
+        assertEquals("gpt-6-luna", TranslatorConfig.DEFAULT_MODEL)
+        val byId = TRANSLATOR_PRESETS.associateBy { it.id }
+        assertEquals("gpt-6-luna", byId.getValue("openai").defaultModel)
+        assertEquals("openai/gpt-6-luna", byId.getValue("openrouter").defaultModel)
+        assertEquals("deepseek-flash", byId.getValue("deepseek").defaultModel)
+        assertEquals("openai/gpt-oss-20b", byId.getValue("groq").defaultModel)
+        assertTrue(byId.getValue("openai").contextLimitTokens > 1_000_000)
+        assertTrue(
+            TranslatorConfig(contextLimitTokens = 4_096, maxOutputTokens = 8_192)
+                .validationProblems().isNotEmpty(),
+        )
+        assertTrue(TranslatorConfig.estimateTokens("こんにちは") >= 5)
     }
 
     @Test
@@ -103,6 +129,10 @@ class OpenAiCompatibleClientTest {
     private fun chatResponse(content: String): String =
         """{"choices":[{"message":{"role":"assistant","content":${jsonString(content)}}}]}"""
 
+    private fun responsesResponse(content: String): String =
+        """{"id":"resp_1","status":"completed","output":[{"type":"reasoning"},""" +
+            """{"type":"message","content":[{"type":"output_text","text":${jsonString(content)}}]}]}"""
+
     private fun jsonString(value: String): String =
         kotlinx.serialization.json.JsonPrimitive(value).toString()
 
@@ -111,28 +141,79 @@ class OpenAiCompatibleClientTest {
         var seenRequest: HttpRequest? = null
         val client = OpenAiCompatibleClient(transport = HttpTransport { request ->
             seenRequest = request
-            HttpResponse(200, chatResponse("""{"translations":["Привет","Мир"]}"""))
+            HttpResponse(200, responsesResponse("""{"translations":["Привет","Мир"]}"""))
         })
         val result = client.translateBatch(listOf("Hello", "World"), config())
         assertEquals(listOf("Привет", "Мир"), result)
         assertEquals("Bearer test-key", seenRequest?.headers?.get("Authorization"))
-        assertEquals("https://api.openai.com/v1/chat/completions", seenRequest?.url)
-        assertTrue(seenRequest?.body?.contains("response_format") == true)
+        assertEquals("https://api.openai.com/v1/responses", seenRequest?.url)
+        assertTrue(seenRequest?.body?.contains("\"text\"") == true)
+        assertTrue(seenRequest?.body?.contains("json_schema") == true)
+        assertTrue(seenRequest?.body?.contains("\"store\":false") == true)
+        assertTrue(seenRequest?.body?.contains("\"max_output_tokens\":8192") == true)
+        assertTrue(seenRequest?.body?.contains("\"effort\":\"none\"") == true)
     }
 
     @Test
-    fun `falls back when response_format is rejected`() = runBlocking {
+    fun `falls back when structured output is rejected`() = runBlocking {
         var calls = 0
         val client = OpenAiCompatibleClient(transport = HttpTransport { request ->
             calls++
-            if (request.body?.contains("response_format") == true) {
-                HttpResponse(400, """{"error":{"message":"response_format is not supported"}}""")
+            if (request.body?.contains("json_schema") == true) {
+                HttpResponse(400, """{"error":{"message":"text.format json_schema is not supported"}}""")
             } else {
-                HttpResponse(200, chatResponse("""["Привет"]"""))
+                HttpResponse(200, responsesResponse("""["Привет"]"""))
             }
         })
         assertEquals(listOf("Привет"), client.translateBatch(listOf("Hello"), config()))
         assertEquals(2, calls)
+    }
+
+    @Test
+    fun `falls back to chat completions and remembers it`() = runBlocking {
+        val urls = mutableListOf<String>()
+        val client = OpenAiCompatibleClient(transport = HttpTransport { request ->
+            urls += request.url
+            if (request.url.endsWith("/responses")) {
+                HttpResponse(404, """{"error":{"message":"not found"}}""")
+            } else {
+                HttpResponse(200, chatResponse("""{"translations":["Привет"]}"""))
+            }
+        })
+        assertEquals(listOf("Привет"), client.translateBatch(listOf("Hello"), config()))
+        assertEquals(listOf("Привет"), client.translateBatch(listOf("Hello"), config()))
+        assertEquals(
+            listOf(
+                "https://api.openai.com/v1/responses",
+                "https://api.openai.com/v1/chat/completions",
+                "https://api.openai.com/v1/chat/completions",
+            ),
+            urls,
+        )
+    }
+
+    @Test
+    fun `unsupported reasoning level steps down`() = runBlocking {
+        val efforts = mutableListOf<String?>()
+        val client = OpenAiCompatibleClient(transport = HttpTransport { request ->
+            val effort = Regex("\"effort\":\"([a-z]+)\"")
+                .find(request.body.orEmpty())?.groupValues?.get(1)
+            efforts += effort
+            if (effort == "max" || effort == "xhigh") {
+                HttpResponse(
+                    400,
+                    """{"error":{"message":"reasoning.effort unsupported value"}}""",
+                )
+            } else {
+                HttpResponse(200, responsesResponse("""{"translations":["ok"]}"""))
+            }
+        })
+        val result = client.translateBatch(
+            listOf("hi"),
+            config().copy(reasoningEffort = "max"),
+        )
+        assertEquals(listOf("ok"), result)
+        assertEquals(listOf("max", "xhigh", "high"), efforts)
     }
 
     @Test
@@ -193,9 +274,9 @@ class OpenAiCompatibleClientTest {
     @Test
     fun `test connection lists models and tolerates missing endpoint`() = runBlocking {
         val withModels = OpenAiCompatibleClient(transport = HttpTransport {
-            HttpResponse(200, """{"data":[{"id":"gpt-4o-mini"},{"id":"gpt-4o"}]}""")
+            HttpResponse(200, """{"data":[{"id":"gpt-6-luna"},{"id":"gpt-6.1-terra"}]}""")
         })
-        assertEquals(listOf("gpt-4o-mini", "gpt-4o"), withModels.testConnection(config()))
+        assertEquals(listOf("gpt-6-luna", "gpt-6.1-terra"), withModels.testConnection(config()))
         val withoutModels = OpenAiCompatibleClient(transport = HttpTransport {
             HttpResponse(404, "{}")
         })

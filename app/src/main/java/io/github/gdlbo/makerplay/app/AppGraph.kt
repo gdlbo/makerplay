@@ -82,6 +82,19 @@ class AppGraph(context: Context) {
                 TranslatorConfig.SOURCE_AUTO,
             ) ?: TranslatorConfig.SOURCE_AUTO,
             targetLanguage = preferences.getString(TRANSLATOR_TARGET_LANGUAGE, "ru") ?: "ru",
+            contextLimitTokens = preferences.getInt(
+                TRANSLATOR_CONTEXT_LIMIT,
+                TranslatorConfig.DEFAULT_CONTEXT_LIMIT_TOKENS,
+            ).coerceIn(2_048, 4_000_000),
+            maxOutputTokens = preferences.getInt(
+                TRANSLATOR_OUTPUT_LIMIT,
+                TranslatorConfig.DEFAULT_MAX_OUTPUT_TOKENS,
+            ).coerceIn(256, 1_000_000),
+            reasoningEffort = preferences.getString(
+                TRANSLATOR_REASONING,
+                TranslatorConfig.DEFAULT_REASONING_EFFORT,
+            )?.takeIf { it in TranslatorConfig.REASONING_EFFORTS }
+                ?: TranslatorConfig.DEFAULT_REASONING_EFFORT,
             glossary = parseGlossary(preferences.getString(TRANSLATOR_GLOSSARY, "") ?: ""),
             customPrompt = preferences.getString(TRANSLATOR_CUSTOM_PROMPT, "") ?: "",
         )
@@ -91,6 +104,9 @@ class AppGraph(context: Context) {
                 putString(TRANSLATOR_MODEL, value.model)
                 putString(TRANSLATOR_SOURCE_LANGUAGE, value.sourceLanguage)
                 putString(TRANSLATOR_TARGET_LANGUAGE, value.targetLanguage)
+                putInt(TRANSLATOR_CONTEXT_LIMIT, value.contextLimitTokens)
+                putInt(TRANSLATOR_OUTPUT_LIMIT, value.maxOutputTokens)
+                putString(TRANSLATOR_REASONING, value.reasoningEffort)
                 putString(TRANSLATOR_GLOSSARY, formatGlossary(value.glossary))
                 putString(TRANSLATOR_CUSTOM_PROMPT, value.customPrompt)
             }
@@ -629,6 +645,9 @@ class AppGraph(context: Context) {
         const val TRANSLATOR_MODEL = "translator_model"
         const val TRANSLATOR_SOURCE_LANGUAGE = "translator_source_language"
         const val TRANSLATOR_TARGET_LANGUAGE = "translator_target_language"
+        const val TRANSLATOR_CONTEXT_LIMIT = "translator_context_limit_tokens"
+        const val TRANSLATOR_OUTPUT_LIMIT = "translator_output_limit_tokens"
+        const val TRANSLATOR_REASONING = "translator_reasoning_effort"
         const val TRANSLATOR_GLOSSARY = "translator_glossary"
         const val TRANSLATOR_CUSTOM_PROMPT = "translator_custom_prompt"
         const val MODULE_STEAM = "runtime_module_steam"
