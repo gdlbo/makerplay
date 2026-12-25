@@ -1,29 +1,38 @@
 package io.github.gdlbo.makerplay.feature.settings
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.RestartAlt
@@ -35,6 +44,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -49,6 +59,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -159,7 +170,7 @@ fun SettingsScreen(
                             .fillMaxWidth()
                             .clickable(onClick = onChooseDefaultGameFolder),
                         leadingContent = {
-                            Icon(Icons.Default.FolderOpen, contentDescription = null)
+                            SettingsIconTile { Icon(Icons.Default.FolderOpen, contentDescription = null) }
                         },
                         headlineContent = {
                             Text(stringResource(R.string.default_game_folder))
@@ -222,7 +233,7 @@ fun SettingsScreen(
                             .fillMaxWidth()
                             .clickable(onClick = onEditDefaultControllerLayout),
                         leadingContent = {
-                            Icon(Icons.Default.SportsEsports, contentDescription = null)
+                            SettingsIconTile { Icon(Icons.Default.SportsEsports, contentDescription = null) }
                         },
                         headlineContent = {
                             Text(stringResource(R.string.default_controller_layout))
@@ -728,7 +739,7 @@ private fun SettingsCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 4.dp),
+                .padding(vertical = 6.dp),
             content = content,
         )
     }
@@ -738,12 +749,13 @@ private fun SettingsCard(
 private fun SettingsSection(title: String) {
     Text(
         title,
-        modifier = Modifier.padding(start = 12.dp, top = 12.dp, bottom = 4.dp),
-        style = MaterialTheme.typography.titleSmall,
+        modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 4.dp),
+        style = MaterialTheme.typography.labelLarge,
         color = MaterialTheme.colorScheme.primary,
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun <T> ChoiceSetting(
     title: String,
@@ -767,38 +779,67 @@ private fun <T> ChoiceSetting(
         },
     )
     if (expanded) {
-        AlertDialog(
-            onDismissRequest = { expanded = false },
-            title = { Text(title) },
-            text = {
-                Column {
-                    values.forEach { value ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .selectable(
-                                    selected = selected == value,
-                                    role = Role.RadioButton,
-                                    onClick = {
-                                        onSelected(value)
-                                        expanded = false
-                                    },
-                                )
-                                .padding(vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            RadioButton(selected = selected == value, onClick = null)
-                            Text(
-                                label(value),
-                                modifier = Modifier.padding(start = 12.dp),
-                                style = MaterialTheme.typography.bodyLarge,
+        ModalBottomSheet(onDismissRequest = { expanded = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .navigationBarsPadding()
+                    .padding(bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    title,
+                    modifier = Modifier.padding(start = 8.dp, bottom = 12.dp),
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+                values.forEachIndexed { index, value ->
+                    val isSelected = selected == value
+                    val container by animateColorAsState(
+                        targetValue = if (isSelected) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                        label = "choiceContainer",
+                    )
+                    val corner by animateDpAsState(
+                        targetValue = if (isSelected) 16.dp else 4.dp,
+                        label = "choiceCorner",
+                    )
+                    val shape = RoundedCornerShape(
+                        topStart = if (index == 0 || isSelected) 16.dp else corner,
+                        topEnd = if (index == 0 || isSelected) 16.dp else corner,
+                        bottomStart = if (index == values.lastIndex || isSelected) 16.dp else corner,
+                        bottomEnd = if (index == values.lastIndex || isSelected) 16.dp else corner,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(shape)
+                            .background(container)
+                            .selectable(
+                                selected = isSelected,
+                                role = Role.RadioButton,
+                                onClick = {
+                                    onSelected(value)
+                                    expanded = false
+                                },
                             )
-                        }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = isSelected, onClick = null)
+                        Text(
+                            label(value),
+                            modifier = Modifier.padding(start = 12.dp),
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
                     }
                 }
-            },
-            confirmButton = {},
-        )
+                Spacer(Modifier.height(8.dp))
+            }
+        }
     }
 }
 
@@ -827,10 +868,32 @@ private fun ToggleSetting(
                 modifier = Modifier.width(52.dp),
                 contentAlignment = Alignment.CenterEnd,
             ) {
-                Switch(checked = checked, onCheckedChange = null)
+                Switch(
+                    checked = checked,
+                    onCheckedChange = null,
+                    thumbContent = {
+                        Icon(
+                            if (checked) Icons.Default.Check else Icons.Default.Close,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                )
             }
         },
     )
+}
+
+@Composable
+private fun SettingsIconTile(content: @Composable () -> Unit) {
+    Surface(
+        modifier = Modifier.size(40.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+    ) {
+        Box(contentAlignment = Alignment.Center) { content() }
+    }
 }
 
 @Composable

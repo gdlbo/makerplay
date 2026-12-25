@@ -6,15 +6,23 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -27,35 +35,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
-import android.widget.Toast
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavType
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
-import java.io.File
-import java.net.URLDecoder
-import java.net.URLEncoder
-import java.nio.charset.StandardCharsets
-import io.github.gdlbo.makerplay.model.GameEngine
 import io.github.gdlbo.makerplay.app.AppGraph
 import io.github.gdlbo.makerplay.app.openFolderExternally
 import io.github.gdlbo.makerplay.app.ui.MakerPlayTheme
-import io.github.gdlbo.makerplay.feature.importer.StorageRoots
 import io.github.gdlbo.makerplay.feature.importer.GameInstallMode
-import io.github.gdlbo.makerplay.model.GameSummary
+import io.github.gdlbo.makerplay.feature.importer.StorageRoots
 import io.github.gdlbo.makerplay.feature.importer.ui.StorageBrowserScreen
 import io.github.gdlbo.makerplay.feature.library.LibraryScreen
 import io.github.gdlbo.makerplay.feature.library.R
@@ -65,7 +62,13 @@ import io.github.gdlbo.makerplay.feature.settings.GameSettingsScreen
 import io.github.gdlbo.makerplay.feature.settings.PluginEditorScreen
 import io.github.gdlbo.makerplay.feature.settings.R.string
 import io.github.gdlbo.makerplay.feature.settings.SettingsScreen
+import io.github.gdlbo.makerplay.model.GameEngine
+import io.github.gdlbo.makerplay.model.GameSummary
 import io.github.gdlbo.makerplay.runtime.api.LaunchRequest
+import java.io.File
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
@@ -188,16 +191,16 @@ fun MakerPlayApp(graph: AppGraph) {
                 navController = navController,
                 startDestination = "library",
                 enterTransition = {
-                    fadeIn(tween(220)) + slideInHorizontally(tween(220)) { it / 5 }
+                    fadeIn(tween(200)) + slideInHorizontally(spring(dampingRatio = 0.85f, stiffness = 380f)) { it / 6 } + scaleIn(spring(dampingRatio = 0.85f, stiffness = 380f), initialScale = 0.97f)
                 },
                 exitTransition = {
-                    fadeOut(tween(180)) + slideOutHorizontally(tween(180)) { -it / 8 }
+                    fadeOut(tween(160)) + slideOutHorizontally(tween(200)) { -it / 10 } + scaleOut(tween(200), targetScale = 0.98f)
                 },
                 popEnterTransition = {
-                    fadeIn(tween(220)) + slideInHorizontally(tween(220)) { -it / 8 }
+                    fadeIn(tween(200)) + slideInHorizontally(spring(dampingRatio = 0.85f, stiffness = 380f)) { -it / 10 } + scaleIn(spring(dampingRatio = 0.85f, stiffness = 380f), initialScale = 0.98f)
                 },
                 popExitTransition = {
-                    fadeOut(tween(180)) + slideOutHorizontally(tween(180)) { it / 5 }
+                    fadeOut(tween(160)) + slideOutHorizontally(tween(200)) { it / 6 } + scaleOut(tween(200), targetScale = 0.97f)
                 },
             ) {
                 composable("library") { entry ->

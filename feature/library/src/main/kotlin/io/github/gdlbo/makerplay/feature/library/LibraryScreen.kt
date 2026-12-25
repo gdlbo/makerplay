@@ -1,5 +1,7 @@
 package io.github.gdlbo.makerplay.feature.library
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -11,7 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -109,6 +111,7 @@ fun LibraryScreen(
                 ExtendedFloatingActionButton(
                     onClick = { if (importState !is ImportUiState.Running) onImport() },
                     modifier = Modifier.navigationBarsPadding(),
+                    shape = androidx.compose.material3.MaterialTheme.shapes.extraLarge,
                     expanded = !gridState.canScrollBackward,
                     icon = { Icon(Icons.Default.Add, contentDescription = null) },
                     text = { Text(stringResource(R.string.import_another_game)) },
@@ -158,8 +161,18 @@ fun LibraryScreen(
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         ImportStatus(importState, onCancelImport)
                     }
-                    items(orderedGames, key = GameSummary::id) { game ->
+                    itemsIndexed(orderedGames, key = { _, game -> game.id }) { index, game ->
                         val isDragged = draggedGameId == game.id
+                        var entered by remember(game.id) { mutableStateOf(false) }
+                        LaunchedEffect(game.id) {
+                            kotlinx.coroutines.delay((index.coerceAtMost(8) * 45).toLong())
+                            entered = true
+                        }
+                        val entrance by animateFloatAsState(
+                            targetValue = if (entered) 1f else 0f,
+                            animationSpec = spring(dampingRatio = 0.8f, stiffness = 380f),
+                            label = "cardEntrance",
+                        )
                         GameCard(
                             game = game,
                             artwork = artworkFile(game),
@@ -167,6 +180,11 @@ fun LibraryScreen(
                                 .animateItem()
                                 .zIndex(if (isDragged) 1f else 0f)
                                 .graphicsLayer {
+                                    alpha = entrance
+                                    translationY += (1f - entrance) * 24.dp.toPx()
+                                    val entranceScale = 0.96f + 0.04f * entrance
+                                    scaleX = entranceScale
+                                    scaleY = entranceScale
                                     if (isDragged) {
                                         translationX = dragOffset.x
                                         translationY = dragOffset.y

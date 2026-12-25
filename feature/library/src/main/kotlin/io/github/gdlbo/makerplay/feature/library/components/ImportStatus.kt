@@ -1,12 +1,16 @@
 package io.github.gdlbo.makerplay.feature.library.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.draw.clip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -16,6 +20,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import io.github.gdlbo.makerplay.feature.importer.ImportPhase
@@ -24,11 +29,16 @@ import io.github.gdlbo.makerplay.feature.library.R
 
 @Composable
 internal fun ImportStatus(state: ImportUiState, onCancel: () -> Unit) {
+    AnimatedVisibility(
+        visible = state !is ImportUiState.Idle,
+        enter = fadeIn() + expandVertically(),
+        exit = fadeOut() + shrinkVertically(),
+    ) {
     when (state) {
         ImportUiState.Idle -> Unit
         is ImportUiState.Running -> Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.medium,
+            shape = MaterialTheme.shapes.large,
             color = MaterialTheme.colorScheme.secondaryContainer,
         ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -89,4 +99,5 @@ internal fun ImportStatus(state: ImportUiState, onCancel: () -> Unit) {
 
         is ImportUiState.Failed -> Text(state.userMessage, color = MaterialTheme.colorScheme.error)
     }
+}
 }
