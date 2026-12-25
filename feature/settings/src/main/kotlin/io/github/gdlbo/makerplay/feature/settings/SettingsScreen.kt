@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.SportsEsports
@@ -286,6 +287,7 @@ fun GameSettingsScreen(
     onSaveAsAppDefault: (RuntimeSettings) -> Unit = {},
     onShowInFileManager: () -> Unit = {},
     onOpenInExternalFileManager: () -> Unit = {},
+    onOpenPlugins: () -> Unit = {},
     onBack: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
@@ -354,6 +356,26 @@ fun GameSettingsScreen(
                                 modifier = Modifier.padding(start = 8.dp),
                             )
                         }
+                    }
+                }
+                if (!isWolfGame) {
+                    SettingsCard {
+                        ListItem(
+                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(onClick = onOpenPlugins),
+                            leadingContent = {
+                                Icon(Icons.Default.Extension, contentDescription = null)
+                            },
+                            headlineContent = {
+                                Text(stringResource(R.string.plugins_entry))
+                            },
+                            supportingContent = {
+                                Text(stringResource(R.string.plugins_entry_description))
+                            },
+                            trailingContent = { SettingsChevron() },
+                        )
                     }
                 }
                 SettingsCard {

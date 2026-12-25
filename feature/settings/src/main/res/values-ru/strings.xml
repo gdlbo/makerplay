@@ -88,4 +88,20 @@
     <string name="module_diagnostics_description">Отслеживает сбои изображения и сообщает о них приложению</string>
     <string name="record_logs">Запись логов игры</string>
     <string name="record_logs_description">Записывает диагностику работы игры в файл лога (применяется при следующем запуске)</string>
+    <string name="plugins_entry">Плагины</string>
+    <string name="plugins_entry_description">Включение и отключение плагинов RPG Maker этой игры</string>
+    <string name="plugins_title">Плагины: %1$s</string>
+    <string name="plugins_summary">Включено %1$d из %2$d · %3$s</string>
+    <string name="plugins_copy_note">Изменения сохраняются в импортированную копию и вступят в силу при следующем запуске. Оригинальный файл хранится рядом как резервная копия</string>
+    <string name="plugins_direct_warning">Игра запускается из исходной папки, поэтому изменения сохраняются прямо в неё и вступят в силу при следующем запуске. Оригинальный файл хранится рядом как резервная копия</string>
+    <string name="plugins_search">Поиск плагинов</string>
+    <string name="plugins_search_clear">Очистить поиск</string>
+    <string name="plugins_empty">В этой игре нет плагинов</string>
+    <string name="plugins_no_matches">По запросу ничего не найдено</string>
+    <string name="plugins_not_found">В этой игре не найден js/plugins.js</string>
+    <string name="plugins_unparseable">js/plugins.js этой игры не удалось безопасно прочитать, поэтому файл оставлен без изменений</string>
+    <string name="plugins_io_error">Не удалось сохранить список плагинов. Проверьте, что папка игры доступна для записи</string>
+    <string name="plugins_restore">Восстановить исходный список плагинов</string>
+    <string name="plugins_restore_title">Восстановить исходный список плагинов?</string>
+    <string name="plugins_restore_message">Резервная копия, сделанная перед первым изменением, заменит текущий js/plugins.js</string>
 </resources>

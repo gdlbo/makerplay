@@ -182,6 +182,48 @@ class PrivateGameStore(private val gamesRoot: File) {
         throw ImportFailure("This folder is already in your library as ${existing.title}.")
     }
 
+    /** Keeps the catalog's enabled-plugin list in sync after a manifest edit. */
+    fun updateEnabledPlugins(gameId: String, plugins: List<String>): Boolean {
+        val directory = findCatalogDirectory(gameId) ?: return false
+        val metadata = File(directory, METADATA_FILE)
+        val properties = Properties().apply {
+            FileInputStream(metadata).use(::load)
+        }
+        val enabled = plugins.distinct().take(MAX_PLUGINS)
+        properties.keys.filter { key ->
+            key is String && key.startsWith("plugin.") &&
+                key.removePrefix("plugin.").toIntOrNull() != null
+        }.forEach(properties::remove)
+        properties.setProperty("pluginCount", enabled.size.toString())
+        enabled.forEachIndexed { index, plugin ->
+            properties.setProperty("plugin.$index", plugin)
+        }
+        val temporary = File(directory, "$METADATA_FILE.tmp")
+        try {
+            FileOutputStream(temporary).use { output ->
+                properties.store(output, "MakerPlay imported game metadata")
+                output.fd.sync()
+            }
+            try {
+                Files.move(
+                    temporary.toPath(),
+                    metadata.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    temporary.toPath(),
+                    metadata.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        } finally {
+            temporary.delete()
+        }
+        return true
+    }
+
     fun controllerLayoutFile(gameId: String): File? =
         findCatalogDirectory(gameId)?.let { File(it, CONTROLLER_LAYOUT_FILE) }
 

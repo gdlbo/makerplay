@@ -12,10 +12,13 @@ import io.github.gdlbo.makerplay.feature.importer.GameCatalogRepository
 import io.github.gdlbo.makerplay.feature.importer.GameInstallMode
 import io.github.gdlbo.makerplay.feature.importer.GameImportWorker
 import io.github.gdlbo.makerplay.feature.importer.ImportCoordinator
+import io.github.gdlbo.makerplay.feature.importer.PluginManifestEditor
 import io.github.gdlbo.makerplay.feature.importer.PrivateGameStore
 import io.github.gdlbo.makerplay.feature.importer.StorageRoots
 import io.github.gdlbo.makerplay.feature.settings.ThemeMode
 import io.github.gdlbo.makerplay.model.GameSummary
+import io.github.gdlbo.makerplay.model.PluginListError
+import io.github.gdlbo.makerplay.model.PluginListResult
 import io.github.gdlbo.makerplay.model.RuntimeBackendId
 import io.github.gdlbo.makerplay.runtime.api.FileGameSaveStore
 import io.github.gdlbo.makerplay.runtime.api.GameRuntimeBackend
@@ -169,6 +172,40 @@ class AppGraph(context: Context) {
         !gameStore.isDirectGame(gameId) && gameStore.findIndexDirectory(gameId) != null
 
     fun addedFromLocation(gameId: String): String? = catalog.addedFromLocation(gameId)
+
+    fun loadGamePlugins(gameId: String): PluginListResult {
+        val root = resolveGameDirectory(gameId)
+            ?: return PluginListResult.Failed(PluginListError.NOT_FOUND)
+        return PluginManifestEditor.load(root, gameStore.isDirectGame(gameId))
+    }
+
+    fun setGamePluginEnabled(gameId: String, index: Int, enabled: Boolean): PluginListResult {
+        val root = resolveGameDirectory(gameId)
+            ?: return PluginListResult.Failed(PluginListError.NOT_FOUND)
+        return PluginManifestEditor.setEnabled(
+            root,
+            gameStore.isDirectGame(gameId),
+            index,
+            enabled,
+        ).also { result -> syncCatalogPlugins(gameId, result) }
+    }
+
+    fun restoreGamePlugins(gameId: String): PluginListResult {
+        val root = resolveGameDirectory(gameId)
+            ?: return PluginListResult.Failed(PluginListError.NOT_FOUND)
+        return PluginManifestEditor.restoreBackup(root, gameStore.isDirectGame(gameId))
+            .also { result -> syncCatalogPlugins(gameId, result) }
+    }
+
+    private fun syncCatalogPlugins(gameId: String, result: PluginListResult) {
+        if (result !is PluginListResult.Loaded) return
+        val enabled = result.state.plugins.filter { it.enabled }.map { it.name }
+        if (runCatching { gameStore.updateEnabledPlugins(gameId, enabled) }
+                .getOrDefault(false)
+        ) {
+            catalog.refresh()
+        }
+    }
 
     fun browseableGameFolder(gameId: String): File? {
         val added = addedFromLocation(gameId)?.let(::File)?.takeIf { folder ->
