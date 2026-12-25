@@ -21,6 +21,7 @@ includeBuild("build-logic")
 include(
     ":app",
     ":core:codec",
+    ":core:compatpatch",
     ":core:diagnostics",
     ":core:input",
     ":core:model",

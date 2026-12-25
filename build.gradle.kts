@@ -12,6 +12,7 @@ tasks.register("initCheck") {
         ":app:assembleDebug",
         ":app:lintDebug",
         ":core:codec:test",
+        ":core:compatpatch:test",
         ":core:diagnostics:testDebugUnitTest",
         ":core:input:test",
         ":core:model:classes",
