@@ -308,7 +308,7 @@ class GameFileSystemTest {
     }
 
     @Test
-    fun persistedIndexReopensWithoutDiscoveringNewFiles() {
+    fun persistedIndexRebuildsWhenRootGainsAFile() {
         val original = write("index.html", "original")
         GameFileIndex.build(root).write()
         write("late.js", "late")
@@ -316,7 +316,7 @@ class GameFileSystemTest {
         val reopened = GameFileIndex.loadOrBuild(root)
 
         assertEquals(original.length(), reopened.exact(GamePath.parse("index.html"))?.size)
-        assertNull(reopened.exact(GamePath.parse("late.js")))
+        assertEquals("late.js", reopened.exact(GamePath.parse("late.js"))?.path?.value)
     }
 
     @Test

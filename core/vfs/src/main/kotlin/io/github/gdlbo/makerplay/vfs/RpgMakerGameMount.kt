@@ -11,7 +11,6 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
-import java.util.Locale
 
 class GameMountException(message: String) : IllegalStateException(message)
 
@@ -87,23 +86,20 @@ object RpgMakerGameMount {
     }
 
     private fun recoverProtectedMetadata(index: GameFileIndex): EncryptionMetadata {
-        val encryptedImages = index.entries.any { it.path.hasSuffix(ENCRYPTED_IMAGE_SUFFIXES) }
-        val encryptedAudio = index.entries.any { it.path.hasSuffix(ENCRYPTED_AUDIO_SUFFIXES) }
+        val encryptedImages = ENCRYPTED_IMAGE_EXTENSIONS.any { index.entriesWithExtension(it).isNotEmpty() }
+        val encryptedAudio = ENCRYPTED_AUDIO_EXTENSIONS.any { index.entriesWithExtension(it).isNotEmpty() }
         if (!encryptedImages && !encryptedAudio) {
             return EncryptionMetadata(false, false, null)
         }
-        val png = index.entries.firstOrNull { it.path.hasSuffix(ENCRYPTED_PNG_SUFFIXES) }
+        val png = ENCRYPTED_PNG_EXTENSIONS.firstNotNullOfOrNull {
+            index.entriesWithExtension(it).firstOrNull()
+        }
             ?: throw IllegalArgumentException("Protected game has no recoverable image key")
         val file =
             index.file(png) ?: throw IllegalArgumentException("Encrypted image is unavailable")
         val header = file.inputStream().use { it.readUpTo(ENCRYPTED_PNG_HEADER_BYTES) }
         val key = RpgMakerAssetCodec.recoverHexKeyFromEncryptedPngHeader(header)
         return EncryptionMetadata(encryptedImages, encryptedAudio, key)
-    }
-
-    private fun GamePath.hasSuffix(suffixes: Set<String>): Boolean {
-        val lower = value.lowercase(Locale.ROOT)
-        return suffixes.any(lower::endsWith)
     }
 
     private data class EncryptionMetadata(
@@ -116,9 +112,9 @@ object RpgMakerGameMount {
     private const val UTF8_BOM = "\uFEFF"
     private const val MAX_SYSTEM_JSON_BYTES = 2 * 1024 * 1024
     private const val ENCRYPTED_PNG_HEADER_BYTES = 32
-    private val ENCRYPTED_PNG_SUFFIXES = setOf(".png_", ".rpgmvp")
-    private val ENCRYPTED_IMAGE_SUFFIXES = ENCRYPTED_PNG_SUFFIXES
-    private val ENCRYPTED_AUDIO_SUFFIXES = setOf(".ogg_", ".m4a_", ".rpgmvo", ".rpgmvm")
+    private val ENCRYPTED_PNG_EXTENSIONS = listOf("png_", "rpgmvp")
+    private val ENCRYPTED_IMAGE_EXTENSIONS = ENCRYPTED_PNG_EXTENSIONS
+    private val ENCRYPTED_AUDIO_EXTENSIONS = listOf("ogg_", "m4a_", "rpgmvo", "rpgmvm")
 }
 
 private fun java.io.InputStream.readUpTo(limit: Int): ByteArray {
