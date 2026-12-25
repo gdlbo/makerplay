@@ -143,6 +143,47 @@ test("off-screen characters skip their sprite update", () => {
   assert.equal(sandbox.__makerplayPerfStats.culledCharacterFrames, 1);
 });
 
+test("culled characters still get a bitmap for outer plugin wrappers", () => {
+  let updates = 0;
+  class Sprite_Character {
+    constructor(x, y) {
+      this._character = { screenX: () => x, screenY: () => y };
+      this.width = 48;
+      this.height = 48;
+      this.visible = true;
+      this.bitmap = undefined;
+    }
+    updateBitmap() {
+      this.bitmap = { width: 144, height: 192 };
+    }
+    patternHeight() {
+      return this.bitmap.height / 8;
+    }
+    update() {
+      updates++;
+      this.updateBitmap();
+      this.visible = true;
+    }
+  }
+  const { tick } = loadAsset({
+    Sprite_Character,
+    Graphics: { width: 816, height: 624 },
+  });
+  tick();
+  // A plugin wrapping update() after the culling hook was installed reads
+  // the pattern size once update() returns, even for off-screen sprites.
+  const previous = Sprite_Character.prototype.update;
+  Sprite_Character.prototype.update = function () {
+    previous.call(this);
+    this.patternHeight();
+  };
+  const far = new Sprite_Character(5000, 300);
+  assert.doesNotThrow(() => far.update());
+  assert.equal(updates, 0);
+  assert.equal(far.visible, false);
+  assert.ok(far.bitmap);
+});
+
 test("audio checkErrors runs once per thirty calls", () => {
   let checks = 0;
   const AudioManager = {

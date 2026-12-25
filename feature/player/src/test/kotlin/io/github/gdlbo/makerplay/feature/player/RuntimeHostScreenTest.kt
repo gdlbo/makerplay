@@ -159,14 +159,14 @@ class RuntimeHostScreenTest {
     }
 
     @Test
-    fun repeatedAntiCrashErrorsFoldIntoOneCountedEntry() {
-        val message = "[PI_AntiCrash] SceneManager.updateScene: Cannot read properties " +
+    fun repeatedPluginErrorsFoldIntoOneCountedEntry() {
+        val message = "[SamplePlugin] SceneManager.updateScene: Cannot read properties " +
             "of undefined (reading 'height')\nTypeError: Cannot read properties of undefined"
-        var errors = recordJavaScriptError(emptyList(), message, "PI_AntiCrash_Speed.js", 115)
+        var errors = recordJavaScriptError(emptyList(), message, "SamplePlugin.js", 115)
         errors = recordJavaScriptError(
             errors,
             message.replace("height')", "height') (x1056)"),
-            "PI_AntiCrash_Speed.js",
+            "SamplePlugin.js",
             115,
         )
         assertEquals(1, errors.size)

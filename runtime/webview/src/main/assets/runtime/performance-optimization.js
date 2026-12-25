@@ -383,6 +383,16 @@
           y < -marginY ||
           y > graphics.height + 96
         ) {
+          // Plugins wrapping update() may read patternWidth/Height after
+          // it returns, so a culled sprite still needs its bitmap set up
+          // (and kept current when its page/image changes off-screen).
+          if (typeof this.updateBitmap === "function") {
+            try {
+              this.updateBitmap();
+            } catch (e) {
+              // A broken bitmap setup must not break the frame loop.
+            }
+          }
           this.visible = false;
           perfStats.culledCharacterFrames++;
           return;
@@ -390,6 +400,28 @@
       }
       return original.apply(this, arguments);
     };
+    // Last line of defence: pattern size reads must not throw on a sprite
+    // whose bitmap was never set up (culled before its first update, or a
+    // plugin reading it before any update ran).
+    for (const name of ["patternWidth", "patternHeight"]) {
+      const pattern = SpriteCharacter.prototype[name];
+      if (typeof pattern !== "function") continue;
+      SpriteCharacter.prototype[name] = function () {
+        if (!this.bitmap && typeof this.updateBitmap === "function") {
+          try {
+            this.updateBitmap();
+          } catch (e) {
+            // Fall through to the guarded call below.
+          }
+        }
+        try {
+          return pattern.apply(this, arguments);
+        } catch (e) {
+          if (!this.bitmap) return 0;
+          throw e;
+        }
+      };
+    }
     Object.defineProperty(SpriteCharacter.prototype, "__makerplayCharacterCulling", {
       value: true,
     });
