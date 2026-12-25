@@ -111,7 +111,14 @@ fn java_compatible_mtime(meta: &fs::Metadata) -> Option<i64> {
     Some(duration.as_millis() as i64)
 }
 
+/// Parallel tree scan: directories are the work units, shared over a bounded
+/// worker set. `rel_dir` is carried as a `/`-joined string: the JNI surface
+/// expects invariant separators, and this avoids a `PathBuf` join plus a
+/// `to_string_lossy().replace()` per entry. Output is sorted so enumeration
+/// order does not depend on worker scheduling.
 pub fn list_files_recursive(root_path: &str) -> Result<Vec<IndexedPath>, DecodeError> {
+    use std::sync::{mpsc, Arc, Condvar, Mutex};
+
     if root_path.is_empty() {
         return Err(decode_error("Path is empty"));
     }
@@ -120,54 +127,102 @@ pub fn list_files_recursive(root_path: &str) -> Result<Vec<IndexedPath>, DecodeE
         return Err(decode_error("Game root is not a directory"));
     }
 
-    let mut out = Vec::new();
-    // `rel_dir` is carried as a `/`-joined string: the JNI surface expects invariant
-    // separators (`GameFileIndex` uses `invariantSeparatorsPath`), and this avoids a
-    // `PathBuf` join plus a `to_string_lossy().replace()` per entry.
-    let mut stack = vec![(root, String::new(), 0usize)];
-    while let Some((dir, rel_dir, depth)) = stack.pop() {
-        if depth > 64 {
-            continue;
-        }
-        let entries = match fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let mut rel = String::with_capacity(rel_dir.len() + name.len() + 1);
-            if !rel_dir.is_empty() {
-                rel.push_str(&rel_dir);
-                rel.push('/');
-            }
-            rel.push_str(&name);
-            if is_volatile(&rel) {
-                continue;
-            }
-            // `DirEntry::metadata` is an lstat: it answers dir/file/symlink in one syscall.
-            // Symlinks are neither `is_dir` nor `is_file` here, so tree cycles stay impossible.
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            if meta.is_dir() {
-                stack.push((entry.path(), rel, depth + 1));
-                continue;
-            }
-            if !meta.is_file() {
-                continue;
-            }
-            let Some(mtime) = java_compatible_mtime(&meta) else {
-                continue;
-            };
-            out.push(IndexedPath {
-                relative_path: rel,
-                size: meta.len() as i64,
-                last_modified_millis: mtime,
+    type Work = Option<(PathBuf, String, usize)>;
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8);
+    let (tx, rx) = mpsc::channel::<Work>();
+    let rx = Arc::new(Mutex::new(rx));
+    let out = Arc::new(Mutex::new(Vec::new()));
+    // Directories queued or being scanned; the scan ends when it reaches 0.
+    let pending = Arc::new((Mutex::new(1usize), Condvar::new()));
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (tx, rx, out, pending) = (tx.clone(), rx.clone(), out.clone(), pending.clone());
+            scope.spawn(move || loop {
+                let work = {
+                    let Ok(guard) = rx.lock() else { break };
+                    match guard.recv() {
+                        Ok(work) => work,
+                        Err(_) => break,
+                    }
+                };
+                let Some((dir, rel_dir, depth)) = work else {
+                    break;
+                };
+                if depth <= 64 {
+                    if let Ok(entries) = fs::read_dir(&dir) {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            let name = name.to_string_lossy();
+                            let mut rel = String::with_capacity(rel_dir.len() + name.len() + 1);
+                            if !rel_dir.is_empty() {
+                                rel.push_str(&rel_dir);
+                                rel.push('/');
+                            }
+                            rel.push_str(&name);
+                            if is_volatile(&rel) {
+                                continue;
+                            }
+                            // `DirEntry::metadata` is an lstat: it answers
+                            // dir/file/symlink in one syscall. Symlinks are
+                            // neither `is_dir` nor `is_file` here, so tree
+                            // cycles stay impossible.
+                            let Ok(meta) = entry.metadata() else { continue };
+                            if meta.is_dir() {
+                                let (lock, _) = &*pending;
+                                if let Ok(mut count) = lock.lock() {
+                                    *count += 1;
+                                }
+                                let _ = tx.send(Some((entry.path(), rel, depth + 1)));
+                                continue;
+                            }
+                            if !meta.is_file() {
+                                continue;
+                            }
+                            let Some(mtime) = java_compatible_mtime(&meta) else {
+                                continue;
+                            };
+                            if let Ok(mut guard) = out.lock() {
+                                guard.push(IndexedPath {
+                                    relative_path: rel,
+                                    size: meta.len() as i64,
+                                    last_modified_millis: mtime,
+                                });
+                            }
+                        }
+                    }
+                }
+                let (lock, done) = &*pending;
+                if let Ok(mut count) = lock.lock() {
+                    *count -= 1;
+                    if *count == 0 {
+                        done.notify_all();
+                    }
+                }
             });
         }
-    }
+        let _ = tx.send(Some((root, String::new(), 0)));
+        let (lock, done) = &*pending;
+        if let Ok(mut count) = lock.lock() {
+            while *count > 0 {
+                match done.wait(count) {
+                    Ok(guard) => count = guard,
+                    Err(_) => break,
+                }
+            }
+        }
+        for _ in 0..workers {
+            let _ = tx.send(None);
+        }
+    });
+
+    let mut out = Arc::try_unwrap(out)
+        .map(|mutex| mutex.into_inner().unwrap_or_default())
+        .unwrap_or_default();
+    out.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     Ok(out)
 }
 
@@ -223,5 +278,36 @@ mod tests {
         assert!(!is_volatile("saver"));
         assert!(!is_volatile("savex/a.txt"));
         assert!(!is_volatile("data/Game.rpgsave.bak"));
+    }
+
+    #[test]
+    fn parallel_scan_finds_nested_files_and_skips_volatile() {
+        let root = std::env::temp_dir().join(format!("makerplay-scan-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for dir in 0..16 {
+            let nested = root.join(format!("dir{dir:02}/sub"));
+            fs::create_dir_all(&nested).unwrap();
+            for file in 0..10 {
+                fs::write(nested.join(format!("File{file:02}.PNG")), b"x").unwrap();
+            }
+        }
+        fs::create_dir_all(root.join("save")).unwrap();
+        fs::write(root.join("save/file1.rmmzsave"), b"x").unwrap();
+        fs::write(root.join("index.html"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("index.html"), root.join("link.html")).unwrap();
+
+        let entries = list_files_recursive(root.to_str().unwrap()).unwrap();
+        let paths: Vec<&str> = entries.iter().map(|e| e.relative_path.as_str()).collect();
+
+        assert_eq!(161, paths.len());
+        assert!(paths.contains(&"dir15/sub/File09.PNG"));
+        assert!(paths.contains(&"index.html"));
+        assert!(!paths.iter().any(|p| p.starts_with("save/")));
+        assert!(!paths.contains(&"link.html"));
+        let mut sorted = paths.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, paths);
+        let _ = fs::remove_dir_all(&root);
     }
 }
