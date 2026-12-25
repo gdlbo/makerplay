@@ -12,13 +12,55 @@ internal enum class GamepadPreset {
     COMPACT,
     STANDARD,
     LARGE,
+    LEFT_HANDED,
+    MINIMAL,
+    RPG_CLASSIC,
 }
 
 internal fun gamepadPresetProfile(preset: GamepadPreset): VirtualControllerProfile = when (preset) {
     GamepadPreset.COMPACT -> CompactGamepadProfile
     GamepadPreset.STANDARD -> DefaultGamepadProfile
     GamepadPreset.LARGE -> LargeGamepadProfile
+    GamepadPreset.LEFT_HANDED -> LeftHandedGamepadProfile
+    GamepadPreset.MINIMAL -> MinimalGamepadProfile
+    GamepadPreset.RPG_CLASSIC -> RpgClassicGamepadProfile
 }
+
+/** Standard layout mirrored for left-thumb play. */
+internal val LeftHandedGamepadProfile = DefaultGamepadProfile.copy(
+    controls = DefaultGamepadProfile.controls.map { control ->
+        control.copy(x = 1f - control.x - control.width)
+    },
+).also(VirtualControllerProfileValidator::validate)
+
+internal val MinimalGamepadProfile = VirtualControllerProfile(
+    id = "gamepad",
+    controls = listOf(
+        presetDPad(x = .03f, y = .58f, width = .18f, height = .36f).copy(opacity = .55f),
+        presetButton("enter", GameAction.OK, .86f, .66f, .11f, .24f, keyCode = 66)
+            .copy(opacity = .55f),
+        presetButton("escape", GameAction.CANCEL, .73f, .72f, .10f, .20f, keyCode = 111)
+            .copy(opacity = .55f),
+    ),
+).also(VirtualControllerProfileValidator::validate)
+
+/** Z/X confirm/cancel with Q/W page keys for lists and shops. */
+internal val RpgClassicGamepadProfile = VirtualControllerProfile(
+    id = "gamepad",
+    controls = listOf(
+        presetDPad(x = .03f, y = .56f, width = .19f, height = .36f),
+        presetButton("key-z", GameAction.OK, .87f, .70f, .095f, .20f, keyCode = 54)
+            .copy(label = "Z"),
+        presetButton("key-x", GameAction.CANCEL, .755f, .75f, .09f, .18f, keyCode = 52)
+            .copy(label = "X"),
+        presetButton("shift", GameAction.SHIFT, .755f, .52f, .09f, .16f, keyCode = 59),
+        presetButton("menu", GameAction.MENU, .87f, .47f, .095f, .16f, keyCode = 82),
+        presetButton("page-up", GameAction.PAGE_UP, .64f, .52f, .08f, .14f, keyCode = 45)
+            .copy(label = "Q"),
+        presetButton("page-down", GameAction.PAGE_DOWN, .64f, .70f, .08f, .14f, keyCode = 51)
+            .copy(label = "W"),
+    ),
+).also(VirtualControllerProfileValidator::validate)
 
 internal val CompactGamepadProfile = VirtualControllerProfile(
     id = "gamepad",

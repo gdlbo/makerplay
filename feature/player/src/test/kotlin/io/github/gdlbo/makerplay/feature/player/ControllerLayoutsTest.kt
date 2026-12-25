@@ -98,4 +98,22 @@ class ControllerLayoutsTest {
         val shrunk = grown.scaledBy(.5f)
         VirtualControllerProfileValidator.validate(shrunk)
     }
+
+    @Test
+    fun `extended gamepad presets are valid and distinct`() {
+        val profiles = GamepadPreset.entries.map(::gamepadPresetProfile)
+        assertEquals(profiles.size, profiles.toSet().size)
+        profiles.forEach { profile ->
+            VirtualControllerProfileValidator.validate(profile)
+            assertEquals("gamepad", profile.id)
+            assertTrue(profile.controls.all { it.x + it.width <= 1.001f })
+            assertTrue(profile.controls.all { it.y + it.height <= 1.001f })
+        }
+        val leftDpad = gamepadPresetProfile(GamepadPreset.LEFT_HANDED)
+            .controls.first { it.id == "dpad" }
+        assertTrue(leftDpad.x > 0.5f)
+        val rpg = gamepadPresetProfile(GamepadPreset.RPG_CLASSIC)
+        assertTrue(rpg.controls.any { it.action == GameAction.PAGE_UP })
+        assertTrue(rpg.controls.any { it.action == GameAction.PAGE_DOWN })
+    }
 }

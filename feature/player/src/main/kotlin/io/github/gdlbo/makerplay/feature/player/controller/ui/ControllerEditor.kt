@@ -737,7 +737,10 @@ private fun GamepadPresetRow(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             style = MaterialTheme.typography.labelMedium,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+        ) {
             GamepadPreset.entries.forEach { preset ->
                 val presetProfile = gamepadPresetProfile(preset)
                 FilterChip(
@@ -753,6 +756,11 @@ private fun GamepadPresetRow(
                                     GamepadPreset.COMPACT -> R.string.controller_preset_compact
                                     GamepadPreset.STANDARD -> R.string.controller_preset_standard
                                     GamepadPreset.LARGE -> R.string.controller_preset_large
+                                    GamepadPreset.LEFT_HANDED ->
+                                        R.string.controller_preset_left_handed
+                                    GamepadPreset.MINIMAL -> R.string.controller_preset_minimal
+                                    GamepadPreset.RPG_CLASSIC ->
+                                        R.string.controller_preset_rpg_classic
                                 },
                             ),
                         )
