@@ -108,6 +108,33 @@ class GameOriginResponderTest {
     }
 
     @Test
+    fun rewrittenBytesCacheReusesOnlyIdenticalInput() {
+        val cache = RewrittenBytesCache(maxCachedBytes = 16)
+        var computes = 0
+        val rewrite = { bytes: ByteArray ->
+            computes++
+            bytes + byteArrayOf(1)
+        }
+
+        val first = cache.getOrCompute(byteArrayOf(1, 2), rewrite)
+        val second = cache.getOrCompute(byteArrayOf(1, 2), rewrite)
+        assertEquals(1, computes)
+        assertArrayEquals(first, second)
+
+        // Mutating a handed-out array must not corrupt the cached copy.
+        first[0] = 9
+        assertArrayEquals(byteArrayOf(1, 2, 1), cache.getOrCompute(byteArrayOf(1, 2), rewrite))
+        assertEquals(1, computes)
+
+        // Different input recomputes; oversized output is never cached.
+        cache.getOrCompute(byteArrayOf(3), rewrite)
+        assertEquals(2, computes)
+        cache.getOrCompute(ByteArray(32), rewrite)
+        cache.getOrCompute(ByteArray(32), rewrite)
+        assertEquals(4, computes)
+    }
+
+    @Test
     fun rejectsOtherOriginsSessionsMethodsAndMalformedPaths() {
         assertEquals(403, responder.respond("GET", "https://other.test/", emptyMap()).statusCode)
         assertEquals(

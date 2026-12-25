@@ -14,6 +14,7 @@ import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.Locale
 
 data class OriginResponse(
@@ -40,6 +41,8 @@ class GameOriginResponder(
 ) {
     private val scriptOverrides: Map<String, ByteArray> =
         scriptOverrides.mapKeys { it.key.lowercase(Locale.ROOT) }
+    private val systemJsonRewriteCache = RewrittenBytesCache(MAX_CACHED_SYSTEM_JSON_BYTES)
+
     init {
         require(HOST.matches(host)) { "Invalid runtime origin host" }
         require(SESSION_ID.matches(sessionId)) { "Invalid runtime session ID" }
@@ -105,9 +108,7 @@ class GameOriginResponder(
             "native.io op=origin-cache-hit path=$path bytes=${bytes.size}",
         )
         val payload = if (path.equals("data/System.json", ignoreCase = true)) {
-            rewriteSystemJsonClearEncryption(ByteArrayInputStream(bytes))?.let { rewritten ->
-                rewritten.stream.use { it.readBytes() }
-            } ?: bytes
+            rewriteSystemJsonClearEncryption(ByteArrayInputStream(bytes)) ?: bytes
         } else {
             bytes
         }
@@ -179,8 +180,8 @@ class GameOriginResponder(
         when {
             requestedRange == null && path.equals("data/System.json", ignoreCase = true) -> {
                 val systemRewrite = rewriteSystemJsonClearEncryption(opened.stream)
-                rewrittenStream = systemRewrite?.stream
-                rewrittenLength = systemRewrite?.length
+                rewrittenStream = systemRewrite?.let(::ByteArrayInputStream)
+                rewrittenLength = systemRewrite?.size?.toLong()
             }
             requestedRange == null -> {
                 val jsRewrite = rewriteBrowserIncompatibleJavaScript(path, opened.stream)
@@ -329,28 +330,37 @@ class GameOriginResponder(
     /**
      * When native VFS codec owns decryption, clear RPG Maker JS Decrypter flags so assets
      * are requested as logical .png/.ogg and decoded natively instead of dual-decrypting.
+     *
+     * Returns the rewritten bytes, or null when the native codec is
+     * unavailable and [source] must be served as-is (it is left unread then;
+     * otherwise it is consumed). The result is cached per responder (one
+     * session) keyed by the SHA-256 of the original bytes, so a changed
+     * file — overlay writes are served before this path, external edits
+     * change the hash — never gets stale bytes, while repeat requests skip
+     * the UTF-8 decode, regexes and re-encode.
      */
-    private fun rewriteSystemJsonClearEncryption(source: InputStream): RewrittenBody? {
+    private fun rewriteSystemJsonClearEncryption(source: InputStream): ByteArray? {
         if (!io.github.gdlbo.makerplay.runtime.webview.nativebridge.RpgmNative.isAvailable()) {
             return null
         }
         val original = source.use { it.readBytes() }
-        val text = original.toString(Charsets.UTF_8)
-        if (!text.contains("hasEncryptedImages") && !text.contains("hasEncryptedAudio")) {
-            return RewrittenBody(ByteArrayInputStream(original), original.size.toLong())
+        return systemJsonRewriteCache.getOrCompute(original) { bytes ->
+            val text = bytes.toString(Charsets.UTF_8)
+            if (!text.contains("hasEncryptedImages") && !text.contains("hasEncryptedAudio")) {
+                bytes
+            } else {
+                val rewritten = text
+                    .replace(ENCRYPTED_IMAGES_TRUE, "\"hasEncryptedImages\":false")
+                    .replace(ENCRYPTED_AUDIO_TRUE, "\"hasEncryptedAudio\":false")
+                if (rewritten == text) {
+                    bytes
+                } else {
+                    android.util.Log.i("MakerPlay", "native.io op=system-json-clear-encryption")
+                    rewritten.toByteArray(Charsets.UTF_8)
+                }
+            }
         }
-        val rewritten = text
-            .replace(Regex("\"hasEncryptedImages\"\\s*:\\s*true"), "\"hasEncryptedImages\":false")
-            .replace(Regex("\"hasEncryptedAudio\"\\s*:\\s*true"), "\"hasEncryptedAudio\":false")
-        if (rewritten == text) {
-            return RewrittenBody(ByteArrayInputStream(original), original.size.toLong())
-        }
-        android.util.Log.i("MakerPlay", "native.io op=system-json-clear-encryption")
-        val bytes = rewritten.toByteArray(Charsets.UTF_8)
-        return RewrittenBody(ByteArrayInputStream(bytes), bytes.size.toLong())
     }
-
-    private data class RewrittenBody(val stream: InputStream, val length: Long)
 
     private fun unsatisfied(path: String): OriginResponse = when (
         val probe = fileSystem.open(path, ByteRange(Long.MAX_VALUE))
@@ -590,5 +600,34 @@ class GameOriginResponder(
         )
         val EMPTY_BODY = ByteArrayInputStream(ByteArray(0))
         const val IMAGE_PREFIX_BYTES = 128 * 1024
+        // Mount already rejects System.json above 2 MiB; the extra room
+        // covers the true -> false growth. Larger bodies rewrite per request.
+        const val MAX_CACHED_SYSTEM_JSON_BYTES = 4 * 1024 * 1024
+        val ENCRYPTED_IMAGES_TRUE = Regex("\"hasEncryptedImages\"\\s*:\\s*true")
+        val ENCRYPTED_AUDIO_TRUE = Regex("\"hasEncryptedAudio\"\\s*:\\s*true")
+    }
+}
+
+/**
+ * Single-entry cache for a deterministic byte rewrite, keyed by the SHA-256
+ * of the input: identical input reuses the stored output, any other input
+ * recomputes. The stored output is a private copy, so callers mutating the
+ * array they were handed cannot corrupt later hits. Oversized outputs are
+ * returned uncached. Concurrent requests may both compute; last write wins.
+ */
+internal class RewrittenBytesCache(private val maxCachedBytes: Int) {
+    private class Entry(val inputHash: ByteArray, val output: ByteArray)
+
+    @Volatile
+    private var entry: Entry? = null
+
+    fun getOrCompute(original: ByteArray, compute: (ByteArray) -> ByteArray): ByteArray {
+        val inputHash = MessageDigest.getInstance("SHA-256").digest(original)
+        entry?.takeIf { it.inputHash.contentEquals(inputHash) }?.let { return it.output.copyOf() }
+        val rewritten = compute(original)
+        if (rewritten.size > maxCachedBytes) return rewritten
+        val stored = rewritten.copyOf()
+        entry = Entry(inputHash, stored)
+        return stored.copyOf()
     }
 }

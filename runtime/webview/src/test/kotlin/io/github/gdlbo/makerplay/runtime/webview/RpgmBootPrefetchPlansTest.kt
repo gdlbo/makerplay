@@ -3,6 +3,7 @@ package io.github.gdlbo.makerplay.runtime.webview
 import io.github.gdlbo.makerplay.runtime.webview.nativebridge.RpgmBootPrefetchPlans
 import io.github.gdlbo.makerplay.vfs.GameFileIndex
 import io.github.gdlbo.makerplay.vfs.GameFileSystem
+import io.github.gdlbo.makerplay.vfs.SystemJsonMetadata
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertFalse
 import org.junit.After
@@ -54,6 +55,46 @@ class RpgmBootPrefetchPlansTest {
         assertTrue("img/titles1/Forest.png" in media)
         assertTrue("audio/bgm/Theme1.ogg" in media)
         assertTrue(media.any { it.startsWith("img/system/") })
+    }
+
+    @Test
+    fun `mount metadata is used without re-reading System json`() {
+        // The file on disk disagrees with the metadata: plans must follow
+        // the metadata, proving System.json is not parsed again.
+        val metadata = SystemJsonMetadata(
+            encryptionKey = "fedcba9876543210fedcba9876543210",
+            startMapId = 1,
+            title1Name = "Missing",
+            titleBgm = SystemJsonMetadata.TitleBgm(name = "Missing"),
+        )
+
+        val hot = RpgmBootPrefetchPlans.plaintextHotPaths(fileSystem, metadata)
+        assertTrue("data/Map001.json" in hot)
+        assertFalse("data/Map042.json" in hot)
+        val media = RpgmBootPrefetchPlans.mediaLogicalPaths(fileSystem, metadata)
+        assertFalse("img/titles1/Forest.png" in media)
+        assertFalse("audio/bgm/Theme1.ogg" in media)
+        assertTrue(
+            RpgmBootPrefetchPlans.readEncryptionKey(fileSystem, metadata) ==
+                "fedcba9876543210fedcba9876543210",
+        )
+    }
+
+    @Test
+    fun `wrongly typed System json keeps DOM prefetch semantics`() {
+        write(
+            "data/System.json",
+            """{"startMapId":7.0,"title1Name":42,"titleBgm":{"name":42}}""",
+        )
+        write("img/titles1/42.png", byteArrayOf(1))
+        write("audio/bgm/42.ogg", byteArrayOf(1))
+        val crooked = GameFileSystem(GameFileIndex.build(root))
+
+        val hot = RpgmBootPrefetchPlans.plaintextHotPaths(crooked)
+        assertTrue("data/Map001.json" in hot)
+        val media = RpgmBootPrefetchPlans.mediaLogicalPaths(crooked)
+        assertTrue("img/titles1/42.png" in media)
+        assertTrue("audio/bgm/42.ogg" in media)
     }
 
     @After

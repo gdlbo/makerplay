@@ -164,6 +164,17 @@ class GameDetectorTest {
         assertEquals("Hand Edited Title", game.title)
     }
 
+    @Test
+    fun numericAndBomGameTitlesKeepDomSemantics() {
+        val numeric = RpgMakerFixtureGenerator.mz() +
+            ("data/System.json" to "{\"gameTitle\":42}".toByteArray())
+        assertEquals("42", detector.detect(numeric.asImportSource().entries()).title)
+
+        val bom = RpgMakerFixtureGenerator.mz() +
+            ("data/System.json" to "\uFEFF{\"gameTitle\":\"Bom Title\"}".toByteArray())
+        assertEquals("Bom Title", detector.detect(bom.asImportSource().entries()).title)
+    }
+
     @Test(expected = ImportFailure::class)
     fun rejectsDeploymentWithoutSystemMetadata() {
         val files = RpgMakerFixtureGenerator.mz().filterKeys { it != "data/System.json" }

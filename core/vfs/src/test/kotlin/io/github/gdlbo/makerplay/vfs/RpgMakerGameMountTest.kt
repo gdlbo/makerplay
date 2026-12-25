@@ -3,6 +3,7 @@ package io.github.gdlbo.makerplay.vfs
 import io.github.gdlbo.makerplay.fixtures.RpgMakerFixtureGenerator
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -53,9 +54,35 @@ class RpgMakerGameMountTest {
         write("img/pictures/Encrypted.png_", RPG_MAKER_HEADER + body)
         GameFileIndex.build(root).write()
 
-        val opened = RpgMakerGameMount.open(root).open("img/pictures/Encrypted.png") as VfsOpenResult.Found
+        val mounted = RpgMakerGameMount.openWithSystemMetadata(root)
+        assertEquals(true, mounted.systemMetadata.hasEncryptedImages)
+        assertEquals("000102030405060708090a0b0c0d0e0f", mounted.systemMetadata.encryptionKey)
+        assertEquals(null, mounted.systemMetadata.startMapId)
+        val opened = mounted.fileSystem.open("img/pictures/Encrypted.png") as VfsOpenResult.Found
 
         opened.stream.use { assertArrayEquals(plaintext, it.readBytes()) }
+    }
+
+    @Test
+    fun openWithSystemMetadataReturnsTheMetadataParsedAtMount() {
+        write("index.html", "game".toByteArray())
+        write(
+            "data/System.json",
+            (
+                """{"gameTitle":"Mounted","hasEncryptedImages":false,"hasEncryptedAudio":false,""" +
+                    """"encryptionKey":"","startMapId":42,"title1Name":"Forest",""" +
+                    """"titleBgm":{"name":"Theme1"}}"""
+                ).toByteArray(),
+        )
+        GameFileIndex.build(root).write()
+
+        val mounted = RpgMakerGameMount.openWithSystemMetadata(root)
+
+        assertEquals("Mounted", mounted.systemMetadata.gameTitle)
+        assertEquals(42, mounted.systemMetadata.startMapId)
+        assertEquals("Forest", mounted.systemMetadata.title1Name)
+        assertEquals("Theme1", mounted.systemMetadata.titleBgm?.name)
+        assertTrue(mounted.fileSystem.resolve("data/System.json") != null)
     }
 
     @Test

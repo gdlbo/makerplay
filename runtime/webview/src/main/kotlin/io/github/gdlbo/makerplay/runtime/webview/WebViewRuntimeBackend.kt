@@ -109,13 +109,14 @@ class WebViewRuntimeBackend(
             val disableNative = filesRoot?.resolve("disable-rpgm-native")?.isFile == true
             rpgmNative.setForceDisabled(disableNative)
             val mountStartedAt = System.nanoTime()
-            val fileSystem =
-                RpgMakerGameMount.open(
+            val mounted =
+                RpgMakerGameMount.openWithSystemMetadata(
                     root = root,
                     indexRoot = gameIndexDirectory?.invoke(request.gameId) ?: root,
                     codecFactory = rpgmNative.codecFactoryOrDefault(),
                     entryScanner = rpgmNative.entryScannerOrNull(root),
                 )
+            val fileSystem = mounted.fileSystem
             val mountMs = (System.nanoTime() - mountStartedAt) / 1_000_000L
             val inspectStartedAt = System.nanoTime()
             val fingerprint = deploymentInspector.inspect(fileSystem).copy(
@@ -206,7 +207,8 @@ class WebViewRuntimeBackend(
             prefetch = stagedPrefetch
             prefetchTrim = RuntimeMemoryCleaner.register(stagedPrefetch::clear)
             val plans = io.github.gdlbo.makerplay.runtime.webview.nativebridge.RpgmBootPrefetchPlans
-            val prefetchPaths = plans.plaintextHotPaths(fileSystem) + plans.mediaLogicalPaths(fileSystem)
+            val prefetchPaths = plans.plaintextHotPaths(fileSystem, mounted.systemMetadata) +
+                plans.mediaLogicalPaths(fileSystem, mounted.systemMetadata)
             stagedPrefetch.prefetch(fileSystem, prefetchPaths)
             gameLogger.info(
                 "runtime.native.prefetch",

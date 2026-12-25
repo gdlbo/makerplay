@@ -1,4 +1,7 @@
-plugins { id("makerplay.jvm.library") }
+plugins {
+    id("makerplay.jvm.library")
+    alias(libs.plugins.kotlin.serialization)
+}
 
 dependencies {
     implementation(project(":core:codec"))

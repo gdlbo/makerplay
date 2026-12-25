@@ -2,8 +2,8 @@ package io.github.gdlbo.makerplay.feature.importer
 
 import io.github.gdlbo.makerplay.model.GameEngine
 import io.github.gdlbo.makerplay.vfs.RpgMakerProtectedData
+import io.github.gdlbo.makerplay.vfs.SystemJsonMetadata
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -154,11 +154,8 @@ class GameDetector(
             ?: ""
     }.getOrDefault("")
 
-    private fun parseJsonObjectTitle(text: String): String? = runCatching {
-        json.parseToJsonElement(text).jsonObject["gameTitle"]
-            ?.takeIf { it !is JsonNull }
-            ?.jsonPrimitive?.content
-    }.getOrNull()
+    private fun parseJsonObjectTitle(text: String): String? =
+        SystemJsonMetadata.parse(text)?.gameTitle
 
     private fun extractGameTitle(text: String): String? =
         GAME_TITLE_PATTERN.find(text)?.let { match ->
