@@ -107,5 +107,22 @@ EventEmitter.EventEmitter = EventEmitter;
 EventEmitter.listenerCount = function (emitter, name) {
   return emitter.listenerCount(name);
 };
+EventEmitter.getEventListeners = function (emitter, name) {
+  return emitter.listeners(name);
+};
+EventEmitter.once = function (emitter, name) {
+  return new Promise(function (resolve, reject) {
+    function onEvent() {
+      emitter.removeListener("error", onError);
+      resolve(Array.prototype.slice.call(arguments));
+    }
+    function onError(error) {
+      emitter.removeListener(name, onEvent);
+      reject(error);
+    }
+    emitter.once(name, onEvent);
+    if (name !== "error") emitter.once("error", onError);
+  });
+};
 
 defineBuiltin("events", EventEmitter);

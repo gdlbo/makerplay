@@ -178,6 +178,77 @@ class GameFileSystemTest {
     }
 
     @Test
+    fun nameVariantsResolveSpacingAndWidthDifferences() {
+        write("img/pictures/Hero .png", "trailing-space")
+        write("img/pictures/Villain.png", "plain")
+        write("img/pictures/Double  Space.png", "double")
+        write("img/pictures/FullWidth.png", "width")
+        val vfs = mount()
+
+        val trailing = vfs.resolve("img/pictures/Hero.png")
+        assertEquals(ResolutionKind.NAME_VARIANT_FALLBACK, trailing?.kind)
+        assertEquals("img/pictures/Hero .png", trailing?.storedPath?.value)
+        assertEquals(
+            "img/pictures/Villain.png",
+            vfs.resolve("img/pictures/Villain\u3000.png")?.storedPath?.value,
+        )
+        assertEquals(
+            "img/pictures/Double  Space.png",
+            vfs.resolve("img/pictures/Double Space.png")?.storedPath?.value,
+        )
+        assertEquals(
+            "img/pictures/FullWidth.png",
+            vfs.resolve("img/pictures/ＦｕｌｌＷｉｄｔｈ.png")?.storedPath?.value,
+        )
+        assertEquals(
+            "img/pictures/Hero .png",
+            vfs.resolve("img/pictures/Hero\u3000.png")?.storedPath?.value,
+        )
+    }
+
+    @Test
+    fun nameVariantsResolveEncryptedAndAudioForms() {
+        write("img/pictures/Trust .png_", "mz-encrypted")
+        write("img/pictures/Mv Hero.rpgmvp", "mv-encrypted")
+        write("img/pictures/Underscore_.png", "underscore-encrypted")
+        write("audio/bgm/Theme .ogg_", "audio-encrypted")
+        write("audio/se/Confirm .rpgmvo", "audio-mv-encrypted")
+        val vfs = mount()
+
+        val mz = vfs.resolve("img/pictures/Trust\u3000.png")
+        assertEquals(ResolutionKind.NAME_VARIANT_FALLBACK, mz?.kind)
+        assertEquals("img/pictures/Trust .png_", mz?.storedPath?.value)
+        assertEquals("image/png", mz?.mimeType)
+        assertTrue(vfs.open("img/pictures/Trust\u3000.png") is VfsOpenResult.RequiresCodec)
+
+        val mv = vfs.resolve("img/pictures/Mv\u3000Hero.png")
+        assertEquals("img/pictures/Mv Hero.rpgmvp", mv?.storedPath?.value)
+        assertEquals(
+            "img/pictures/Underscore_.png",
+            vfs.resolve("img/pictures/Underscore.png")?.storedPath?.value,
+        )
+
+        val audio = vfs.resolve("audio/bgm/Theme.m4a")
+        assertEquals(ResolutionKind.NAME_VARIANT_FALLBACK, audio?.kind)
+        assertEquals("audio/bgm/Theme .ogg_", audio?.storedPath?.value)
+        assertEquals("audio/ogg", audio?.mimeType)
+        assertEquals(
+            "audio/se/Confirm .rpgmvo",
+            vfs.resolve("audio/se/Confirm.ogg")?.storedPath?.value,
+        )
+    }
+
+    @Test
+    fun exactNameStillBeatsNameVariants() {
+        write("img/Hero.png", "exact")
+        write("img/Hero .png", "variant")
+        val vfs = mount()
+
+        assertEquals(ResolutionKind.EXACT, vfs.resolve("img/Hero.png")?.kind)
+        assertEquals("img/Hero.png", vfs.resolve("img/Hero.png")?.storedPath?.value)
+    }
+
+    @Test
     fun encryptedAssetRequiresCodecInsteadOfServingStoredBytes() {
         write("img/Hero.png_", "encrypted")
         val result = mount().open("img/Hero.png")

@@ -115,6 +115,48 @@ assert.doesNotThrow = function (block, expected, message) {
 assert.ifError = function (error) {
   if (error) throw error;
 };
+assert.match = function (value, pattern, message) {
+  assertComparison(
+    value,
+    pattern,
+    message,
+    pattern instanceof RegExp && pattern.test(String(value)),
+    "match",
+  );
+};
+assert.doesNotMatch = function (value, pattern, message) {
+  assertComparison(
+    value,
+    pattern,
+    message,
+    pattern instanceof RegExp && !pattern.test(String(value)),
+    "doesNotMatch",
+  );
+};
+assert.rejects = async function (block, expected, message) {
+  var thrown = null;
+  try {
+    await (typeof block === "function" ? block() : block);
+  } catch (error) {
+    thrown = error;
+  }
+  if (!thrown)
+    throw new AssertionError({ message: message || "Missing expected rejection" });
+  expectsThrown(thrown, expected, message);
+  return thrown;
+};
+assert.doesNotReject = async function (block, expected, message) {
+  try {
+    return await (typeof block === "function" ? block() : block);
+  } catch (error) {
+    throw new AssertionError({
+      message: message || "Got unwanted rejection",
+      actual: error,
+      expected: undefined,
+      operator: "doesNotReject",
+    });
+  }
+};
 assert.AssertionError = AssertionError;
 assert.strict = assert;
 

@@ -55,6 +55,16 @@ Object.assign(nwWindow, {
   "requestAttention",
   "setProgressBar",
   "closeDevTools",
+  "setBadgeLabel",
+  "setShowInTaskbar",
+  "setKioskMode",
+  "enterKioskMode",
+  "leaveKioskMode",
+  "toggleKioskMode",
+  "capturePage",
+  "print",
+  "eval",
+  "evalNWBin",
 ].forEach(function (name) {
   nwWindow[name] = function () {};
 });
@@ -68,6 +78,13 @@ NwMenu.prototype.createMacBuiltin = function () {};
 function NwMenuItem(options) {
   Object.assign(this, options || {});
 }
+nwWindow.eval = function (frame, script) {
+  var code = typeof script === "string" ? script : frame;
+  return (0, eval)(String(code));
+};
+nwWindow.capturePage = function (callback) {
+  if (typeof callback === "function") callback("");
+};
 // nw.App shim: argv, dataPath and the paths games compute at boot.
 var nwApp = new EventEmitter();
 Object.assign(nwApp, {
@@ -84,6 +101,14 @@ Object.assign(nwApp, {
     nwWindow.close();
   },
   clearCache: function () {},
+  getDataPath: function () {
+    return "/data";
+  },
+  setCrashDumpDir: function () {},
+  addOriginAccessWhitelistEntry: function () {},
+  removeOriginAccessWhitelistEntry: function () {},
+  registerGlobalHotKey: function () {},
+  unregisterGlobalHotKey: function () {},
 });
 var clipboardText = "";
 // Clipboard backed by navigator.clipboard when the WebView allows it.
@@ -134,6 +159,29 @@ var nwGui = {
     openExternal: function () {},
     openItem: function () {},
     showItemInFolder: function () {},
+  },
+  Screen: {
+    Init: function () {},
+    screens: [
+      {
+        id: 0,
+        bounds: { x: 0, y: 0, width: root.innerWidth, height: root.innerHeight },
+        work_area: { x: 0, y: 0, width: root.innerWidth, height: root.innerHeight },
+        scaleFactor: root.devicePixelRatio || 1,
+        isBuiltIn: true,
+        rotation: 0,
+        touchSupport: 1,
+      },
+    ],
+    chooseDesktopMedia: function (sources, callback) {
+      if (typeof callback === "function") callback("");
+    },
+  },
+  Tray: function () {
+    this.remove = function () {};
+  },
+  Shortcut: function (options) {
+    Object.assign(this, options || {});
   },
 };
 defineBuiltin("nw.gui", nwGui);

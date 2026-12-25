@@ -81,6 +81,29 @@ defineBuiltin("os", {
   userInfo: function () {
     return { username: "joiplay", uid: -1, gid: -1, shell: null, homedir: "/data" };
   },
+  version: function () {
+    return navigator.userAgent;
+  },
+  machine: function () {
+    return processModule.arch;
+  },
+  devNull: "/dev/null",
+  constants: {
+    signals: { SIGINT: 2, SIGTERM: 15, SIGKILL: 9, SIGHUP: 1 },
+    errno: { ENOENT: 2, EACCES: 13, EEXIST: 17, ENOTDIR: 20, EISDIR: 21, EINVAL: 22 },
+    priority: {
+      PRIORITY_LOW: 19,
+      PRIORITY_BELOW_NORMAL: 10,
+      PRIORITY_NORMAL: 0,
+      PRIORITY_ABOVE_NORMAL: -7,
+      PRIORITY_HIGH: -14,
+      PRIORITY_HIGHEST: -20,
+    },
+  },
+  getPriority: function () {
+    return 0;
+  },
+  setPriority: function () {},
 });
 defineBuiltin("tty", {
   isatty: function () {
@@ -89,27 +112,159 @@ defineBuiltin("tty", {
   ReadStream: function () {},
   WriteStream: function () {},
 });
-defineBuiltin("constants", {});
-defineBuiltin("querystring", {
-  stringify: function (value) {
-    return new URLSearchParams(value).toString();
+defineBuiltin("constants", {
+  F_OK: 0,
+  R_OK: 4,
+  W_OK: 2,
+  X_OK: 1,
+  O_RDONLY: 0,
+  O_WRONLY: 1,
+  O_RDWR: 2,
+  O_CREAT: 64,
+  O_EXCL: 128,
+  O_TRUNC: 512,
+  O_APPEND: 1024,
+  S_IFMT: 61440,
+  S_IFREG: 32768,
+  S_IFDIR: 16384,
+  S_IFLNK: 40960,
+  ENOENT: 2,
+  EACCES: 13,
+  EEXIST: 17,
+  ENOTDIR: 20,
+  EISDIR: 21,
+  EINVAL: 22,
+  SIGINT: 2,
+  SIGTERM: 15,
+  SIGKILL: 9,
+});
+var querystringModule = {
+  escape: function (value) {
+    return encodeURIComponent(String(value));
   },
-  parse: function (value) {
-    var output = {};
-    new URLSearchParams(value).forEach(function (item, key) {
-      output[key] = item;
+  unescape: function (value) {
+    try {
+      return decodeURIComponent(String(value).replace(/\+/g, " "));
+    } catch (_) {
+      return String(value);
+    }
+  },
+  stringify: function (value, separator, equals) {
+    separator = separator || "&";
+    equals = equals || "=";
+    if (!value || typeof value !== "object") return "";
+    var parts = [];
+    Object.keys(value).forEach(function (key) {
+      var item = value[key];
+      var values = Array.isArray(item) ? item : [item];
+      values.forEach(function (entry) {
+        var text =
+          entry === null || entry === undefined
+            ? ""
+            : typeof entry === "object"
+              ? ""
+              : String(entry);
+        parts.push(
+          querystringModule.escape(key) + equals + querystringModule.escape(text),
+        );
+      });
     });
+    return parts.join(separator);
+  },
+  parse: function (value, separator, equals) {
+    separator = separator || "&";
+    equals = equals || "=";
+    var output = Object.create(null);
+    String(value || "")
+      .split(separator)
+      .forEach(function (pair) {
+        if (!pair) return;
+        var at = pair.indexOf(equals);
+        var key = querystringModule.unescape(at < 0 ? pair : pair.slice(0, at));
+        var item = at < 0 ? "" : querystringModule.unescape(pair.slice(at + equals.length));
+        if (Object.prototype.hasOwnProperty.call(output, key)) {
+          if (Array.isArray(output[key])) output[key].push(item);
+          else output[key] = [output[key], item];
+        } else {
+          output[key] = item;
+        }
+      });
     return output;
   },
-});
+};
+querystringModule.encode = querystringModule.stringify;
+querystringModule.decode = querystringModule.parse;
+defineBuiltin("querystring", querystringModule);
 defineBuiltin("url", {
   URL: root.URL,
   URLSearchParams: root.URLSearchParams,
   pathToFileURL: function (path) {
-    return new URL("file://" + pathModule.resolve(path));
+    var resolved = pathModule.resolve(path);
+    return new URL(
+      "file://" +
+        resolved
+          .split("/")
+          .map(function (segment) {
+            return encodeURIComponent(segment);
+          })
+          .join("/"),
+    );
   },
   fileURLToPath: function (url) {
-    return new URL(url).pathname;
+    var parsed = url instanceof URL ? url : new URL(String(url));
+    return decodeURIComponent(parsed.pathname);
+  },
+  domainToASCII: function (domain) {
+    try {
+      return new URL("http://" + domain).hostname;
+    } catch (_) {
+      return "";
+    }
+  },
+  domainToUnicode: function (domain) {
+    return String(domain);
+  },
+  // Legacy url.parse/format/resolve still appear in older NW.js plugins.
+  parse: function (value, parseQuery) {
+    var parsed;
+    try {
+      parsed = new URL(String(value), "file:///game/");
+    } catch (_) {
+      return { href: String(value), pathname: String(value), query: parseQuery ? {} : null };
+    }
+    return {
+      href: parsed.href,
+      protocol: parsed.protocol,
+      host: parsed.host,
+      hostname: parsed.hostname,
+      port: parsed.port,
+      pathname: decodeURIComponent(parsed.pathname),
+      search: parsed.search,
+      hash: parsed.hash,
+      query: parseQuery
+        ? querystringModule.parse(parsed.search.replace(/^\?/, ""))
+        : parsed.search.replace(/^\?/, "") || null,
+      path: decodeURIComponent(parsed.pathname) + parsed.search,
+    };
+  },
+  format: function (value) {
+    if (value instanceof URL) return value.href;
+    if (!value || typeof value !== "object") return String(value || "");
+    var protocol = value.protocol || "file:";
+    var host = value.host || value.hostname || "";
+    var pathname = value.pathname || value.path || "";
+    var search =
+      value.search ||
+      (value.query
+        ? "?" +
+          (typeof value.query === "string"
+            ? value.query
+            : querystringModule.stringify(value.query))
+        : "");
+    return protocol + "//" + host + pathname + search + (value.hash || "");
+  },
+  resolve: function (from, to) {
+    return new URL(String(to), new URL(String(from), "file:///game/")).href;
   },
 });
 defineBuiltin("punycode", {

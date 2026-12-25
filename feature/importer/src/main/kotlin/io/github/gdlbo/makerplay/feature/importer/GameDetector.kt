@@ -3,6 +3,7 @@ package io.github.gdlbo.makerplay.feature.importer
 import io.github.gdlbo.makerplay.model.GameEngine
 import io.github.gdlbo.makerplay.vfs.RpgMakerProtectedData
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -137,38 +138,195 @@ class GameDetector(
         )
     }
 
-    private fun parseTitle(entry: ImportEntry): String {
-        val bytes = entry.readBytes()
+    /**
+     * Title metadata is cosmetic: a malformed System.json must not block the
+     * import, so every failure falls back to the folder name. Hand-edited
+     * files with single quotes, trailing commas or comments still yield a
+     * title through the repair and extraction passes.
+     */
+    private fun parseTitle(entry: ImportEntry): String = runCatching {
+        val bytes = entry.readHeadBytes(MAX_METADATA_BYTES)
         if (RpgMakerProtectedData.isCryptoJsOpenSslBase64(bytes)) return ""
-        return runCatching {
-            json.parseToJsonElement(
-                String(bytes, StandardCharsets.UTF_8).removePrefix(UTF8_BOM),
-            ).jsonObject["gameTitle"]?.jsonPrimitive?.content.orEmpty()
-        }.getOrElse { throw ImportFailure("The game has an invalid data/System.json file.", it) }
-    }
+        val text = String(bytes, StandardCharsets.UTF_8).removePrefix(UTF8_BOM)
+        parseJsonObjectTitle(text)
+            ?: parseJsonObjectTitle(repairJsonLike(text))
+            ?: extractGameTitle(text)
+            ?: ""
+    }.getOrDefault("")
 
-    private fun parsePlugins(entry: ImportEntry): List<String> {
+    private fun parseJsonObjectTitle(text: String): String? = runCatching {
+        json.parseToJsonElement(text).jsonObject["gameTitle"]
+            ?.takeIf { it !is JsonNull }
+            ?.jsonPrimitive?.content
+    }.getOrNull()
+
+    private fun extractGameTitle(text: String): String? =
+        GAME_TITLE_PATTERN.find(text)?.let { match ->
+            unescapeScriptString(match.groupValues[1].ifEmpty { match.groupValues[2] })
+        }?.takeIf { it.isNotBlank() }
+
+    /**
+     * Plugin metadata is advisory (the game loads js/plugins.js itself), so a
+     * malformed file must not block the import. Strict JSON is tried first,
+     * then a repaired form (comments, single quotes, unquoted keys, trailing
+     * commas), then direct name extraction from whatever text is readable.
+     */
+    private fun parsePlugins(entry: ImportEntry): List<String> = runCatching {
         if (OBFUSCATED_SCRIPT_PATTERN.containsMatchIn(entry.readPrefix(OBFUSCATION_PROBE_BYTES))) {
             return emptyList()
         }
-        val script = entry.readText()
-        val assignment = PLUGINS_ASSIGNMENT_PATTERN.find(script) ?: return emptyList()
-        val arrayStart = script.indexOf('[', assignment.range.last + 1)
-        val arrayEnd = script.findArrayEnd(arrayStart)
-        if (arrayStart < 0 || arrayEnd < 0) {
-            throw ImportFailure("The game has an invalid js/plugins.js file.")
+        val script = String(
+            entry.readHeadBytes(MAX_METADATA_BYTES),
+            StandardCharsets.UTF_8,
+        ).removePrefix(UTF8_BOM)
+        val assignment = PLUGINS_ASSIGNMENT_PATTERN.find(script)
+        val arrayStart = when {
+            assignment != null -> script.indexOf('[', assignment.range.last + 1)
+            else -> script.indexOf('[')
         }
-        return runCatching {
-            json.parseToJsonElement(script.substring(arrayStart, arrayEnd + 1)).jsonArray
-                .mapNotNull { element ->
-                    val plugin = element.jsonObject
-                    val enabled =
-                        plugin["status"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: true
-                    plugin["name"]?.jsonPrimitive?.content
-                        ?.takeIf { enabled && it.isNotBlank() }
-                        ?.take(MAX_PLUGIN_NAME_LENGTH)
+        if (arrayStart < 0) return extractPluginNames(script)
+        val arrayEnd = script.findArrayEnd(arrayStart)
+        val arrayText = if (arrayEnd >= 0) {
+            script.substring(arrayStart, arrayEnd + 1)
+        } else {
+            script.substring(arrayStart)
+        }
+        parsePluginArray(arrayText)
+            ?: parsePluginArray(repairJsonLike(arrayText))
+            ?: extractPluginNames(arrayText)
+    }.getOrDefault(emptyList())
+
+    private fun parsePluginArray(text: String): List<String>? = runCatching {
+        json.parseToJsonElement(text).jsonArray.mapNotNull { element ->
+            val plugin = runCatching { element.jsonObject }.getOrNull() ?: return@mapNotNull null
+            val enabled =
+                plugin["status"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: true
+            plugin["name"]?.jsonPrimitive?.content
+                ?.takeIf { enabled && it.isNotBlank() }
+                ?.take(MAX_PLUGIN_NAME_LENGTH)
+        }
+    }.getOrNull()
+
+    private fun extractPluginNames(text: String): List<String> =
+        PLUGIN_NAME_PATTERN.findAll(text).mapNotNull { match ->
+            val name = unescapeScriptString(
+                match.groupValues[1].ifEmpty { match.groupValues[2] },
+            ).takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val objectStart = text.lastIndexOf('{', match.range.first)
+            val chunk = if (objectStart >= 0) {
+                text.substring(objectStart, text.findObjectEnd(objectStart))
+            } else {
+                text.substring(match.range.first)
+            }
+            if (DISABLED_STATUS_PATTERN.containsMatchIn(chunk)) {
+                null
+            } else {
+                name.take(MAX_PLUGIN_NAME_LENGTH)
+            }
+        }.toList()
+
+    private fun unescapeScriptString(value: String): String {
+        if ('\\' !in value) return value
+        val result = StringBuilder(value.length)
+        var index = 0
+        while (index < value.length) {
+            val char = value[index]
+            if (char != '\\' || index == value.lastIndex) {
+                result.append(char)
+                index++
+                continue
+            }
+            when (val escaped = value[index + 1]) {
+                'n' -> result.append('\n')
+                't' -> result.append('\t')
+                'r' -> result.append('\r')
+                'u' -> {
+                    val hex = value.substring(index + 2, minOf(index + 6, value.length))
+                    val code = hex.takeIf { it.length == 4 }?.toIntOrNull(16)
+                    if (code != null) {
+                        result.append(code.toChar())
+                        index += 4
+                    } else {
+                        result.append('u')
+                    }
                 }
-        }.getOrElse { throw ImportFailure("The game has an invalid js/plugins.js file.", it) }
+                else -> result.append(escaped)
+            }
+            index += 2
+        }
+        return result.toString()
+    }
+
+    /**
+     * Repairs the JSON-like syntax hand-edited game files commonly contain:
+     * line/block comments, single-quoted strings, unquoted keys, trailing
+     * commas and Python-style booleans. Only used after strict parsing fails.
+     */
+    private fun repairJsonLike(text: String): String {
+        val result = StringBuilder(text.length)
+        var index = 0
+        while (index < text.length) {
+            val char = text[index]
+            val next = text.getOrNull(index + 1)
+            when {
+                char == '"' -> {
+                    val end = text.scanQuoted(index, '"')
+                    result.append(text, index, end)
+                    index = end
+                }
+                char == '\'' -> {
+                    val end = text.scanQuoted(index, '\'')
+                    val bodyEnd = if (end > index + 1 && text[end - 1] == '\'') end - 1 else end
+                    val body = text.substring(index + 1, maxOf(index + 1, bodyEnd))
+                    result.append('"')
+                    result.append(
+                        unescapeScriptString(body)
+                            .replace("\\", "\\\\")
+                            .replace("\"", "\\\"")
+                            .replace("\n", "\\n")
+                            .replace("\r", "\\r")
+                            .replace("\t", "\\t"),
+                    )
+                    result.append('"')
+                    index = end
+                }
+                char == '/' && next == '/' -> {
+                    val end = text.indexOf('\n', index)
+                    index = if (end < 0) text.length else end
+                }
+                char == '/' && next == '*' -> {
+                    val end = text.indexOf("*/", index + 2)
+                    index = if (end < 0) text.length else end + 2
+                }
+                else -> {
+                    result.append(char)
+                    index++
+                }
+            }
+        }
+        return result.toString()
+            .replace(UNQUOTED_KEY_PATTERN) { match ->
+                "${match.groupValues[1]}\"${match.groupValues[2]}\"${match.groupValues[3]}"
+            }
+            .replace(TRAILING_COMMA_PATTERN, "$1")
+            .replace(PYTHON_BOOLEAN_PATTERN) { match ->
+                val value = match.groupValues[2]
+                match.groupValues[1] + if (value == "None") "null" else value.lowercase()
+            }
+    }
+
+    /** Index just past the closing quote, or the end of the text. */
+    private fun String.scanQuoted(start: Int, quote: Char): Int {
+        var index = start + 1
+        while (index < length) {
+            when (this[index]) {
+                '\\' -> index += 2
+                quote -> return index + 1
+                '\n' -> if (quote == '\'') return index
+                else -> index++
+            }
+        }
+        return length
     }
 
     private fun ImportEntry.readBytes(): ByteArray {
@@ -195,12 +353,13 @@ class GameDetector(
 
     private fun ImportEntry.readText(): String = String(readBytes(), StandardCharsets.UTF_8)
 
-    private fun ImportEntry.readPrefix(limit: Int): String {
-        if (size > MAX_METADATA_BYTES) throw ImportFailure("Game metadata exceeds the supported size.")
-        return open().use { input ->
+    private fun ImportEntry.readPrefix(limit: Int): String =
+        open().use { input ->
             String(input.readUpTo(limit), StandardCharsets.UTF_8)
         }
-    }
+
+    private fun ImportEntry.readHeadBytes(limit: Int): ByteArray =
+        open().use { input -> input.readUpTo(limit) }
 
     private fun ImportEntry.readHead(limit: Int): String =
         open().use { input -> String(input.readUpTo(limit), StandardCharsets.UTF_8) }
@@ -235,26 +394,67 @@ class GameDetector(
         return VERSION_PATTERN.find(text)?.groupValues?.get(1)
     }
 
-    private fun String.findArrayEnd(start: Int): Int {
-        if (start !in indices || this[start] != '[') return -1
+    /** Index just past the matching closing brace, or the end of the text. */
+    private fun String.findObjectEnd(start: Int): Int {
         var depth = 0
-        var quoted = false
+        var quote: Char? = null
         var escaped = false
         for (index in start until length) {
             val char = this[index]
-            if (quoted) {
+            val activeQuote = quote
+            if (activeQuote != null) {
                 when {
                     escaped -> escaped = false
                     char == '\\' -> escaped = true
-                    char == '"' -> quoted = false
+                    char == activeQuote -> quote = null
+                    char == '\n' && activeQuote == '\'' -> quote = null
                 }
             } else {
                 when (char) {
-                    '"' -> quoted = true
-                    '[' -> depth++
-                    ']' -> if (--depth == 0) return index
+                    '"', '\'' -> quote = char
+                    '{' -> depth++
+                    '}' -> if (--depth == 0) return index + 1
                 }
             }
+        }
+        return length
+    }
+
+    private fun String.findArrayEnd(start: Int): Int {
+        if (start !in indices || this[start] != '[') return -1
+        var depth = 0
+        var quote: Char? = null
+        var escaped = false
+        var index = start
+        while (index < length) {
+            val char = this[index]
+            val activeQuote = quote
+            if (activeQuote != null) {
+                when {
+                    escaped -> escaped = false
+                    char == '\\' -> escaped = true
+                    char == activeQuote -> quote = null
+                    char == '\n' && activeQuote == '\'' -> quote = null
+                }
+                index++
+                continue
+            }
+            when {
+                char == '"' || char == '\'' -> quote = char
+                char == '/' && getOrNull(index + 1) == '/' -> {
+                    val end = indexOf('\n', index)
+                    index = if (end < 0) length else end
+                    continue
+                }
+                char == '/' && getOrNull(index + 1) == '*' -> {
+                    val end = indexOf("*/", index + 2)
+                    index = if (end < 0) length else end + 2
+                    continue
+                }
+                char == '[' -> depth++
+                char == ']' -> if (--depth == 0) return index
+            }
+            index++
         }
         return -1
     }
@@ -270,7 +470,22 @@ class GameDetector(
         const val VERSION_PROBE_BYTES = 256 * 1024
         val VERSION_PATTERN = Regex("RPGMAKER_VERSION\\s*=\\s*[\"']([^\"']+)[\"']")
         val ENGINE_NAME_PATTERN = Regex("""RPGMAKER_NAME\s*=\s*["']([^"']+)["']""")
-        val PLUGINS_ASSIGNMENT_PATTERN = Regex("""(?:var|let|const)?\s*\${'$'}plugins\s*=\s*""")
+        val PLUGINS_ASSIGNMENT_PATTERN = Regex(
+            """(?:var|let|const)?\s*(?:window\.|globalThis\.)?\${'$'}plugins\s*=\s*""",
+        )
+        val PLUGIN_NAME_PATTERN = Regex(
+            """["']?name["']?\s*:\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')""",
+        )
+        val GAME_TITLE_PATTERN = Regex(
+            """["']?gameTitle["']?\s*:\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')""",
+        )
+        val DISABLED_STATUS_PATTERN = Regex(
+            """["']?status["']?\s*:\s*(?:false|["']false["'])""",
+            RegexOption.IGNORE_CASE,
+        )
+        val UNQUOTED_KEY_PATTERN = Regex("""([{,]\s*)([A-Za-z_$][A-Za-z0-9_$]*)(\s*:)""")
+        val TRAILING_COMMA_PATTERN = Regex(""",(\s*[}\]])""")
+        val PYTHON_BOOLEAN_PATTERN = Regex("""([:\[,]\s*)(True|False|None)\b""")
         val OBFUSCATED_SCRIPT_PATTERN = Regex(
             """^\s*(?:var|let|const|function)\s+_0x[0-9a-f]+""",
             RegexOption.IGNORE_CASE,

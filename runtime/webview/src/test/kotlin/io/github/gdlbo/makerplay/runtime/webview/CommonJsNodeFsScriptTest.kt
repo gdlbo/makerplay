@@ -706,6 +706,72 @@ class CommonJsNodeFsScriptTest {
         )
     }
 
+    @Test
+    fun `covers querystring url constants and misc node helpers`() {
+        runHarness(
+            """
+            const querystring = globalThis.require("querystring");
+            const url = globalThis.require("url");
+            const constants = globalThis.require("constants");
+            const util = globalThis.require("util");
+            const assertModule = globalThis.require("assert");
+            const events = globalThis.require("events");
+            const os = globalThis.require("os");
+            const nodeProcess = globalThis.require("process");
+            const nw = globalThis.require("nw.gui");
+
+            assert.equal(querystring.stringify({ a: [1, 2], b: null, c: "x y" }), "a=1&a=2&b=&c=x%20y");
+            assert.deepEqual({ ...querystring.parse("a=1&a=2&b=x+y&c") }, { a: ["1", "2"], b: "x y", c: "" });
+            assert.equal(querystring.escape("a/b"), "a%2Fb");
+            assert.equal(querystring.unescape("a%2Fb"), "a/b");
+
+            const fileUrl = url.pathToFileURL("/game/img/Hero Face.png");
+            assert.equal(fileUrl.href, "file:///game/img/Hero%20Face.png");
+            assert.equal(url.fileURLToPath(fileUrl), "/game/img/Hero Face.png");
+            assert.equal(url.fileURLToPath("file:///game/a%20b.png"), "/game/a b.png");
+            const parsed = url.parse("https://example.com/a/b?x=1&x=2#top", true);
+            assert.equal(parsed.hostname, "example.com");
+            assert.deepEqual(parsed.query.x, ["1", "2"]);
+            assert.equal(url.format({ protocol: "https:", host: "example.com", pathname: "/a", query: { x: 1 } }), "https://example.com/a?x=1");
+            assert.equal(url.resolve("https://example.com/a/b", "c"), "https://example.com/a/c");
+
+            assert.equal(constants.F_OK, 0);
+            assert.equal(constants.ENOENT, 2);
+            assert.equal(os.devNull, "/dev/null");
+            assert.equal(typeof os.version(), "string");
+            assert.equal(os.constants.signals.SIGTERM, 15);
+
+            assert.equal(util.isArray([]), true);
+            assert.equal(util.isString("x"), true);
+            assert.equal(util.types.isMap(new Map()), true);
+            assert.equal(util.types.isNativeError(new Error("x")), true);
+            assert.equal(util.debuglog("x").enabled, false);
+            assert.equal(util.formatWithOptions({}, "%s=%d", "a", 1), "a=1");
+
+            assertModule.match("hello", /ell/);
+            assertModule.doesNotMatch("hello", /z/);
+            await assertModule.rejects(async () => { throw new TypeError("nope"); }, TypeError);
+            await assertModule.doesNotReject(async () => 1);
+
+            const emitter = new events();
+            const waited = events.once(emitter, "ready");
+            emitter.emit("ready", 42);
+            assert.deepEqual(await waited, [42]);
+            const failed = events.once(emitter, "ready");
+            emitter.emit("error", new Error("boom"));
+            await assert.rejects(failed, /boom/);
+
+            assert.equal(typeof nodeProcess.hrtime.bigint(), "bigint");
+            assert.deepEqual(nodeProcess.cpuUsage(), { user: 0, system: 0 });
+            assert.throws(() => nodeProcess.kill(1), (error) => error.code === "ENOSYS");
+
+            assert.equal(nw.App.getDataPath(), "/data");
+            assert.equal(Array.isArray(nw.Screen.screens), true);
+            assert.equal(nw.Window.get().eval("1 + 2"), 3);
+            """,
+        )
+    }
+
     private fun runHarness(body: String) {
         val bundle = COMMON_JS_PARTS.joinToString(separator = "") { runtimeAsset(it) }
             .replace("__MAKERPLAY_NODE_TOKEN__", "\"test-token\"")

@@ -71,6 +71,60 @@ var utilModule = {
   deprecate: function (fn) {
     return fn;
   },
+  debuglog: function () {
+    var log = function () {};
+    log.enabled = false;
+    return log;
+  },
+  formatWithOptions: function (options, format) {
+    return utilModule.format.apply(
+      null,
+      Array.prototype.slice.call(arguments, 1),
+    );
+  },
+  _extend: function (target, source) {
+    return Object.assign(target || {}, source || {});
+  },
+  isArray: Array.isArray,
+  isBoolean: function (value) {
+    return typeof value === "boolean";
+  },
+  isNull: function (value) {
+    return value === null;
+  },
+  isNullOrUndefined: function (value) {
+    return value === null || value === undefined;
+  },
+  isNumber: function (value) {
+    return typeof value === "number";
+  },
+  isString: function (value) {
+    return typeof value === "string";
+  },
+  isSymbol: function (value) {
+    return typeof value === "symbol";
+  },
+  isUndefined: function (value) {
+    return value === undefined;
+  },
+  isRegExp: function (value) {
+    return value instanceof RegExp;
+  },
+  isObject: function (value) {
+    return value !== null && typeof value === "object";
+  },
+  isDate: function (value) {
+    return value instanceof Date;
+  },
+  isError: function (value) {
+    return value instanceof Error;
+  },
+  isFunction: function (value) {
+    return typeof value === "function";
+  },
+  isPrimitive: function (value) {
+    return value === null || (typeof value !== "object" && typeof value !== "function");
+  },
   promisify: function (fn) {
     return function () {
       var args = Array.from(arguments);
@@ -126,6 +180,39 @@ var utilModule = {
     },
     isBuffer: function (value) {
       return Buffer.isBuffer(value);
+    },
+    isNativeError: function (value) {
+      return value instanceof Error;
+    },
+    isMap: function (value) {
+      return value instanceof Map;
+    },
+    isSet: function (value) {
+      return value instanceof Set;
+    },
+    isWeakMap: function (value) {
+      return value instanceof WeakMap;
+    },
+    isWeakSet: function (value) {
+      return value instanceof WeakSet;
+    },
+    isArrayBufferView: function (value) {
+      return ArrayBuffer.isView(value);
+    },
+    isDataView: function (value) {
+      return value instanceof DataView;
+    },
+    isSharedArrayBuffer: function (value) {
+      return typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer;
+    },
+    isProxy: function () {
+      return false;
+    },
+    isModuleNamespaceObject: function () {
+      return false;
+    },
+    isExternal: function () {
+      return false;
     },
   },
 };

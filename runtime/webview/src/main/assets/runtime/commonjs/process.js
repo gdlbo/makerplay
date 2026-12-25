@@ -117,6 +117,54 @@ processModule.hrtime = function (previous) {
   }
   return [delta, nanoDelta];
 };
+processModule.hrtime.bigint = function () {
+  var parts = processModule.hrtime();
+  return BigInt(parts[0]) * 1000000000n + BigInt(parts[1]);
+};
+processModule.cpuUsage = function (previous) {
+  var usage = { user: 0, system: 0 };
+  if (previous) {
+    usage.user -= previous.user || 0;
+    usage.system -= previous.system || 0;
+  }
+  return usage;
+};
+processModule.resourceUsage = function () {
+  return {
+    userCPUTime: 0,
+    systemCPUTime: 0,
+    maxRSS: 0,
+    sharedMemorySize: 0,
+    unsharedDataSize: 0,
+    unsharedStackSize: 0,
+    minorPageFault: 0,
+    majorPageFault: 0,
+    swappedOut: 0,
+    fsRead: 0,
+    fsWrite: 0,
+    ipcSent: 0,
+    ipcReceived: 0,
+    signalsCount: 0,
+    voluntaryContextSwitches: 0,
+    involuntaryContextSwitches: 0,
+  };
+};
+processModule.getuid = function () {
+  return -1;
+};
+processModule.getgid = function () {
+  return -1;
+};
+processModule.geteuid = processModule.getuid;
+processModule.getegid = processModule.getgid;
+processModule.kill = function () {
+  var error = new Error("process.kill is not supported by MakerPlay");
+  error.code = "ENOSYS";
+  throw error;
+};
+processModule.config = { variables: {}, target_defaults: {} };
+processModule.features = { inspector: false, debug: false, uv: false, ipv6: false, tls_alpn: false, tls_sni: false, tls_ocsp: false, tls: false };
+processModule.release = { name: "node", sourceUrl: "", headersUrl: "", libUrl: "" };
 processModule.versions = { node: "18.0.0", nw: "0.0.0", chromium: navigator.userAgent };
 
 defineBuiltin("process", processModule);

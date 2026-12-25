@@ -1,0 +1,61 @@
+version: 2
+updates:
+  - package-ecosystem: "gradle"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      androidx:
+        patterns:
+          - "androidx.*"
+        update-types:
+          - "minor"
+          - "patch"
+      kotlin:
+        patterns:
+          - "org.jetbrains.kotlin*"
+          - "org.jetbrains.kotlinx*"
+        update-types:
+          - "minor"
+          - "patch"
+      gradle-dependencies:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # AGP is pinned to 9.3.0: newer AGP does not build in the maintainer's
+      # Android Studio, so only propose AGP versions up to that ceiling.
+      - dependency-name: "com.android.tools.build:gradle"
+        versions: ["> 9.3.0"]
+      - dependency-name: "com.android.application"
+        versions: ["> 9.3.0"]
+      - dependency-name: "com.android.library"
+        versions: ["> 9.3.0"]
+      # Compose BOM 2026.12.00+ requires compileSdk 37.1, above the API 37
+      # ceiling of AGP 9.3; revisit together with the AGP ceiling.
+      - dependency-name: "androidx.compose:compose-bom"
+        versions: ["> 2026.08.00"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "cargo"
+    directory: "/runtime/webview/src/main/rust/rpgm_native"
+    schedule:
+      interval: "weekly"
+    groups:
+      cargo-dependencies:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
