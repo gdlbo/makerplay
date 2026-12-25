@@ -44,7 +44,7 @@ class WebViewRuntimeBackendTest {
             RpgMakerFixtureGenerator.mz() + ("js/rmmz_managers.js" to byteArrayOf(1)),
         )
         try {
-            val backend = WebViewRuntimeBackend(NoOpLogger) { root }
+            val backend = WebViewRuntimeBackend(NoOpLogger, gameDirectory = { root })
             val request = LaunchRequest(
                 gameId = "game-1",
                 settings = RuntimeSettings(engineMode = RuntimeEngineMode.MV),
@@ -135,7 +135,7 @@ class WebViewRuntimeBackendTest {
                     writeBytes(bytes)
                 }
             }
-            val backend = WebViewRuntimeBackend(NoOpLogger) { id -> root.takeIf { id == "game-1" } }
+            val backend = WebViewRuntimeBackend(NoOpLogger, gameDirectory = { id -> root.takeIf { id == "game-1" } })
 
             val first = runSuspend { backend.prepare(LaunchRequest("game-1")) }
             val second = runSuspend { backend.prepare(LaunchRequest("game-1")) }
@@ -165,7 +165,7 @@ class WebViewRuntimeBackendTest {
             RpgMakerFixtureGenerator.mvInWww() + ("www/js/rpg_managers.js" to byteArrayOf(1)),
         )
         try {
-            val backend = WebViewRuntimeBackend(NoOpLogger) { root }
+            val backend = WebViewRuntimeBackend(NoOpLogger, gameDirectory = { root })
             val session = runSuspend { backend.prepare(LaunchRequest("game-1")) }
 
             assertTrue(session.startUrl.endsWith("/asset/index.html"))
@@ -210,7 +210,7 @@ class WebViewRuntimeBackendTest {
         val saveRoot = Files.createTempDirectory("makerplay-save-import-test").toFile()
         try {
             val store = FileGameSaveStore(saveRoot)
-            val backend = WebViewRuntimeBackend(NoOpLogger, store) { gameRoot }
+            val backend = WebViewRuntimeBackend(NoOpLogger, store, gameDirectory = { gameRoot })
 
             val first = runSuspend { backend.prepare(LaunchRequest("game-1")) }
             assertArrayEquals(
@@ -248,7 +248,7 @@ class WebViewRuntimeBackendTest {
         val saveRoot = Files.createTempDirectory("makerplay-mz-save-import-test").toFile()
         try {
             val store = FileGameSaveStore(saveRoot)
-            val backend = WebViewRuntimeBackend(NoOpLogger, store) { gameRoot }
+            val backend = WebViewRuntimeBackend(NoOpLogger, store, gameDirectory = { gameRoot })
 
             val session = runSuspend { backend.prepare(LaunchRequest("game-1")) }
 
@@ -282,7 +282,7 @@ class WebViewRuntimeBackendTest {
                     writeBytes(bytes)
                 }
             }
-            val backend = WebViewRuntimeBackend(NoOpLogger) { root }
+            val backend = WebViewRuntimeBackend(NoOpLogger, gameDirectory = { root })
             val sessions = List(8) { runSuspend { backend.prepare(LaunchRequest("game-1")) } }
 
             org.junit.Assert.assertThrows(IllegalStateException::class.java) {
@@ -307,7 +307,7 @@ class WebViewRuntimeBackendTest {
             callbackInvoked.set(true)
         }
         try {
-            val backend = WebViewRuntimeBackend(NoOpLogger) { root }
+            val backend = WebViewRuntimeBackend(NoOpLogger, gameDirectory = { root })
             val session = runSuspend { backend.prepare(LaunchRequest("game-1")) }
             runSuspend { backend.destroySession(session.sessionId) }
             assertTrue(callbackInvoked.get())
