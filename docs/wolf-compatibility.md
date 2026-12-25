@@ -18,16 +18,17 @@ bodies); the importer labels games simply as WOLF RPG v2 or v3.
 | Editor family | Loose files (`Data/` folder) | `.wolf` archives | Notes |
 | --- | --- | --- | --- |
 | 1.x | Not supported | Not supported | No 1.x header handling exists; only the v2 (`0x00`) and v3 (`0x55`) version bytes are accepted |
-| 2.x | Supported | Classic archives only | Shift-JIS strings, database footer `0xC2` |
-| 3.x (before 3.5) | Supported | Classic archives only | UTF-8 strings, database footers `0xC3`/`0xC4` |
-| 3.5 | Supported | Classic archives only | LZ4-packed bodies are unpacked: databases (revision `0xC4`), `CommonEvent.dat` (revision `0xCC`/`0x93`), and `.mps` maps (revision `0x65` and up), including the extra per-command metadata |
-| Pro | Partial | Not supported | Loose data goes through the same v2/v3 parsers, and `Game.dat` parsing tolerates the extra Pro fields before the string table. Pro archives (key-archive and ChaCha variants) are not read, and `SysDataBaseBasic.dat` bodies are validated for framing only, not decoded |
+| 2.x | Supported | Legacy DX3-DX6 and classic DX8 archives | Shift-JIS strings, database footer `0xC2` |
+| 3.x (before 3.5) | Supported | Classic, modern (3.31+) and ChaCha2 archives | UTF-8 strings, database footers `0xC3`/`0xC4` |
+| 3.5 | Supported | Classic, modern and ChaCha2 archives | LZ4-packed bodies are unpacked: databases (revision `0xC4`), `CommonEvent.dat` (revision `0xCC`/`0x93`), and `.mps` maps (revision `0x65` and up), including the extra per-command metadata |
+| Pro | Partial | Archive layer supported | Loose data goes through the same v2/v3 parsers, and `Game.dat` parsing tolerates the extra Pro fields before the string table. Pro archives (legacy, ChaCha2 and 3.x key-archive variants) are read when the key archive ships beside the data archives; files additionally protected inside a Pro archive are not unprotected, and `SysDataBaseBasic.dat` bodies are validated for framing only, not decoded |
 
-"Classic archives" means the original DxLib DXArchive layout described below.
-Deployments packed with the newer "modern" archive encryption, the ChaCha
-variants, or Pro archive protection will not import, regardless of editor
-version; the same game with loose files, or repacked as a classic archive,
-is the supported form.
+Archive support covers the DxLib DXArchive families described below:
+legacy DX3-DX6, classic DX8, the "modern" 3.31/3.50 encryption, ChaCha2,
+and Pro archives whose key archive is present. A deployment whose archives
+need a key that is neither a standard family key, the `Game.dat`
+encryption key, nor derivable from a sibling Pro key archive cannot be
+read; there is no way to recover such a key from the archives alone.
 
 ## Deployment layouts
 
@@ -49,19 +50,26 @@ is the supported form.
   `.dat` files) are detected and read directly. Archives are found
   recursively under the game root, and a loose file always wins over an
   archive entry with the same path.
-- The reader implements the classic DXArchive container: 64-byte `DX`
-  header, XOR-encoded name/file/directory tables, and per-file XOR encoding
-  seeded by file size. Archive format versions below 5 are rejected, as are
-  encrypted archives with nonzero header flags.
-- Only the format's default key is used at runtime. `Game.dat`'s encryption
-  key string is parsed but not yet passed to the archive reader, so archives
-  protected with a custom key fail validation at import instead of being
-  mis-decoded.
-- Entry names are decoded as UTF-8 when the archive declares code page
-  65001, and as windows-31j otherwise.
-- Compressed entries are not supported: an entry with LZ (`press`) or
-  Huffman data is rejected with an explicit error when read. Only stored
-  (uncompressed) entries extract. A single entry is also capped at 512 MiB.
+- The Rust reader implements the DXArchive container families: legacy
+  DX3-DX6 (WOLF 2.01/2.10/2.20 keys), classic DX8 (2.225-3.30 standard
+  keys and custom key strings), modern DX8 (3.31-3.49 and 3.50+), ChaCha2,
+  and Pro archives (legacy, ChaCha2 and 3.x) whose key material is derived
+  from the sibling key archive (`Game.wolf`, `List.wolf`, `Data2.wolf`,
+  `GameFile.wolf` or `BasicData2.wolf`). Unknown crypt versions are
+  rejected with an explicit error.
+- The custom archive key is taken from `Game.dat`'s encryption key when
+  `Game.dat` is loose or readable from the archives with a standard key.
+  If the archive holding `Game.dat` itself is protected by an unknown
+  custom key, no key source exists and the deployment cannot be read.
+- Entry names are decoded with the archive's declared code page: Shift-JIS
+  (932), Windows-1252 (1252) or UTF-8 (65001).
+- Entries may be stored, LZ-pressed, Huffman coded, partially Huffman
+  coded (head/tail edges only), or press+Huffman; the DX8 table block may
+  itself be Huffman+LZ compressed. A single entry is capped at 512 MiB.
+  Archive opening and extraction run in parallel across archives/entries.
+- The importer probes archive headers (family and crypt version) instead
+  of decoding tables, so a corrupt archive with a plausible header imports
+  and fails at launch with the reader's error.
 
 ## What is implemented
 
@@ -77,7 +85,8 @@ Format layer (`core/wolfformat`, mirrored in Rust under
 - `MapTree.dat` map tree and `TileSetData.dat` tilesets
 - `.mps` maps: three tile layers with autotiles, events, pages, triggers,
   move routes, and event-command lists
-- Classic `.wolf` archives and EVB-packed executables, as above
+- `.wolf` archives (legacy/classic/modern/ChaCha/Pro, compressed entries)
+  and EVB-packed executables, as above
 - Strict bounds checking throughout: malformed lengths, counts, and footers
   fail with a format error rather than being guessed at
 
@@ -85,22 +94,24 @@ Runtime (`runtime/wolf`):
 
 - Native Rust engine with SDL3/GLES rendering, map scene composition,
   pictures, screen effects, and an event interpreter
-- BGM/SE playback for Ogg/Vorbis, WAV, and MP3 audio
+- BGM/SE playback for Ogg/Vorbis, WAV, and MP3 audio, loose or inside
+  `.wolf` archives
+- MIDI BGM/SE rendered by a built-in Rust synth (no soundfont, so timbre
+  differs from the Windows GS synth; pitch bend and channel controls are
+  captured at note-on)
 - MakerPlay's own save format in the per-game sandbox; official WOLF save
   files are not a compatibility target yet
 
 ## Known gaps
 
-- Compressed DXArchive entries (LZ/Huffman) are rejected; only stored
-  entries in classic archives extract
-- Modern, ChaCha, and Pro archive encryption is not implemented, and custom
-  archive keys are not used yet, so those deployments cannot be imported
-  until the game is available with loose files or a classic archive
-- Video playback is not implemented: there is no movie player in the Wolf
-  runtime, so games that play video files will skip or fail those scenes
-- MIDI playback is not implemented: there is no MIDI decoder or synth, so
-  `.mid` BGM/SE stays silent; Ogg/Vorbis, WAV, and MP3 are the supported
-  audio formats
+- Archives protected by a key that is not a standard family key, the
+  `Game.dat` encryption key, or derivable from a sibling Pro key archive
+  cannot be read; neither can files with separate Pro inner protection
+  stored inside an otherwise readable Pro archive
+- Video playback is not implemented: WOLF plays video (`mpg`/`avi`/`ogv`/
+  `mp4`) through the Picture command, and there is no movie decoder in the
+  runtime yet, so games that play video files will skip or fail those
+  scenes
 - WOLF 1.x games are not recognised
 - `SysDataBaseBasic.dat` record bodies are not decoded (no runtime consumer
   needs them)

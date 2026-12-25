@@ -1,0 +1,670 @@
+//! Standard MIDI File rendering for WOLF BGM/SE.
+//!
+//! WOLF deployments ship `.mid` music (the original engine plays it through
+//! a General MIDI synth). There is no soundfont in the deployment, so this
+//! renders with a small built-in synth: harmonic oscillators with
+//! program-family envelopes, a noise/sine drum kit on channel 10, channel
+//! volume/pan/expression, sustain pedal, and pitch bend. It will not sound
+//! like the Windows GS synth, but notes, timing, and balance are faithful.
+//!
+//! Rendering splits the timeline into chunks rendered in parallel; each
+//! voice is a pure function of time, so chunks need no shared state.
+
+pub const SAMPLE_RATE: u32 = 44_100;
+const MAX_DURATION_SECONDS: f64 = 600.0;
+
+pub fn is_midi(data: &[u8]) -> bool {
+    data.len() >= 14 && &data[..4] == b"MThd"
+}
+
+#[derive(Clone, Copy)]
+struct Note {
+    start: f64,
+    end: f64,
+    channel: u8,
+    key: u8,
+    velocity: u8,
+    program: u8,
+    volume: f32,
+    pan: f32,
+    bend_semitones: f32,
+}
+
+struct ChannelState {
+    program: u8,
+    volume: f32,
+    expression: f32,
+    pan: f32,
+    bend: f32,
+    sustain: bool,
+}
+
+impl Default for ChannelState {
+    fn default() -> Self {
+        Self {
+            program: 0,
+            volume: 100.0 / 127.0,
+            expression: 1.0,
+            pan: 0.0,
+            bend: 0.0,
+            sustain: false,
+        }
+    }
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn bytes(&mut self, count: usize) -> Result<&'a [u8], String> {
+        let slice = self
+            .data
+            .get(self.offset..self.offset + count)
+            .ok_or("MIDI file is truncated")?;
+        self.offset += count;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.bytes(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_be_bytes(self.bytes(2)?.try_into().unwrap()))
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_be_bytes(self.bytes(4)?.try_into().unwrap()))
+    }
+
+    fn vlq(&mut self) -> Result<u32, String> {
+        let mut value = 0u32;
+        for _ in 0..5 {
+            let byte = self.u8()?;
+            value = (value << 7) | u32::from(byte & 0x7f);
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err("MIDI variable-length quantity is too long".into())
+    }
+}
+
+enum Division {
+    Ppq(u16),
+    Smpte { fps: f64, ticks_per_frame: u8 },
+}
+
+struct TempoMap {
+    division: Division,
+    /// (tick, microseconds per quarter note), sorted by tick.
+    tempos: Vec<(u64, u32)>,
+}
+
+impl TempoMap {
+    fn seconds(&self, tick: u64) -> f64 {
+        match self.division {
+            Division::Smpte {
+                fps,
+                ticks_per_frame,
+            } => tick as f64 / (fps * f64::from(ticks_per_frame)),
+            Division::Ppq(ppq) => {
+                let mut seconds = 0.0;
+                let mut last_tick = 0u64;
+                let mut tempo = 500_000u32;
+                for &(tempo_tick, next_tempo) in &self.tempos {
+                    if tempo_tick >= tick {
+                        break;
+                    }
+                    seconds += (tempo_tick - last_tick) as f64 * f64::from(tempo)
+                        / (f64::from(ppq) * 1_000_000.0);
+                    last_tick = tempo_tick;
+                    tempo = next_tempo;
+                }
+                seconds
+                    + (tick - last_tick) as f64 * f64::from(tempo) / (f64::from(ppq) * 1_000_000.0)
+            }
+        }
+    }
+}
+
+struct RawNote {
+    start_tick: u64,
+    end_tick: u64,
+    channel: u8,
+    key: u8,
+    velocity: u8,
+    program: u8,
+    volume: f32,
+    pan: f32,
+    bend_semitones: f32,
+}
+
+fn parse(data: &[u8]) -> Result<(TempoMap, Vec<RawNote>, u64), String> {
+    if !is_midi(data) {
+        return Err("not a Standard MIDI File".into());
+    }
+    let mut reader = Reader { data, offset: 4 };
+    let header_length = reader.u32()? as usize;
+    if header_length < 6 {
+        return Err("MIDI header is too short".into());
+    }
+    let format = reader.u16()?;
+    if format > 1 {
+        return Err(format!("MIDI format {format} is not supported"));
+    }
+    let track_count = reader.u16()? as usize;
+    let division_raw = reader.u16()?;
+    if header_length > 6 {
+        reader.bytes(header_length - 6)?;
+    }
+    let division = if division_raw & 0x8000 != 0 {
+        let fps_code = (division_raw >> 8) as i8;
+        let fps = match fps_code {
+            -24 => 24.0,
+            -25 => 25.0,
+            -29 => 29.97,
+            -30 => 30.0,
+            other => return Err(format!("unsupported MIDI SMPTE rate {other}")),
+        };
+        Division::Smpte {
+            fps,
+            ticks_per_frame: (division_raw & 0xff) as u8,
+        }
+    } else {
+        if division_raw == 0 {
+            return Err("MIDI division is zero".into());
+        }
+        Division::Ppq(division_raw)
+    };
+
+    let mut tempos: Vec<(u64, u32)> = Vec::new();
+    let mut notes: Vec<RawNote> = Vec::new();
+    let mut end_tick = 0u64;
+
+    for _ in 0..track_count {
+        // Skip unknown chunks between tracks.
+        loop {
+            let chunk_type = reader.bytes(4)?.to_vec();
+            let chunk_length = reader.u32()? as usize;
+            if &chunk_type == b"MTrk" {
+                let track_end = reader.offset + chunk_length;
+                if track_end > data.len() {
+                    return Err("MIDI track is truncated".into());
+                }
+                parse_track(
+                    data,
+                    reader.offset,
+                    track_end,
+                    &mut tempos,
+                    &mut notes,
+                    &mut end_tick,
+                )?;
+                reader.offset = track_end;
+                break;
+            }
+            reader.bytes(chunk_length)?;
+        }
+    }
+    tempos.sort_by_key(|&(tick, _)| tick);
+    Ok((TempoMap { division, tempos }, notes, end_tick))
+}
+
+fn parse_track(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    tempos: &mut Vec<(u64, u32)>,
+    notes: &mut Vec<RawNote>,
+    end_tick: &mut u64,
+) -> Result<(), String> {
+    let mut reader = Reader {
+        data: &data[..end],
+        offset: start,
+    };
+    let mut tick = 0u64;
+    let mut running_status: Option<u8> = None;
+    let mut channels: [ChannelState; 16] = std::array::from_fn(|_| ChannelState::default());
+    // Open notes keyed by (channel, key); a stack per key for overlaps.
+    let mut open: std::collections::HashMap<(u8, u8), Vec<RawNote>> =
+        std::collections::HashMap::new();
+    // Notes released while the sustain pedal is down, per channel.
+    let mut sustained: Vec<RawNote> = Vec::new();
+
+    let close_note = |notes: &mut Vec<RawNote>,
+                      sustained: &mut Vec<RawNote>,
+                      channels: &[ChannelState; 16],
+                      mut note: RawNote,
+                      at_tick: u64| {
+        note.end_tick = at_tick.max(note.start_tick + 1);
+        if channels[note.channel as usize].sustain {
+            sustained.push(note);
+        } else {
+            notes.push(note);
+        }
+    };
+
+    while reader.offset < end {
+        tick += u64::from(reader.vlq()?);
+        let mut status = reader.u8()?;
+        if status < 0x80 {
+            status = running_status.ok_or("MIDI running status without a status byte")?;
+            reader.offset -= 1;
+        }
+        match status {
+            0xff => {
+                running_status = None;
+                let meta_type = reader.u8()?;
+                let length = reader.vlq()? as usize;
+                let payload = reader.bytes(length)?;
+                if meta_type == 0x51 && length == 3 {
+                    let tempo = (u32::from(payload[0]) << 16)
+                        | (u32::from(payload[1]) << 8)
+                        | u32::from(payload[2]);
+                    if tempo > 0 {
+                        tempos.push((tick, tempo));
+                    }
+                }
+                if meta_type == 0x2f {
+                    break;
+                }
+            }
+            0xf0 | 0xf7 => {
+                running_status = None;
+                let length = reader.vlq()? as usize;
+                reader.bytes(length)?;
+            }
+            0x80..=0xef => {
+                running_status = Some(status);
+                let channel = status & 0x0f;
+                let kind = status & 0xf0;
+                let first = reader.u8()? & 0x7f;
+                let second = if kind == 0xc0 || kind == 0xd0 {
+                    0
+                } else {
+                    reader.u8()? & 0x7f
+                };
+                let state = &mut channels[channel as usize];
+                match kind {
+                    0x90 if second > 0 => {
+                        open.entry((channel, first)).or_default().push(RawNote {
+                            start_tick: tick,
+                            end_tick: tick,
+                            channel,
+                            key: first,
+                            velocity: second,
+                            program: state.program,
+                            volume: state.volume * state.expression,
+                            pan: state.pan,
+                            bend_semitones: state.bend,
+                        });
+                    }
+                    0x80 | 0x90 => {
+                        if let Some(stack) = open.get_mut(&(channel, first)) {
+                            if let Some(note) = stack.pop() {
+                                close_note(notes, &mut sustained, &channels, note, tick);
+                            }
+                        }
+                    }
+                    0xb0 => match first {
+                        7 => state.volume = f32::from(second) / 127.0,
+                        10 => state.pan = (f32::from(second) - 64.0) / 64.0,
+                        11 => state.expression = f32::from(second) / 127.0,
+                        64 => {
+                            let down = second >= 64;
+                            if state.sustain && !down {
+                                let mut kept = Vec::new();
+                                for mut note in sustained.drain(..) {
+                                    if note.channel == channel {
+                                        note.end_tick = tick.max(note.end_tick);
+                                        notes.push(note);
+                                    } else {
+                                        kept.push(note);
+                                    }
+                                }
+                                sustained = kept;
+                            }
+                            state.sustain = down;
+                        }
+                        121 => {
+                            state.volume = 100.0 / 127.0;
+                            state.expression = 1.0;
+                            state.pan = 0.0;
+                            state.bend = 0.0;
+                            state.sustain = false;
+                        }
+                        123 => {
+                            let keys: Vec<(u8, u8)> = open
+                                .keys()
+                                .filter(|(open_channel, _)| *open_channel == channel)
+                                .copied()
+                                .collect();
+                            for key in keys {
+                                if let Some(stack) = open.remove(&key) {
+                                    for note in stack {
+                                        close_note(notes, &mut sustained, &channels, note, tick);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    0xc0 => state.program = first,
+                    0xe0 => {
+                        let value = (i32::from(second) << 7) | i32::from(first);
+                        state.bend = (value - 8192) as f32 / 8192.0 * 2.0;
+                    }
+                    _ => {}
+                }
+            }
+            other => return Err(format!("unsupported MIDI status byte 0x{other:02x}")),
+        }
+    }
+    *end_tick = (*end_tick).max(tick);
+    for (_, stack) in open {
+        for mut note in stack {
+            note.end_tick = tick.max(note.start_tick + 1);
+            notes.push(note);
+        }
+    }
+    for mut note in sustained {
+        note.end_tick = tick.max(note.end_tick);
+        notes.push(note);
+    }
+    Ok(())
+}
+
+/// Harmonic weights and envelope family per General MIDI program group.
+fn voice_profile(program: u8) -> (&'static [f32], f32, f32) {
+    // (harmonics, attack seconds, release seconds); decay is applied as an
+    // exponential toward a sustain level chosen by family below.
+    match program {
+        // Piano / chromatic percussion: bright, decaying.
+        0..=15 => (&[1.0, 0.55, 0.28, 0.14, 0.07], 0.003, 0.12),
+        // Organ / accordion.
+        16..=23 => (&[1.0, 0.5, 0.33, 0.25], 0.01, 0.08),
+        // Guitar / bass: plucked.
+        24..=39 => (&[1.0, 0.45, 0.2, 0.09], 0.002, 0.1),
+        // Strings / ensemble / choir: slow attack, sustained.
+        40..=55 => (&[1.0, 0.6, 0.4, 0.25, 0.15], 0.06, 0.18),
+        // Brass / reed / pipe.
+        56..=79 => (&[1.0, 0.7, 0.45, 0.2], 0.03, 0.1),
+        // Synth lead / pad / effects.
+        80..=103 => (&[1.0, 0.35, 0.18], 0.02, 0.15),
+        // Ethnic / percussive / sound effects.
+        _ => (&[1.0, 0.4, 0.15], 0.003, 0.1),
+    }
+}
+
+fn sustain_level(program: u8) -> f32 {
+    match program {
+        0..=15 | 24..=39 => 0.25,
+        40..=55 | 80..=103 => 0.85,
+        _ => 0.65,
+    }
+}
+
+fn note_sample(note: &Note, time: f64) -> f32 {
+    let local = time - note.start;
+    let duration = note.end - note.start;
+    if local < 0.0 || local > duration + 0.25 {
+        return 0.0;
+    }
+    let velocity = f32::from(note.velocity) / 127.0;
+    if note.channel == 9 {
+        return drum_sample(note.key, local) * velocity;
+    }
+    let (harmonics, attack, release) = voice_profile(note.program);
+    let frequency =
+        440.0 * 2f64.powf((f64::from(note.key) - 69.0 + f64::from(note.bend_semitones)) / 12.0);
+    let mut sample = 0.0f64;
+    let mut weight_sum = 0.0f64;
+    for (index, &weight) in harmonics.iter().enumerate() {
+        let harmonic = (index + 1) as f64;
+        if frequency * harmonic > 18_000.0 {
+            break;
+        }
+        sample +=
+            f64::from(weight) * (2.0 * std::f64::consts::PI * frequency * harmonic * local).sin();
+        weight_sum += f64::from(weight);
+    }
+    if weight_sum > 0.0 {
+        sample /= weight_sum;
+    }
+    let attack_gain = (local / f64::from(attack)).min(1.0);
+    let decay = f64::from(sustain_level(note.program))
+        + (1.0 - f64::from(sustain_level(note.program))) * (-local * 2.5).exp();
+    let release_gain = if local > duration {
+        (1.0 - (local - duration) / f64::from(release)).max(0.0)
+    } else {
+        1.0
+    };
+    (sample * attack_gain * decay * release_gain) as f32 * velocity
+}
+
+fn drum_sample(key: u8, local: f64) -> f32 {
+    // Deterministic noise from a hash of the sample index.
+    let noise = |seed: u64| -> f32 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        state ^= state >> 29;
+        state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        state ^= state >> 32;
+        (state % 2000) as f32 / 1000.0 - 1.0
+    };
+    let index = (local * f64::from(SAMPLE_RATE)) as u64;
+    match key {
+        // Kick / floor tom: pitch-dropping sine.
+        35 | 36 | 41 | 43 | 45 | 47 | 48 | 50 => {
+            let base = if key <= 36 {
+                120.0
+            } else {
+                90.0 + f64::from(key)
+            };
+            let frequency = base * (-local * 18.0).exp() + 45.0;
+            let phase = 2.0 * std::f64::consts::PI * frequency * local;
+            (phase.sin() * (-local * 9.0).exp()) as f32
+        }
+        // Snare / clap: noise plus body.
+        38 | 39 | 40 => {
+            noise(index ^ 0x5eed) * (-local * 22.0).exp() as f32
+                + (2.0 * std::f64::consts::PI * 190.0 * local).sin() as f32
+                    * (-local * 30.0).exp() as f32
+                    * 0.5
+        }
+        // Hats / cymbals: short high noise.
+        42 | 44 | 46 | 49 | 51 | 52 | 53 | 55 | 57 | 59 => {
+            let decay = if matches!(key, 42 | 44) { 70.0 } else { 12.0 };
+            noise(index ^ 0xaa55) * (-local * decay).exp() as f32 * 0.6
+        }
+        _ => noise(index ^ u64::from(key)) * (-local * 25.0).exp() as f32 * 0.5,
+    }
+}
+
+/// Renders a Standard MIDI File to interleaved stereo float PCM.
+pub fn render_midi(data: &[u8]) -> Result<(u32, u32, Vec<f32>), String> {
+    let (tempo_map, raw_notes, end_tick) = parse(data)?;
+    if raw_notes.is_empty() {
+        return Err("MIDI file contains no notes".into());
+    }
+    let mut notes: Vec<Note> = raw_notes
+        .iter()
+        .map(|note| Note {
+            start: tempo_map.seconds(note.start_tick),
+            end: tempo_map.seconds(note.end_tick),
+            channel: note.channel,
+            key: note.key,
+            velocity: note.velocity,
+            program: note.program,
+            volume: note.volume,
+            pan: note.pan,
+            bend_semitones: note.bend_semitones,
+        })
+        .collect();
+    notes.sort_by(|left, right| left.start.total_cmp(&right.start));
+    let duration = tempo_map
+        .seconds(end_tick)
+        .max(notes.iter().map(|note| note.end).fold(0.0, f64::max))
+        + 0.3;
+    if duration > MAX_DURATION_SECONDS {
+        return Err("MIDI file is longer than the supported duration".into());
+    }
+    let frames = (duration * f64::from(SAMPLE_RATE)).ceil() as usize;
+    let mut samples = vec![0f32; frames * 2];
+
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(8);
+    let chunk_frames = frames.div_ceil(workers.max(1)).max(1);
+    let notes_ref = &notes;
+    std::thread::scope(|scope| {
+        for (chunk_index, chunk) in samples.chunks_mut(chunk_frames * 2).enumerate() {
+            let chunk_start_frame = chunk_index * chunk_frames;
+            scope.spawn(move || {
+                let chunk_start = chunk_start_frame as f64 / f64::from(SAMPLE_RATE);
+                let chunk_end =
+                    (chunk_start_frame + chunk.len() / 2) as f64 / f64::from(SAMPLE_RATE);
+                for note in notes_ref.iter() {
+                    if note.end + 0.25 < chunk_start || note.start > chunk_end {
+                        continue;
+                    }
+                    let gain = note.volume * 0.5;
+                    let left_gain = gain * (1.0 - note.pan.max(0.0));
+                    let right_gain = gain * (1.0 + note.pan.min(0.0));
+                    let first_frame = ((note.start * f64::from(SAMPLE_RATE)).floor() as usize)
+                        .max(chunk_start_frame);
+                    let last_frame = (((note.end + 0.25) * f64::from(SAMPLE_RATE)).ceil() as usize)
+                        .min(chunk_start_frame + chunk.len() / 2);
+                    for frame in first_frame..last_frame {
+                        let time = frame as f64 / f64::from(SAMPLE_RATE);
+                        let sample = note_sample(note, time);
+                        let offset = (frame - chunk_start_frame) * 2;
+                        chunk[offset] += sample * left_gain;
+                        chunk[offset + 1] += sample * right_gain;
+                    }
+                }
+            });
+        }
+    });
+    // Gentle limiting so dense arrangements do not clip harshly.
+    for sample in samples.iter_mut() {
+        *sample = sample.tanh();
+    }
+    Ok((SAMPLE_RATE, 2, samples))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vlq(mut value: u32) -> Vec<u8> {
+        let mut bytes = vec![(value & 0x7f) as u8];
+        value >>= 7;
+        while value > 0 {
+            bytes.push(((value & 0x7f) as u8) | 0x80);
+            value >>= 7;
+        }
+        bytes.reverse();
+        bytes
+    }
+
+    fn track(events: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (delta, event) in events {
+            body.extend_from_slice(&vlq(*delta));
+            body.extend_from_slice(event);
+        }
+        body.extend_from_slice(&vlq(0));
+        body.extend_from_slice(&[0xff, 0x2f, 0x00]);
+        let mut chunk = b"MTrk".to_vec();
+        chunk.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(&body);
+        chunk
+    }
+
+    fn midi(tracks: Vec<Vec<u8>>, division: u16) -> Vec<u8> {
+        let mut data = b"MThd".to_vec();
+        data.extend_from_slice(&6u32.to_be_bytes());
+        data.extend_from_slice(&1u16.to_be_bytes());
+        data.extend_from_slice(&(tracks.len() as u16).to_be_bytes());
+        data.extend_from_slice(&division.to_be_bytes());
+        for track in tracks {
+            data.extend_from_slice(&track);
+        }
+        data
+    }
+
+    #[test]
+    fn renders_notes_with_tempo_and_running_status() {
+        // 480 ppq, 500000 us/quarter: one quarter = 0.5 s.
+        let conductor = track(&[(0, vec![0xff, 0x51, 0x03, 0x07, 0xa1, 0x20])]);
+        let melody = track(&[
+            (0, vec![0xc0, 0x00]),
+            (0, vec![0x90, 69, 100]),
+            (480, vec![69, 0]), // running status note-off
+            (0, vec![0x90, 72, 100]),
+            (480, vec![0x80, 72, 64]),
+        ]);
+        let data = midi(vec![conductor, melody], 480);
+        let (rate, channels, samples) = render_midi(&data).unwrap();
+        assert_eq!((rate, channels), (44_100, 2));
+        let duration = samples.len() as f64 / 2.0 / f64::from(rate);
+        assert!((0.95..1.45).contains(&duration), "duration {duration}");
+        let peak = samples.iter().fold(0f32, |peak, s| peak.max(s.abs()));
+        assert!(peak > 0.1, "peak {peak}");
+        // First note is A4 440 Hz: count zero crossings in 0.1-0.4 s.
+        let start = (0.1 * f64::from(rate)) as usize * 2;
+        let end = (0.4 * f64::from(rate)) as usize * 2;
+        let crossings = samples[start..end]
+            .iter()
+            .step_by(2)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .filter(|pair| pair[0].signum() != pair[1].signum())
+            .count();
+        let frequency = crossings as f64 / 2.0 / 0.3;
+        assert!((400.0..480.0).contains(&frequency), "frequency {frequency}");
+    }
+
+    #[test]
+    fn sustain_pedal_extends_notes() {
+        let held = track(&[
+            (0, vec![0xb0, 64, 127]),
+            (0, vec![0x90, 60, 100]),
+            (240, vec![0x80, 60, 64]),
+            (720, vec![0xb0, 64, 0]),
+        ]);
+        let data = midi(vec![held], 480);
+        let (_, _, samples) = render_midi(&data).unwrap();
+        // Note released at 0.25 s but pedal lifts at 1.0 s: still audible
+        // at 0.8 s.
+        let at = (0.8 * 44_100.0) as usize * 2;
+        let window_peak = samples[at..at + 4410]
+            .iter()
+            .fold(0f32, |peak, s| peak.max(s.abs()));
+        assert!(window_peak > 0.01, "window peak {window_peak}");
+    }
+
+    #[test]
+    fn drums_and_pan_render() {
+        let drums = track(&[
+            (0, vec![0xb0, 10, 127]),
+            (0, vec![0x99, 36, 127]),
+            (240, vec![0x89, 36, 64]),
+            (0, vec![0x99, 42, 100]),
+            (240, vec![0x89, 42, 64]),
+        ]);
+        let data = midi(vec![drums], 480);
+        let (_, _, samples) = render_midi(&data).unwrap();
+        assert!(samples.iter().any(|sample| sample.abs() > 0.05));
+    }
+
+    #[test]
+    fn rejects_garbage_and_empty() {
+        assert!(render_midi(b"not midi at all......").is_err());
+        let empty = midi(vec![track(&[])], 480);
+        assert!(render_midi(&empty).is_err());
+    }
+}

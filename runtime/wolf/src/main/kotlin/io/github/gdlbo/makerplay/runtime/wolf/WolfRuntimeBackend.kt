@@ -1143,9 +1143,43 @@ class WolfRuntimeBackend(
                         val name = mediaName.substringAfterLast('/').removePrefix("/")
                         val bgmPath = resolveMedia(source, "Data/BGM", name)
                         val sePath = resolveMedia(source, "Data/SE", name)
+                        // Loose files play directly; archive entries are
+                        // read through the data source, with MIDI rendered
+                        // to WAV by the Rust synth first.
+                        fun mediaBytes(path: String): ByteArray? {
+                            val bytes = runCatching { source.read(path) }.getOrNull()
+                                ?: return null
+                            val isMidi = path.endsWith(".mid", true) ||
+                                path.endsWith(".midi", true)
+                            return if (isMidi) {
+                                WolfArchiveNative.renderMidiWav(bytes)
+                            } else {
+                                bytes
+                            }
+                        }
                         when {
-                            bgmPath != null -> audio.playBgm(File(stored.gameRoot, bgmPath))
-                            sePath != null -> audio.playSe(File(stored.gameRoot, sePath))
+                            bgmPath != null -> {
+                                val file = File(stored.gameRoot, bgmPath)
+                                val isMidi = bgmPath.endsWith(".mid", true) ||
+                                    bgmPath.endsWith(".midi", true)
+                                if (file.isFile && !isMidi) {
+                                    audio.playBgm(file)
+                                } else {
+                                    mediaBytes(bgmPath)?.let {
+                                        audio.playBgmBytes(bgmPath, it)
+                                    }
+                                }
+                            }
+                            sePath != null -> {
+                                val file = File(stored.gameRoot, sePath)
+                                val isMidi = sePath.endsWith(".mid", true) ||
+                                    sePath.endsWith(".midi", true)
+                                if (file.isFile && !isMidi) {
+                                    audio.playSe(file)
+                                } else {
+                                    mediaBytes(sePath)?.let { audio.playSeBytes(it) }
+                                }
+                            }
                         }
                     }
 

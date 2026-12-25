@@ -9,6 +9,7 @@ pub mod screen_effect;
 pub mod map_shake;
 pub mod map_transform;
 pub mod audio;
+pub mod midi;
 pub mod sound_command;
 #[cfg(not(test))]
 pub mod audio_output;
@@ -32,6 +33,8 @@ mod renderer;
 pub mod sdl;
 pub mod sdl_event;
 pub mod text;
+#[cfg(not(test))]
+mod archive_jni;
 #[cfg(not(test))]
 mod jni_bridge;
 mod frame_host;

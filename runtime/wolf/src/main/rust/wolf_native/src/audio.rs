@@ -1,4 +1,4 @@
-//! Rust PCM decoding for the deployment's Ogg/Vorbis, WAV and MP3 audio.
+//! Rust PCM decoding for the deployment's Ogg/Vorbis, WAV, MP3 and MIDI audio.
 use std::path::Path;
 use symphonia::core::{audio::SampleBuffer, codecs::DecoderOptions, errors::Error,
     formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
@@ -12,11 +12,36 @@ pub struct DecodedAudio {
 }
 
 pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
+    let extension = path.extension().and_then(|value| value.to_str());
+    if extension.is_some_and(|value| value.eq_ignore_ascii_case("mid") || value.eq_ignore_ascii_case("midi")) {
+        let data = std::fs::read(path).map_err(|error| format!("audio {}: {error}", path.display()))?;
+        return decode_bytes(&data, extension)
+            .map_err(|error| format!("audio {}: {error}", path.display()));
+    }
     let file = std::fs::File::open(path).map_err(|error| format!("audio {}: {error}", path.display()))?;
     let mut hint = Hint::new();
-    if let Some(extension) = path.extension().and_then(|value| value.to_str()) { hint.with_extension(extension); }
+    if let Some(extension) = extension { hint.with_extension(extension); }
     decode_stream(MediaSourceStream::new(Box::new(file), Default::default()), &hint)
         .map_err(|error| format!("audio {}: {error}", path.display()))
+}
+
+/// Decodes audio held in memory, for example an entry read from a `.wolf`
+/// archive. MIDI is rendered by the built-in synth; other formats go
+/// through Symphonia.
+pub fn decode_bytes(data: &[u8], extension: Option<&str>) -> Result<DecodedAudio, String> {
+    if crate::midi::is_midi(data) {
+        let (sample_rate, channels, samples) = crate::midi::render_midi(data)?;
+        if samples.len() > 32 * 1024 * 1024 {
+            return Err("decoded audio exceeds 128 MiB limit".into());
+        }
+        return Ok(DecodedAudio { sample_rate, channels, samples });
+    }
+    let mut hint = Hint::new();
+    if let Some(extension) = extension { hint.with_extension(extension); }
+    decode_stream(
+        MediaSourceStream::new(Box::new(std::io::Cursor::new(data.to_vec())), Default::default()),
+        &hint,
+    )
 }
 
 fn decode_stream(stream: MediaSourceStream, hint: &Hint) -> Result<DecodedAudio, String> {
@@ -76,6 +101,29 @@ mod tests {
         let audio = decode_stream(stream, Hint::new().with_extension("wav")).unwrap();
         assert_eq!((audio.sample_rate, audio.channels), (8000, 2));
         assert_eq!(audio.samples, vec![-1.0, 0.0, 0.5, 32767.0 / 32768.0]);
+    }
+    #[test]
+    fn decodes_synthetic_midi_bytes() {
+        // Format 0, one track, 480 ticks per quarter: A4 on, then off.
+        let mut bytes = b"MThd".to_vec();
+        bytes.extend_from_slice(&6u32.to_be_bytes());
+        bytes.extend_from_slice(&0u16.to_be_bytes());
+        bytes.extend_from_slice(&1u16.to_be_bytes());
+        bytes.extend_from_slice(&480u16.to_be_bytes());
+        let track: [u8; 12] = [
+            0x00, 0x90, 69, 100, // note on
+            0x83, 0x60, 0x80, 69, 0, // delta 480, note off
+            0x00, 0xff, 0x2f, // end of track (length byte follows in stream)
+        ];
+        // The end-of-track meta event needs its zero length byte.
+        let mut track = track.to_vec();
+        track.push(0);
+        bytes.extend_from_slice(b"MTrk");
+        bytes.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&track);
+        let audio = decode_bytes(&bytes, Some("mid")).unwrap();
+        assert_eq!((audio.sample_rate, audio.channels), (44_100, 2));
+        assert!(audio.samples.iter().any(|sample| sample.abs() > 0.01));
     }
     #[test]
     fn invalid_audio_is_an_error() {
