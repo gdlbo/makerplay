@@ -17,6 +17,10 @@ import java.io.ByteArrayOutputStream
  * - header: title string, map id, tile position
  * - vars:   interpreter numeric variable slots
  * - strs:   interpreter string variable slots
+ * - core:   optional trailing section (facing, party graphics, chip
+ *           overrides, banned inputs, random state). Saves written before
+ *           it existed decode with defaults, and older readers stop after
+ *           the strings section, so the version stays 1.
  */
 object WolfSaveFormat {
 
@@ -32,6 +36,23 @@ object WolfSaveFormat {
         val tileY: Int,
         val variables: Map<Int, Int>,
         val strings: Map<Int, String>,
+        /** Hero facing direction name (WolfGameEngine.Direction), "" = down. */
+        val facing: String = "",
+        /** Party walk graphics, leader first; "" is a blank slot. */
+        val partyMembers: List<String> = emptyList(),
+        val partyTransparent: Boolean = false,
+        val partyFollowing: Boolean = true,
+        val partySynchro: Boolean = false,
+        /** 240 chip settings: chip number -> option bits. */
+        val chipSettings: Map<Int, Int> = emptyMap(),
+        /** 241 chipset override, -1 = the map's own tileset. */
+        val chipsetOverride: Int = -1,
+        /** 242 overwritten cells: [layer, x, y, chip] quads. */
+        val overwrittenChips: List<Int> = emptyList(),
+        /** Banned basic input key ids (126). */
+        val bannedInputs: List<Int> = emptyList(),
+        /** Interpreter random LCG state; 0 = reseed. */
+        val randomState: Int = 0,
     )
 
     fun encode(state: GameState): ByteArray {
@@ -64,6 +85,27 @@ object WolfSaveFormat {
             writeString(strs, value)
         }
         writeSection(out, strs.toByteArray())
+
+        // Core section (optional for readers; always written now).
+        val core = ByteArrayOutputStream()
+        writeString(core, state.facing)
+        writeU32(core, state.partyMembers.size.toLong())
+        state.partyMembers.forEach { writeString(core, it) }
+        writeU32(core, (if (state.partyTransparent) 1 else 0).toLong())
+        writeU32(core, (if (state.partyFollowing) 1 else 0).toLong())
+        writeU32(core, (if (state.partySynchro) 1 else 0).toLong())
+        writeU32(core, state.chipSettings.size.toLong())
+        state.chipSettings.entries.sortedBy { it.key }.forEach { (chip, bits) ->
+            writeS32(core, chip)
+            writeS32(core, bits)
+        }
+        writeS32(core, state.chipsetOverride)
+        writeU32(core, (state.overwrittenChips.size / 4).toLong())
+        state.overwrittenChips.forEach { writeS32(core, it) }
+        writeU32(core, state.bannedInputs.size.toLong())
+        state.bannedInputs.forEach { writeS32(core, it) }
+        writeS32(core, state.randomState)
+        writeSection(out, core.toByteArray())
         return out.toByteArray()
     }
 
@@ -108,6 +150,37 @@ object WolfSaveFormat {
         val strings = HashMap<Int, String>(strCount)
         repeat(strCount) { strings[strReader.readS4()] = strReader.readString(true) }
 
+        // Optional core section; pre-core saves end after the strings.
+        var facing = ""
+        var partyMembers: List<String> = emptyList()
+        var partyTransparent = false
+        var partyFollowing = true
+        var partySynchro = false
+        var chipSettings: Map<Int, Int> = emptyMap()
+        var chipsetOverride = -1
+        var overwrittenChips: List<Int> = emptyList()
+        var bannedInputs: List<Int> = emptyList()
+        var randomState = 0
+        if (reader.remaining > 0) {
+            val core = section(reader)
+            facing = core.readString(true)
+            val memberCount = core.readCount("save party member").coerceAtMost(64)
+            partyMembers = List(memberCount) { core.readString(true) }
+            partyTransparent = core.readU4() != 0L
+            partyFollowing = core.readU4() != 0L
+            partySynchro = core.readU4() != 0L
+            val settingCount = core.readCount("save chip setting")
+            val settings = HashMap<Int, Int>(settingCount)
+            repeat(settingCount) { settings[core.readS4()] = core.readS4() }
+            chipSettings = settings
+            chipsetOverride = core.readS4()
+            val cellCount = core.readCount("save overwritten chip")
+            overwrittenChips = List(cellCount * 4) { core.readS4() }
+            val bannedCount = core.readCount("save banned input").coerceAtMost(64)
+            bannedInputs = List(bannedCount) { core.readS4() }
+            randomState = core.readS4()
+        }
+
         return GameState(
             title = title,
             mapPath = mapPath,
@@ -115,6 +188,16 @@ object WolfSaveFormat {
             tileY = tileY,
             variables = variables,
             strings = strings,
+            facing = facing,
+            partyMembers = partyMembers,
+            partyTransparent = partyTransparent,
+            partyFollowing = partyFollowing,
+            partySynchro = partySynchro,
+            chipSettings = chipSettings,
+            chipsetOverride = chipsetOverride,
+            overwrittenChips = overwrittenChips,
+            bannedInputs = bannedInputs,
+            randomState = randomState,
         )
     }
 

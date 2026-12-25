@@ -524,13 +524,11 @@ pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfNativeJni
             if host.pictures_changed {
                 // Erases and shows both arrive; pass them through in order so the
                 // session's own slot semantics apply.
-                let mut existing: Vec<(i32, String, i32, i32, i32)> = Vec::new();
-                for (slot, name, x, y, option) in host.pictures.drain(..) {
-                    if name.is_empty() {
-                        existing.retain(|(s, _, _, _, _)| *s != slot);
-                    } else {
-                        existing.retain(|(s, _, _, _, _)| *s != slot);
-                        existing.push((slot, name, x, y, option));
+                let mut existing: Vec<crate::picture::PictureSpec> = Vec::new();
+                for spec in host.pictures.drain(..) {
+                    existing.retain(|s| s.slot != spec.slot);
+                    if !spec.name.is_empty() {
+                        existing.push(spec);
                     }
                 }
                 if let Err(error)=session.set_pictures(&existing) {
@@ -897,9 +895,11 @@ pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfNativeJni
 
 /// Replaces the loop's picture list.
 ///
-/// `spec` is one picture per line: `slot|fileName|x|y|optionWord`. The option word
-/// carries the anchor (bits 12..15), blend (bits 8..11) and zoom (bits 20..23) the
-/// engine packs into it, so the device test exercises the real decode path.
+/// `spec` is one picture per line:
+/// `slot|fileName|x|y|optionWord[|columns|rows|pattern[|opacity|zoomX|zoomY|angle...]]`.
+/// The option word carries the anchor (bits 12..15), blend (bits 8..11) and zoom
+/// mode (bits 20..23) the engine packs into it, so the device test exercises the
+/// real decode path.
 #[no_mangle]
 pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfNativeJni_nativeLoopSetPictures<'local>(
     mut env: JNIEnv<'local>,
@@ -907,24 +907,21 @@ pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfNativeJni
     spec: JString<'local>,
 ) -> jstring {
     let spec = jstring_to_string(&mut env, &spec);
-    let mut parsed: Vec<(i32, String, i32, i32, i32)> = Vec::new();
+    let mut parsed: Vec<crate::picture::PictureSpec> = Vec::new();
     for line in spec.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
         let parts: Vec<&str> = line.split('|').collect();
-        if parts.len() != 5 {
+        let Some(mut spec) = crate::picture::PictureSpec::parse_pipe(&parts) else {
             return env
                 .new_string(format!("bad picture spec: {line}"))
                 .map(|s| s.into_raw())
                 .unwrap_or(std::ptr::null_mut());
-        }
-        let slot = parts[0].trim().parse().unwrap_or(0);
-        let x = parts[2].trim().parse().unwrap_or(0);
-        let y = parts[3].trim().parse().unwrap_or(0);
-        let option = parts[4].trim().parse().unwrap_or(0);
-        parsed.push((slot, parts[1].trim().to_string(), x, y, option));
+        };
+        spec.name = spec.name.trim().to_string();
+        parsed.push(spec);
     }
     let error = with_loop(|slot| match slot.as_mut() {
         None => Some("no loop is running".to_string()),
@@ -1130,11 +1127,11 @@ pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfNativeJni
                     session.set_message(Some(message));
                 }
                 if host.pictures_changed {
-                    let mut existing: Vec<(i32, String, i32, i32, i32)> = Vec::new();
-                    for (slot, name, x, y, option) in host.pictures.drain(..) {
-                        existing.retain(|(s, _, _, _, _)| *s != slot);
-                        if !name.is_empty() {
-                            existing.push((slot, name, x, y, option));
+                    let mut existing: Vec<crate::picture::PictureSpec> = Vec::new();
+                    for spec in host.pictures.drain(..) {
+                        existing.retain(|s| s.slot != spec.slot);
+                        if !spec.name.is_empty() {
+                            existing.push(spec);
                         }
                     }
                     if let Err(error)=session.set_pictures(&existing) {

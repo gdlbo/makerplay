@@ -1,19 +1,21 @@
 //! Frame-local interpreter host. Never locks the native loop while it is stepping.
 use crate::input::InputState;
 use crate::interpreter::Host;
+use crate::picture::PictureSpec;
 use crate::wolfformat::event_command::EventCommand;
 
 pub(crate) enum PictureOp {
     Erase(i32,i32),
     ResetEffects(i32,i32),
-    Update((i32, String, i32, i32, i32)),
+    Update(PictureSpec),
+    Move(PictureSpec),
     Effect(EventCommand),
 }
 
 #[derive(Default)]
 pub(crate) struct LoopHost {
     pub message: Option<String>,
-    pub pictures: Vec<(i32, String, i32, i32, i32)>,
+    pub pictures: Vec<PictureSpec>,
     pub pictures_changed: bool,
     pub error: Option<String>,
     pub teleports: usize,
@@ -26,7 +28,7 @@ pub(crate) struct LoopHost {
     pub sound_commands: Vec<EventCommand>,
     pub picture_ops: Vec<PictureOp>,
     pub shake_commands: Vec<(i32, i32)>,
-    pub transition_config: Option<crate::screen_effect::TransitionConfig>,
+    pub screen_effect_commands: Vec<EventCommand>,
     pub deployment_root: Option<std::path::PathBuf>,
     pub no_target_routes: u64,
     pub event_route_opacities: Vec<(i32,u8)>,
@@ -35,7 +37,22 @@ pub(crate) struct LoopHost {
     pub current_map_event: Option<i32>,
     pub bounds: Vec<(i32, i32, i32, i32, i32)>,
     pub key_consumed: bool,
+    /// Basic inputs banned by 126 during this frame step, by key id.
+    pub banned_keys: Vec<i32>,
+    /// Virtual key synthesised by 125 during this frame step.
+    pub auto_key: i32,
 }
+
+/// Basic-input mask bits in editor order; same table as the Kotlin host.
+const BASIC_INPUT_BITS: [(i32, i32); 7] = [
+    (0x01, 8),  // up
+    (0x02, 2),  // down
+    (0x04, 4),  // left
+    (0x08, 6),  // right
+    (0x10, 10), // confirm
+    (0x20, 11), // cancel
+    (0x40, 7),  // shift
+];
 
 impl LoopHost {
     fn unsupported(&mut self, operation: &str) {
@@ -59,25 +76,35 @@ impl Host for LoopHost {
             let (from,to)=(slot.min(endpoint),slot.max(endpoint));
             if process==2 {
                 self.picture_ops.push(PictureOp::Erase(from,to));
-                self.pictures.push((slot,String::new(),0,0,option));
+                self.pictures.push(PictureSpec::new(slot,String::new(),0,0,option));
             } else {self.picture_ops.push(PictureOp::ResetEffects(from,to));}
             return;
         }
         if process==1 {
-            self.unsupported(&format!("picture move params={:?}",command.params));
+            // Move carries the same opacity/zoom/angle/anchor/blend fields
+            // as show; the app merges it into the shown picture.
+            self.picture_ops.push(PictureOp::Move(
+                PictureSpec::from_params(&command.params, String::new())));
             return;
         }
         let mut name = command.strings.first().filter(|s| !s.trim().is_empty()).cloned().unwrap_or_default();
         if (option >> 4) & 15 == 2 && !name.is_empty() {
             name=format!("@text:{}",name.as_bytes().iter().map(|byte|format!("{byte:02x}")).collect::<String>());
         }
-        let x = command.params.get(7).or_else(|| command.params.get(2)).copied().unwrap_or(0);
-        let y = command.params.get(8).or_else(|| command.params.get(3)).copied().unwrap_or(0);
-        self.picture_ops.push(PictureOp::Update((slot, name.clone(), x, y, option)));
-        self.pictures.push((slot, name, x, y, option));
+        let spec = PictureSpec::from_params(&command.params, name);
+        self.picture_ops.push(PictureOp::Update(spec.clone()));
+        self.pictures.push(spec);
     }
     fn on_teleport(&mut self, _: i32, _: i32, _: i32) { self.teleports += 1; }
-    fn on_key_poll(&mut self) -> i32 { self.key }
+    fn on_key_poll(&mut self) -> i32 {
+        if self.auto_key != 0 {
+            self.auto_key
+        } else if self.banned_keys.contains(&self.key) {
+            0
+        } else {
+            self.key
+        }
+    }
     fn on_pointer_position(&mut self) -> Option<(i32, i32)> { self.cursor }
     fn on_unhandled(&mut self, command: &EventCommand) {
         self.unsupported(&format!("command {}", command.command_type));
@@ -86,14 +113,9 @@ impl Host for LoopHost {
         self.sound_commands.push(command.clone());
     }
     fn on_screen_effect(&mut self, command: &EventCommand) {
-        if command.command_type == 160 {
-            match crate::screen_effect::TransitionConfig::decode(&command.params) {
-                Ok(config) => self.transition_config = Some(config),
-                Err(error) => if self.error.is_none() { self.error = Some(error); },
-            }
-        } else {
-            self.unsupported(&format!("screen effect opcode={} params={:?}", command.command_type, command.params));
-        }
+        // 151 tone and 160-162 transitions are applied by AppState, which
+        // owns the presented frame a 161 capture needs.
+        self.screen_effect_commands.push(command.clone());
     }
     fn on_save(&mut self, _: i32) -> bool { self.unsupported("save"); false }
     fn on_load(&mut self, _: i32) -> bool { self.unsupported("load"); false }
@@ -124,9 +146,78 @@ impl Host for LoopHost {
             // sub_A1C0E0 clamps to virtual-key 0. The runtime has no physical
             // binding for VK 0, so this expires on the next input update.
             self.empty_auto_inputs+=1;
-        } else {self.unsupported(&format!("automatic input params={:?}",command.params));}
+            return;
+        }
+        // Input type is the top byte: 0 basic mask, 16 keyboard, 32 mouse.
+        let input_type = (options >> 24) & 0xFF;
+        self.auto_key = match input_type {
+            16 => {
+                let code = command.params.get(1).copied().unwrap_or(0);
+                if BASIC_INPUT_BITS.iter().any(|(_, key)| *key == code) || code == 20 {
+                    code
+                } else {
+                    0
+                }
+            }
+            32 => 20,
+            _ => {
+                let mask = (options & 0xFF) as i32;
+                BASIC_INPUT_BITS
+                    .iter()
+                    .find(|(bit, _)| mask & bit != 0)
+                    .map(|(_, key)| *key)
+                    .unwrap_or(0)
+            }
+        };
     }
-    fn on_ban_input(&mut self, _: bool) { self.unsupported("input restriction"); }
+    fn on_ban_input(&mut self, banned: bool) {
+        self.banned_keys = if banned {
+            BASIC_INPUT_BITS.iter().map(|(_, key)| *key).collect()
+        } else {
+            Vec::new()
+        };
+    }
+    fn on_ban_input_command(&mut self, command: &EventCommand) {
+        let Some(word) = command.params.first().copied() else {
+            self.on_ban_input(true);
+            return;
+        };
+        if command.params.len() == 1 && (0..=1).contains(&word) {
+            self.on_ban_input(word != 0);
+            return;
+        }
+        let addressed = word & 0xFF;
+        let enabled = (word >> 8) & 0xFF;
+        let input_type = (word >> 24) & 0xFF;
+        if input_type != 0 {
+            // Device form: enabled byte 0 means enable.
+            let enable = enabled == 0;
+            let key_code = command.params.get(1).copied();
+            if addressed == 0
+                && key_code.is_some_and(|code| BASIC_INPUT_BITS.iter().any(|(_, key)| *key == code))
+            {
+                let code = key_code.unwrap();
+                if enable {
+                    self.banned_keys.retain(|key| *key != code);
+                } else if !self.banned_keys.contains(&code) {
+                    self.banned_keys.push(code);
+                }
+            } else {
+                self.on_ban_input(!enable);
+            }
+            return;
+        }
+        for (bit, key) in BASIC_INPUT_BITS {
+            if addressed & bit == 0 {
+                continue;
+            }
+            if enabled & bit != 0 {
+                self.banned_keys.retain(|k| *k != key);
+            } else if !self.banned_keys.contains(&key) {
+                self.banned_keys.push(key);
+            }
+        }
+    }
     fn on_move(&mut self, command: &EventCommand) {
         let target = command.params.first().copied()
             .ok_or_else(|| "move route has no target".to_string())
@@ -197,7 +288,7 @@ impl Host for LoopHost {
                 && x >= *left && x < *right && y >= *top && y < *bottom
         }).map(|bound| bound.0 - first).max().unwrap_or(-1)
     }
-    fn on_key_consumed(&mut self) { self.key_consumed = true; self.key = 0; }
+    fn on_key_consumed(&mut self) { self.key_consumed = true; self.key = 0; self.auto_key = 0; }
 }
 
 #[cfg(test)]
@@ -218,7 +309,7 @@ mod tests {
         erase.params=vec![0x01000002,11,0,0,0,12];
         state.interpreter.start(vec![erase]);
         let host=state.step_native(&[]);
-        assert_eq!(host.pictures.iter().map(|p|p.0).collect::<Vec<_>>(),vec![10]);
+        assert_eq!(host.pictures.iter().map(|p|p.slot).collect::<Vec<_>>(),vec![10]);
         assert!(host.pictures_changed);
         let mut clear=picture(10,"",0x01000003);
         clear.params=vec![0x01000003,10,100];
@@ -228,7 +319,7 @@ mod tests {
         assert!(host.error.is_none());
         state.interpreter.start(vec![picture(13,"d.png",0)]);
         let host=state.step_native(&[]);
-        assert_eq!(host.pictures.iter().map(|p|p.0).collect::<Vec<_>>(),vec![10,13]);
+        assert_eq!(host.pictures.iter().map(|p|p.slot).collect::<Vec<_>>(),vec![10,13]);
     }
 
     #[test]
@@ -244,7 +335,20 @@ mod tests {
         assert!(host.error.is_none());
         command.params[1]=113;
         host.on_auto_input(&command);
-        assert!(host.error.unwrap().contains("automatic input"));
+        // A keyboard code that names no basic key presses nothing.
+        assert_eq!(host.auto_key,0);
+        assert!(host.error.is_none());
+        // Basic mask form presses the first set basic input (confirm).
+        command.params=vec![0x10];
+        host.on_auto_input(&command);
+        assert_eq!(host.on_key_poll(),10);
+        // Ban confirm: the physical key is gated, auto input still passes.
+        host.auto_key=0;
+        host.key=10;
+        command.command_type=126;
+        command.params=vec![0x10];
+        host.on_ban_input_command(&command);
+        assert_eq!(host.on_key_poll(),0);
     }
 
     #[test]
@@ -253,12 +357,38 @@ mod tests {
         let mut command=picture(100,"PUSH　ANY KEY",0x1020);
         command.params=vec![0x1020,100,0,0,0,0,0,640,500];
         host.on_picture(&command);
-        let (_,name,x,y,option)=&host.pictures[0];
+        let spec=&host.pictures[0];
+        let (name,x,y,option)=(&spec.name,spec.x,spec.y,spec.option);
         assert!(name.starts_with("@text:"));
         let hex=name.strip_prefix("@text:").unwrap();
         let bytes=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16).unwrap()).collect::<Vec<_>>();
         assert_eq!(String::from_utf8(bytes).unwrap(),"PUSH　ANY KEY");
-        assert_eq!((*x,*y,*option),(640,500,0x1020));
+        assert_eq!((x,y,option),(640,500,0x1020));
+    }
+
+    #[test]
+    fn show_and_move_carry_opacity_zoom_angle_anchor_and_blend() {
+        let mut state=crate::app::AppState::new(320,240);
+        // Show: anchor centre + add blend, opacity 128, zoom 200, angle 450.
+        let mut show=picture(9,"a.png",0);
+        show.params=vec![0x1100,9,0,1,1,1,128,30,40,200,450];
+        state.interpreter.start(vec![show]);
+        let host=state.step_native(&[]);
+        assert!(host.error.is_none(), "{:?}", host.error);
+        let spec=&host.pictures[0];
+        assert_eq!((spec.opacity,spec.zoom_x,spec.angle_tenths),(128,200,450));
+        assert_eq!(spec.anchor(),crate::picture::Anchor::Center);
+        assert_eq!(spec.blend(),crate::picture::BLEND_ADD);
+        // Move (process 1, relative): offset, new opacity/zoom/angle.
+        let mut mv=picture(9,"",0);
+        mv.params=vec![0x1_0001,9,0,1,1,1,64,5,-5,50,900];
+        state.interpreter.start(vec![mv]);
+        let host=state.step_native(&[]);
+        assert!(host.error.is_none(), "{:?}", host.error);
+        let spec=&host.pictures[0];
+        assert_eq!((spec.x,spec.y),(35,35));
+        assert_eq!((spec.opacity,spec.zoom_x,spec.angle_tenths),(64,50,900));
+        assert_eq!(spec.name,"a.png", "move keeps the shown sheet");
     }
 
     #[test]
@@ -364,10 +494,10 @@ mod tests {
         assert_eq!(state.step_native(&[]).pictures.len(), 1);
         state.interpreter.start(vec![picture(1, "first.png", 0)]);
         let host = state.step_native(&[]);
-        assert_eq!(host.pictures.iter().map(|p| p.0).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(host.pictures.iter().map(|p| p.slot).collect::<Vec<_>>(), vec![1, 2]);
         state.interpreter.start(vec![picture(1, "", 2)]);
         let host = state.step_native(&[]);
-        assert_eq!(host.pictures.iter().map(|p| p.0).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(host.pictures.iter().map(|p| p.slot).collect::<Vec<_>>(), vec![2]);
         state.interpreter.start(vec![picture(2, "", 2)]);
         let host = state.step_native(&[]);
         assert!(host.pictures_changed);
@@ -376,19 +506,23 @@ mod tests {
     }
 
     #[test]
-    fn native_sound_without_database_reports_failure_instead_of_succeeding_silently() {
+    fn native_sound_failure_is_logged_not_fatal() {
+        // A sound that cannot play (no database here; a missing or
+        // undecodable file in a real deployment) is logged and skipped:
+        // silence must never end the game.
         let mut state = crate::app::AppState::new(320, 240);
         let mut command = picture(0, "music.ogg", 0);
         command.command_type = 140;
         state.interpreter.start(vec![command]);
         state.step_native(&[]);
-        assert!(state.quit_requested());
-        assert_eq!(state.runtime_error.as_deref(), Some("sound requires loaded database"));
+        assert!(!state.quit_requested());
+        assert_eq!(state.runtime_error, None);
     }
 
     #[test]
     fn native_step_delivers_input_to_interpreter_without_relocking_loop() {
-        use crate::wolfformat::event_command::EventCommand;
+        use crate::picture::PictureSpec;
+use crate::wolfformat::event_command::EventCommand;
         let mut state = crate::app::AppState::new(320, 240);
         state.interpreter.start(vec![EventCommand {
             command_type: 123, param_count: 3, params: vec![0, 128],

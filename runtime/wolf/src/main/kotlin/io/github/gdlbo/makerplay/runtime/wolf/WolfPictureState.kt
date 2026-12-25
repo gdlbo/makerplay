@@ -424,6 +424,9 @@ class WolfPictureState {
         val subDirs = listOf(
             "",
             "Picture/",
+            "Movie/",
+            "Movies/",
+            "Video/",
             "scene/",
             "cg/",
             "CG/",

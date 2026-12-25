@@ -39,6 +39,44 @@ class WolfSaveFormatTest {
         assertTrue(decoded.strings.isEmpty())
     }
 
+    @Test
+    fun coreStateRoundTrips() {
+        val core = state.copy(
+            facing = "LEFT",
+            partyMembers = listOf("hero.png", "", "a.png"),
+            partyTransparent = true,
+            partyFollowing = false,
+            partySynchro = true,
+            chipSettings = mapOf(20 to 0x0F, 3 to 16),
+            chipsetOverride = 7,
+            overwrittenChips = listOf(0, 4, 5, 33, 1, 0, 0, 400000),
+            bannedInputs = listOf(8, 10),
+            randomState = -1020537317,
+        )
+        assertEquals(core, WolfSaveFormat.decode(WolfSaveFormat.encode(core)))
+    }
+
+    @Test
+    fun preCoreSaveDecodesWithDefaults() {
+        // A save written before the core section ends after the strings
+        // section: magic + version + three length-prefixed sections.
+        val encoded = WolfSaveFormat.encode(state.copy(facing = "LEFT"))
+        var offset = WolfSaveFormat.MAGIC.size + 4
+        repeat(3) {
+            val size = (encoded[offset].toInt() and 0xFF) or
+                ((encoded[offset + 1].toInt() and 0xFF) shl 8) or
+                ((encoded[offset + 2].toInt() and 0xFF) shl 16) or
+                ((encoded[offset + 3].toInt() and 0xFF) shl 24)
+            offset += 4 + size
+        }
+        val decoded = WolfSaveFormat.decode(encoded.copyOfRange(0, offset))
+        assertEquals(state.title, decoded.title)
+        assertEquals("", decoded.facing)
+        assertTrue(decoded.partyMembers.isEmpty())
+        assertEquals(-1, decoded.chipsetOverride)
+        assertTrue(decoded.partyFollowing)
+    }
+
     @Test(expected = WolfFormatException::class)
     fun rejectsBadMagic() {
         val encoded = WolfSaveFormat.encode(state)

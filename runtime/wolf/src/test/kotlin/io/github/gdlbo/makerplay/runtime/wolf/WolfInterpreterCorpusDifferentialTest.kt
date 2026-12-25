@@ -70,6 +70,7 @@ class WolfInterpreterCorpusDifferentialTest {
         var machineStrings: MutableMap<Int, String> = mutableMapOf()
 
         override fun onMessage(text: String) { lines += "MSG:$text" }
+        override fun onMessageClosed() { lines += "MSG:CLOSED" }
         override fun onChoices(options: List<String>) { lines += "CHOICE:${options.joinToString("/")}" }
         override fun onSound(command: EventCommand) { lines += "SOUND:${command.commandType}" }
         override fun onPicture(command: EventCommand) {
@@ -168,7 +169,8 @@ class WolfInterpreterCorpusDifferentialTest {
                         currentName = null
                         currentId = null
                     }
-                    "choose", "advance", "vars", "strings", "ticks" ->
+                    "choose", "advance", "vars", "strings", "ticks",
+                    "cancel", "extra-left", "extra-right", "force-exit" ->
                         steps += if (arg.isEmpty()) name else "$name $arg"
                     else -> error("unknown meta-command @$name")
                 }
@@ -246,6 +248,10 @@ class WolfInterpreterCorpusDifferentialTest {
                     }
                 }
                 "advance" -> interpreter.advance()
+                "cancel" -> if (interpreter.cancelChoice()) runToStop()
+                "extra-left" -> if (interpreter.chooseExtraCase(true)) runToStop()
+                "extra-right" -> if (interpreter.chooseExtraCase(false)) runToStop()
+                "force-exit" -> if (interpreter.forceExitChoice()) runToStop()
                 "vars" -> {
                     for (key in interpreter.variables.keys.sorted()) {
                         host.lines += "VAR:$key=${interpreter.variables[key]}"

@@ -16,7 +16,7 @@ jni = { version = "0.21", default-features = false }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 ttf-parser = "0.25.1"
 jpeg-decoder = "0.3.2"
-symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis", "wav", "pcm", "mp3"] }
+symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis", "wav", "pcm", "mp3", "flac", "aac", "isomp4", "adpcm", "aiff"] }
 # Archive entry names declare Shift-JIS / Windows-1252 code pages.
 encoding_rs = "0.8.44"
 

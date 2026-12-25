@@ -34,6 +34,7 @@ pub const MAX_COMMANDS_PER_TICK: usize = 50_000;
 pub const MAX_PARALLEL_COMMANDS_PER_TICK: usize = 4_000;
 /// Deepest common-event call chain.
 const MAX_FRAMES: usize = 64;
+pub const DEFAULT_RANDOM_SEED: i32 = 123_456_789;
 
 /// Commands that open a skippable body closed by 499.
 const BRANCH_OPENERS: [i32; 9] = [111, 112, 170, 176, 179, 401, 402, 420, 421];
@@ -90,7 +91,8 @@ pub trait Host {
     }
     /// Currently-pressed WOLF key id, 0 = none.
     ///
-    /// WOLF ids: 1 up, 2 down, 3 left, 4 right, 5 decide, 6 cancel, 7 shift.
+    /// Key ids: 2 down, 4 left, 6 right, 7 shift, 8 up, 10 confirm,
+    /// 11 cancel, 17 menu, 20 pointer.
     fn on_key_poll(&mut self) -> i32 {
         0
     }
@@ -98,6 +100,16 @@ pub trait Host {
     fn on_key_consumed(&mut self) {}
     fn on_auto_input(&mut self, _command: &EventCommand) {}
     fn on_ban_input(&mut self, _banned: bool) {}
+    /// 126 with the full command; default collapses to the legacy flag form.
+    fn on_ban_input_command(&mut self, command: &EventCommand) {
+        self.on_ban_input(command.params.first().copied().unwrap_or(0) != 0);
+    }
+    /// 105 force-closed the message window.
+    fn on_message_closed(&mut self) {}
+    /// 105 from a parallel runner: close the main event's window.
+    fn on_force_close_message(&mut self) {
+        self.on_message_closed();
+    }
     fn on_move(&mut self, _command: &EventCommand) {}
     fn on_move_finished(&mut self) -> bool {
         true
@@ -169,6 +181,13 @@ pub struct Interpreter {
     last_condition_satisfied: bool,
     /// Transfer requested by the running event, applied by the engine later.
     pending_teleport: Option<(i32, i32, i32)>,
+    /// Deterministic RNG for the random calculation and 8_000_000+X refs;
+    /// same LCG as the Kotlin interpreter so the corpus stays in lockstep.
+    pub random_state: i32,
+    pending_choice_positions: Vec<i32>,
+    pending_choice_cancel_mode: i32,
+    pending_choice_cancel_choice: i32,
+    pending_choice_extra: i32,
     /// Database banks and XY arrays. Absent until the engine loads them, in
     /// which case database commands are reported to the host instead.
     database: Option<database::Database>,
@@ -195,6 +214,11 @@ impl Interpreter {
             last_branch_was_choice: false,
             last_condition_satisfied: false,
             pending_teleport: None,
+            random_state: DEFAULT_RANDOM_SEED,
+            pending_choice_positions: Vec::new(),
+            pending_choice_cancel_mode: 0,
+            pending_choice_cancel_choice: -1,
+            pending_choice_extra: 0,
             database: None,
         }
     }
@@ -242,6 +266,7 @@ impl Interpreter {
     /// Global state is lent at tick time; copying databases here would fork it.
     pub fn common_runner(&self) -> Self {
         let mut runner = Self::new(self.fps);
+        runner.random_state = self.random_state;
         runner.common_events = self.common_events.clone();
         runner.common_events_by_name = self.common_events_by_name.clone();
         runner
@@ -362,33 +387,139 @@ impl Interpreter {
         }
     }
 
-    /// Selects a choice option (0-based host index); out-of-range cancels.
+    /// Force-closes this runner's message/choice window (105 from parallel).
+    pub fn force_close_window(&mut self) -> bool {
+        match self.blocking {
+            Some(Blocking::Message(_)) => {
+                self.blocking = None;
+                true
+            }
+            Some(Blocking::Choices(_)) => self.force_exit_choice(),
+            _ => false,
+        }
+    }
+
+    /// Stops the whole run: Return to Title / Game End / load replaced it.
+    pub fn stop_run(&mut self) {
+        self.frames.clear();
+        self.loops.clear();
+        self.blocking = None;
+        self.finished = true;
+    }
+
+    /// Inclusive random in either order; identical LCG to Kotlin.
+    pub fn random_in_range(&mut self, low: i32, high: i32) -> i32 {
+        if self.random_state == 0 {
+            self.random_state = DEFAULT_RANDOM_SEED;
+        }
+        self.random_state = self
+            .random_state
+            .wrapping_mul(1_103_515_245)
+            .wrapping_add(12_345);
+        let roll = ((self.random_state as u32 >> 1) & 0x7FFF_FFFF) as i64;
+        let (lo, hi) = if low <= high { (low, high) } else { (high, low) };
+        let span = hi as i64 - lo as i64 + 1;
+        (lo as i64 + roll % span) as i32
+    }
+
+    /// Selects a visible choice option (0-based); out-of-range cancels.
     pub fn choose(&mut self, index: i32) {
-        let choices = match &self.blocking {
-            Some(Blocking::Choices(options)) => options.clone(),
+        let count = match &self.blocking {
+            Some(Blocking::Choices(options)) => options.len(),
             _ => return,
         };
-        self.blocking = None;
-        self.last_choice_cancel = index < 0 || index as usize >= choices.len();
-        self.last_branch_was_choice = true;
+        if index < 0 || index as usize >= count {
+            self.cancel_choice();
+            return;
+        }
+        let position = self
+            .pending_choice_positions
+            .get(index as usize)
+            .copied()
+            .unwrap_or(index);
+        self.finish_choice(position, false);
+    }
 
+    /// Cancel key on a choice window. False when the window forbids cancel.
+    pub fn cancel_choice(&mut self) -> bool {
+        if !matches!(self.blocking, Some(Blocking::Choices(_))) {
+            return false;
+        }
+        match self.pending_choice_cancel_mode {
+            1 => false, // no cancel case
+            2 => {
+                let position = self.pending_choice_cancel_choice;
+                self.finish_choice(position, false);
+                true
+            }
+            _ => {
+                self.finish_choice(-1, true);
+                true
+            }
+        }
+    }
+
+    /// Left/right key case of a choice window, when one is declared.
+    pub fn choose_extra_case(&mut self, left: bool) -> bool {
+        if !matches!(self.blocking, Some(Blocking::Choices(_))) {
+            return false;
+        }
+        if self.pending_choice_extra & if left { 0x01 } else { 0x02 } == 0 {
+            return false;
+        }
+        self.blocking = None;
+        self.last_choice_cancel = false;
+        self.last_branch_was_choice = true;
         let bodies = self.extract_choice_bodies();
-        // Case headers are not always 1..N (title menus use 2/3/4), so map the
-        // host's ordinal onto the sorted case ids actually present.
+        let body = if left { bodies.left } else { bodies.right }.unwrap_or_default();
+        self.push_choice_body(body, bodies.resumed_from_pc);
+        true
+    }
+
+    /// Force-exit case of a choice window, when one is declared.
+    pub fn force_exit_choice(&mut self) -> bool {
+        if !matches!(self.blocking, Some(Blocking::Choices(_))) {
+            return false;
+        }
+        if self.pending_choice_extra & 0x04 == 0 {
+            return false;
+        }
+        self.blocking = None;
+        self.last_choice_cancel = false;
+        self.last_branch_was_choice = true;
+        let bodies = self.extract_choice_bodies();
+        self.push_choice_body(bodies.force_exit.unwrap_or_default(), bodies.resumed_from_pc);
+        true
+    }
+
+    fn finish_choice(&mut self, position: i32, cancel: bool) {
+        self.blocking = None;
+        self.last_choice_cancel = cancel;
+        self.last_branch_was_choice = true;
+        let bodies = self.extract_choice_bodies();
+        // Case headers are not always 1..N (title menus use 2/3/4), so map
+        // the original option position onto the sorted case ids present.
         let mut ordered_ids: Vec<i32> = bodies.cases.keys().copied().collect();
         ordered_ids.sort_unstable();
-        let wolf_index = ordered_ids
-            .get(index.max(0) as usize)
-            .copied()
-            .unwrap_or(index + 1);
+        let wolf_index = if cancel {
+            -1
+        } else {
+            ordered_ids
+                .get(position.max(0) as usize)
+                .copied()
+                .unwrap_or(position + 1)
+        };
         self.last_choice_index = wolf_index;
+        let body = if cancel {
+            bodies.cancel.clone()
+        } else {
+            bodies.cases.get(&wolf_index).cloned()
+        }
+        .unwrap_or_default();
+        self.push_choice_body(body, bodies.resumed_from_pc);
+    }
 
-        let body = bodies
-            .cases
-            .get(&wolf_index)
-            .cloned()
-            .or_else(|| bodies.cancel.clone())
-            .unwrap_or_default();
+    fn push_choice_body(&mut self, body: Vec<EventCommand>, resumed_from_pc: i32) {
         if !body.is_empty() {
             self.frames.push(Frame {
                 commands: body,
@@ -397,9 +528,9 @@ impl Interpreter {
                 saved_self: None,
                 saved_self_strings: None,
             });
-        } else if bodies.resumed_from_pc >= 0 {
+        } else if resumed_from_pc >= 0 {
             if let Some(frame) = self.frames.last_mut() {
-                frame.pc = bodies.resumed_from_pc as usize;
+                frame.pc = resumed_from_pc as usize;
             }
         }
     }
@@ -463,7 +594,22 @@ impl Interpreter {
         *self.opcode_census.entry(command.command_type).or_insert(0) += 1;
         match command.command_type {
             0 | 99 | 103 | 104 => {} // blank line, checkpoint, comment
-            105 | 106 | 107 => {}    // force-stop-message, debug message, clear
+            105 => {
+                // Force Close Message: a parallel event dismisses the window
+                // the main event is blocked on, so route through the host
+                // when this runner is not the one showing it.
+                if matches!(self.blocking, Some(Blocking::Message(_))) {
+                    self.blocking = None;
+                    host.on_message_closed();
+                } else if matches!(self.blocking, Some(Blocking::Choices(_))) {
+                    if !self.force_exit_choice() {
+                        host.on_force_close_message();
+                    }
+                } else {
+                    host.on_force_close_message();
+                }
+            }
+            106 | 107 => {} // debug message, clear debug text
             101 => self.show_message(host, command),
             102 => self.show_choices(host, command),
             111 => self.evaluate_number_condition(command),
@@ -476,23 +622,31 @@ impl Interpreter {
                 let resolved=self.resolve_command_refs(command);
                 host.on_auto_input(&resolved);
             }
-            126 => host.on_ban_input(command.params.first().copied().unwrap_or(0) != 0),
+            126 => host.on_ban_input_command(command),
             130 => self.teleport(host, command),
             140 => host.on_sound(command),
             150 | 152 => self.emit_picture(host, command),
-            160 => {
+            // Tone/transition parameters may be variable references in any
+            // position (fade common events pass the duration that way).
+            151 | 160 => {
                 let mut resolved = command.clone();
-                if let Some(duration) = resolved.params.get_mut(2) {
-                    if is_variable_ref(*duration) { *duration = self.var_value(*duration); }
+                for param in &mut resolved.params {
+                    if is_variable_ref(*param) { *param = self.var_value(*param); }
                 }
                 host.on_screen_effect(&resolved);
             }
-            151 | 161 | 162 => host.on_screen_effect(command),
+            161 | 162 => host.on_screen_effect(command),
             170 => self.begin_loop(command, None),
             171 => self.break_loop(),
             172 | 173 => self.break_event(command.command_type),
-            174 => host.on_return_to_title(),
-            175 => host.on_end_game(),
+            174 => {
+                host.on_return_to_title();
+                self.stop_run();
+            }
+            175 => {
+                host.on_end_game();
+                self.stop_run();
+            }
             176 => self.begin_loop2(command),
             177 | 178 => {} // StopNonPic / ResumeNonPic
             179 => {
@@ -597,12 +751,39 @@ impl Interpreter {
     }
 
     fn show_choices(&mut self, host: &mut dyn Host, command: &EventCommand) {
+        // Options word: low byte selected-count (low nibble) and cancel case
+        // (high nibble: 0 separate, 1 none, otherwise choice cancel-2);
+        // next byte extra cases (1 left, 2 right, 4 force-exit).
+        let options_word = command.params.first().copied().unwrap_or(0);
+        let has_options = !command.params.is_empty();
+        let cancel_case = if has_options { (options_word >> 4) & 0x0F } else { 0 };
+        self.pending_choice_cancel_mode = match cancel_case {
+            0 => 0,
+            1 => 1,
+            _ => 2,
+        };
+        self.pending_choice_cancel_choice = if cancel_case >= 2 { cancel_case - 2 } else { -1 };
+        self.pending_choice_extra = if has_options { (options_word >> 8) & 0xFF } else { 0 };
         let raw: Vec<String> = if command.strings.is_empty() {
             vec!["…".to_string()]
         } else {
             command.strings.clone()
         };
-        let options: Vec<String> = raw.iter().map(|s| host.expand_text(s)).collect();
+        // Blank options (including \s[?] expansions) are not shown.
+        let mut options: Vec<String> = Vec::new();
+        let mut positions: Vec<i32> = Vec::new();
+        for (index, text) in raw.iter().enumerate() {
+            let expanded = host.expand_text(text);
+            if !expanded.trim().is_empty() {
+                options.push(expanded);
+                positions.push(index as i32);
+            }
+        }
+        if options.is_empty() {
+            options.push("…".to_string());
+            positions.push(0);
+        }
+        self.pending_choice_positions = positions;
         self.blocking = Some(Blocking::Choices(options.clone()));
         host.on_choices(&options);
     }
@@ -655,7 +836,7 @@ impl Interpreter {
     // --- variables ----------------------------------------------------------
 
     /// Resolves a 121 operand: values in variable-reference ranges are refs.
-    fn operand_value(&self, raw: i32) -> i32 {
+    fn operand_value(&mut self, raw: i32) -> i32 {
         if is_variable_ref(raw) {
             self.var_value(raw)
         } else {
@@ -663,7 +844,20 @@ impl Interpreter {
         }
     }
 
-    fn var_value(&self, raw: i32) -> i32 {
+    fn var_value(&mut self, raw: i32) -> i32 {
+        // 8_000_000+X reads as a fresh random value 0..=X; 3_000_000+X
+        // reads the string variable's leading number.
+        if (8_000_000..9_000_000).contains(&raw) {
+            return self.random_in_range(0, raw - 8_000_000);
+        }
+        if (3_000_000..4_000_000).contains(&raw) {
+            let text = self
+                .strings
+                .get(&decode_string_ref(raw))
+                .cloned()
+                .unwrap_or_default();
+            return string_to_number(&text);
+        }
         self.variables
             .get(&decode_variable_ref(raw))
             .copied()
@@ -671,64 +865,68 @@ impl Interpreter {
     }
 
     fn set_variable(&mut self, command: &EventCommand) {
-        // WolfTL SetVariable: arg[3] packs the modify-op for arg[0] in the low
-        // byte-pair (0x000 =, 0x100 +=, 0x200 -=, 0x300 *=, 0x400 /=, 0x500 %=,
-        // 0x600 floor, 0x700 ceil, 0x800 abs) and the operator between arg[1]
-        // and arg[2] in the high nibble (0x0000 +, 0x1000 -, 0x2000 *, 0x3000 %,
-        // 0x5000 &, 0x7000 |, 0x8000 ^, 0x9000 <<).
-        let p = &command.params;
-        let Some(target_raw) = p.first() else { return };
-        let target = decode_variable_ref(*target_raw);
+        // Packed word: calculation nibble (bits 12..15) between the two
+        // right operands, assignment nibble (bits 8..11) into the target.
+        // Calculation: 0 +, 1 -, 2 *, 3 /, 4 %, 5 bitwise AND,
+        // 6 random in the inclusive range, 15 nothing (angle forms).
+        // Assignment: 0 =, 1 +=, 2 -=, 3 *=, 4 /=, 5 %=, 6 lower bound
+        // (keep the larger), 7 upper bound (keep the smaller), 8 absolute,
+        // 9 angle of slope x10, 10 sin x1000, 11 cos x1000.
+        let p = command.params.clone();
+        let Some(target_raw) = p.first().copied() else { return };
+        let target = decode_variable_ref(target_raw);
         let a = self.operand_value(p.get(1).copied().unwrap_or(0));
         let b = self.operand_value(p.get(2).copied().unwrap_or(0));
         let packed = p.get(3).copied().unwrap_or(0);
 
-        let value = match packed & 0xF000 {
-            0x0000 => a.wrapping_add(b),
-            0x1000 => a.wrapping_sub(b),
-            0x2000 => a.wrapping_mul(b),
-            0x3000 => {
+        let value = match (packed >> 12) & 0x0F {
+            0 => a.wrapping_add(b),
+            1 => a.wrapping_sub(b),
+            2 => a.wrapping_mul(b),
+            3 => {
+                if b != 0 {
+                    a.wrapping_div(b)
+                } else {
+                    0
+                }
+            }
+            4 => {
                 if b != 0 {
                     a.wrapping_rem(b)
                 } else {
                     0
                 }
             }
-            0x5000 => a & b,
-            0x7000 => a | b,
-            0x8000 => a ^ b,
-            0x9000 => {
-                if (0..32).contains(&b) {
-                    a.wrapping_shl(b as u32)
-                } else {
-                    a
-                }
-            }
-            _ => a.wrapping_add(b),
+            5 => a & b,
+            6 => self.random_in_range(a, b),
+            _ => a,
         };
         let current = self.variables.get(&target).copied().unwrap_or(0);
-        let result = match packed & 0x0F00 {
-            0x0000 => value,
-            0x0100 => current.wrapping_add(value),
-            0x0200 => current.wrapping_sub(value),
-            0x0300 => current.wrapping_mul(value),
-            0x0400 => {
+        let result = match (packed >> 8) & 0x0F {
+            0 => value,
+            1 => current.wrapping_add(value),
+            2 => current.wrapping_sub(value),
+            3 => current.wrapping_mul(value),
+            4 => {
                 if value != 0 {
                     current.wrapping_div(value)
                 } else {
                     0
                 }
             }
-            0x0500 => {
+            5 => {
                 if value != 0 {
                     current.wrapping_rem(value)
                 } else {
                     0
                 }
             }
-            0x0600 => value, // floor of an integer is itself
-            0x0700 => value, // ceil of an integer is itself
-            0x0800 => value.wrapping_abs(),
+            6 => current.max(value),
+            7 => current.min(value),
+            8 => value.wrapping_abs(),
+            9 => angle_of_slope(a, b),
+            10 => sin_x1000(value),
+            11 => cos_x1000(value),
             _ => value,
         };
         self.variables.insert(target, result);
@@ -1079,7 +1277,9 @@ impl Interpreter {
     fn begin_wait(&mut self, command: &EventCommand) {
         // Duration may be a CSelf/variable ref (fade common events use 1600000).
         let raw = command.params.first().copied().unwrap_or(0);
-        let frames = self.operand_value(raw).clamp(0, 600);
+        // Cap covers a movie-length Wait (60 s at 60 fps is 3600 frames)
+        // while still bounding a malformed duration.
+        let frames = self.operand_value(raw).clamp(0, 36_000);
         if frames > 0 {
             let ms = (frames as u64) * 1000 / self.fps.max(1) as u64;
             let deadline = now_ms() + ms;
@@ -1254,7 +1454,12 @@ impl Interpreter {
         // Title/New Game scripts issue field/file 221 probes; only a full-slot
         // load may replace the live map.
         if is_full_slot_load(command) {
-            host.on_load(self.save_load_slot(command));
+            // A successful load replaces the session; the issuing event
+            // does not resume. A missing slot just continues.
+            let slot = self.save_load_slot(command);
+            if host.on_load(slot) {
+                self.stop_run();
+            }
             return;
         }
         // Field probe: params[0] = result var, params[1] = filename string.
@@ -1300,7 +1505,7 @@ impl Interpreter {
         }
     }
 
-    fn save_slot(&self, command: &EventCommand) -> i32 {
+    fn save_slot(&mut self, command: &EventCommand) -> i32 {
         let raw = command.params.first().copied().unwrap_or(0);
         if is_variable_ref(raw) {
             self.var_value(raw)
@@ -1312,7 +1517,7 @@ impl Interpreter {
     /// Resolves a SaveGame/LoadGame slot. Named files (`Save/AUTO{n}.sav`,
     /// `Save/Manual{n}.sav`) store the trailing number in a string var at
     /// params[1]; `System.sav` maps to slot 0. Numeric slots keep their value.
-    fn save_load_slot(&self, command: &EventCommand) -> i32 {
+    fn save_load_slot(&mut self, command: &EventCommand) -> i32 {
         if let Some(filename_ref) = command.params.get(1).copied() {
             if is_variable_ref(filename_ref) {
                 let name = self
@@ -1482,6 +1687,7 @@ impl Interpreter {
         let commands = self.frames[frame_index].commands.clone();
         let mut pc = self.frames[frame_index].pc;
 
+        let mut specials: Vec<Vec<EventCommand>> = Vec::new();
         let mut active_index: Option<i32> = None;
         let mut is_cancel = false;
         let mut segment: Vec<EventCommand> = Vec::new();
@@ -1508,7 +1714,7 @@ impl Interpreter {
             // Sibling case headers end this body; they are not nested openers.
             if nesting == 1 && contains(&CASE_HEADERS, command.command_type) {
                 if is_cancel {
-                    result.cancel = Some(segment.clone());
+                    specials.push(segment.clone());
                 } else if let Some(index) = active_index {
                     result.cases.insert(index, segment.clone());
                 }
@@ -1524,7 +1730,7 @@ impl Interpreter {
                 nesting -= 1;
                 if nesting == 0 {
                     if is_cancel {
-                        result.cancel = Some(segment.clone());
+                        specials.push(segment.clone());
                     } else if let Some(index) = active_index {
                         result.cases.insert(index, segment.clone());
                     }
@@ -1538,6 +1744,24 @@ impl Interpreter {
             }
             segment.push(command.clone());
         }
+        // Special bodies follow the regular cases in editor order:
+        // separate cancel, left key, right key, force-exit.
+        let mut special_iter = specials.into_iter();
+        if self.pending_choice_cancel_mode == 0 {
+            result.cancel = special_iter.next();
+        }
+        if self.pending_choice_extra & 0x01 != 0 {
+            result.left = special_iter.next();
+        }
+        if self.pending_choice_extra & 0x02 != 0 {
+            result.right = special_iter.next();
+        }
+        if self.pending_choice_extra & 0x04 != 0 {
+            result.force_exit = special_iter.next();
+        }
+        if result.cancel.is_none() {
+            result.cancel = special_iter.next();
+        }
         result.resumed_from_pc = pc as i32;
         self.frames[frame_index].pc = pc;
         result
@@ -1545,7 +1769,7 @@ impl Interpreter {
 
     /// Picture/sound parameters carry variable references (e.g. a picture slot
     /// stored in a system variable); resolve them before presentation.
-    fn resolve_command_refs(&self, command: &EventCommand) -> EventCommand {
+    fn resolve_command_refs(&mut self, command: &EventCommand) -> EventCommand {
         let params: Vec<i32> = command
             .params
             .iter()
@@ -1581,10 +1805,43 @@ impl Interpreter {
     }
 }
 
+/// Leading signed number of a string variable, as a numeric operand.
+fn string_to_number(text: &str) -> i32 {
+    let trimmed = text.trim_start();
+    let mut end = 0;
+    for (i, c) in trimmed.char_indices() {
+        if c.is_ascii_digit() || (i == 0 && (c == '-' || c == '+')) {
+            end = i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    trimmed[..end].parse::<i64>().unwrap_or(0).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+/// Angle (x10) of the slope from the origin to (x, y); 0 = right, growing
+/// clockwise because screen y points down. Normalized to 0..3599.
+fn angle_of_slope(x: i32, y: i32) -> i32 {
+    let degrees = (y as f64).atan2(x as f64).to_degrees();
+    let scaled = (degrees * 10.0).round() as i32;
+    ((scaled % 3600) + 3600) % 3600
+}
+
+fn sin_x1000(angle_x10: i32) -> i32 {
+    ((angle_x10 as f64 * std::f64::consts::PI / 1800.0).sin() * 1000.0).round() as i32
+}
+
+fn cos_x1000(angle_x10: i32) -> i32 {
+    ((angle_x10 as f64 * std::f64::consts::PI / 1800.0).cos() * 1000.0).round() as i32
+}
+
 #[derive(Debug, Default)]
 struct ChoiceBodies {
     cases: HashMap<i32, Vec<EventCommand>>,
     cancel: Option<Vec<EventCommand>>,
+    left: Option<Vec<EventCommand>>,
+    right: Option<Vec<EventCommand>>,
+    force_exit: Option<Vec<EventCommand>>,
     /// Position after the full choices region; -1 while unknown.
     resumed_from_pc: i32,
 }

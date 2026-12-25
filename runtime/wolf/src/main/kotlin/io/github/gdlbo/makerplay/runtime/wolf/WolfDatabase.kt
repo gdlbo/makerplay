@@ -573,6 +573,17 @@ class WolfDatabase private constructor(
             return WolfDatabase(banks, source)
         }
 
+        internal fun forTestSystem(types: List<TypeState>): WolfDatabase {
+            val bank = Bank(
+                Kind.SYSTEM,
+                types,
+                types.withIndex().associate { (index, type) -> type.name to index },
+            )
+            val banks = arrayOfNulls<Bank>(Kind.entries.size)
+            banks[Kind.SYSTEM.ordinal] = bank
+            return WolfDatabase(banks)
+        }
+
         private const val MODE_WRITE = 0x00
         private const val MODE_READ = 0x10
         private const val RHS_NUMBER = 0x00

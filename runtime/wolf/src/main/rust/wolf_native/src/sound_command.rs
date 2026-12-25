@@ -1,4 +1,5 @@
-//! Resource-backed sound requests. File/fade/control forms remain explicit errors.
+//! Resource-backed sound requests. File/control forms remain explicit errors.
+//! `fade_frames` fades a play request in and a stop request out.
 use crate::interpreter::database::{Database, Kind};
 use crate::wolfformat::event_command::EventCommand;
 #[derive(Debug, Clone, PartialEq)]
@@ -26,9 +27,6 @@ pub fn resolve_resource(command: &EventCommand, database: &Database) -> Result<S
     }
     if channel > 2 { return Err(format!("unsupported sound channel {channel}")); }
     let fade_frames = command.params.get(1).copied().unwrap_or(0).max(0);
-    if !stop && fade_frames != 0 {
-        return Err(format!("sound fade timing is not implemented: params={:?}", command.params));
-    }
     if stop { return Ok(SoundRequest {channel,resource_id,data_path:String::new(),volume_percent:100,frequency_percent:100,fade_frames,looping:false}); }
     let type_index = (channel + 1) as usize;
     let bank = database.bank(Kind::System).ok_or("sound system database is absent")?;
@@ -50,6 +48,14 @@ pub fn resolve_resource(command: &EventCommand, database: &Database) -> Result<S
         volume_percent: percent(1), frequency_percent: percent(2), fade_frames, looping: channel < 2 })
 }
 
+/// Gain `remaining` frames before a fade from `from` to `to` ends. Mirrors
+/// `wolfSoundFadeGain` in the Kotlin runtime.
+pub fn fade_gain(from: f32, to: f32, total: i32, remaining: i32) -> f32 {
+    if total <= 0 { return to; }
+    let progress = ((total - remaining) as f32 / total as f32).clamp(0.0, 1.0);
+    from + (to - from) * progress
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,7 +64,8 @@ mod tests {
     fn sound_list_resolves_path_defaults_and_channel() {
         let blank = || TypeState::new(String::new(), vec![], vec![], vec![], vec![]);
         let sound = TypeState::new("SE".into(), vec![], vec![], vec![2000, 1000, 1001],
-            vec![EntryState { numbers: vec![0, 0], strings: vec!["SystemFile/test.mp3".into()] }]);
+            vec![EntryState { numbers: vec![0, 0], strings: vec!["SystemFile/test.mp3".into()] },
+                 EntryState { numbers: vec![50, 200], strings: vec!["Data\\SE\\hit.ogg".into()] }]);
         let db = Database::new(None, Some(Bank::new(vec![blank(), blank(), blank(), sound])), None);
         let mut command = EventCommand { command_type: 140, param_count: 3,
             params: vec![0x20, 0], branch_depth: 0, strings: vec![], route: None };
@@ -67,6 +74,11 @@ mod tests {
         assert_eq!((sound.volume_percent, sound.frequency_percent), (100, 100));
         assert!(!sound.looping);
         command.params[0] = 0x120;
+        command.params[1] = 45; // Fade-in length on a play request.
+        let faded = resolve_resource(&command, &db).unwrap();
+        assert_eq!(faded.data_path, "Data/SE/hit.ogg");
+        assert_eq!((faded.volume_percent, faded.frequency_percent, faded.fade_frames), (50, 200, 45));
+        command.params[0] = 0x220;
         assert!(resolve_resource(&command, &db).is_err());
         command.params[0] = -224; // 0xFFFFFF20, stop all SE voices.
         assert_eq!(resolve_resource(&command, &db).unwrap().resource_id, 65535);
@@ -76,5 +88,15 @@ mod tests {
         command.params[1] = 0;
         command.params[0] = 0x0200_0020;
         assert!(resolve_resource(&command, &db).is_err());
+        command.params = vec![0x20, 0, 1];
+        assert!(resolve_resource(&command, &db).is_err());
+    }
+    #[test]
+    fn fade_gain_interpolates_both_directions() {
+        assert_eq!(fade_gain(0.0, 1.0, 31, 31), 0.0);
+        assert_eq!(fade_gain(0.0, 1.0, 31, 0), 1.0);
+        assert_eq!(fade_gain(1.0, 0.0, 31, 0), 0.0);
+        assert!((fade_gain(0.0, 0.5, 11, 6) - 0.5 * 5.0 / 11.0).abs() < 1e-6);
+        assert_eq!(fade_gain(0.25, 1.0, 0, 0), 1.0);
     }
 }

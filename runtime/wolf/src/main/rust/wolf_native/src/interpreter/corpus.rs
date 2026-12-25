@@ -64,6 +64,12 @@ pub enum CorpusStep {
     CommonEventEnd,
     /// `@ticks N` — run N extra ticks.
     Ticks(usize),
+    /// `@cancel` — press cancel on the current choice window.
+    Cancel,
+    /// `@extra-left` / `@extra-right` — press a direction key case.
+    ExtraCase(bool),
+    /// `@force-exit` — take the choice window's force-exit case.
+    ForceExit,
 }
 
 /// Parses a corpus.
@@ -91,6 +97,10 @@ fn parse_line(line: &str) -> Result<CorpusStep, String> {
                 arg.parse::<i32>().map_err(|e| format!("@choose: {e}"))?,
             )),
             "advance" => Ok(CorpusStep::Advance),
+            "cancel" => Ok(CorpusStep::Cancel),
+            "extra-left" => Ok(CorpusStep::ExtraCase(true)),
+            "extra-right" => Ok(CorpusStep::ExtraCase(false)),
+            "force-exit" => Ok(CorpusStep::ForceExit),
             "vars" => Ok(CorpusStep::DumpVariables),
             "strings" => Ok(CorpusStep::DumpStrings),
             "common" => Ok(CorpusStep::CommonEventStart(arg.to_string())),
@@ -162,6 +172,9 @@ struct TraceHost {
 impl Host for TraceHost {
     fn on_message(&mut self, text: &str) {
         self.lines.push(format!("MSG:{text}"));
+    }
+    fn on_message_closed(&mut self) {
+        self.lines.push("MSG:CLOSED".to_string());
     }
     fn on_choices(&mut self, options: &[String]) {
         self.lines.push(format!("CHOICE:{}", options.join("/")));
@@ -331,6 +344,21 @@ fn apply_action(action: &CorpusStep, interpreter: &mut Interpreter, host: &mut T
             }
         }
         CorpusStep::Advance => interpreter.advance(),
+        CorpusStep::Cancel => {
+            if interpreter.cancel_choice() {
+                run_to_stop(interpreter, host);
+            }
+        }
+        CorpusStep::ExtraCase(left) => {
+            if interpreter.choose_extra_case(*left) {
+                run_to_stop(interpreter, host);
+            }
+        }
+        CorpusStep::ForceExit => {
+            if interpreter.force_exit_choice() {
+                run_to_stop(interpreter, host);
+            }
+        }
         CorpusStep::Ticks(n) => {
             for _ in 0..*n {
                 interpreter.tick_default(host);
@@ -483,6 +511,9 @@ mod tests {
     #[test]
     fn the_shared_corpus_matches_the_golden_trace() {
         let actual = run_corpus(&shared_corpus()).expect("corpus parses");
+        if let Ok(path) = std::env::var("WOLF_CORPUS_DUMP") {
+            std::fs::write(path, &actual).expect("dump actual trace");
+        }
         let expected = shared_golden();
         let expected = expected.trim_end();
         let actual = actual.trim_end();

@@ -67,6 +67,11 @@ object WolfSceneLoader {
         heroTile: WolfGameEngine.Position? = null,
         heroFacing: WolfGameEngine.Direction = WolfGameEngine.Direction.DOWN,
         activeEvents: List<Pair<MapFile.MapEvent, MapFile.Page>> = emptyList(),
+        /** Live NPC positions/facing/opacity; falls back to [activeEvents] when empty. */
+        eventStates: List<WolfGameEngine.EventState> = emptyList(),
+        heroMoving: Boolean = false,
+        heroWalkFrames: Long = 0L,
+        heroOpacity: Int = 255,
         tickCount: Long = 0L,
         pictures: List<WolfPictureState.Picture> = emptyList(),
         messageText: String? = null,
@@ -83,8 +88,12 @@ object WolfSceneLoader {
          * mouse-driven picture menus decide what was clicked.
          */
         onPictureBounds: ((Int, Int, Int, Int, Int) -> Unit)? = null,
+        /** Party leader graphic override (270); null keeps the project hero. */
+        heroGraphic: String? = null,
+        /** Chip Management overrides (240/241/242) for this map. */
+        chipState: WolfChipState? = null,
     ): StaticFrame {
-        val tileset = tilesets.tilesets.getOrNull(map.tilesetId)
+        val tileset = tilesets.tilesets.getOrNull(chipState?.chipsetOverride ?: map.tilesetId)
             ?: throw WolfFormatException("Map references unknown tileset ${map.tilesetId}")
 
         val tileSize = project.tileSize
@@ -128,20 +137,26 @@ object WolfSceneLoader {
         val camY = (lockedCamY ?: followY) + cameraExtraY
 
         val passabilityList = tileset.tilePassability
-        // Base-chip entries come first; the 32 entries after them belong to the
-        // autotile slots (verified for all 53 tilesets in this deployment).
-        val autotileBase = (passabilityList.size - WolfGameEngine.AUTOTILE_SLOTS).coerceAtLeast(0)
+        // Base-chip entries come first, then one entry per autotile slot plus
+        // the reserved blank slot (v2: 15 files, v3: 31 files).
+        val autotileBase = (passabilityList.size - (tileset.autoTileFiles.size + 1)).coerceAtLeast(0)
+        // 240 chip settings can move a chip above/below the hero (bit 16).
+        fun starOf(raw: Int): Boolean? {
+            val chipNumber = if (raw >= 100000) raw / 100000 - 1 else raw
+            return chipState?.chipSettings?.get(chipNumber)?.let { it and 0x10 != 0 }
+        }
         val columns = 8
         val srcTileSize = (baseTileset.width / columns).coerceAtLeast(1)
 
         // ----------------------------------------------------
-        // Pass 1: Lower Background Layers (Layer 0, Layer 1 & 2 non-star)
+        // Pass 1: ground layers 0 and 1 (star/triangle chips deferred).
+        // Layers >= 2 draw in the overhead pass so roofs cover sprites.
         // ----------------------------------------------------
-        val maxLayer = map.layers.size.coerceAtMost(3)
-        for (layerIndex in 0 until maxLayer) {
+        for (layerIndex in 0 until minOf(2, map.layers.size)) {
             val layer = map.layers[layerIndex]
             for (i in layer.indices) {
-                val raw = layer[i]
+                val raw = chipState?.chipAt(layerIndex, i % map.width, i / map.width, layer[i])
+                    ?: layer[i]
                 if (raw == 0) continue
                 val tileMapX = (i % map.width) * tileSize - camX
                 val tileMapY = (i / map.width) * tileSize - camY
@@ -151,15 +166,13 @@ object WolfSceneLoader {
                     continue
                 }
 
-                // If on layer 1 or 2, skip tiles marked as Star (*) for overhead pass.
-                // Autotiles carry their own entry appended after the base sheet.
                 if (layerIndex > 0) {
                     val pass = if (raw < 100000) {
                         passabilityList.getOrNull(raw)
                     } else {
                         passabilityList.getOrNull(autotileBase + (raw / 100000 - 1))
                     }
-                    if (pass?.star == true) continue
+                    if ((starOf(raw) ?: pass?.star) == true || pass?.triangle == true) continue
                 }
 
                 if (raw >= 100000) {
@@ -196,28 +209,49 @@ object WolfSceneLoader {
         data class EntityDraw(val ySort: Double, val draw: () -> Unit)
         val entities = mutableListOf<EntityDraw>()
 
-        // 2a. Map Events
-        for ((event, page) in activeEvents) {
-            val evX = event.x * tileSize - camX
-            val evY = event.y * tileSize - camY
+        // 2a. Map Events (live runtime positions when provided)
+        val states = if (eventStates.isNotEmpty()) eventStates else activeEvents.map { (event, page) ->
+            WolfGameEngine.EventState(
+                event = event, page = page,
+                pixelX = event.x.toDouble() * tileSize,
+                pixelY = event.y.toDouble() * tileSize,
+                facing = when (page.graphicRow) {
+                    1 -> WolfGameEngine.Direction.LEFT
+                    2 -> WolfGameEngine.Direction.RIGHT
+                    3 -> WolfGameEngine.Direction.UP
+                    else -> WolfGameEngine.Direction.DOWN
+                },
+                opacity = page.graphicOpacity,
+                moving = false, walkFrames = 0L,
+            )
+        }
+        for (state in states) {
+            val page = state.page
+            val evX = state.pixelX.toInt() - camX
+            val evY = state.pixelY.toInt() - camY
             if (evX + tileSize * 2 < 0 || evY + tileSize * 2 < 0 ||
                 evX - tileSize >= width || evY - tileSize >= height
             ) {
                 continue
             }
-
+            val ySort = state.pixelY + tileSize
             if (page.graphicFile.isNotBlank()) {
-                // `graphicFile` may be Data-relative with its own folder
-                // ("CharaChip/[npc]f2_1.png", "CharaChipA/b_02.png",
-                // "SystemFile/[mapchip]dummy.png") or a bare chip name. Prefixing
-                // "CharaChip/" unconditionally produced
-                // Data/CharaChip/CharaChip/..., which does not exist -- so NPC event
-                // sprites never drew. Accept the name as-is when it already resolves,
-                // and only fall back to the CharaChip/ prefix otherwise.
                 val rel = page.graphicFile.removePrefix("/")
                 val direct = "Data/$rel"
                 val chipPath = if (source.has(direct)) direct else "Data/CharaChip/$rel"
-                entities.add(EntityDraw(event.y.toDouble() * tileSize + tileSize) {
+                val row = when (state.facing) {
+                    WolfGameEngine.Direction.DOWN -> 0
+                    WolfGameEngine.Direction.LEFT -> 1
+                    WolfGameEngine.Direction.RIGHT -> 2
+                    WolfGameEngine.Direction.UP -> 3
+                }
+                val stepSeq = intArrayOf(1, 0, 1, 2)
+                val col = if (state.moving) {
+                    stepSeq[((state.walkFrames / 6) % 4).toInt()]
+                } else {
+                    page.graphicCol
+                }
+                entities.add(EntityDraw(ySort) {
                     drawCharaChip(
                         source = source,
                         path = chipPath,
@@ -225,23 +259,37 @@ object WolfSceneLoader {
                         anchorX = evX,
                         anchorY = evY + tileSize,
                         tileSize = tileSize,
-                        row = page.graphicRow,
-                        col = page.graphicCol,
-                        opacity = page.graphicOpacity,
+                        row = row,
+                        col = col,
+                        opacity = state.opacity,
                         displayType = 0,
                     )
                 })
+            } else if (page.graphicChipId >= 100000) {
+                entities.add(EntityDraw(ySort) {
+                    val prevAlpha = paint.alpha
+                    paint.alpha = state.opacity.coerceIn(0, 255)
+                    drawAutotileCell(
+                        canvas = canvas, source = source, tileset = tileset,
+                        baseTileset = baseTileset, raw = page.graphicChipId,
+                        dstX = evX, dstY = evY, tileSize = tileSize,
+                        tickCount = tickCount, paint = paint,
+                    )
+                    paint.alpha = prevAlpha
+                })
             } else if (page.graphicChipId > 0) {
                 val raw = page.graphicChipId
-                val chipX = (raw % columns) * tileSize
-                val chipY = (raw / columns) * tileSize
-                entities.add(EntityDraw(event.y.toDouble() * tileSize + tileSize) {
-                    if (chipX + tileSize <= baseTileset.width && chipY + tileSize <= baseTileset.height) {
+                val chipX = (raw % columns) * srcTileSize
+                val chipY = (raw / columns) * srcTileSize
+                entities.add(EntityDraw(ySort) {
+                    if (chipX + srcTileSize <= baseTileset.width &&
+                        chipY + srcTileSize <= baseTileset.height
+                    ) {
                         val prevAlpha = paint.alpha
-                        paint.alpha = page.graphicOpacity.coerceIn(0, 255)
+                        paint.alpha = state.opacity.coerceIn(0, 255)
                         canvas.drawBitmap(
                             baseTileset,
-                            Rect(chipX, chipY, chipX + tileSize, chipY + tileSize),
+                            Rect(chipX, chipY, chipX + srcTileSize, chipY + srcTileSize),
                             Rect(evX, evY, evX + tileSize, evY + tileSize),
                             paint,
                         )
@@ -253,7 +301,7 @@ object WolfSceneLoader {
 
         // 2b. Hero Character Sprite
         if (heroTile != null) {
-            val heroFile = startingHeroGraphic(project)
+            val heroFile = heroGraphic?.takeIf { it.isNotBlank() } ?: startingHeroGraphic(project)
             val px = heroPx - camX
             val py = heroPy - camY
             val dirRow = when (heroFacing) {
@@ -262,11 +310,9 @@ object WolfSceneLoader {
                 WolfGameEngine.Direction.RIGHT -> 2
                 WolfGameEngine.Direction.UP -> 3
             }
-            val isMoving = (heroTile.offsetX != 0.0 || heroTile.offsetY != 0.0)
             val stepSeq = intArrayOf(1, 0, 1, 2)
-            val walkCycle = if (isMoving) {
-                val stepDist = (heroTile.offsetX * 4 + heroTile.offsetY * 4).toInt()
-                stepSeq[(kotlin.math.abs(stepDist) + (tickCount / 6).toInt()) % 4]
+            val walkCycle = if (heroMoving) {
+                stepSeq[((heroWalkFrames / 6) % 4).toInt()]
             } else {
                 1 // Standing frame
             }
@@ -287,7 +333,7 @@ object WolfSceneLoader {
                         tileSize = tileSize,
                         row = dirRow,
                         col = walkCycle,
-                        opacity = 255,
+                        opacity = heroOpacity,
                         displayType = 0,
                     )
                     true
@@ -317,20 +363,23 @@ object WolfSceneLoader {
         }
 
         // ----------------------------------------------------
-        // Pass 3: Overhead / Star (*) Tiles (Layer 1 & 2 Star, Layer 3)
+        // Pass 3: overhead tiles. Layer 1 contributes star/triangle chips;
+        // layers >= 2 draw whole, above sprites. Every layer is drawn once.
         // ----------------------------------------------------
-        for (layerIndex in 1 until maxLayer) {
+        for (layerIndex in 1 until map.layers.size) {
             val layer = map.layers[layerIndex]
-            val isTopLayer = (layerIndex == 2)
+            val wholeLayer = layerIndex >= 2
             for (i in layer.indices) {
-                val raw = layer[i]
+                val raw = chipState?.chipAt(layerIndex, i % map.width, i / map.width, layer[i])
+                    ?: layer[i]
                 if (raw == 0) continue
-                if (raw < 100000) {
-                    val pass = passabilityList.getOrNull(raw)
-                    if (!isTopLayer && pass?.star != true) continue
-                } else if (!isTopLayer) {
-                    val pass = passabilityList.getOrNull(autotileBase + (raw / 100000 - 1))
-                    if (pass?.star != true) continue
+                if (!wholeLayer) {
+                    val pass = if (raw < 100000) {
+                        passabilityList.getOrNull(raw)
+                    } else {
+                        passabilityList.getOrNull(autotileBase + (raw / 100000 - 1))
+                    }
+                    if ((starOf(raw) ?: pass?.star) != true && pass?.triangle != true) continue
                 }
 
                 val tileMapX = (i % map.width) * tileSize - camX

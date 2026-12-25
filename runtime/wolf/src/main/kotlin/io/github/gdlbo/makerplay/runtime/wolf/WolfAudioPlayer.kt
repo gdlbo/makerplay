@@ -3,115 +3,387 @@ package io.github.gdlbo.makerplay.runtime.wolf
 import android.media.AudioAttributes
 import android.media.MediaDataSource
 import android.media.MediaPlayer
+import android.media.PlaybackParams
 import java.io.File
+import kotlin.math.ceil
+import kotlin.math.roundToInt
+
+/** Pure gain/pitch/fade arithmetic, kept separate so it is host-testable. */
+object WolfAudioMath {
+    fun clampVolume(volume: Float): Float =
+        if (volume.isNaN()) 0f else volume.coerceIn(0f, 1f)
+
+    /** Resample-style pitch: 1.0 is native, 2.0 an octave up and twice as fast. */
+    fun clampPitch(pitch: Float): Float =
+        if (pitch.isNaN() || pitch <= 0f) 1f else pitch.coerceIn(0.25f, 4f)
+
+    fun fadeVolume(from: Float, to: Float, elapsedMs: Long, durationMs: Long): Float {
+        if (durationMs <= 0L) return clampVolume(to)
+        val fraction = (elapsedMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        return clampVolume(from + (to - from) * fraction)
+    }
+}
 
 /**
- * Minimal BGM/SE playback for the WOLF runtime (milestone 7): loops BGM from
- * the deployment's media folders or `.wolf` archives via MediaPlayer. Failures degrade to no-op —
- * a missing or unsupported file must never crash playback.
+ * Channel-aware BGM/SE playback for the WOLF runtime, mirroring the Rust
+ * `AudioMixer`: channels 0 and 1 hold one looping voice each (a new request
+ * replaces it, crossfading when it carries a fade; a repeat of the same file
+ * is deduplicated and only retargets gain/frequency), channel 2 stacks
+ * one-shot voices up to a cap, past which the oldest one-shot is stolen.
+ * Stop and play requests fade over a frame count driven by [tick], which
+ * the game loop calls once per frame; a fade completes in exactly that many
+ * ticks, interpolating from the gain reached so far. Volume and frequency
+ * are percents from the sound resource, clamped to the ranges MediaPlayer
+ * accepts (gain 0..1, pitch 0.25..4 with invalid values native); frequency
+ * scales speed and pitch together, like the Rust side scaling the sample
+ * rate. Failures degrade to no-op — a missing or unsupported file must
+ * never crash playback, and a failed voice is dropped so a later request
+ * retries instead of being deduplicated away.
  */
 class WolfAudioPlayer {
 
-    private var bgm: MediaPlayer? = null
-    private var currentBgmPath: String? = null
+    private class Voice(
+        val channel: Int,
+        val player: MediaPlayer,
+        val identity: String,
+        val looping: Boolean,
+        var frequencyPercent: Int,
+        var gain: Float,
+        var fadeFrom: Float = gain,
+        var fadeTo: Float = gain,
+        var fadeTotal: Int = 0,
+        var fadeRemaining: Int = 0,
+        var removeAtFadeEnd: Boolean = false,
+    )
 
-    fun playBgm(file: File, volume: Float = 1.0f) {
+    private val voices = ArrayList<Voice>()
+
+    /** Plays [request] from a loose file; a stop request stops its channel. */
+    @Synchronized
+    fun play(request: WolfSoundRequest, file: File) {
+        if (request.isStop) {
+            stopChannel(request.channel, request.fadeFrames)
+            return
+        }
         if (!file.isFile) return
-        if (currentBgmPath == file.canonicalPath) return // already playing
-        stopBgm()
-        runCatching {
-            val player = MediaPlayer()
-            player.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_GAME)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build(),
-            )
-            player.setDataSource(file.canonicalPath)
-            player.isLooping = true
-            player.setVolume(volume, volume)
-            player.prepareAsync()
-            player.setOnPreparedListener { it.start() }
-            bgm = player
-            currentBgmPath = file.canonicalPath
+        start(request, file.canonicalPath) { it.setDataSource(file.canonicalPath) }
+    }
+
+    /**
+     * Plays [request] from memory (an archive entry, or MIDI rendered to WAV
+     * by the Rust synth). [identity] deduplicates repeat looping requests.
+     */
+    @Synchronized
+    fun playBytes(request: WolfSoundRequest, identity: String, data: ByteArray) {
+        if (request.isStop) {
+            stopChannel(request.channel, request.fadeFrames)
+            return
+        }
+        if (data.isEmpty()) return
+        start(request, identity) { it.setDataSource(ByteMediaDataSource(data)) }
+    }
+
+    /**
+     * Stops every voice on [channel]: at once when [fadeFrames] is 0, else
+     * fading the current gain to silence over that many [tick] frames.
+     */
+    @Synchronized
+    fun stopChannel(channel: Int, fadeFrames: Int) {
+        if (fadeFrames <= 0) {
+            voices.filter { it.channel == channel }.forEach { releaseVoice(it) }
+            voices.removeAll { it.channel == channel }
+            return
+        }
+        for (voice in voices) {
+            if (voice.channel == channel) fadeOut(voice, fadeFrames)
         }
     }
 
-    fun stopBgm() {
-        runCatching {
-            bgm?.stop()
-            bgm?.release()
+    /** Advances every running fade by one frame. */
+    @Synchronized
+    fun tick() {
+        val iterator = voices.iterator()
+        while (iterator.hasNext()) {
+            val voice = iterator.next()
+            if (voice.fadeRemaining <= 0) {
+                if (voice.removeAtFadeEnd) {
+                    releaseVoice(voice)
+                    iterator.remove()
+                }
+                continue
+            }
+            voice.fadeRemaining--
+            voice.gain = WolfAudioMath.clampVolume(
+                wolfSoundFadeGain(
+                    voice.fadeFrom,
+                    voice.fadeTo,
+                    voice.fadeTotal,
+                    voice.fadeRemaining,
+                ),
+            )
+            if (voice.fadeRemaining == 0 && voice.removeAtFadeEnd) {
+                releaseVoice(voice)
+                iterator.remove()
+            } else {
+                runCatching { voice.player.setVolume(voice.gain, voice.gain) }
+            }
         }
-        bgm = null
-        currentBgmPath = null
+    }
+
+    fun playBgm(file: File, volume: Float = 1f, pitch: Float = 1f, fadeMs: Long = 0L) {
+        if (!file.isFile) return
+        play(fileRequest(channel = 0, path = file.path, volume, pitch, fadeMs), file)
+    }
+
+    /** Stops both looping channels, optionally fading out over [fadeMs]. */
+    fun stopBgm(fadeMs: Long = 0L) {
+        val fadeFrames = fadeMsToFrames(fadeMs)
+        stopChannel(0, fadeFrames)
+        stopChannel(1, fadeFrames)
     }
 
     /** Fire-and-forget sound effect; each call uses an isolated player. */
-    fun playSe(file: File, volume: Float = 1.0f) {
+    fun playSe(file: File, volume: Float = 1f, pitch: Float = 1f) {
         if (!file.isFile) return
-        runCatching {
-            val player = MediaPlayer()
-            player.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_GAME)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build(),
-            )
-            player.setDataSource(file.canonicalPath)
-            player.setVolume(volume, volume)
-            player.setOnCompletionListener { it.release() }
-            // start() must wait for prepare; calling it on a not-yet-prepared
-            // player throws INVALID_OPERATION (-38).
-            player.setOnPreparedListener { it.start() }
-            player.prepareAsync()
-        }
+        play(fileRequest(channel = 2, path = file.path, volume, pitch, fadeMs = 0L), file)
     }
 
     /**
      * Plays BGM held in memory (an archive entry, or MIDI rendered to WAV
      * by the Rust synth). [identity] deduplicates repeat requests.
      */
-    fun playBgmBytes(identity: String, data: ByteArray, volume: Float = 1.0f) {
-        if (data.isEmpty() || currentBgmPath == identity) return
-        stopBgm()
-        runCatching {
-            val player = MediaPlayer()
-            player.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_GAME)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build(),
-            )
-            player.setDataSource(ByteMediaDataSource(data))
-            player.isLooping = true
-            player.setVolume(volume, volume)
-            player.setOnPreparedListener { it.start() }
-            player.prepareAsync()
-            bgm = player
-            currentBgmPath = identity
-        }
+    fun playBgmBytes(
+        identity: String,
+        data: ByteArray,
+        volume: Float = 1f,
+        pitch: Float = 1f,
+        fadeMs: Long = 0L,
+    ) {
+        playBytes(fileRequest(channel = 0, path = identity, volume, pitch, fadeMs), identity, data)
     }
 
     /** Fire-and-forget sound effect from memory; see [playBgmBytes]. */
-    fun playSeBytes(data: ByteArray, volume: Float = 1.0f) {
-        if (data.isEmpty()) return
+    fun playSeBytes(data: ByteArray, volume: Float = 1f, pitch: Float = 1f) {
+        playBytes(fileRequest(channel = 2, path = "", volume, pitch, fadeMs = 0L), "", data)
+    }
+
+    @Synchronized
+    fun release() {
+        voices.forEach { releaseVoice(it) }
+        voices.clear()
+    }
+
+    private fun fileRequest(
+        channel: Int,
+        path: String,
+        volume: Float,
+        pitch: Float,
+        fadeMs: Long,
+    ) = WolfSoundRequest(
+        channel = channel,
+        resourceId = -1,
+        dataPath = path,
+        volumePercent = (WolfAudioMath.clampVolume(volume) * 100).roundToInt(),
+        frequencyPercent = (WolfAudioMath.clampPitch(pitch) * 100).roundToInt(),
+        fadeFrames = fadeMsToFrames(fadeMs),
+        looping = channel < 2,
+    )
+
+    /**
+     * Millisecond fades from the plain BGM/SE entry points run on the same
+     * frame clock as resource fades, at the nominal 60 fps the loop ticks.
+     */
+    private fun fadeMsToFrames(fadeMs: Long): Int =
+        if (fadeMs <= 0L) 0 else ceil(fadeMs * 60.0 / 1000.0).toInt().coerceAtLeast(1)
+
+    private fun fadeOut(voice: Voice, fadeFrames: Int) {
+        voice.fadeFrom = voice.gain
+        voice.fadeTo = 0f
+        voice.fadeTotal = fadeFrames
+        voice.fadeRemaining = fadeFrames
+        voice.removeAtFadeEnd = true
+    }
+
+    private fun start(
+        request: WolfSoundRequest,
+        identity: String,
+        setDataSource: (MediaPlayer) -> Unit,
+    ) {
+        // MediaPlayer gain is 0..1; a corrupt percent clamps instead of
+        // rejecting the request and leaving the previous track playing.
+        val targetGain = WolfAudioMath.clampVolume(request.volumePercent / 100f)
+        if (request.looping) {
+            val existing = dedupeTarget(request.channel, identity)
+            if (existing != null) {
+                // Already playing this file: retarget gain/frequency and
+                // honour a fade-in instead of restarting the track. This
+                // also revives a voice fading out from a stop request.
+                existing.frequencyPercent = request.frequencyPercent
+                applyFrequency(existing.player, request.frequencyPercent)
+                existing.removeAtFadeEnd = false
+                if (request.fadeFrames > 0) {
+                    existing.fadeFrom = existing.gain
+                    existing.fadeTo = targetGain
+                    existing.fadeTotal = request.fadeFrames
+                    existing.fadeRemaining = request.fadeFrames
+                } else {
+                    existing.fadeRemaining = 0
+                    existing.gain = targetGain
+                    runCatching { existing.player.setVolume(targetGain, targetGain) }
+                }
+                return
+            }
+            // Replace the channel's previous looping voice; with a fade it
+            // crossfades out instead of cutting, and voices already fading
+            // out keep their own fade. Without a fade the channel's
+            // looping voices, fading tails included, are cut at once.
+            if (request.fadeFrames > 0) {
+                voices.filter {
+                    it.channel == request.channel && it.looping && !it.removeAtFadeEnd
+                }.forEach { fadeOut(it, request.fadeFrames) }
+            } else {
+                val previous = voices.filter {
+                    it.channel == request.channel && it.looping
+                }
+                previous.forEach { releaseVoice(it) }
+                voices.removeAll(previous)
+            }
+        }
+        enforceCaps(request.looping)
+        var created: Voice? = null
         runCatching {
             val player = MediaPlayer()
             player.setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_GAME)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .setContentType(
+                        if (request.looping) {
+                            AudioAttributes.CONTENT_TYPE_MUSIC
+                        } else {
+                            AudioAttributes.CONTENT_TYPE_SONIFICATION
+                        },
+                    )
                     .build(),
             )
-            player.setDataSource(ByteMediaDataSource(data))
-            player.setVolume(volume, volume)
-            player.setOnCompletionListener { it.release() }
-            player.setOnPreparedListener { it.start() }
+            setDataSource(player)
+            player.isLooping = request.looping
+            val initialGain = if (request.fadeFrames > 0) 0f else targetGain
+            player.setVolume(initialGain, initialGain)
+            val voice = Voice(
+                channel = request.channel,
+                player = player,
+                identity = identity,
+                looping = request.looping,
+                frequencyPercent = request.frequencyPercent,
+                gain = initialGain,
+                fadeFrom = initialGain,
+                fadeTo = targetGain,
+                fadeTotal = if (request.fadeFrames > 0) request.fadeFrames else 0,
+                fadeRemaining = if (request.fadeFrames > 0) request.fadeFrames else 0,
+            )
+            created = voice
+            // Listeners before prepareAsync: registering after it races the
+            // prepared callback and can leave the player silent forever.
+            player.setOnCompletionListener {
+                synchronized(this) {
+                    voices.remove(voice)
+                    runCatching { it.release() }
+                }
+            }
+            player.setOnErrorListener { failed, _, _ ->
+                synchronized(this) {
+                    voices.remove(voice)
+                    runCatching { failed.release() }
+                }
+                true
+            }
+            player.setOnPreparedListener {
+                synchronized(this) {
+                    // Stopped, replaced or stolen while preparing: the
+                    // player is already released and must not start.
+                    if (voice !in voices) return@setOnPreparedListener
+                    // start() must wait for prepare; calling it on a
+                    // not-yet-prepared player throws INVALID_OPERATION
+                    // (-38). Playback params are only accepted from the
+                    // prepared state on, so frequency applies here (and on
+                    // retarget, where the player is usually prepared).
+                    applyFrequency(it, voice.frequencyPercent)
+                    runCatching { it.start() }.onFailure {
+                        voices.remove(voice)
+                        runCatching { voice.player.release() }
+                    }
+                }
+            }
+            voices.add(voice)
             player.prepareAsync()
+        }.onFailure {
+            created?.let { voice ->
+                voices.remove(voice)
+                runCatching { voice.player.release() }
+            }
         }
     }
 
-    fun release() = stopBgm()
+    /**
+     * The looping voice a repeat request retargets: the channel's current
+     * voice with this identity, or a fading-out one when no current voice
+     * has taken its place yet (reviving it after a stop fade). When a
+     * different track is already current, the fading voice is left to die
+     * and the request starts fresh.
+     */
+    private fun dedupeTarget(channel: Int, identity: String): Voice? {
+        val matches = voices.filter {
+            it.channel == channel && it.looping && it.identity == identity
+        }
+        matches.firstOrNull { !it.removeAtFadeEnd }?.let { return it }
+        val hasCurrent = voices.any {
+            it.channel == channel && it.looping && !it.removeAtFadeEnd
+        }
+        return if (hasCurrent) null else matches.firstOrNull()
+    }
+
+    /**
+     * Bounds live MediaPlayers: one-shots past [MAX_SE_VOICES] steal the
+     * oldest one-shot, and total voices past [MAX_VOICES] (stacked
+     * crossfades) steal one-shots first, then fading voices, then oldest.
+     */
+    private fun enforceCaps(looping: Boolean) {
+        if (!looping) {
+            while (voices.count { !it.looping } >= MAX_SE_VOICES) {
+                stealOldest { !it.looping }
+            }
+        }
+        while (voices.size >= MAX_VOICES) {
+            if (!stealOldest { !it.looping } && !stealOldest { it.removeAtFadeEnd }) {
+                stealOldest { true }
+            }
+        }
+    }
+
+    private fun stealOldest(predicate: (Voice) -> Boolean): Boolean {
+        val victim = voices.firstOrNull(predicate) ?: return false
+        voices.remove(victim)
+        releaseVoice(victim)
+        return true
+    }
+
+    private fun applyFrequency(player: MediaPlayer, frequencyPercent: Int) {
+        // Always applied, including back to 100: skipping native would
+        // leave a previous pitch in place. Speed and pitch together
+        // reproduce the Rust sample-rate scaling; devices that reject the
+        // pair may still accept speed alone.
+        val factor = WolfAudioMath.clampPitch(frequencyPercent / 100f)
+        runCatching {
+            player.playbackParams = PlaybackParams().setSpeed(factor).setPitch(factor)
+        }.recoverCatching {
+            player.playbackParams = PlaybackParams().setSpeed(factor)
+        }
+    }
+
+    private fun releaseVoice(voice: Voice) {
+        runCatching { voice.player.stop() }
+        runCatching { voice.player.release() }
+    }
 
     private class ByteMediaDataSource(private val data: ByteArray) : MediaDataSource() {
         override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
@@ -124,5 +396,13 @@ class WolfAudioPlayer {
         override fun getSize(): Long = data.size.toLong()
 
         override fun close() = Unit
+    }
+
+    private companion object {
+        /** Simultaneous one-shot voices; the oldest is stolen past this. */
+        const val MAX_SE_VOICES = 16
+
+        /** Simultaneous voices overall, mirroring the Rust mixer cap. */
+        const val MAX_VOICES = 32
     }
 }

@@ -60,15 +60,23 @@ class WolfGameEngineTest {
 
     private fun page(
         triggerCondition: Int,
-        x: Int = 0,
+        graphicFile: String = "",
+        route: MoveRoute = MoveRoute(0, 0, 0, 0, 0, 0, emptyList()),
+        rangeX: Int = 0,
+        rangeY: Int = 0,
+        switches: IntArray = IntArray(4),
+        variables: IntArray = IntArray(4),
+        values: IntArray = IntArray(4),
     ) = MapFile.Page(
-        graphicChipId = 0, graphicFile = "", graphicRow = 0, graphicCol = 0, graphicOpacity = 255,
+        graphicChipId = 0, graphicFile = graphicFile, graphicRow = 0, graphicCol = 0,
+        graphicOpacity = 255,
         triggerCondition = triggerCondition,
-        triggerSwitchesRaw = IntArray(4),
-        triggerVariables = IntArray(4), triggerValues = IntArray(4),
-        route = MoveRoute(0, 0, 0, 0, 0, 0, emptyList()),
-        commands = emptyList(), shadowGraphicId = 0, rangeExtensionX = 0, rangeExtensionY = 0,
-    ).let { if (x > 0) it else it }
+        triggerSwitchesRaw = switches,
+        triggerVariables = variables, triggerValues = values,
+        route = route,
+        commands = emptyList(), shadowGraphicId = 0,
+        rangeExtensionX = rangeX, rangeExtensionY = rangeY,
+    )
 
     private fun event(id: Int, x: Int, y: Int, pages: List<MapFile.Page>) =
         MapFile.MapEvent(eventId = id, title = "e$id", x = x, y = y, pages = pages)
@@ -78,10 +86,29 @@ class WolfGameEngineTest {
         height: Int = 4,
         layer0: List<Int>,
         events: List<MapFile.MapEvent> = emptyList(),
+        extraLayers: List<List<Int>> = emptyList(),
     ) = MapFile(
         v3 = true, revision = 0x66, title = "m", tilesetId = 0, width = width, height = height,
-        layers = listOf(layer0.toIntArray(), IntArray(width * height), IntArray(width * height)),
+        layers = listOf(layer0.toIntArray()) +
+            extraLayers.map { it.toIntArray() } +
+            listOf(IntArray(width * height), IntArray(width * height)),
         events = events,
+    )
+
+    private fun routeStep(type: Int, vararg args: Int) =
+        MoveRoute.Step(type, args, IntArray(0))
+
+    private fun npcRoute(
+        mode: Int,
+        steps: List<MoveRoute.Step> = emptyList(),
+        options: Int = 0,
+        behavior: Int = 0,
+        speed: Int = 8,
+        frequency: Int = 8,
+    ) = MoveRoute(
+        animationFrequency = 0, moveSpeed = speed, moveFrequency = frequency,
+        moveRouteMode = mode, behaviorOptionsRaw = behavior,
+        routeOptionsRaw = options, steps = steps,
     )
 
     private fun flatMapLayer(width: Int = 4, height: Int = 4, value: () -> Int) =
@@ -273,5 +300,248 @@ class WolfGameEngineTest {
         engine.setInput(setOf(WolfGameEngine.Direction.RIGHT), false)
         engine.tick()
         assertEquals(before, engine.playerPixelX, 0.0)
+    }
+
+    @Test
+    fun upperLayerBlocksAndDownArrowDefersToLowerLayer() {
+        val open = passability()
+        val wall = passability("up", "down", "left", "right")
+        val downArrow = wall.copy(downArrow = true)
+        val ts = tileset(listOf(open, wall, downArrow))
+        // (1,0): wall on layer 1. (2,0): down-arrow on layer 1 over open ground.
+        // (3,0): down-arrow on layer 1 over a wall on layer 0.
+        val layer0 = flatMapLayer { 0 }.toMutableList().also { it[3] = 1 }
+        val layer1 = flatMapLayer { 0 }.toMutableList().also {
+            it[1] = 1; it[2] = 2; it[3] = 2
+        }
+        val engine = WolfGameEngine(
+            project(), map(layer0 = layer0, extraLayers = listOf(layer1)), tilesets = ts,
+        )
+        assertFalse(engine.walkable(1, 0, WolfGameEngine.Direction.RIGHT))
+        assertTrue(engine.walkable(2, 0, WolfGameEngine.Direction.RIGHT))
+        assertFalse(engine.walkable(3, 0, WolfGameEngine.Direction.RIGHT))
+        assertTrue(engine.walkable(0, 0, WolfGameEngine.Direction.RIGHT))
+    }
+
+    @Test
+    fun counterBlocksMovementButConfirmReachesBehindIt() {
+        val counter = passability().copy(counterEnabled = true)
+        val ts = tileset(listOf(passability(), counter))
+        val layer0 = flatMapLayer { 0 }.toMutableList().also { it[1] = 1 }
+        val shopkeeper = event(4, 2, 0, listOf(page(0, graphicFile = "npc.png")))
+        val engine = WolfGameEngine(
+            project(), map(layer0 = layer0, events = listOf(shopkeeper)), tilesets = ts,
+        )
+        assertFalse(engine.walkable(1, 0, WolfGameEngine.Direction.RIGHT))
+        engine.setInput(setOf(WolfGameEngine.Direction.RIGHT), false)
+        engine.tick() // face right, refused by the counter
+        engine.drainFiredTriggers()
+        engine.setInput(emptySet(), confirmPressed = true)
+        engine.tick()
+        assertTrue(engine.drainFiredTriggers().any { it.eventId == 4 })
+    }
+
+    @Test
+    fun quarterTileChecksEntrySideCorners() {
+        val quarter = passability().copy(
+            quarterTile = true,
+            topLeftPassable = true, bottomLeftPassable = true,
+            topRightPassable = false, bottomRightPassable = true,
+        )
+        val ts = tileset(listOf(passability(), quarter))
+        val layer0 = flatMapLayer { 0 }.toMutableList().also { it[1] = 1 }
+        val engine = WolfGameEngine(project(), map(layer0 = layer0), tilesets = ts)
+        assertTrue(engine.walkable(1, 0, WolfGameEngine.Direction.RIGHT)) // left quarters open
+        assertFalse(engine.walkable(1, 0, WolfGameEngine.Direction.LEFT)) // top-right closed
+        assertFalse(engine.walkable(1, 0, WolfGameEngine.Direction.DOWN)) // top-right closed
+        assertTrue(engine.walkable(1, 0, WolfGameEngine.Direction.UP)) // bottom quarters open
+    }
+
+    @Test
+    fun autotilePassabilityUsesFileCountPlusBlankSlot() {
+        val wall = passability("up", "down", "left", "right")
+        // v2 shape: 15 autotile files -> 16 entries after 2 base chips.
+        val entries = listOf(passability(), passability()) +
+            List(16) { if (it == 1) wall else passability() }
+        val ts = TileSetData(v3 = false, tilesets = listOf(
+            TileSetData.Tileset("t", "base.png", List(15) { "" }, emptyList(), entries),
+        ))
+        // raw 200000 = autotile file 0, entry base(2) + (2 - 1) = 3 = wall.
+        val layer0 = flatMapLayer { 0 }.toMutableList().also { it[1] = 200000 }
+        val engine = WolfGameEngine(project(), map(layer0 = layer0), tilesets = ts)
+        assertFalse(engine.walkable(1, 0, WolfGameEngine.Direction.RIGHT))
+    }
+
+    @Test
+    fun customRouteNpcWalksAndRepeats() {
+        val npc = event(1, 1, 1, listOf(page(
+            0, graphicFile = "npc.png",
+            route = npcRoute(mode = 1, steps = listOf(routeStep(2), routeStep(1)),
+                options = WolfGameEngine.ROUTE_REPEAT or WolfGameEngine.ROUTE_SKIP_IMPOSSIBLE),
+        )))
+        val engine = WolfGameEngine(
+            project(), map(width = 6, height = 6, layer0 = flatMapLayer(6, 6) { 0 },
+                events = listOf(npc)),
+            initialX = 5, initialY = 5,
+        )
+        val seenX = mutableSetOf<Double>()
+        repeat(240) {
+            engine.tick()
+            seenX.add(engine.eventStates().single().pixelX)
+        }
+        assertTrue("NPC must leave its start tile", seenX.any { it > 40.0 })
+        assertTrue("repeat route returns", seenX.any { it == 40.0 })
+    }
+
+    @Test
+    fun randomAndTowardHeroNpcsMoveWithoutEnteringWalls() {
+        val wall = passability("up", "down", "left", "right")
+        val ts = tileset(listOf(passability(), wall))
+        val layer0 = flatMapLayer(8, 8) { 0 }.toMutableList()
+        for (y in 0 until 8) layer0[y * 8 + 4] = 1 // vertical wall at x=4
+        val wanderer = event(1, 2, 2, listOf(page(0, graphicFile = "a.png",
+            route = npcRoute(mode = 2))))
+        val chaser = event(2, 6, 6, listOf(page(0, graphicFile = "b.png",
+            route = npcRoute(mode = 3))))
+        val engine = WolfGameEngine(
+            project(), map(width = 8, height = 8, layer0 = layer0,
+                events = listOf(wanderer, chaser)),
+            tilesets = ts, initialX = 7, initialY = 5,
+        )
+        var wandererMoved = false
+        repeat(600) {
+            engine.tick()
+            val states = engine.eventStates()
+            val w = states.first { it.event.eventId == 1 }
+            if (w.pixelX != 80.0 || w.pixelY != 80.0) wandererMoved = true
+            assertTrue("wanderer crossed the wall", w.pixelX < 4 * 40.0)
+            val c = states.first { it.event.eventId == 2 }
+            assertTrue("chaser entered the hero tile",
+                !(c.pixelX == 7 * 40.0 && c.pixelY == 5 * 40.0))
+        }
+        assertTrue(wandererMoved)
+        val chaserState = engine.eventStates().first { it.event.eventId == 2 }
+        assertTrue("chaser approaches the hero",
+            chaserState.pixelX > 6 * 40.0 || chaserState.pixelY != 6 * 40.0)
+    }
+
+    @Test
+    fun solidNpcBlocksHeroAndEventRouteMovesNpc() {
+        val npc = event(3, 1, 0, listOf(page(0, graphicFile = "npc.png")))
+        val engine = WolfGameEngine(
+            project(), map(layer0 = flatMapLayer { 0 }, events = listOf(npc)),
+        )
+        engine.setInput(setOf(WolfGameEngine.Direction.RIGHT), false)
+        repeat(20) { engine.tick() }
+        assertEquals(0.0, engine.playerPixelX, 0.001)
+        // Command route on the NPC: one tile down; routesIdle gates the wait.
+        engine.setInput(emptySet(), false)
+        assertTrue(engine.queueEventRoute(3, listOf(routeStep(0)), skipImpossible = false))
+        assertFalse(engine.routesIdle())
+        repeat(60) { engine.tick() }
+        assertTrue(engine.routesIdle())
+        assertEquals(40.0, engine.eventStates().single().pixelY, 0.001)
+    }
+
+    @Test
+    fun eventTouchDoesNotFireFromAdjacencyAlone() {
+        val npc = event(3, 1, 0, listOf(page(4, graphicFile = "npc.png")))
+        val engine = WolfGameEngine(
+            project(), map(layer0 = flatMapLayer { 0 }, events = listOf(npc)),
+        )
+        engine.setInput(emptySet(), false)
+        repeat(10) { engine.tick() }
+        assertTrue(engine.drainFiredTriggers().none { it.eventId == 3 })
+    }
+
+    @Test
+    fun playerTouchFiresOncePerEntryAndRangeExtensionWidensArea() {
+        val trap = event(8, 2, 0, listOf(page(3, rangeX = 1)))
+        val engine = WolfGameEngine(
+            project(), map(width = 6, height = 2, layer0 = flatMapLayer(6, 2) { 0 },
+                events = listOf(trap)),
+        )
+        engine.setInput(setOf(WolfGameEngine.Direction.RIGHT), false)
+        var fired = 0
+        repeat(200) {
+            engine.tick()
+            fired += engine.drainFiredTriggers().count { it.eventId == 8 }
+        }
+        // Enters the extended area at x=1, leaves at x=4: exactly one firing
+        // while crossing, no per-tick spam.
+        assertEquals(1, fired)
+    }
+
+    @Test
+    fun autorunRearmsWhenPageChanges() {
+        var flag = 0
+        val first = page(1)
+        val second = page(
+            1,
+            switches = intArrayOf(0x21, 0, 0, 0), // enabled, operator 2 (==)
+            variables = intArrayOf(2_000_001, 0, 0, 0),
+            values = intArrayOf(1, 0, 0, 0),
+        )
+        val ev = event(5, 3, 3, listOf(first, second))
+        val engine = WolfGameEngine(
+            project(), map(layer0 = flatMapLayer { 0 }, events = listOf(ev)),
+            readVariable = { flag },
+        )
+        engine.setInput(emptySet(), false)
+        engine.tick()
+        assertEquals(1, engine.drainFiredTriggers().count { it.trigger == WolfGameEngine.Trigger.AUTORUN })
+        engine.markAutorunStarted(5)
+        engine.tick()
+        assertEquals(0, engine.drainFiredTriggers().count { it.trigger == WolfGameEngine.Trigger.AUTORUN })
+        flag = 1 // second page activates: autorun re-arms
+        engine.tick()
+        assertEquals(1, engine.drainFiredTriggers().count { it.trigger == WolfGameEngine.Trigger.AUTORUN })
+    }
+
+    @Test
+    fun teleportEventMovesNpcNotHero() {
+        val npc = event(3, 1, 0, listOf(page(0, graphicFile = "npc.png")))
+        val engine = WolfGameEngine(
+            project(), map(layer0 = flatMapLayer { 0 }, events = listOf(npc)),
+        )
+        assertTrue(engine.teleportEvent(3, 3, 2))
+        val state = engine.eventStates().single()
+        assertEquals(120.0, state.pixelX, 0.001)
+        assertEquals(80.0, state.pixelY, 0.001)
+        assertEquals(0.0, engine.playerPixelX, 0.001)
+    }
+
+    @Test
+    fun chipCommandsChangeWalkabilityAndRevertOnMapChange() {
+        val open = passability()
+        val blocked = passability("up", "down", "left", "right")
+        val tilesets = tileset(listOf(open, blocked))
+        val engine = WolfGameEngine(
+            project = project(),
+            map = map(layer0 = flatMapLayer { 0 }),
+            tilesets = tilesets,
+            initialX = 1,
+            initialY = 1,
+        )
+        fun cmd(type: Int, params: List<Int>) =
+            io.github.gdlbo.makerplay.wolfformat.EventCommand(
+                paramCount = params.size + 1, commandType = type,
+                params = params.toIntArray(), branchDepth = 0,
+                strings = emptyList(), route = null,
+            )
+        assertTrue(engine.walkable(2, 1, WolfGameEngine.Direction.RIGHT))
+        // 240: chip 0 blocks every direction.
+        engine.applyChipChange(cmd(240, listOf(0, 0x0F))) { it }
+        assertFalse(engine.walkable(2, 1, WolfGameEngine.Direction.RIGHT))
+        // 240 reset form reverts settings.
+        engine.applyChipChange(cmd(240, listOf(-1, 0))) { it }
+        assertTrue(engine.walkable(2, 1, WolfGameEngine.Direction.RIGHT))
+        // 242: overwrite the cell with blocked chip 1.
+        engine.applyChipChange(cmd(242, listOf(0, 2, 1, 1, 1, 1))) { it }
+        assertFalse(engine.walkable(2, 1, WolfGameEngine.Direction.RIGHT))
+        // Map change reverts overwrites.
+        engine.replaceMap(map(layer0 = flatMapLayer { 0 }), tileX = 1, tileY = 1)
+        assertTrue(engine.walkable(2, 1, WolfGameEngine.Direction.RIGHT))
+        assertTrue(engine.chipState.overwritten.isEmpty())
     }
 }

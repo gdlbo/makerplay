@@ -15,7 +15,26 @@ pub const SAMPLE_RATE: u32 = 44_100;
 const MAX_DURATION_SECONDS: f64 = 600.0;
 
 pub fn is_midi(data: &[u8]) -> bool {
-    data.len() >= 14 && &data[..4] == b"MThd"
+    (data.len() >= 14 && &data[..4] == b"MThd") || unwrap_rmi(data).is_some()
+}
+
+/// RIFF MIDI (`.rmi`): a `RMID` RIFF form whose `data` chunk holds a
+/// Standard MIDI File. Some WOLF-era tools shipped BGM this way.
+fn unwrap_rmi(data: &[u8]) -> Option<&[u8]> {
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"RMID" {
+        return None;
+    }
+    let mut offset = 12usize;
+    while offset + 8 <= data.len() {
+        let size = u32::from_le_bytes(data[offset + 4..offset + 8].try_into().ok()?) as usize;
+        let body = offset + 8;
+        let chunk = data.get(body..body.saturating_add(size))?;
+        if &data[offset..offset + 4] == b"data" && chunk.len() >= 14 && &chunk[..4] == b"MThd" {
+            return Some(chunk);
+        }
+        offset = body.checked_add(size + (size & 1))?;
+    }
+    None
 }
 
 struct Note {
@@ -28,6 +47,9 @@ struct Note {
     /// Channel controls over the note, sorted by absolute time; the first
     /// point is the state at note-on.
     controls: Vec<ControlPoint>,
+    /// Oscillator cycles accumulated at each control point, so a sample
+    /// needs only its own segment instead of re-integrating the whole note.
+    control_cycles: Vec<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -54,6 +76,10 @@ struct ChannelState {
     expression: f32,
     pan: f32,
     bend: f32,
+    /// Pitch-bend range in semitones (RPN 0,0); GM default is 2.
+    bend_range: f32,
+    rpn_msb: u8,
+    rpn_lsb: u8,
     modulation: f32,
     sustain: bool,
 }
@@ -66,6 +92,9 @@ impl Default for ChannelState {
             expression: 1.0,
             pan: 0.0,
             bend: 0.0,
+            bend_range: 2.0,
+            rpn_msb: 127,
+            rpn_lsb: 127,
             modulation: 0.0,
             sustain: false,
         }
@@ -160,9 +189,20 @@ struct RawNote {
     volume: f32,
     pan: f32,
     bend_semitones: f32,
+    modulation: f32,
 }
 
-fn parse(data: &[u8]) -> Result<(TempoMap, Vec<RawNote>, Vec<ControlEvent>, u64), String> {
+struct ParsedMidi {
+    tempo_map: TempoMap,
+    notes: Vec<RawNote>,
+    controls: Vec<ControlEvent>,
+    end_tick: u64,
+    loop_start_tick: Option<u64>,
+    loop_end_tick: Option<u64>,
+}
+
+fn parse(data: &[u8]) -> Result<ParsedMidi, String> {
+    let data = unwrap_rmi(data).unwrap_or(data);
     if !is_midi(data) {
         return Err("not a Standard MIDI File".into());
     }
@@ -204,6 +244,8 @@ fn parse(data: &[u8]) -> Result<(TempoMap, Vec<RawNote>, Vec<ControlEvent>, u64)
     let mut notes: Vec<RawNote> = Vec::new();
     let mut controls: Vec<ControlEvent> = Vec::new();
     let mut end_tick = 0u64;
+    let mut loop_start_tick: Option<u64> = None;
+    let mut loop_end_tick: Option<u64> = None;
 
     for _ in 0..track_count {
         // Skip unknown chunks between tracks.
@@ -223,6 +265,8 @@ fn parse(data: &[u8]) -> Result<(TempoMap, Vec<RawNote>, Vec<ControlEvent>, u64)
                     &mut notes,
                     &mut controls,
                     &mut end_tick,
+                    &mut loop_start_tick,
+                    &mut loop_end_tick,
                 )?;
                 reader.offset = track_end;
                 break;
@@ -232,7 +276,14 @@ fn parse(data: &[u8]) -> Result<(TempoMap, Vec<RawNote>, Vec<ControlEvent>, u64)
     }
     tempos.sort_by_key(|&(tick, _)| tick);
     controls.sort_by_key(|event| event.tick);
-    Ok((TempoMap { division, tempos }, notes, controls, end_tick))
+    Ok(ParsedMidi {
+        tempo_map: TempoMap { division, tempos },
+        notes,
+        controls,
+        end_tick,
+        loop_start_tick,
+        loop_end_tick,
+    })
 }
 
 fn parse_track(
@@ -243,6 +294,8 @@ fn parse_track(
     notes: &mut Vec<RawNote>,
     controls: &mut Vec<ControlEvent>,
     end_tick: &mut u64,
+    loop_start_tick: &mut Option<u64>,
+    loop_end_tick: &mut Option<u64>,
 ) -> Result<(), String> {
     let mut reader = Reader {
         data: &data[..end],
@@ -291,6 +344,17 @@ fn parse_track(
                         tempos.push((tick, tempo));
                     }
                 }
+                if meta_type == 0x06 {
+                    // Marker: loopStart/loopEnd name the BGM loop region.
+                    let text = String::from_utf8_lossy(payload).trim().to_ascii_lowercase();
+                    match text.as_str() {
+                        "loopstart" | "loop start" | "loop" => {
+                            if loop_start_tick.is_none() { *loop_start_tick = Some(tick); }
+                        }
+                        "loopend" | "loop end" => *loop_end_tick = Some(tick),
+                        _ => {}
+                    }
+                }
                 if meta_type == 0x2f {
                     break;
                 }
@@ -323,6 +387,7 @@ fn parse_track(
                             volume: state.volume * state.expression,
                             pan: state.pan,
                             bend_semitones: state.bend,
+                            modulation: state.modulation,
                         });
                     }
                     0x80 | 0x90 => {
@@ -349,6 +414,37 @@ fn parse_track(
                                 modulation: state.modulation,
                             });
                         }
+                        // CC111 is the loop-point controller RPG-era
+                        // engines use; the first one wins.
+                        111 => {
+                            if loop_start_tick.is_none() { *loop_start_tick = Some(tick); }
+                        }
+                        101 => state.rpn_msb = second,
+                        100 => state.rpn_lsb = second,
+                        6 if state.rpn_msb == 0 && state.rpn_lsb == 0 => {
+                            state.bend_range = f32::from(second).clamp(0.0, 24.0);
+                        }
+                        38 if state.rpn_msb == 0 && state.rpn_lsb == 0 => {
+                            state.bend_range = state.bend_range.trunc()
+                                + f32::from(second) / 100.0;
+                        }
+                        120 => {
+                            // All sound off: close now, ignoring sustain.
+                            let keys: Vec<(u8, u8)> = open
+                                .keys()
+                                .filter(|(open_channel, _)| *open_channel == channel)
+                                .copied()
+                                .collect();
+                            for key in keys {
+                                if let Some(stack) = open.remove(&key) {
+                                    for mut note in stack {
+                                        note.end_tick = tick.max(note.start_tick + 1);
+                                        notes.push(note);
+                                    }
+                                }
+                            }
+                            sustained.retain(|note| note.channel != channel);
+                        }
                         64 => {
                             let down = second >= 64;
                             if state.sustain && !down {
@@ -370,6 +466,7 @@ fn parse_track(
                             state.expression = 1.0;
                             state.pan = 0.0;
                             state.bend = 0.0;
+                            state.bend_range = 2.0;
                             state.modulation = 0.0;
                             state.sustain = false;
                             controls.push(ControlEvent {
@@ -400,7 +497,7 @@ fn parse_track(
                     0xc0 => state.program = first,
                     0xe0 => {
                         let value = (i32::from(second) << 7) | i32::from(first);
-                        state.bend = (value - 8192) as f32 / 8192.0 * 2.0;
+                        state.bend = (value - 8192) as f32 / 8192.0 * state.bend_range;
                         controls.push(ControlEvent {
                             tick,
                             channel,
@@ -460,7 +557,7 @@ fn sustain_level(program: u8) -> f32 {
     }
 }
 
-fn note_sample(note: &Note, time: f64) -> f32 {
+fn note_sample(note: &Note, time: f64, control_index: usize) -> f32 {
     let local = time - note.start;
     let duration = note.end - note.start;
     if local < 0.0 || local > duration + 0.25 {
@@ -473,28 +570,14 @@ fn note_sample(note: &Note, time: f64) -> f32 {
     let (harmonics, attack, release) = voice_profile(note.program);
     // Phase is the integral of the bent frequency over the note, so a bend
     // or modulation change mid-note shifts pitch without a phase click.
+    // Cycles up to the current control point are precomputed per note.
     let base_frequency = 440.0 * 2f64.powf((f64::from(note.key) - 69.0) / 12.0);
-    let mut cycles = 0.0f64;
-    let mut segment_start = 0.0f64;
-    let mut current = note.controls[0];
-    for point in &note.controls[1..] {
-        let segment_end = (point.time - note.start).min(local);
-        if segment_end > segment_start {
-            cycles += base_frequency
-                * 2f64.powf(f64::from(current.bend_semitones) / 12.0)
-                * (segment_end - segment_start);
-            segment_start = segment_end;
-        }
-        if point.time - note.start >= local {
-            break;
-        }
-        current = *point;
-    }
-    if local > segment_start {
-        cycles += base_frequency
+    let current = note.controls[control_index];
+    let segment_start = current.time - note.start;
+    let mut cycles = note.control_cycles[control_index]
+        + base_frequency
             * 2f64.powf(f64::from(current.bend_semitones) / 12.0)
-            * (local - segment_start);
-    }
+            * (local - segment_start).max(0.0);
     if current.modulation > 0.0 {
         // 5 Hz vibrato, up to half a semitone at full modulation.
         let depth = f64::from(current.modulation) * 0.5;
@@ -566,13 +649,38 @@ fn drum_sample(key: u8, local: f64) -> f32 {
     }
 }
 
+/// A rendered MIDI track plus its loop region, when marked.
+pub struct RenderedMidi {
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub samples: Vec<f32>,
+    pub loop_start_frame: Option<usize>,
+    pub loop_end_frame: Option<usize>,
+}
+
 /// Renders a Standard MIDI File to interleaved stereo float PCM.
 pub fn render_midi(data: &[u8]) -> Result<(u32, u32, Vec<f32>), String> {
-    let (tempo_map, raw_notes, control_events, end_tick) = parse(data)?;
-    if raw_notes.is_empty() {
+    let rendered = render_midi_with_loop(data)?;
+    Ok((rendered.sample_rate, rendered.channels, rendered.samples))
+}
+
+/// As [`render_midi`], keeping loop markers (CC111, `loopStart`/`loopEnd`)
+/// as frame positions for the mixer.
+pub fn render_midi_with_loop(data: &[u8]) -> Result<RenderedMidi, String> {
+    let parsed = parse(data)?;
+    let tempo_map = &parsed.tempo_map;
+    if parsed.notes.is_empty() {
         return Err("MIDI file contains no notes".into());
     }
-    let mut notes: Vec<Note> = raw_notes
+    // Group controls by channel once; scanning every control event for
+    // every note is quadratic on dense arrangements.
+    let mut controls_by_channel: [Vec<&ControlEvent>; 16] =
+        std::array::from_fn(|_| Vec::new());
+    for event in &parsed.controls {
+        controls_by_channel[event.channel as usize].push(event);
+    }
+    let mut notes: Vec<Note> = parsed
+        .notes
         .iter()
         .map(|note| {
             let start = tempo_map.seconds(note.start_tick);
@@ -581,21 +689,33 @@ pub fn render_midi(data: &[u8]) -> Result<(u32, u32, Vec<f32>), String> {
                 bend_semitones: note.bend_semitones,
                 gain: note.volume,
                 pan: note.pan,
-                modulation: 0.0,
+                modulation: note.modulation,
             }];
-            for event in &control_events {
-                if event.channel == note.channel
-                    && event.tick > note.start_tick
-                    && event.tick <= note.end_tick
-                {
-                    controls.push(ControlPoint {
-                        time: tempo_map.seconds(event.tick),
-                        bend_semitones: event.bend_semitones,
-                        gain: event.gain,
-                        pan: event.pan,
-                        modulation: event.modulation,
-                    });
+            let channel_controls = &controls_by_channel[note.channel as usize];
+            let first = channel_controls.partition_point(|event| event.tick <= note.start_tick);
+            for event in &channel_controls[first..] {
+                if event.tick > note.end_tick {
+                    break;
                 }
+                controls.push(ControlPoint {
+                    time: tempo_map.seconds(event.tick),
+                    bend_semitones: event.bend_semitones,
+                    gain: event.gain,
+                    pan: event.pan,
+                    modulation: event.modulation,
+                });
+            }
+            let base_frequency = 440.0 * 2f64.powf((f64::from(note.key) - 69.0) / 12.0);
+            let mut control_cycles = Vec::with_capacity(controls.len());
+            let mut cycles = 0.0f64;
+            for (index, point) in controls.iter().enumerate() {
+                if index > 0 {
+                    let previous = controls[index - 1];
+                    cycles += base_frequency
+                        * 2f64.powf(f64::from(previous.bend_semitones) / 12.0)
+                        * (point.time - previous.time).max(0.0);
+                }
+                control_cycles.push(cycles);
             }
             Note {
                 start,
@@ -605,12 +725,13 @@ pub fn render_midi(data: &[u8]) -> Result<(u32, u32, Vec<f32>), String> {
                 velocity: note.velocity,
                 program: note.program,
                 controls,
+                control_cycles,
             }
         })
         .collect();
     notes.sort_by(|left, right| left.start.total_cmp(&right.start));
     let duration = tempo_map
-        .seconds(end_tick)
+        .seconds(parsed.end_tick)
         .max(notes.iter().map(|note| note.end).fold(0.0, f64::max))
         + 0.3;
     if duration > MAX_DURATION_SECONDS {
@@ -652,7 +773,7 @@ pub fn render_midi(data: &[u8]) -> Result<(u32, u32, Vec<f32>), String> {
                         let gain = control.gain * 0.5;
                         let left_gain = gain * (1.0 - control.pan.max(0.0));
                         let right_gain = gain * (1.0 + control.pan.min(0.0));
-                        let sample = note_sample(note, time);
+                        let sample = note_sample(note, time, control_index);
                         let offset = (frame - chunk_start_frame) * 2;
                         chunk[offset] += sample * left_gain;
                         chunk[offset + 1] += sample * right_gain;
@@ -665,7 +786,16 @@ pub fn render_midi(data: &[u8]) -> Result<(u32, u32, Vec<f32>), String> {
     for sample in samples.iter_mut() {
         *sample = sample.tanh();
     }
-    Ok((SAMPLE_RATE, 2, samples))
+    let to_frame = |tick: Option<u64>| {
+        tick.map(|tick| (tempo_map.seconds(tick) * f64::from(SAMPLE_RATE)).round() as usize)
+    };
+    Ok(RenderedMidi {
+        sample_rate: SAMPLE_RATE,
+        channels: 2,
+        samples,
+        loop_start_frame: to_frame(parsed.loop_start_tick),
+        loop_end_frame: to_frame(parsed.loop_end_tick),
+    })
 }
 
 #[cfg(test)]
@@ -809,6 +939,71 @@ mod tests {
         let data = midi(vec![drums], 480);
         let (_, _, samples) = render_midi(&data).unwrap();
         assert!(samples.iter().any(|sample| sample.abs() > 0.05));
+    }
+
+
+    #[test]
+    fn cc111_and_markers_supply_loop_points() {
+        // One quarter of intro, CC111 at tick 480 (0.5 s), note to 960.
+        let melody = track(&[
+            (0, vec![0x90, 69, 100]),
+            (480, vec![0xb0, 111, 0]),
+            (480, vec![0x80, 69, 64]),
+        ]);
+        let rendered = render_midi_with_loop(&midi(vec![melody], 480)).unwrap();
+        assert_eq!(rendered.loop_start_frame, Some(22_050));
+        assert_eq!(rendered.loop_end_frame, None);
+
+        let marked = track(&[
+            (0, vec![0xff, 0x06, 0x09, b'l', b'o', b'o', b'p', b'S', b't', b'a', b'r', b't']),
+            (0, vec![0x90, 69, 100]),
+            (480, vec![0xff, 0x06, 0x07, b'l', b'o', b'o', b'p', b'E', b'n', b'd']),
+            (0, vec![0x80, 69, 64]),
+        ]);
+        let rendered = render_midi_with_loop(&midi(vec![marked], 480)).unwrap();
+        assert_eq!(rendered.loop_start_frame, Some(0));
+        assert_eq!(rendered.loop_end_frame, Some(22_050));
+    }
+
+    #[test]
+    fn riff_midi_container_renders() {
+        let inner = midi(vec![track(&[
+            (0, vec![0x90, 69, 100]),
+            (480, vec![0x80, 69, 64]),
+        ])], 480);
+        let mut rmi = b"RIFF".to_vec();
+        rmi.extend_from_slice(&((4 + 8 + inner.len()) as u32).to_le_bytes());
+        rmi.extend_from_slice(b"RMIDdata");
+        rmi.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+        rmi.extend_from_slice(&inner);
+        assert!(is_midi(&rmi));
+        let (_, _, samples) = render_midi(&rmi).unwrap();
+        assert!(samples.iter().any(|sample| sample.abs() > 0.01));
+    }
+
+    #[test]
+    fn bend_range_rpn_widens_pitch_bend() {
+        // RPN 0,0 = 12 semitones, then full bend: A4 -> A5 (880 Hz).
+        let melody = track(&[
+            (0, vec![0xb0, 101, 0]),
+            (0, vec![0xb0, 100, 0]),
+            (0, vec![0xb0, 6, 12]),
+            (0, vec![0xe0, 0x7f, 0x7f]),
+            (0, vec![0x90, 69, 110]),
+            (960, vec![0x80, 69, 64]),
+        ]);
+        let (rate, _, samples) = render_midi(&midi(vec![melody], 480)).unwrap();
+        let start = (0.1 * f64::from(rate)) as usize * 2;
+        let end = (0.4 * f64::from(rate)) as usize * 2;
+        let crossings = samples[start..end]
+            .iter()
+            .step_by(2)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .filter(|pair| pair[0].signum() != pair[1].signum())
+            .count();
+        let frequency = crossings as f64 / 2.0 / 0.3;
+        assert!((800.0..960.0).contains(&frequency), "frequency {frequency}");
     }
 
     #[test]

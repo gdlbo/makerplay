@@ -98,18 +98,47 @@ Runtime (`runtime/wolf`):
 
 - Event interpreter, pictures, and screen effects; rendering goes through
   SDL3/GLES
-- BGM/SE playback loose or inside `.wolf` archives; which audio codecs
-  actually play depends on the device
+- Maps: all tile layers render (layer 1 star/triangle chips and layers
+  above draw over sprites), autotiles animate, and passability is resolved
+  across layers (upper layers, down-arrow deferral, counter and
+  quarter-tile chips). NPCs move autonomously (custom route, random,
+  toward hero), opcode 201 routes target the hero or map events, and
+  solid NPCs block movement
+- BGM/SE playback loose or inside `.wolf` archives, including the sound
+  command's resource form (per-channel stop, and the volume and frequency
+  stored in the system database), decoded in the runtime: Ogg/Vorbis,
+  WAV (PCM and ADPCM), MP3, FLAC, AAC/M4A and MIDI. BGM loops (honouring
+  `LOOPSTART`/`LOOPLENGTH` tags, WAV `smpl` loops and MIDI loop markers
+  when present), volume, frequency (pitch and tempo together) and fade
+  in/out apply, and re-requesting the playing BGM does not restart it.
+  A missing or undecodable sound is skipped, never fatal. Opus and WMA
+  do not decode; a single track is capped at about six minutes of stereo
+  audio
 - MIDI BGM/SE rendered by a built-in synth (no soundfont, so timbre
-  differs from the Windows GS synth; pitch bend, modulation, volume,
-  expression, pan and sustain apply continuously over each note)
-- Video pictures (`mp4`/`ogv`/`avi`/`mpg`/`mpeg`/`webm` through the
-  Picture command, `_loop.` names loop) played over the game surface with
-  Android's MediaPlayer, loose or from `.wolf` archives; actual codec
-  coverage is the device's, so AVI/MPG only play where a device codec
-  exists
+  differs from the Windows GS synth; pitch bend with its RPN range,
+  modulation, volume, expression, pan and sustain apply continuously over
+  each note)
+- Video pictures through the Picture command, played over the game
+  surface with Android's MediaPlayer, loose (including outside `Data/`)
+  or from `.wolf` archives. WOLF's own formats are `mpg`/`avi`/`ogv`/
+  `mp4`; `mpeg` and `webm` are attempted as well. `_loop.` names loop,
+  re-showing a video restarts it, erasing its slot stops it, moving it
+  repositions the running player, and a finished video keeps its last
+  frame until erased, as in WOLF. Actual codec coverage is the device's:
+  H.264 MP4 and WebM play on typical devices, while OGV (Theora), AVI and
+  MPG only play where a device codec exists. A video that cannot play is
+  dropped (the game stays visible) rather than freezing the screen
+- Basic event commands: messages and choices (including blank-option
+  hiding, cancel cases and left/right key cases), variable calculation
+  (divide/remainder/bitwise AND/random/angle/sin/cos and the bound
+  assignments), party graphics (leader graphic and transparency; follower
+  graphics are tracked but not drawn yet), map chip settings/switching/
+  overwriting for the current map, input ban and automatic input, return
+  to title and game end
 - MakerPlay's own saves in a `MakerPlaySaves/` folder inside the game root
-  (so direct installs write into the original folder). Shipped official
+  (so direct installs write into the original folder), including facing,
+  party, chip overrides and banned inputs; the in-game save/load command
+  opens a slot selection. Shipped official
   `Save/SaveDataNN.sav` files are loaded partially when no MakerPlay save
   exists — map, position, variables and pictures come back, but not every
   piece of state, so treat it as a starting point, not full compatibility
@@ -123,11 +152,20 @@ Runtime (`runtime/wolf`):
   cannot be read; neither can files with separate Pro inner protection
   stored inside an otherwise readable Pro archive
 - Video uses platform codecs only: there is no bundled Theora/H.264/MPEG
-  decoder, picture blend modes/rotation do not apply to the video overlay,
-  and only one video picture plays at a time
+  decoder, so the OGV format WOLF recommends usually cannot play.
+  Picture blend modes/rotation do not apply to the video overlay, only
+  one video picture plays at a time, and the Effect command's video
+  speed/seek/volume controls are not wired up (their command encoding is
+  not yet decoded)
 - WOLF 1.x games are not recognised
 - `SysDataBaseBasic.dat` record bodies are not decoded (no runtime consumer
   needs them)
 - Pro-specific event commands are not implemented; parsing Pro data does
   not mean Pro features work
+- Party-member (follower) move routes and teleporting an event to another
+  map are not implemented; some move-route steps (graphic/sound/variable
+  changes) are skipped, and move-frequency pauses are approximated
 - Official save loading is partial, as described above
+- Screen tone and transitions run, but transition mask graphics are not
+  loaded: every transition type crossfades instead of wiping through its
+  mask image

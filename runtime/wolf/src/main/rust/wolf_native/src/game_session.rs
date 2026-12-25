@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::picture::{self, Anchor, FreeTransform, PictureDraw, Tween};
+use crate::picture::{self, FreeTransform, PictureDraw, PictureSpec, Tween};
 use crate::png::{self, Image};
 use crate::text::{self, Font, TextStyle};
 use crate::scene::{self, Camera, ComposeOptions, SceneTileset};
@@ -24,6 +24,9 @@ use crate::wolfformat::tileset::TileSetData;
 pub struct EventSprite {
     pub tile_x: i32,
     pub tile_y: i32,
+    /// Sub-tile pixel position; negative means "use the tile position".
+    pub pixel_x: i32,
+    pub pixel_y: i32,
     pub row: u32,
     pub col: u32,
     pub opacity: i32,
@@ -241,6 +244,10 @@ pub struct GameSession {
     tileset_index: usize,
     /// Hero tile, used for the follow camera.
     hero: (i32, i32),
+    /// Hero sub-tile pixel position; negative means "use the tile position".
+    hero_pixel: (i32, i32),
+    hero_row: u32,
+    hero_col: u32,
     /// Whether the hero sprite is composited.
     hero_opacity: u8,
     hero_visible: bool,
@@ -314,6 +321,9 @@ impl GameSession {
             autotiles: Vec::new(),
             tileset_index: usize::MAX,
             hero: (0, 0),
+            hero_pixel: (-1, -1),
+            hero_row: 0,
+            hero_col: 1,
             hero_opacity: 255,
             hero_visible: true,
             frame_index: 0,
@@ -438,8 +448,9 @@ impl GameSession {
 
     /// Replaces the picture list, decoding any sheets not already cached.
     ///
-    /// `specs` are `(slot, file name, x, y, option word)` where the option word
-    /// carries the anchor, blend and zoom the engine packs into it.
+    /// Each spec carries anchor/blend (option word), opacity, zoom and
+    /// angle through to the compositor; divided sheets are cut to the
+    /// spec's pattern cell here.
     pub fn start_colour_pulse(&mut self, slot:i32, raw:[i32;3], duration:i32, saw:bool) {
         self.colour_pulses.insert(slot,crate::picture_effect::ColourPulse::new(raw,duration,saw));
         self.invalidate();
@@ -458,14 +469,16 @@ impl GameSession {
         }
     }
 
-    pub fn set_pictures(&mut self, specs: &[(i32, String, i32, i32, i32)]) -> Result<(), String> {
+    pub fn set_pictures(&mut self, specs: &[PictureSpec]) -> Result<(), String> {
         let data = self.root.join("Data");
+        let previous: Vec<PictureDraw> = self.pictures.clone();
         let mut pictures = Vec::with_capacity(specs.len());
         let mut sheets = Vec::with_capacity(specs.len());
-        for (slot, name, x, y, option) in specs {
-            if name.trim().is_empty() {
+        for spec in specs {
+            if spec.name.trim().is_empty() {
                 continue;
             }
+            let name = &spec.name;
             if name.starts_with("@text:") || name.starts_with("@fill:") {
                 if !self.cache.images.contains_key(name) {
                     let generated = generated_picture(name, self.font.as_mut());
@@ -490,14 +503,22 @@ impl GameSession {
                 self.last_error=error.clone();
                 return Err(error);
             };
-            let mut draw = PictureDraw::new(*slot, *x, *y);
-            // Bit layout from GamePro.exe sub_A1CD40.
-            draw.anchor = Anchor::from_code((option >> 12) & 0xF);
-            draw.blend = (option >> 8) & 0x0F;
-            if draw.blend == picture::BLEND_SAME {
-                draw.blend = picture::BLEND_NORMAL;
+            let sheet = picture_cell(&sheet, spec.columns, spec.rows, spec.pattern);
+            let mut spec = spec.clone();
+            // "Same as before" blend/zoom resolve against the slot's
+            // previous draw when the caller did not already resolve them.
+            if spec.blend() == picture::BLEND_SAME || spec.zoom_mode() == picture::ZOOM_SAME {
+                if let Some(prev) = previous.iter().find(|d| d.slot == spec.slot) {
+                    let mut prev_spec = PictureSpec::new(prev.slot, String::new(), prev.x, prev.y,
+                        prev.blend << 8);
+                    prev_spec.zoom_x = prev.zoom_x;
+                    prev_spec.zoom_y = prev.zoom_y;
+                    spec.resolve_same(Some(&prev_spec));
+                } else {
+                    spec.resolve_same(None);
+                }
             }
-            pictures.push(draw);
+            pictures.push(spec.to_draw());
             sheets.push(Some(sheet));
         }
         self.pictures = pictures;
@@ -512,10 +533,22 @@ impl GameSession {
     /// resolved the same way the Kotlin loader does: as-is when it already resolves
     /// under `Data/`, otherwise under `Data/CharaChip/`.
     pub fn set_events(&mut self, specs: &[(String, i32, i32, u32, u32, i32)]) -> Result<(),String> {
+        let with_px: Vec<(String, i32, i32, u32, u32, i32, i32, i32)> = specs
+            .iter()
+            .map(|(n, x, y, r, c, o)| (n.clone(), *x, *y, *r, *c, *o, -1, -1))
+            .collect();
+        self.set_events_px(&with_px)
+    }
+
+    /// Same as [set_events], with sub-tile pixel positions appended.
+    pub fn set_events_px(
+        &mut self,
+        specs: &[(String, i32, i32, u32, u32, i32, i32, i32)],
+    ) -> Result<(), String> {
         let data = self.root.join("Data");
         let mut events = Vec::with_capacity(specs.len());
         let mut sheets = Vec::with_capacity(specs.len());
-        for (name, tx, ty, row, col, opacity) in specs {
+        for (name, tx, ty, row, col, opacity, px, py) in specs {
             if name.trim().is_empty() {
                 continue;
             }
@@ -534,6 +567,8 @@ impl GameSession {
             events.push(EventSprite {
                 tile_x: *tx,
                 tile_y: *ty,
+                pixel_x: *px,
+                pixel_y: *py,
                 row: *row,
                 col: *col,
                 opacity: (*opacity).clamp(0, 255),
@@ -605,24 +640,25 @@ impl GameSession {
     ///
     /// ```text
     /// map=<MapNNN>          switch map
-    /// hero=<x>,<y>[/<visible>]
+    /// tick=<n>              engine tick (autotile animation clock)
+    /// hero=<x>,<y>[,<pixelX>,<pixelY>,<row>,<col>,<opacity>][/<visible>]
     /// cam=<dx>,<dy>         extra camera offset
     /// msg=<text>            message text (empty clears)
     /// choice=<sel>|<opt>...  choice window
-    /// pic=<slot>|<file>|<x>|<y>|<option>[|<columns>|<rows>|<pattern>]
-    /// ev=<file>|<x>|<y>|<row>|<col>|<opacity>
+    /// pic=<slot>|<file>|<x>|<y>|<option>[|<columns>|<rows>|<pattern>
+    ///     [|<opacity>|<zoomX>|<zoomY>|<angle>[|<colourR>|<colourG>|<colourB>|<displayType>]]]
+    /// ev=<file>|<x>|<y>|<row>|<col>|<opacity>[|<pixelX>|<pixelY>]
     /// ```
     ///
     /// Unknown lines are ignored rather than rejecting the whole update, so a newer
     /// caller cannot break an older library.
     pub fn apply_scene(&mut self, spec: &str) -> Result<(), String> {
-        let mut picture_styles: Vec<(i32, Vec<i32>)> = Vec::new();
-        let mut pictures: Vec<(i32, String, i32, i32, i32)> = Vec::new();
-        let mut events: Vec<(String, i32, i32, u32, u32, i32)> = Vec::new();
+        let mut pictures: Vec<PictureSpec> = Vec::new();
+        let mut events: Vec<(String, i32, i32, u32, u32, i32, i32, i32)> = Vec::new();
         let mut message: Option<String> = None;
         let mut choices_spec: Option<String> = None;
         let mut new_map: Option<String> = None;
-        let mut hero: Option<(i32, i32, bool)> = None;
+        let mut hero: Option<(i32, i32, bool, i32, i32, u32, u32, i32)> = None;
         let mut cam: Option<(i32, i32)> = None;
 
         for line in spec.lines() {
@@ -635,16 +671,34 @@ impl GameSession {
             };
             match kind {
                 "map" => new_map = Some(value.trim().to_string()),
+                "tick" => {
+                    if let Ok(tick) = value.trim().parse::<u32>() {
+                        if self.frame_index != tick {
+                            self.frame_index = tick;
+                            self.invalidate();
+                        }
+                    }
+                }
                 "hero" => {
                     let (coords, visible) = match value.split_once('/') {
                         Some((c, v)) => (c, v.trim() != "0"),
                         None => (value, true),
                     };
-                    let mut parts = coords.split(',');
-                    if let (Some(x), Some(y)) = (parts.next(), parts.next()) {
-                        if let (Ok(x), Ok(y)) = (x.trim().parse(), y.trim().parse()) {
-                            hero = Some((x, y, visible));
-                        }
+                    let parts: Vec<i32> = coords
+                        .split(',')
+                        .map(|v| v.trim().parse().unwrap_or(0))
+                        .collect();
+                    if parts.len() >= 2 {
+                        hero = Some((
+                            parts[0],
+                            parts[1],
+                            visible,
+                            parts.get(2).copied().unwrap_or(-1),
+                            parts.get(3).copied().unwrap_or(-1),
+                            parts.get(4).copied().unwrap_or(0).max(0) as u32,
+                            parts.get(5).copied().unwrap_or(1).max(0) as u32,
+                            parts.get(6).copied().unwrap_or(255),
+                        ));
                     }
                 }
                 "cam" => {
@@ -659,16 +713,8 @@ impl GameSession {
                 "choice" => choices_spec = Some(value.to_string()),
                 "pic" => {
                     let parts: Vec<&str> = value.split('|').collect();
-                    if parts.len() >= 5 {
-                        picture_styles.push((parts[0].trim().parse().unwrap_or(0),
-                            parts[5..].iter().map(|v| v.trim().parse().unwrap_or(0)).collect()));
-                        pictures.push((
-                            parts[0].trim().parse().unwrap_or(0),
-                            parts[1].to_string(),
-                            parts[2].trim().parse().unwrap_or(0),
-                            parts[3].trim().parse().unwrap_or(0),
-                            parts[4].trim().parse().unwrap_or(0),
-                        ));
+                    if let Some(spec) = PictureSpec::parse_pipe(&parts) {
+                        pictures.push(spec);
                     }
                 }
                 "ev" => {
@@ -681,6 +727,8 @@ impl GameSession {
                             parts[3].trim().parse().unwrap_or(0),
                             parts[4].trim().parse().unwrap_or(0),
                             parts[5].trim().parse().unwrap_or(255),
+                            parts.get(6).map(|v| v.trim().parse().unwrap_or(-1)).unwrap_or(-1),
+                            parts.get(7).map(|v| v.trim().parse().unwrap_or(-1)).unwrap_or(-1),
                         ));
                     }
                 }
@@ -693,8 +741,10 @@ impl GameSession {
                 self.load_map(&name)?;
             }
         }
-        if let Some((x, y, visible)) = hero {
+        if let Some((x, y, visible, px, py, row, col, opacity)) = hero {
             self.set_hero(x, y);
+            self.set_hero_pixel(px, py, row, col);
+            self.set_hero_opacity(opacity.clamp(0, 255) as u8);
             self.set_hero_visible(visible);
         }
         if let Some((dx, dy)) = cam {
@@ -714,16 +764,7 @@ impl GameSession {
             self.set_choices(Vec::new(), 0);
         }
         self.set_pictures(&pictures)?;
-        for (slot, values) in picture_styles {
-            if let Some(index) = self.pictures.iter().position(|p| p.slot == slot) {
-                if values.len() >= 3 {
-                    if let Some(sheet) = self.picture_sheets[index].as_mut() {
-                        *sheet = picture_cell(sheet, values[0], values[1], values[2]);
-                    }
-                }
-            }
-        }
-        self.set_events(&events)?;
+        self.set_events_px(&events)?;
         Ok(())
     }
 
@@ -759,9 +800,34 @@ impl GameSession {
         let mut out = Vec::with_capacity(self.pictures.len());
         for (draw, sheet) in self.pictures.iter().zip(self.picture_sheets.iter()) {
             let Some(sheet) = sheet else { continue };
+            if let Some(quad) = draw.free_transform {
+                let (l, t, r, b) = quad.bounds();
+                out.push((draw.slot, l, t, r, b));
+                continue;
+            }
             let (zx, zy) = draw.effective_zoom();
             let w = (sheet.width as f32 * zx).round().max(1.0) as i32;
             let h = (sheet.height as f32 * zy).round().max(1.0) as i32;
+            if draw.is_rotated() {
+                // Axis-aligned bounds of the corners rotated about the anchor.
+                let angle = (draw.angle_tenths as f32) * std::f32::consts::PI / 1800.0;
+                let (cos, sin) = (angle.cos(), angle.sin());
+                let ax = w as f32 * draw.anchor.x_factor() as f32;
+                let ay = h as f32 * draw.anchor.y_factor() as f32;
+                let mut xs = Vec::new();
+                let mut ys = Vec::new();
+                for (cx, cy) in [(0.0, 0.0), (w as f32, 0.0), (0.0, h as f32), (w as f32, h as f32)] {
+                    let (dx, dy) = (cx - ax, cy - ay);
+                    xs.push(draw.x as f32 + dx * cos - dy * sin);
+                    ys.push(draw.y as f32 + dx * sin + dy * cos);
+                }
+                let left = xs.iter().fold(f32::MAX, |a, b| a.min(*b)).floor() as i32;
+                let right = xs.iter().fold(f32::MIN, |a, b| a.max(*b)).ceil() as i32;
+                let top = ys.iter().fold(f32::MAX, |a, b| a.min(*b)).floor() as i32;
+                let bottom = ys.iter().fold(f32::MIN, |a, b| a.max(*b)).ceil() as i32;
+                out.push((draw.slot, left, top, right, bottom));
+                continue;
+            }
             let (left, top) = draw.anchor.top_left(draw.x, draw.y, w, h);
             out.push((draw.slot, left, top, left + w, top + h));
         }
@@ -794,7 +860,17 @@ impl GameSession {
     pub fn set_hero(&mut self, tile_x: i32, tile_y: i32) {
         if self.hero != (tile_x, tile_y) {
             self.hero = (tile_x, tile_y);
-            self.frame_version = self.frame_version.wrapping_add(1);
+            self.invalidate();
+        }
+    }
+
+    /// Sub-tile hero position and sprite cell; negative pixels use the tile.
+    pub fn set_hero_pixel(&mut self, pixel_x: i32, pixel_y: i32, row: u32, col: u32) {
+        if self.hero_pixel != (pixel_x, pixel_y) || self.hero_row != row || self.hero_col != col {
+            self.hero_pixel = (pixel_x, pixel_y);
+            self.hero_row = row;
+            self.hero_col = col;
+            self.invalidate();
         }
     }
 
@@ -858,8 +934,18 @@ impl GameSession {
             );
         }
         let tile = self.project.tile_size.max(1) as u32;
+        let hero_px = if self.hero_pixel.0 >= 0 {
+            self.hero_pixel.0
+        } else {
+            self.hero.0 * tile as i32
+        };
+        let hero_py = if self.hero_pixel.1 >= 0 {
+            self.hero_pixel.1
+        } else {
+            self.hero.1 * tile as i32
+        };
         let mut camera =
-            Camera::follow(&self.map, self.hero.0, self.hero.1, tile as i32, width, height);
+            Camera::follow_px(&self.map, hero_px, hero_py, tile as i32, width, height);
         let (locked_x,locked_y)=self.camera_lock.apply(camera.x,camera.y);
         camera.x=locked_x;camera.y=locked_y;
         // Engine shake/scroll shifts the viewport without moving the hero.
@@ -875,7 +961,8 @@ impl GameSession {
             tiles: &tiles,
             tile_size: tile,
             camera,
-            frame_index: 0,
+            // Autotile sheets advance one frame per 16 engine ticks.
+            frame_index: self.frame_index / 16,
         };
         let (mut image, overhead) = scene::compose_ground(&options);
         // Entities draw between the ground and the overhead pass, so a tree canopy
@@ -884,8 +971,8 @@ impl GameSession {
         struct Entity<'a> {
             y_sort: i32,
             sheet: &'a Image,
-            tile_x: i32,
-            tile_y: i32,
+            pixel_x: i32,
+            pixel_y: i32,
             row: u32,
             col: u32,
             opacity: i32,
@@ -893,22 +980,32 @@ impl GameSession {
         let mut entities: Vec<Entity> = Vec::new();
         if let Some(sheet) = self.hero_sheet.as_ref().filter(|_| self.hero_visible) {
             entities.push(Entity {
-                y_sort: self.hero.1 * tile as i32 + tile as i32,
+                y_sort: hero_py + tile as i32,
                 sheet,
-                tile_x: self.hero.0,
-                tile_y: self.hero.1,
-                row: 0,
-                col: 1,
+                pixel_x: hero_px,
+                pixel_y: hero_py,
+                row: self.hero_row,
+                col: self.hero_col,
                 opacity: i32::from(self.hero_opacity),
             });
         }
         for (event, sheet) in self.events.iter().zip(self.event_sheets.iter()) {
             if let Some(sheet) = sheet {
+                let px = if event.pixel_x >= 0 {
+                    event.pixel_x
+                } else {
+                    event.tile_x * tile as i32
+                };
+                let py = if event.pixel_y >= 0 {
+                    event.pixel_y
+                } else {
+                    event.tile_y * tile as i32
+                };
                 entities.push(Entity {
-                    y_sort: event.tile_y * tile as i32 + tile as i32,
+                    y_sort: py + tile as i32,
                     sheet,
-                    tile_x: event.tile_x,
-                    tile_y: event.tile_y,
+                    pixel_x: px,
+                    pixel_y: py,
                     row: event.row,
                     col: event.col,
                     opacity: event.opacity,
@@ -917,8 +1014,8 @@ impl GameSession {
         }
         entities.sort_by_key(|e| e.y_sort);
         for entity in entities {
-            let px = entity.tile_x * tile as i32 - camera.x;
-            let py = entity.tile_y * tile as i32 - camera.y;
+            let px = entity.pixel_x - camera.x;
+            let py = entity.pixel_y - camera.y;
             scene::draw_chara_chip_with(
                 &mut image,
                 entity.sheet,
@@ -930,7 +1027,7 @@ impl GameSession {
                 entity.opacity,
             );
         }
-        scene::compose_overhead(&mut image, &tiles, &overhead, tile, 0);
+        scene::compose_overhead(&mut image, &tiles, &overhead, tile, self.frame_index / 16);
         let [cx,cy,zoom] = self.map_transform;
         if zoom != 100 {
             let original = image.clone();

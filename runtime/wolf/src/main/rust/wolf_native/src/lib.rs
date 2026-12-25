@@ -11,7 +11,6 @@ pub mod map_transform;
 pub mod audio;
 pub mod midi;
 pub mod sound_command;
-#[cfg(not(test))]
 pub mod audio_output;
 mod deployment_files;
 pub mod input;

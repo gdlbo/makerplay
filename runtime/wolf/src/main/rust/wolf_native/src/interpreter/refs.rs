@@ -23,7 +23,8 @@ pub fn is_self_string_key(key: i32) -> bool {
 /// Maps a raw numeric reference to its decoded variable key.
 ///
 /// * `2_000_000..2_999_999` — normal variables, `raw - 2_000_000`.
-/// * `8_000_000..8_999_999` — system variables, below zero.
+/// * `8_000_000..8_999_999` — random-value refs; reads are intercepted by
+///   the interpreter, writes land below zero.
 /// * `9_000_000..9_999_999` — 9M system variables, below zero.
 /// * `1_600_000..1_699_999` — game-state/UI variables used by menu scripts.
 /// * anything else — already a plain key.

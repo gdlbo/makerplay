@@ -10,11 +10,12 @@
 //!   frame selected by its mode, i.e. row `mode * tileSize` — the engine's
 //!   `case 3` produces `a4 % 2 + 2 * (a5 % 2)` as the quadrant index, and
 //!   `case 4` reports `20 * frameCount` sheet cells.
-//! * **Passability offset.** Every tileset stores `baseChipTiles + 32` entries, so
-//!   the base-chip table is `passability.len() - 32`. Verified across all 53
-//!   tilesets in this deployment with zero mismatches.
-//! * **Star split.** Layer 1/2 chips marked `star` are drawn in the overhead pass,
-//!   above entities, rather than in the ground pass.
+//! * **Passability offset.** Entries are the base chips followed by one entry
+//!   per autotile slot plus the reserved blank slot (v2: 15 files, v3: 31), so
+//!   the base-chip table is `passability.len() - (auto_tile_files.len() + 1)`.
+//! * **Overhead split.** Layer 1 chips marked `star`/`triangle` and every chip
+//!   on layers >= 2 are drawn in the overhead pass, above entities. Maps may
+//!   carry up to 8 layers; each cell is drawn exactly once.
 //!
 //! The compositor is deliberately pure: it takes already-decoded `Image`s and
 //! produces an `Image`. No I/O, no GL, no globals. That is what makes the 305-map
@@ -23,9 +24,6 @@
 use crate::png::Image;
 use crate::wolfformat::tileset::{TileSetData, Tileset};
 use crate::wolfformat::map::MapFile;
-
-/// Autotile slots appended after the base chip table.
-pub const AUTOTILE_SLOTS: usize = 32;
 
 /// Pixel columns in a base chip sheet.
 const BASE_COLUMNS: u32 = 8;
@@ -48,7 +46,7 @@ impl<'a> SceneTileset<'a> {
         self.tileset
             .tile_passability
             .len()
-            .saturating_sub(AUTOTILE_SLOTS)
+            .saturating_sub(self.tileset.auto_tile_files.len() + 1)
     }
 
     /// Passability entry for a raw layer word, base chip or autotile.
@@ -66,9 +64,11 @@ impl<'a> SceneTileset<'a> {
         }
     }
 
-    /// True when a layer-1/2 chip belongs to the overhead pass.
-    pub fn is_star(&self, raw: i32) -> bool {
-        self.passability(raw).map(|p| p.star).unwrap_or(false)
+    /// True when a layer-1 chip belongs to the overhead pass.
+    pub fn is_overhead_chip(&self, raw: i32) -> bool {
+        self.passability(raw)
+            .map(|p| p.star || p.triangle)
+            .unwrap_or(false)
     }
 }
 
@@ -98,6 +98,25 @@ impl Camera {
         Self {
             x: (hero_x - width / 2).clamp(0, (map_w - width).max(0)),
             y: (hero_y - height / 2).clamp(0, (map_h - height).max(0)),
+            width,
+            height,
+        }
+    }
+
+    /// Camera that centres the viewport on a pixel position, clamped to the map.
+    pub fn follow_px(
+        map: &MapFile,
+        pixel_x: i32,
+        pixel_y: i32,
+        tile_size: i32,
+        width: i32,
+        height: i32,
+    ) -> Self {
+        let map_w = map.width * tile_size;
+        let map_h = map.height * tile_size;
+        Self {
+            x: (pixel_x + tile_size / 2 - width / 2).clamp(0, (map_w - width).max(0)),
+            y: (pixel_y + tile_size / 2 - height / 2).clamp(0, (map_h - height).max(0)),
             width,
             height,
         }
@@ -184,14 +203,50 @@ fn draw_cell(
         return;
     }
     let chip = raw as u32;
-    let src_x = (chip % BASE_COLUMNS) * tile_size;
-    let src_y = (chip / BASE_COLUMNS) * tile_size;
-    if src_x + tile_size > tiles.base.width || src_y + tile_size > tiles.base.height {
+    // Source chip size comes from the sheet (8 columns); it may differ from
+    // the map tile size, in which case the chip is scaled nearest-neighbour.
+    let src_tile = (tiles.base.width / BASE_COLUMNS).max(1);
+    let src_x = (chip % BASE_COLUMNS) * src_tile;
+    let src_y = (chip / BASE_COLUMNS) * src_tile;
+    if src_x + src_tile > tiles.base.width || src_y + src_tile > tiles.base.height {
         return;
     }
-    tiles
-        .base
-        .blit(dst, src_x, src_y, tile_size, tile_size, dst_x, dst_y, true);
+    if src_tile == tile_size {
+        tiles
+            .base
+            .blit(dst, src_x, src_y, tile_size, tile_size, dst_x, dst_y, true);
+        return;
+    }
+    for row in 0..tile_size {
+        let ty = dst_y + row as i32;
+        if ty < 0 || ty >= dst.height as i32 {
+            continue;
+        }
+        let sy = src_y + row * src_tile / tile_size;
+        for col in 0..tile_size {
+            let tx = dst_x + col as i32;
+            if tx < 0 || tx >= dst.width as i32 {
+                continue;
+            }
+            let sx = src_x + col * src_tile / tile_size;
+            let src = tiles.base.pixel(sx, sy);
+            if src[3] == 0 {
+                continue;
+            }
+            let di = ((ty as usize) * (dst.width as usize) + (tx as usize)) * 4;
+            if src[3] == 255 {
+                dst.rgba[di..di + 4].copy_from_slice(&src);
+            } else {
+                let a = src[3] as u32;
+                let ia = 255 - a;
+                for c in 0..3 {
+                    dst.rgba[di + c] =
+                        ((src[c] as u32 * a + dst.rgba[di + c] as u32 * ia) / 255) as u8;
+                }
+                dst.rgba[di + 3] = 255;
+            }
+        }
+    }
 }
 
 /// Options for a composition.
@@ -206,10 +261,10 @@ pub struct ComposeOptions<'a> {
 
 /// Composes the tile layers into a frame.
 ///
-/// Two passes, matching the original: ground (layer 0 plus non-star layer 1/2)
-/// first, then overhead (star chips) so trees and roofs draw above entities. This
-/// function does the ground pass and returns the pending overhead cells, which the
-/// caller draws after entities.
+/// Two passes: ground (layer 0 plus layer 1 without star/triangle chips)
+/// first, then overhead (layer 1 star/triangle, layers >= 2 whole) so trees
+/// and roofs draw above entities. Returns the pending overhead cells, which
+/// the caller draws after entities. Every layer cell is drawn exactly once.
 pub fn compose_ground(options: &ComposeOptions) -> (Image, Vec<OverheadCell>) {
     let width = options.camera.width.max(1) as u32;
     let height = options.camera.height.max(1) as u32;
@@ -218,7 +273,7 @@ pub fn compose_ground(options: &ComposeOptions) -> (Image, Vec<OverheadCell>) {
 
     let tile = options.tile_size.max(1);
     let map = options.map;
-    let layers = map.layers.len().min(3);
+    let layers = map.layers.len();
     for layer_index in 0..layers {
         let layer = &map.layers[layer_index];
         for y in 0..map.height {
@@ -236,11 +291,7 @@ pub fn compose_ground(options: &ComposeOptions) -> (Image, Vec<OverheadCell>) {
                 {
                     continue;
                 }
-                // Layer 1 splits on `star`; layer 2 is the top layer and is drawn
-                // entirely overhead. Matching WolfSceneLoader's pass 3 exactly:
-                //   `if (!isTopLayer && pass?.star != true) continue`
-                let is_top_layer = layer_index == 2;
-                if layer_index > 0 && (is_top_layer || options.tiles.is_star(raw)) {
+                if layer_index >= 2 || (layer_index == 1 && options.tiles.is_overhead_chip(raw)) {
                     overhead.push(OverheadCell {
                         raw,
                         dst_x,
@@ -376,13 +427,14 @@ mod tests {
         }
     }
 
-    /// Tileset with `base_chips` base entries then 32 autotile entries.
+    /// Tileset with `base_chips` base entries then 32 autotile entries
+    /// (31 files plus the reserved blank slot).
     fn tileset(base_chips: usize, star_for: Option<usize>) -> TileSetData {
         let mut passability_list = Vec::new();
         for _ in 0..base_chips {
             passability_list.push(passability(false));
         }
-        for i in 0..AUTOTILE_SLOTS {
+        for i in 0..32 {
             passability_list.push(passability(star_for == Some(i)));
         }
         TileSetData {
@@ -391,7 +443,7 @@ mod tests {
             tilesets: vec![Tileset {
                 title: "test".into(),
                 base_tileset_file: "base.png".into(),
-                auto_tile_files: vec![String::new(); AUTOTILE_SLOTS],
+                auto_tile_files: vec![String::new(); 31],
                 tag_numbers: Vec::new(),
                 tile_passability: passability_list,
             }],
@@ -463,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn the_autotile_base_offset_is_passability_minus_32() {
+    fn the_autotile_base_offset_is_passability_minus_files_plus_blank() {
         let ts = tileset(296, Some(0));
         let tiles = scene(&ts, solid_image(8, 8, [0, 0, 0, 0]), Vec::new());
         assert_eq!(tiles.autotile_base(), 296);
@@ -625,5 +677,83 @@ mod tests {
         });
         assert_eq!((frame.width, frame.height), (40, 40));
         assert_eq!(frame.pixel(0, 0), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn layers_above_two_draw_once_in_the_overhead_pass() {
+        // 5 layers: ground chip on 0, plain chip on 1, chips on 2..4.
+        // Layers >= 2 must all be deferred (not dropped, not double-drawn).
+        let mut base = Image::new(320, 320);
+        let paint = |base: &mut Image, chip: u32, rgba: [u8; 4]| {
+            let (cx, cy) = ((chip % 8) * 40, (chip / 8) * 40);
+            for y in cy..cy + 40 {
+                for x in cx..cx + 40 {
+                    let i = ((y * 320) + x) as usize * 4;
+                    base.rgba[i..i + 4].copy_from_slice(&rgba);
+                }
+            }
+        };
+        paint(&mut base, 1, [255, 0, 0, 255]);
+        paint(&mut base, 2, [0, 255, 0, 255]);
+        paint(&mut base, 3, [0, 0, 255, 255]);
+        let ts = tileset(8, None);
+        let tiles = scene(&ts, base, Vec::new());
+        let mut map = empty_map(1, 1);
+        map.layers = vec![vec![1], vec![1], vec![2], vec![2], vec![3]];
+        let (ground, overhead) = compose_ground(&ComposeOptions {
+            map: &map,
+            tiles: &tiles,
+            tile_size: 40,
+            camera: Camera { x: 0, y: 0, width: 40, height: 40 },
+            frame_index: 0,
+        });
+        assert_eq!(overhead.len(), 3, "layers 2, 3 and 4 defer exactly once each");
+        assert_eq!(ground.pixel(0, 0), [255, 0, 0, 255]);
+        let mut frame = ground;
+        compose_overhead(&mut frame, &tiles, &overhead, 40, 0);
+        assert_eq!(frame.pixel(0, 0), [0, 0, 255, 255], "top layer wins");
+    }
+
+    #[test]
+    fn triangle_chips_are_deferred_like_star() {
+        let mut ts = tileset(8, None);
+        let mut tri = passability(false);
+        tri.triangle = true;
+        ts.tilesets[0].tile_passability[2] = tri;
+        let tiles = scene(&ts, solid_image(320, 320, [9, 9, 9, 255]), Vec::new());
+        let mut map = empty_map(1, 1);
+        map.layers[1][0] = 2;
+        let (_, overhead) = compose_ground(&ComposeOptions {
+            map: &map,
+            tiles: &tiles,
+            tile_size: 40,
+            camera: Camera { x: 0, y: 0, width: 40, height: 40 },
+            frame_index: 0,
+        });
+        assert_eq!(overhead.len(), 1);
+    }
+
+    #[test]
+    fn v2_tileset_autotile_base_uses_fifteen_files_plus_blank() {
+        // v2: 15 autotile files, 16 passability entries after the base chips.
+        let mut passability_list: Vec<Passability> =
+            (0..8).map(|_| passability(false)).collect();
+        for i in 0..16 {
+            passability_list.push(passability(i == 0));
+        }
+        let ts = TileSetData {
+            v3: false,
+            revision: 209,
+            tilesets: vec![Tileset {
+                title: "v2".into(),
+                base_tileset_file: "base.png".into(),
+                auto_tile_files: vec![String::new(); 15],
+                tag_numbers: Vec::new(),
+                tile_passability: passability_list,
+            }],
+        };
+        let tiles = scene(&ts, solid_image(8, 8, [0, 0, 0, 0]), Vec::new());
+        assert_eq!(tiles.autotile_base(), 8);
+        assert_eq!(tiles.passability(100_000).unwrap().star, true);
     }
 }

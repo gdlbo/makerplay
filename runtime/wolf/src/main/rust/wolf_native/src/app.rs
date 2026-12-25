@@ -52,7 +52,11 @@ pub struct AppState {
     audio_mixer: Option<crate::audio_output::AudioMixer>,
     pub map_transform: crate::map_transform::MapTransform,
     pub map_shake: crate::map_shake::MapShake,
-    pub transition_config: Option<crate::screen_effect::TransitionConfig>,
+    /// Screen tone/transition state (151/160-162); survives map changes
+    /// so fade-out, teleport, fade-in keeps its tone.
+    pub screen_effects: crate::screen_effect::ScreenEffects,
+    /// Last presented frame, captured by transition prepare (161).
+    last_frame: Option<Image>,
     event_opacities: std::collections::HashMap<i32,u8>,
     native_event_specs: Vec<(String,i32,i32,u32,u32,i32)>,
     pub save_root: Option<std::path::PathBuf>,
@@ -68,7 +72,7 @@ pub struct AppState {
     pub event_scheduler: crate::event_scheduler::EventScheduler,
     selected_choice: i32,
     ui_press_edges: u64,
-    picture_specs: Vec<(i32, String, i32, i32, i32)>,
+    picture_specs: Vec<crate::picture::PictureSpec>,
     pub session: Option<GameSession>,
 }
 
@@ -86,7 +90,8 @@ impl AppState {
             audio_mixer: None,
             map_transform: crate::map_transform::MapTransform::default(),
             map_shake: crate::map_shake::MapShake::default(),
-            transition_config: None,
+            screen_effects: crate::screen_effect::ScreenEffects::default(),
+            last_frame: None,
             event_opacities: std::collections::HashMap::new(),
             native_event_specs: Vec::new(),
             save_root: None,
@@ -204,7 +209,12 @@ impl AppState {
     /// current.
     pub fn render(&mut self, width: i32, height: i32) -> Option<(Image, u64)> {
         let session = self.session.as_mut()?;
-        Some(session.compose(width, height))
+        let (mut image, version) = session.compose(width, height);
+        // Tone/transition post-process on the composed clone; the session
+        // cache stays untoned so the next frame starts from the scene.
+        self.screen_effects.apply_to_frame(&mut image);
+        self.last_frame = Some(image.clone());
+        Some((image, version.wrapping_add(self.screen_effects.version)))
     }
 
     pub fn game_size(&self) -> (i32, i32) {
@@ -326,15 +336,27 @@ impl AppState {
         if new_press {
             let key = self.input.poll_key();
             match self.interpreter.blocking() {
-                Some(crate::interpreter::Blocking::Message(_)) if key == 10 || key == 20 => {
+                Some(crate::interpreter::Blocking::Message(_)) if key == 10 || key == 11 || key == 20 => {
                     self.interpreter.advance();
                     self.input.consume_key();
                 }
                 Some(crate::interpreter::Blocking::Choices(options)) => {
+                    let count = options.len() as i32;
                     match key {
-                        8 | 4 => self.selected_choice = (self.selected_choice - 1).max(0),
-                        2 | 6 if !options.is_empty() => self.selected_choice = (self.selected_choice + 1) % options.len() as i32,
-                        10 => self.interpreter.choose(self.selected_choice),
+                        8 if count > 0 => {
+                            self.selected_choice = (self.selected_choice - 1 + count) % count
+                        }
+                        2 if count > 0 => self.selected_choice = (self.selected_choice + 1) % count,
+                        4 if !self.interpreter.choose_extra_case(true) && count > 0 => {
+                            self.selected_choice = (self.selected_choice - 1 + count) % count
+                        }
+                        6 if !self.interpreter.choose_extra_case(false) && count > 0 => {
+                            self.selected_choice = (self.selected_choice + 1) % count
+                        }
+                        10 | 20 => self.interpreter.choose(self.selected_choice),
+                        11 => {
+                            self.interpreter.cancel_choice();
+                        }
                         _ => {}
                     }
                     self.input.consume_key();
@@ -357,15 +379,16 @@ impl AppState {
                 self.quit_requested = true;
             }
         }
+        // Audio failures (missing file, unsupported codec, no device) are
+        // logged and skipped: a silent track must never end the game.
         for command in &host.sound_commands {
             if let Err(error) = self.play_sound(command) {
-                if host.error.is_none() { host.error = Some(error); }
-                break;
+                eprintln!("wolf audio: {error}");
             }
         }
         #[cfg(not(test))]
         if let Some(mixer) = self.audio_mixer.as_mut() {
-            if let Err(error) = mixer.tick() { if host.error.is_none() { host.error = Some(error); } }
+            mixer.tick();
         }
         if let Some([x,y,zoom,frames]) = host.map_transform {
             self.map_transform.configure(x,y,zoom,frames);
@@ -382,7 +405,13 @@ impl AppState {
             session.set_map_transform(self.map_transform.values());
             session.set_shake(&self.map_shake);
         }
-        if let Some(config) = host.transition_config { self.transition_config = Some(config); }
+        for command in &host.screen_effect_commands {
+            self.screen_effects
+                .apply(command.command_type, &command.params, self.last_frame.as_ref());
+        }
+        if self.screen_effects.is_animating() {
+            self.screen_effects.tick();
+        }
         self.no_target_routes = self.no_target_routes.saturating_add(host.no_target_routes);
         if let Some(opacity) = host.hero_route_opacity {
             if let Some(session) = self.session.as_mut() { session.set_hero_opacity(opacity); }
@@ -414,31 +443,40 @@ impl AppState {
                 crate::frame_host::PictureOp::Erase(from,to) => {
                     if let Some(session)=self.session.as_mut() {
                         for picture in &self.picture_specs {
-                            if (from..=to).contains(&picture.0) {session.clear_picture_effects(picture.0);}
+                            if (from..=to).contains(&picture.slot) {session.clear_picture_effects(picture.slot);}
                         }
                     }
-                    self.picture_specs.retain(|picture| !(from..=to).contains(&picture.0));
+                    self.picture_specs.retain(|picture| !(from..=to).contains(&picture.slot));
                     host.pictures_changed=true;
                 }
                 crate::frame_host::PictureOp::ResetEffects(from,to) => {
                     if let Some(session)=self.session.as_mut() {session.clear_picture_queue(from,to);}
                 }
-                crate::frame_host::PictureOp::Update(update) => {
-                    if let Some(session)=self.session.as_mut() {session.clear_picture_effects(update.0);}
-                    self.picture_specs.retain(|picture| picture.0 != update.0);
-                    if !update.1.is_empty() { self.picture_specs.push(update); }
+                crate::frame_host::PictureOp::Update(mut update) => {
+                    if let Some(session)=self.session.as_mut() {session.clear_picture_effects(update.slot);}
+                    let previous=self.picture_specs.iter().find(|p|p.slot==update.slot).cloned();
+                    update.resolve_same(previous.as_ref());
+                    self.picture_specs.retain(|picture| picture.slot != update.slot);
+                    if !update.name.is_empty() { self.picture_specs.push(update); }
+                    host.pictures_changed=true;
+                }
+                crate::frame_host::PictureOp::Move(incoming) => {
+                    if let Some(existing)=self.picture_specs.iter_mut().find(|p|p.slot==incoming.slot) {
+                        existing.apply_move(&incoming);
+                        host.pictures_changed=true;
+                    }
                 }
                 crate::frame_host::PictureOp::Effect(command) => {
                     if let (Some(a), Some(b)) = (command.params.get(2), command.params.get(3)) {
                         let from = (*a).min(*b);
                         let to = (*a).max(*b);
-                        if self.picture_specs.iter().any(|picture| (from..=to).contains(&picture.0)) {
+                        if self.picture_specs.iter().any(|picture| (from..=to).contains(&picture.slot)) {
                             let kind=command.params.first().copied().unwrap_or(-1);
                             if matches!(kind,80|96) && command.params.len()==7 {
                                 if let Some(session)=self.session.as_mut() {
                                     for picture in &self.picture_specs {
-                                        if (from..=to).contains(&picture.0) {
-                                            session.start_colour_pulse(picture.0,[command.params[4],command.params[5],command.params[6]],command.params[1],kind==96);
+                                        if (from..=to).contains(&picture.slot) {
+                                            session.start_colour_pulse(picture.slot,[command.params[4],command.params[5],command.params[6]],command.params[1],kind==96);
                                         }
                                     }
                                 } else if host.error.is_none() {host.error=Some("picture effect requires render session".into());}
@@ -449,7 +487,7 @@ impl AppState {
             }
         }
         if host.pictures_changed {
-            self.picture_specs.sort_by_key(|picture| picture.0);
+            self.picture_specs.sort_by_key(|picture| picture.slot);
             host.pictures = self.picture_specs.clone();
         }
         if self.gameplay_ready {

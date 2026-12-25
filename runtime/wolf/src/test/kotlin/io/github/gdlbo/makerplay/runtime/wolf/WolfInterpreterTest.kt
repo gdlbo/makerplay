@@ -273,6 +273,38 @@ class WolfInterpreterTest {
         assertFalse(interpreter.isBlocked())
     }
 
+    @Test
+    fun movieLengthWaitIsNotTruncated() {
+        // A 60-second opening video at 60 fps is waited out as 3600 frames;
+        // truncating that would erase the video a minute early.
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(
+                cmd(180, params = listOf(3600)),
+                cmd(101, strings = listOf("done")),
+            ),
+        )
+        interpreter.tick()
+        val blocking = interpreter.currentBlocking()
+        assertTrue(blocking is WolfInterpreter.Blocking.Wait)
+        assertEquals(3600, (blocking as WolfInterpreter.Blocking.Wait).remainingTicks)
+    }
+
+    @Test
+    fun absurdWaitIsStillBounded() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(listOf(cmd(180, params = listOf(Int.MAX_VALUE))))
+        interpreter.tick()
+        val blocking = interpreter.currentBlocking()
+        assertTrue(blocking is WolfInterpreter.Blocking.Wait)
+        assertEquals(
+            WolfInterpreter.MAX_WAIT_FRAMES,
+            (blocking as WolfInterpreter.Blocking.Wait).remainingTicks,
+        )
+    }
+
     // --- teleport slice ---------------------------------------------------------
 
     @Test
@@ -634,7 +666,9 @@ class WolfInterpreterTest {
         assertEquals(2, h.chipChanges.size)
         assertEquals(listOf(true), h.banInput)
         assertEquals(1, h.returnToTitle)
-        assertEquals(1, h.endGames)
+        // Return to title stops the run, so the trailing 175 never executes.
+        assertEquals(0, h.endGames)
+        assertTrue(interpreter.finished)
         assertTrue(h.unhandled.isEmpty())
     }
 
@@ -737,5 +771,132 @@ class WolfInterpreterTest {
                 h.unhandled.isEmpty(),
             )
         }
+    }
+
+    // --- basic commands: variables, choices, flow exits ---------------------
+
+    @Test
+    fun setVariableCalculationAndAssignmentNibbles() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.variables[1] = 10
+        interpreter.variables[2] = 10
+        interpreter.start(
+            listOf(
+                cmd(121, listOf(3, 7, 3, 0x3000)), // divide
+                cmd(121, listOf(4, 7, 3, 0x4000)), // remainder
+                cmd(121, listOf(5, 7, 3, 0x5000)), // bitwise and
+                cmd(121, listOf(6, 3, 6, 0x6000)), // random 3..6, first roll
+                cmd(121, listOf(1, 5, 0, 0x0600)), // lower bound: max(10,5)
+                cmd(121, listOf(2, 5, 0, 0x0700)), // upper bound: min(10,5)
+                cmd(121, listOf(7, 600, 0, 0x0A00)), // sin 60.0 x1000
+                cmd(121, listOf(8, 600, 0, 0x0B00)), // cos 60.0 x1000
+                cmd(121, listOf(9, 1, 1, 0xF900)), // angle of slope (1,1) x10
+            ),
+        )
+        interpreter.tick()
+        assertEquals(2, interpreter.variables[3])
+        assertEquals(1, interpreter.variables[4])
+        assertEquals(3, interpreter.variables[5])
+        assertEquals(4, interpreter.variables[6])
+        assertEquals(10, interpreter.variables[1])
+        assertEquals(5, interpreter.variables[2])
+        assertEquals(866, interpreter.variables[7])
+        assertEquals(500, interpreter.variables[8])
+        assertEquals(450, interpreter.variables[9])
+    }
+
+    @Test
+    fun randomAndStringRefsReadAsNumbers() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.strings[3] = "82g1A"
+        interpreter.start(
+            listOf(
+                cmd(121, listOf(1, 8_000_100, 0, 0)),
+                cmd(121, listOf(2, 3_000_003, 0, 0)),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(67, interpreter.variables[1])
+        assertEquals(82, interpreter.variables[2])
+    }
+
+    @Test
+    fun blankChoicesHiddenAndCancelModes() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(
+                cmd(102, listOf(0), listOf("", "GO")),
+                cmd(401, listOf(1), depth = 1),
+                cmd(121, listOf(1, 1, 0, 0)),
+                cmd(401, listOf(2), depth = 1),
+                cmd(121, listOf(1, 2, 0, 0)),
+                cmd(499),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(listOf(listOf("GO")), h.choices)
+        interpreter.choose(0)
+        interpreter.tick()
+        assertEquals(2, interpreter.variables[1])
+
+        // Cancel = none refuses; cancel = choice 0 selects it.
+        val h2 = host()
+        val i2 = WolfInterpreter(h2)
+        i2.start(listOf(cmd(102, listOf(0x10), listOf("ONLY")), cmd(499)))
+        i2.tick()
+        assertFalse(i2.cancelChoice())
+        assertTrue(i2.currentBlocking() is WolfInterpreter.Blocking.Choices)
+
+        val h3 = host()
+        val i3 = WolfInterpreter(h3)
+        i3.start(
+            listOf(
+                cmd(102, listOf(0x20), listOf("GO", "STOP")),
+                cmd(401, listOf(1), depth = 1),
+                cmd(121, listOf(1, 1, 0, 0)),
+                cmd(401, listOf(2), depth = 1),
+                cmd(121, listOf(1, 2, 0, 0)),
+                cmd(499),
+            ),
+        )
+        i3.tick()
+        assertTrue(i3.cancelChoice())
+        i3.tick()
+        assertEquals(1, i3.variables[1])
+    }
+
+    @Test
+    fun returnToTitleAndEndGameStopTheRun() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(cmd(174), cmd(121, listOf(1, 7, 0, 0))),
+        )
+        interpreter.tick()
+        assertEquals(1, h.returnToTitle)
+        assertTrue(interpreter.finished)
+        assertNull(interpreter.variables[1])
+
+        val h2 = host()
+        val i2 = WolfInterpreter(h2)
+        i2.start(listOf(cmd(175), cmd(121, listOf(1, 7, 0, 0))))
+        i2.tick()
+        assertEquals(1, h2.endGames)
+        assertTrue(i2.finished)
+        assertNull(i2.variables[1])
+    }
+
+    @Test
+    fun forceCloseWindowClearsMessageAndChoice() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(listOf(cmd(101, strings = listOf("hi"))))
+        interpreter.tick()
+        assertTrue(interpreter.forceCloseWindow())
+        assertNull(interpreter.currentBlocking())
+        assertFalse(interpreter.forceCloseWindow())
     }
 }

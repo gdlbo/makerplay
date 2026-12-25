@@ -2,21 +2,23 @@ package io.github.gdlbo.makerplay.runtime.wolf
 
 import io.github.gdlbo.makerplay.wolfformat.GameDat
 import io.github.gdlbo.makerplay.wolfformat.MapFile
+import io.github.gdlbo.makerplay.wolfformat.MoveRoute
 import io.github.gdlbo.makerplay.wolfformat.TileSetData
 import java.util.ArrayDeque
 import java.util.Deque
+import kotlin.math.abs
+import kotlin.math.floor
+import kotlin.random.Random
 
 /**
- * Deterministic fixed-timestep WOLF game state machine (milestone 5).
+ * Deterministic fixed-timestep WOLF game state machine.
  *
- * Pure JVM logic: advances player movement in sub-tile steps, resolves tile
- * passability collisions, detects event page triggers, and queues map
- * transfers. Presentation (frame composition) is driven separately; native
- * code only displays the latest composed frame.
+ * Pure JVM logic: hero and NPC movement in sub-tile steps, tile/event
+ * passability collisions, event page triggers, autonomous NPC movement,
+ * move routes and map transfers. Presentation is driven separately.
  *
- * Time base: one tick = one logical frame at [GameDat.fps]. Movement speed
- * follows the editor's multiplier table around a 1x baseline of 1/8 tile per
- * tick (tunable once verified against real games on device).
+ * Time base: one tick = one logical frame at [GameDat.fps]. Move speed
+ * setting N maps to N * 0.25 px/frame (editor speed table).
  */
 class WolfGameEngine(
     private val project: GameDat,
@@ -26,21 +28,24 @@ class WolfGameEngine(
     initialY: Int = 0,
     /** Optional shared variable lookup for page appearance conditions. */
     private val readVariable: (Int) -> Int = { 0 },
+    randomSeed: Long = 0x5EEDL,
 ) {
     companion object {
-        /**
-         * WOLF stores the hero move speed as a raw setting whose value maps
-         * directly to pixels per logical frame: value * 0.25 px (per the
-         * editor's own speed table, e.g. setting 8 moves 2 px/frame).
-         */
         const val PIXELS_PER_FRAME_PER_SPEED_UNIT = 0.25
 
-        /**
-         * Autotile passability slots appended after the base chip sheet in
-         * every tileset. Verified against the deployment: all 53 tilesets have
-         * exactly `baseTiles + 32` entries.
-         */
-        const val AUTOTILE_SLOTS = 32
+        /** Page behavior option bits (wolfrpg-map-parser page options). */
+        const val BEHAVIOR_IDLE_ANIMATION = 1 shl 0
+        const val BEHAVIOR_MOVE_ANIMATION = 1 shl 1
+        const val BEHAVIOR_FIXED_DIRECTION = 1 shl 2
+        const val BEHAVIOR_SLIP_THROUGH = 1 shl 3
+        const val BEHAVIOR_ABOVE_HERO = 1 shl 4
+        const val BEHAVIOR_SQUARE_HITBOX = 1 shl 5
+        const val BEHAVIOR_HALF_STEP = 1 shl 6
+
+        /** Route option bits: repeat / skip impossible / wait for completion. */
+        const val ROUTE_REPEAT = 1 shl 0
+        const val ROUTE_SKIP_IMPOSSIBLE = 1 shl 1
+        const val ROUTE_WAIT = 1 shl 2
     }
 
     enum class Direction { UP, DOWN, LEFT, RIGHT }
@@ -55,121 +60,213 @@ class WolfGameEngine(
         val trigger: Trigger,
     )
 
+    /** Runtime snapshot of one map event for presentation. */
+    data class EventState(
+        val event: MapFile.MapEvent,
+        val page: MapFile.Page,
+        val pixelX: Double,
+        val pixelY: Double,
+        val facing: Direction,
+        val opacity: Int,
+        val moving: Boolean,
+        val walkFrames: Long,
+    )
+
     var tickCount: Long = 0L
         private set
 
-    // Player position as continuous pixel coordinates within the map.
-    var playerPixelX: Double = initialX * project.tileSize.toDouble()
-        private set
-    var playerPixelY: Double = initialY * project.tileSize.toDouble()
-        private set
-    var facing: Direction = Direction.DOWN
+    private class Actor(
+        var pixelX: Double,
+        var pixelY: Double,
+        var facing: Direction = Direction.DOWN,
+    ) {
+        var slipThrough = false
+        var aboveHero = false
+        var fixedDirection = false
+        var opacity = 255
+        var moving = false
+        var walkFrames = 0L
+        var route: RoutePlayback? = null
+    }
+
+    private class EventActor(val event: MapFile.MapEvent, val actor: Actor) {
+        var page: MapFile.Page? = null
+        var pageIndex: Int = -1
+        var cooldown: Int = 0
+        var customRouteDone: Boolean = false
+    }
+
+    private class RoutePlayback(
+        val steps: List<MoveRoute.Step>,
+        val skipImpossible: Boolean,
+        val repeat: Boolean,
+        /** Command routes (opcode 201) gate WaitForMove; page routes do not. */
+        val commandRoute: Boolean,
+        val waitUntilDone: Boolean = false,
+        val pauseAfterStepFrames: Int,
+        var moveSpeed: Double,
+        var halfTileMovement: Boolean = false,
+    ) {
+        var index: Int = 0
+        var waitFrames: Int = 0
+        var remainingPx: Double = 0.0
+        var dirX: Int = 0
+        var dirY: Int = 0
+        var blockedFrames: Int = 0
+    }
+
+    private val hero = Actor(
+        initialX * project.tileSize.toDouble(),
+        initialY * project.tileSize.toDouble(),
+    )
+    private var eventActors: List<EventActor> = emptyList()
+    private val random = Random(randomSeed)
+
+    var playerPixelX: Double
+        get() = hero.pixelX
+        private set(value) { hero.pixelX = value }
+    var playerPixelY: Double
+        get() = hero.pixelY
+        private set(value) { hero.pixelY = value }
+    // val + setFacing(): a private setter would clash on the JVM with
+    // the setFacing function the runtime host calls.
+    val facing: Direction
+        get() = hero.facing
+    val heroMoving: Boolean get() = hero.moving
+    val heroWalkFrames: Long get() = hero.walkFrames
+    var heroOpacity: Int
+        get() = hero.opacity
+        set(value) { hero.opacity = value.coerceIn(0, 255) }
+
+    /** Event whose interpreter is running; move-route target -1 resolves to it. */
+    var currentEventId: Int? = null
+
+    /** Set when an event transfers; consumed by the host. */
+    var pendingTransfer: Pair<Int, Pair<Int, Int>>? = null
         private set
 
-    /** Set when the player walks off the map edge or an event transfers; consumed by the host. */
-    var pendingTransfer: Pair<Int, Pair<Int, Int>>? = null // mapId to (tileX, tileY)
-        private set
-
-    /**
-     * When true, tile passability is ignored and the hero may cross blocked
-     * cells. Exposed for the cheat surface: it is what makes an otherwise
-     * unreachable map explorable for diagnosis.
-     */
+    /** Cheat surface: ignore tile/event passability for the hero. */
     var noClip: Boolean = false
 
     private val firedTriggers: Deque<FiredTrigger> = ArrayDeque()
-
-    /**
-     * Tile of the last refused player-touch attempt, so holding a direction into
-     * a blocked door fires once instead of every frame. Cleared whenever the
-     * player actually moves.
-     */
     private var lastRefusedTouch: Pair<Int, Int>? = null
-    /** Autorun pages fire once per activation; cleared on map replace. */
-    private val completedAutoruns = HashSet<Int>()
+    /** Autorun pages fire once per activation: eventId to page index. */
+    private val completedAutoruns = HashMap<Int, Int>()
     private val heldDirections = mutableSetOf<Direction>()
     private var confirmPressedThisTick = false
-    private var slipThrough = false
-    private var heroRoute: RoutePlayback? = null
     private var scrollLocked = false
     private var scrollPixelX = 0
     private var scrollPixelY = 0
     private var shakeRemaining = 0
     private var shakePower = 0
+    /** Player-touch events the hero currently overlaps (entry-edge detection). */
+    private val insidePlayerTouch = HashSet<Int>()
+
+    /** Chip Management (240/241/242) overrides; revert on map change. */
+    val chipState = WolfChipState()
 
     /** Tile passability cache for the current map's tileset. */
-    private var passability: List<TileSetData.Passability>? =
-        tilesets.tilesets.getOrNull(map.tilesetId)?.tilePassability
-
-    init {
-        refreshTilesetState()
-    }
-
-    /**
-     * Number of base-chip passability entries for the current tileset.
-     *
-     * Every tileset stores `baseTilesetTileCount + 32` entries: the base chip
-     * sheet's tiles, then one entry per autotile slot (the sheet is limited to
-     * 32 slots per tileset). Verified for all 53 tilesets this deployment
-     * ships, with zero mismatches, so the count can be recovered without
-     * decoding the base image:
-     *
-     *     baseTiles = passability.size - AUTOTILE_SLOTS
-     *     autotile passability entry = baseTiles + (raw / 100000 - 1)
-     */
+    private var passability: List<TileSetData.Passability>? = null
     private var baseTileCount: Int = 0
-
-    private fun refreshTilesetState() {
-        val list = tilesets.tilesets.getOrNull(map.tilesetId)?.tilePassability
-        passability = list
-        baseTileCount = ((list?.size ?: 0) - AUTOTILE_SLOTS).coerceAtLeast(0)
-    }
-
-    private data class RoutePlayback(
-        val steps: List<io.github.gdlbo.makerplay.wolfformat.MoveRoute.Step>,
-        val waitUntilDone: Boolean,
-        val skipImpossible: Boolean,
-        var index: Int = 0,
-        var waitFrames: Int = 0,
-        var pixelsRemaining: Double = 0.0,
-        var stepDirection: Direction? = null,
-        var moveSpeed: Double,
-        var halfTileMovement: Boolean = false,
-        var blockedTries: Int = 0,
-        var ageFrames: Int = 0,
-    )
 
     /** Picture and bitmap caches owned outside the engine; set by the runtime host. */
     var onMapReplaced: () -> Unit = {}
 
+    init {
+        refreshTilesetState()
+        resetEventActors()
+    }
+
+    /**
+     * Base-chip passability count for the current tileset. Entries are the
+     * base sheet's tiles followed by one entry per autotile slot plus the
+     * reserved blank slot: v2 tilesets carry 15 autotile files (16 slots),
+     * v3 carry 31 (32 slots).
+     */
+    private fun refreshTilesetState() {
+        val tileset = tilesets.tilesets
+            .getOrNull(chipState.chipsetOverride ?: map.tilesetId)
+        passability = tileset?.tilePassability
+        val autotileSlots = (tileset?.autoTileFiles?.size ?: 0) + 1
+        baseTileCount = ((passability?.size ?: 0) - autotileSlots).coerceAtLeast(0)
+    }
+
+    private fun resetEventActors() {
+        val ts = project.tileSize.toDouble()
+        eventActors = map.events.map { event ->
+            EventActor(event, Actor(event.x * ts, event.y * ts))
+        }
+        refreshEventPages(initial = true)
+    }
+
     /** Applies a successful map transfer and discards triggers from the prior map. */
     fun replaceMap(nextMap: MapFile, tileX: Int, tileY: Int) {
+        // Chip overrides are per-map in WOLF; a transfer reverts them.
+        chipState.clear()
         map = nextMap
         refreshTilesetState()
         val ts = project.tileSize.toDouble()
         val clampedX = tileX.coerceIn(0, (nextMap.width - 1).coerceAtLeast(0))
         val clampedY = tileY.coerceIn(0, (nextMap.height - 1).coerceAtLeast(0))
-        playerPixelX = clampedX * ts
-        playerPixelY = clampedY * ts
+        hero.pixelX = clampedX * ts
+        hero.pixelY = clampedY * ts
+        hero.route = null
+        hero.slipThrough = false
+        hero.moving = false
         pendingTransfer = null
         firedTriggers.clear()
         lastRefusedTouch = null
         completedAutoruns.clear()
+        insidePlayerTouch.clear()
         heldDirections.clear()
-        heroRoute = null
-        slipThrough = false
         scrollLocked = false
         shakeRemaining = 0
+        resetEventActors()
         onMapReplaced()
+    }
+
+    fun setFacing(direction: Direction) {
+        hero.facing = direction
+    }
+
+    /** Applies a 240/241/242 chip command against the current map. */
+    fun applyChipChange(command: io.github.gdlbo.makerplay.wolfformat.EventCommand, resolveValue: (Int) -> Int): Boolean {
+        val changed = chipState.apply(command, resolveValue)
+        if (changed && command.commandType == 241) refreshTilesetState()
+        return changed
+    }
+
+    /** Restores chip overrides from a save without clearing them on replace. */
+    fun restoreChipState(
+        settings: Map<Int, Int>,
+        chipset: Int?,
+        cells: Map<Triple<Int, Int, Int>, Int>,
+    ) {
+        chipState.restore(settings, chipset, cells)
+        refreshTilesetState()
     }
 
     fun position(): Position {
         val ts = project.tileSize.toDouble()
         return Position(
-            tileX = (playerPixelX / ts).toInt(),
-            tileY = (playerPixelY / ts).toInt(),
-            offsetX = (playerPixelX % ts) / ts,
-            offsetY = (playerPixelY % ts) / ts,
+            tileX = floor(hero.pixelX / ts).toInt(),
+            tileY = floor(hero.pixelY / ts).toInt(),
+            offsetX = (hero.pixelX % ts) / ts,
+            offsetY = (hero.pixelY % ts) / ts,
+        )
+    }
+
+    fun eventStates(): List<EventState> = eventActors.mapNotNull { ea ->
+        val page = ea.page ?: return@mapNotNull null
+        EventState(
+            event = ea.event,
+            page = page,
+            pixelX = ea.actor.pixelX,
+            pixelY = ea.actor.pixelY,
+            facing = ea.actor.facing,
+            opacity = ea.actor.opacity,
+            moving = ea.actor.moving,
+            walkFrames = ea.actor.walkFrames,
         )
     }
 
@@ -182,44 +279,128 @@ class WolfGameEngine(
 
     /** Advances exactly one logical frame. */
     fun tick() {
-        if (pendingTransfer != null) return // frozen during transition until applied
+        if (pendingTransfer != null) return
         advanceRouteAndEffects()
-        val routeBlocksInput = heroRoute?.waitUntilDone == true && heroRoute != null
+        val routeBlocksInput = hero.route?.let { it.commandRoute && it.waitUntilDone } == true
         if (!routeBlocksInput && heldDirections.isNotEmpty()) {
-            // Single direction per tick; diagonal movement comes later.
             val direction = orderedDirection(heldDirections)
-            facing = direction
-            step(direction)
+            hero.facing = direction
+            tryMove(hero, isHero = true, dirX = dxOf(direction), dirY = dyOf(direction),
+                distance = heroSpeed())
         } else if (!routeBlocksInput) {
             checkActionTrigger()
         }
-        detectTouchTriggersOnAdjacentTiles()
-        detectStandingTriggers(Trigger.PLAYER_TOUCH)
+        detectTouchTriggers()
+        detectStandingTriggers()
     }
 
-    /** Advances non-input presentation state while an event interpreter is active. */
+    /** Advances routes/NPCs/effects while an event interpreter is active. */
     fun advanceRouteAndEffects() {
         if (pendingTransfer != null) return
-        tickRoutes()
+        refreshEventPages()
+        tickActorRoute(hero, isHero = true)
+        for (ea in eventActors) {
+            if (ea.page == null) continue
+            val route = ea.actor.route
+            if (route != null) {
+                tickActorRoute(ea.actor, isHero = false)
+                if (ea.actor.route == null && !route.commandRoute) {
+                    // Autonomous step/route finished: pause per move frequency.
+                    ea.cooldown = pauseFrames(ea.page!!.route.moveFrequency)
+                    if (!route.repeat && ea.page!!.route.moveRouteMode == 1) {
+                        ea.customRouteDone = true
+                    }
+                }
+            } else {
+                tickAutonomous(ea)
+            }
+        }
         if (shakeRemaining > 0) shakeRemaining--
         tickCount++
     }
 
-    /** Queues a custom move route on the hero (target -1/-2). */
+    private fun heroSpeed(): Double =
+        (project.heroMoveSpeed * PIXELS_PER_FRAME_PER_SPEED_UNIT).coerceAtLeast(0.25)
+
+    private fun routeSpeed(setting: Int): Double =
+        (setting.coerceAtLeast(1) * PIXELS_PER_FRAME_PER_SPEED_UNIT).coerceAtLeast(0.25)
+
+    /**
+     * Pause after an autonomous tile step, by move-frequency setting.
+     * The editor only documents "higher is more frequent, max = every
+     * frame"; this table is the approximation used until measured.
+     */
+    private fun pauseFrames(frequency: Int): Int {
+        val at60 = when {
+            frequency <= 0 -> 240
+            frequency == 1 -> 180
+            frequency == 2 -> 120
+            frequency == 3 -> 90
+            frequency == 4 -> 60
+            frequency == 5 -> 30
+            frequency == 6 -> 15
+            frequency == 7 -> 5
+            else -> 0
+        }
+        return at60 * project.fps.coerceAtLeast(1) / 60
+    }
+
+    /** Queues a custom move route on the hero. */
     fun queueHeroRoute(
-        steps: List<io.github.gdlbo.makerplay.wolfformat.MoveRoute.Step>,
+        steps: List<MoveRoute.Step>,
         waitUntilDone: Boolean,
         skipImpossible: Boolean,
+        repeat: Boolean = false,
+        moveSpeedSetting: Int = project.heroMoveSpeed,
     ) {
-        heroRoute = RoutePlayback(
+        hero.route = RoutePlayback(
             steps = steps,
-            waitUntilDone = waitUntilDone,
             skipImpossible = skipImpossible,
-            moveSpeed = project.heroMoveSpeed * PIXELS_PER_FRAME_PER_SPEED_UNIT,
+            repeat = repeat,
+            commandRoute = true,
+            waitUntilDone = waitUntilDone,
+            pauseAfterStepFrames = 0,
+            moveSpeed = routeSpeed(moveSpeedSetting),
         )
     }
 
-    fun routesIdle(): Boolean = heroRoute == null
+    /** Queues a custom move route on a map event. False when no such event. */
+    fun queueEventRoute(
+        eventId: Int,
+        steps: List<MoveRoute.Step>,
+        skipImpossible: Boolean,
+        repeat: Boolean = false,
+        moveSpeedSetting: Int = 0,
+    ): Boolean {
+        val ea = eventActors.firstOrNull { it.event.eventId == eventId } ?: return false
+        val setting = if (moveSpeedSetting > 0) moveSpeedSetting
+            else ea.page?.route?.moveSpeed?.takeIf { it > 0 } ?: project.heroMoveSpeed
+        ea.actor.route = RoutePlayback(
+            steps = steps,
+            skipImpossible = skipImpossible,
+            repeat = repeat,
+            commandRoute = true,
+            pauseAfterStepFrames = 0,
+            moveSpeed = routeSpeed(setting),
+        )
+        return true
+    }
+
+    /** True when no opcode-201 command route is running on hero or events. */
+    fun routesIdle(): Boolean =
+        hero.route?.commandRoute != true &&
+            eventActors.none { it.actor.route?.commandRoute == true }
+
+    /** Moves an event instantly (teleport command targeting an event). */
+    fun teleportEvent(eventId: Int, tileX: Int, tileY: Int): Boolean {
+        val ea = eventActors.firstOrNull { it.event.eventId == eventId } ?: return false
+        val ts = project.tileSize.toDouble()
+        ea.actor.pixelX = tileX.coerceIn(0, (map.width - 1).coerceAtLeast(0)) * ts
+        ea.actor.pixelY = tileY.coerceIn(0, (map.height - 1).coerceAtLeast(0)) * ts
+        ea.actor.route = null
+        ea.actor.moving = false
+        return true
+    }
 
     fun startShake(power: Int, durationFrames: Int) {
         shakePower = power.coerceIn(0, 16)
@@ -228,15 +409,14 @@ class WolfGameEngine(
 
     fun setScrollLock(locked: Boolean) {
         if (locked && !scrollLocked) {
-            // Capture the current hero-follow camera so locking doesn't jump.
             val ts = project.tileSize
             val mapPixelW = map.width * ts
             val mapPixelH = map.height * ts
             val screenW = project.screenWidth.takeIf { it > 0 } ?: mapPixelW
             val screenH = project.screenHeight.takeIf { it > 0 } ?: mapPixelH
-            scrollPixelX = (playerPixelX.toInt() + ts / 2 - screenW / 2)
+            scrollPixelX = (hero.pixelX.toInt() + ts / 2 - screenW / 2)
                 .coerceIn(0, (mapPixelW - screenW).coerceAtLeast(0))
-            scrollPixelY = (playerPixelY.toInt() + ts / 2 - screenH / 2)
+            scrollPixelY = (hero.pixelY.toInt() + ts / 2 - screenH / 2)
                 .coerceIn(0, (mapPixelH - screenH).coerceAtLeast(0))
         }
         scrollLocked = locked
@@ -258,216 +438,67 @@ class WolfGameEngine(
     fun cameraOffset(): Pair<Int, Int> {
         val shakeX = if (shakeRemaining > 0) ((tickCount % 2L) * 2L - 1L).toInt() * shakePower else 0
         val shakeY = if (shakeRemaining > 0) (((tickCount / 2) % 2L) * 2L - 1L).toInt() * shakePower else 0
-        return if (scrollLocked) {
-            scrollPixelX + shakeX to scrollPixelY + shakeY
-        } else {
-            shakeX to shakeY
-        }
+        return if (scrollLocked) scrollPixelX + shakeX to scrollPixelY + shakeY
+        else shakeX to shakeY
     }
 
     fun isScrollLocked(): Boolean = scrollLocked
 
-    /** Drains queued triggers for the interpreter (milestone 6). */
     fun drainFiredTriggers(): List<FiredTrigger> {
         val out = mutableListOf<FiredTrigger>()
         while (firedTriggers.poll()?.let(out::add) == true) { /* drain */ }
         return out
     }
 
-    private fun orderedDirection(directions: Set<Direction>): Direction =
-        when {
-            Direction.UP in directions -> Direction.UP
-            Direction.DOWN in directions -> Direction.DOWN
-            Direction.LEFT in directions -> Direction.LEFT
-            else -> Direction.RIGHT
-        }
-
-    private fun tickRoutes() {
-        val route = heroRoute ?: return
-        route.ageFrames++
-        // Hard stop so WaitForMove cannot hang the event forever on a bad step.
-        if (route.ageFrames > project.fps.coerceAtLeast(1) * 8) {
-            heroRoute = null
-            return
-        }
-        if (route.waitFrames > 0) {
-            route.waitFrames--
-            return
-        }
-        // Continue a route movement until its exact requested distance is covered.
-        val ongoing = route.stepDirection
-        if (ongoing != null && route.pixelsRemaining > 0.0) {
-            val beforeX = playerPixelX
-            val beforeY = playerPixelY
-            step(ongoing, route.moveSpeed.coerceAtMost(route.pixelsRemaining))
-            val moved = kotlin.math.abs(playerPixelX - beforeX) + kotlin.math.abs(playerPixelY - beforeY)
-            if (moved <= 0.001) {
-                route.blockedTries++
-                if (route.skipImpossible || route.blockedTries > 8) {
-                    route.blockedTries = 0
-                    route.stepDirection = null
-                    route.pixelsRemaining = 0.0
-                    route.index++
-                }
-            } else {
-                route.blockedTries = 0
-                route.pixelsRemaining -= moved
-                if (route.pixelsRemaining <= 0.001) {
-                    route.stepDirection = null
-                    route.pixelsRemaining = 0.0
-                    route.index++
-                }
-            }
-            if (route.index >= route.steps.size) heroRoute = null
-            return
-        }
-        while (route.index < route.steps.size) {
-            val step = route.steps[route.index]
-            when (step.type) {
-                0 -> startTileStep(route, Direction.DOWN)
-                1 -> startTileStep(route, Direction.LEFT)
-                2 -> startTileStep(route, Direction.RIGHT)
-                3 -> startTileStep(route, Direction.UP)
-                8 -> { facing = Direction.DOWN; route.index++ }
-                9 -> { facing = Direction.LEFT; route.index++ }
-                10 -> { facing = Direction.RIGHT; route.index++ }
-                11 -> { facing = Direction.UP; route.index++ }
-                0x13 -> startTileStep(route, facing) // step forward
-                0x14 -> startTileStep(route, opposite(facing)) // step backward
-                0x1d -> {
-                    route.moveSpeed = ((step.argsU4.firstOrNull() ?: project.heroMoveSpeed) *
-                        PIXELS_PER_FRAME_PER_SPEED_UNIT).coerceAtLeast(0.25)
-                    route.index++
-                }
-                0x1e, 0x1f -> route.index++
-                0x20, 0x21, 0x22, 0x23, 0x24, 0x25 -> route.index++
-                0x26 -> { slipThrough = true; route.index++ }
-                0x27 -> { slipThrough = false; route.index++ }
-                0x28, 0x29, 0x2c -> route.index++
-                0x2d -> route.index++ // opacity (presentation)
-                0x2f -> { // wait N frames
-                    route.waitFrames = step.argsU4.firstOrNull()?.coerceIn(0, 600) ?: 0
-                    route.index++
-                    return
-                }
-                0x30 -> { route.halfTileMovement = true; route.index++ }
-                0x31 -> { route.halfTileMovement = false; route.index++ }
-                else -> route.index++ // unsupported step: skip
-            }
-            if (route.stepDirection != null) return // tile step started
-        }
-        heroRoute = null
-    }
-
-    private fun startTileStep(route: RoutePlayback, direction: Direction) {
-        facing = direction
-        route.blockedTries = 0
-        route.stepDirection = direction
-        route.pixelsRemaining = project.tileSize * if (route.halfTileMovement) 0.5 else 1.0
-    }
-
-    private fun opposite(direction: Direction): Direction = when (direction) {
-        Direction.UP -> Direction.DOWN
-        Direction.DOWN -> Direction.UP
-        Direction.LEFT -> Direction.RIGHT
-        Direction.RIGHT -> Direction.LEFT
-    }
-
-    private fun step(
-        direction: Direction,
-        speedOverride: Double = project.heroMoveSpeed * PIXELS_PER_FRAME_PER_SPEED_UNIT,
-    ) {
-        // Movement is expressed directly in pixels per logical frame.
-        val ts = project.tileSize.toDouble()
-        val speed = speedOverride.coerceAtLeast(0.0)
-        val dx = when (direction) {
-            Direction.LEFT -> -speed
-            Direction.RIGHT -> speed
-            else -> 0.0
-        }
-        val dy = when (direction) {
-            Direction.UP -> -speed
-            Direction.DOWN -> speed
-            else -> 0.0
-        }
-        val targetX = playerPixelX + dx
-        val targetY = playerPixelY + dy
-
-        // Collision: WOLF resolves movement per destination tile, so the
-        // player may rest flush against a blocking tile but never enter it.
-        val destTileX = ((targetX + if (dx > 0) ts - 0.01 else 0.0) / ts).toInt()
-        val destTileY = ((targetY + if (dy > 0) ts - 0.01 else 0.0) / ts).toInt()
-        if (!slipThrough && !walkable(destTileX, destTileY, direction)) {
-            // WOLF's "player touch" trigger fires on the ATTEMPT to enter a tile,
-            // not only after a successful move. Door and exit events are routinely
-            // placed on fully blocked cells (Map089's exit at (30,18) is raw
-            // 204141, blocked on all four sides), so firing only after a
-            // successful move makes those events unreachable: the player can
-            // stand next to the door and press into it forever with nothing
-            // happening. Fire the trigger on the refused attempt instead.
-            // Only fire once per held attempt: the direction stays pressed for
-            // several frames and each refused frame would otherwise restart the
-            // event. The guard clears as soon as the player actually moves.
-            if (!slipThrough) {
-                val key = destTileX to destTileY
-                if (lastRefusedTouch != key) {
-                    lastRefusedTouch = key
-                    fireTriggerAt(destTileX, destTileY, Trigger.PLAYER_TOUCH)
-                }
-            }
-            return
-        }
-
-        playerPixelX = targetX.coerceIn(0.0, (map.width * ts) - ts)
-        playerPixelY = targetY.coerceIn(0.0, (map.height * ts) - ts)
-        lastRefusedTouch = null
-
-        // Crossing into a new tile may fire touch triggers on that event.
-        detectTouchTriggersOnAdjacentTiles()
-    }
-
-    internal fun walkable(tileX: Int, tileY: Int, direction: Direction): Boolean {
-        if (tileX < 0 || tileY < 0 || tileX >= map.width || tileY >= map.height) return false
-        if (noClip) return true
-        val passability = this.passability ?: return true
-        val layer0 = map.layers.firstOrNull() ?: return true
-        val raw = layer0[tileY * map.width + tileX]
-        // Autotiles carry their own passability entries, appended after the
-        // base chip sheet: entry = baseTiles + (autotileIndex). Treating every
-        // autotile as walkable let the player cross trees, flowers and fences
-        // that the editor marks fully blocked (raw 0xF).
-        val entry = if (raw >= 100000) {
-            val autoIndex = raw / 100000 - 1
-            if (autoIndex < 0) return true
-            passability.getOrNull(baseTileCount + autoIndex)
-        } else {
-            passability.getOrNull(raw)
-        } ?: return true
-        return !when (direction) {
-            Direction.UP -> entry.upwardsNotPassable
-            Direction.DOWN -> entry.downwardsNotPassable
-            Direction.LEFT -> entry.leftwardsNotPassable
-            Direction.RIGHT -> entry.rightwardsNotPassable
-        }
-    }
-
-    /** Events occupying a tile adjacent to the player in the faced direction. */
-    internal fun eventAt(tileX: Int, tileY: Int): MapFile.MapEvent? =
-        map.events.firstOrNull { it.x == tileX && it.y == tileY }
+    // ---- Event pages ----------------------------------------------------
 
     internal fun activePage(event: MapFile.MapEvent): MapFile.Page? =
         event.pages.lastOrNull { page -> pageConditionsMet(page) }
 
+    private fun activePageIndex(event: MapFile.MapEvent): Int =
+        event.pages.indexOfLast { page -> pageConditionsMet(page) }
+
     /**
-     * Page availability: slots with clear low flags (including the 0x20 "none"
-     * marker) always pass. Enabled slots compare [triggerVariables] against
-     * [triggerValues] using the shared variable store when present.
+     * Re-evaluates active pages. A page change re-arms autorun, restarts
+     * autonomous movement and re-applies page appearance options; the
+     * event keeps its current position.
      */
+    private fun refreshEventPages(initial: Boolean = false) {
+        for (ea in eventActors) {
+            val index = activePageIndex(ea.event)
+            if (!initial && index == ea.pageIndex) continue
+            ea.pageIndex = index
+            ea.page = ea.event.pages.getOrNull(index)
+            ea.cooldown = 0
+            ea.customRouteDone = false
+            if (ea.actor.route?.commandRoute != true) ea.actor.route = null
+            ea.actor.moving = false
+            val page = ea.page
+            if (page != null) {
+                val options = page.route.behaviorOptionsRaw
+                ea.actor.slipThrough = options and BEHAVIOR_SLIP_THROUGH != 0
+                ea.actor.aboveHero = options and BEHAVIOR_ABOVE_HERO != 0
+                ea.actor.fixedDirection = options and BEHAVIOR_FIXED_DIRECTION != 0
+                ea.actor.opacity = page.graphicOpacity.coerceIn(0, 255)
+                ea.actor.facing = directionOfRow(page.graphicRow)
+            }
+            // Autorun re-arms when its page deactivates or changes.
+            if (completedAutoruns[ea.event.eventId] != index) {
+                completedAutoruns.remove(ea.event.eventId)
+            }
+        }
+    }
+
+    private fun directionOfRow(row: Int): Direction = when (row) {
+        1 -> Direction.LEFT
+        2 -> Direction.RIGHT
+        3 -> Direction.UP
+        else -> Direction.DOWN
+    }
+
     internal fun pageConditionsMet(page: MapFile.Page): Boolean {
         for (i in page.triggerSwitchesRaw.indices) {
             val sw = page.triggerSwitchesRaw[i]
-            // wolfrpg-map-parser: low nibble enables the slot (0 = unused,
-            // including the common 0x20 filler); high nibble is CompareOperator.
             if ((sw and 0x0F) == 0) continue
             val rawVar = page.triggerVariables.getOrNull(i) ?: continue
             val expected = page.triggerValues.getOrNull(i) ?: 0
@@ -480,7 +511,7 @@ class WolfGameEngine(
                 4 -> actual < expected
                 5 -> actual != expected
                 6 -> (actual and expected) != 0
-                else -> true
+                else -> false
             }
             if (!ok) return false
         }
@@ -488,87 +519,538 @@ class WolfGameEngine(
     }
 
     private fun decodePageVarRef(raw: Int): Int = when (raw) {
+        // Same banks the interpreter writes, so page conditions see the
+        // values scripts actually set (CSelf and 9M system vars included).
         in 2_000_000..2_999_999 -> raw - 2_000_000
-        in 1_000_000..1_999_999 -> raw // system/self ids used as-is
+        in 8_000_000..8_999_999 -> -(raw - 8_000_000) - 1
+        in 9_000_000..9_999_999 -> -(raw - 9_000_000) - 1_000_000
+        in 1_600_000..1_699_999 -> -1_000_000 - (raw - 1_600_000)
         else -> raw
+    }
+
+    // ---- Autonomous movement ---------------------------------------------
+
+    private fun tickAutonomous(ea: EventActor) {
+        val page = ea.page ?: return
+        val route = page.route
+        if (route.moveRouteMode == 0) return
+        if (ea.cooldown > 0) {
+            ea.cooldown--
+            return
+        }
+        when (route.moveRouteMode) {
+            1 -> { // Custom route authored on the page.
+                if (ea.customRouteDone || route.steps.isEmpty()) return
+                ea.actor.route = RoutePlayback(
+                    steps = route.steps,
+                    skipImpossible = route.routeOptionsRaw and ROUTE_SKIP_IMPOSSIBLE != 0,
+                    repeat = route.routeOptionsRaw and ROUTE_REPEAT != 0,
+                    commandRoute = false,
+                    pauseAfterStepFrames = pauseFrames(route.moveFrequency),
+                    moveSpeed = routeSpeed(route.moveSpeed),
+                    halfTileMovement = route.behaviorOptionsRaw and BEHAVIOR_HALF_STEP != 0,
+                )
+            }
+            2 -> startAutonomousStep(ea, randomDirection())
+            3 -> { // Toward hero; far away it wanders (editor manual).
+                val ts = project.tileSize.toDouble()
+                val dxTiles = floor(hero.pixelX / ts).toInt() - floor(ea.actor.pixelX / ts).toInt()
+                val dyTiles = floor(hero.pixelY / ts).toInt() - floor(ea.actor.pixelY / ts).toInt()
+                if (maxOf(abs(dxTiles), abs(dyTiles)) > 8 || (dxTiles == 0 && dyTiles == 0)) {
+                    startAutonomousStep(ea, randomDirection())
+                } else {
+                    val primary = if (abs(dxTiles) >= abs(dyTiles) && dxTiles != 0) {
+                        if (dxTiles > 0) Direction.RIGHT else Direction.LEFT
+                    } else {
+                        if (dyTiles > 0) Direction.DOWN else Direction.UP
+                    }
+                    startAutonomousStep(ea, primary)
+                }
+            }
+        }
+    }
+
+    private fun startAutonomousStep(ea: EventActor, direction: Direction) {
+        val route = ea.page!!.route
+        ea.actor.route = RoutePlayback(
+            steps = listOf(MoveRoute.Step(stepTypeOf(direction), IntArray(0), IntArray(0))),
+            skipImpossible = true,
+            repeat = false,
+            commandRoute = false,
+            pauseAfterStepFrames = 0,
+            moveSpeed = routeSpeed(route.moveSpeed),
+            halfTileMovement = route.behaviorOptionsRaw and BEHAVIOR_HALF_STEP != 0,
+        )
+    }
+
+    private fun randomDirection(): Direction =
+        Direction.entries[random.nextInt(Direction.entries.size)]
+
+    private fun stepTypeOf(direction: Direction): Int = when (direction) {
+        Direction.DOWN -> 0
+        Direction.LEFT -> 1
+        Direction.RIGHT -> 2
+        Direction.UP -> 3
+    }
+
+    // ---- Move routes ------------------------------------------------------
+
+    private fun tickActorRoute(actor: Actor, isHero: Boolean) {
+        actor.moving = false
+        val route = actor.route ?: return
+        if (route.waitFrames > 0) {
+            route.waitFrames--
+            return
+        }
+        if (route.remainingPx > 0.0) {
+            val diagonal = route.dirX != 0 && route.dirY != 0
+            val perAxis = route.moveSpeed * if (diagonal) 0.7071 else 1.0
+            val distance = minOf(perAxis, route.remainingPx)
+            val beforeX = actor.pixelX
+            val beforeY = actor.pixelY
+            val moved = tryMove(actor, isHero, route.dirX, route.dirY, distance)
+            if (moved <= 0.001) {
+                route.blockedFrames++
+                val giveUpAfter = when {
+                    route.skipImpossible -> 2
+                    route.commandRoute -> project.fps.coerceAtLeast(1) * 3
+                    else -> project.fps.coerceAtLeast(1) * 10
+                }
+                if (route.blockedFrames > giveUpAfter) {
+                    route.blockedFrames = 0
+                    route.remainingPx = 0.0
+                    route.index++
+                    finishStep(actor, route)
+                }
+            } else {
+                route.blockedFrames = 0
+                actor.moving = true
+                actor.walkFrames++
+                route.remainingPx -= maxOf(abs(actor.pixelX - beforeX), abs(actor.pixelY - beforeY))
+                if (route.remainingPx <= 0.001) {
+                    route.remainingPx = 0.0
+                    route.index++
+                    finishStep(actor, route)
+                }
+            }
+            return
+        }
+        // Consume instant steps until a tile step starts or the route ends.
+        var guard = 0
+        while (route.index < route.steps.size && guard++ < 256) {
+            val step = route.steps[route.index]
+            val arg = step.argsU4.firstOrNull() ?: step.argsU1.firstOrNull() ?: 0
+            when (step.type) {
+                0 -> startTileStep(actor, route, 0, 1)
+                1 -> startTileStep(actor, route, -1, 0)
+                2 -> startTileStep(actor, route, 1, 0)
+                3 -> startTileStep(actor, route, 0, -1)
+                // Diagonal order follows the editor's move list.
+                4 -> startTileStep(actor, route, -1, 1)
+                5 -> startTileStep(actor, route, 1, 1)
+                6 -> startTileStep(actor, route, -1, -1)
+                7 -> startTileStep(actor, route, 1, -1)
+                8 -> { turn(actor, Direction.DOWN); route.index++ }
+                9 -> { turn(actor, Direction.LEFT); route.index++ }
+                10 -> { turn(actor, Direction.RIGHT); route.index++ }
+                11 -> { turn(actor, Direction.UP); route.index++ }
+                12 -> { turn(actor, Direction.DOWN); route.index++ }
+                13 -> { turn(actor, Direction.DOWN); route.index++ }
+                14 -> { turn(actor, Direction.UP); route.index++ }
+                15 -> { turn(actor, Direction.UP); route.index++ }
+                // 16..18 and 24..26 are inferred from the editor's route
+                // command list order; not yet verified against a deployment.
+                16 -> startTileStep(actor, route, randomDirection())
+                17 -> startTileStep(actor, route, towardHero(actor, flee = false))
+                18 -> startTileStep(actor, route, towardHero(actor, flee = true))
+                0x13 -> startTileStep(actor, route, actor.facing)
+                0x14 -> startTileStep(actor, route, opposite(actor.facing))
+                21 -> { jump(actor, step); route.index++ }
+                22 -> startTileStep(actor, route, towardEvent(actor, arg))
+                23 -> startTileStep(actor, route, towardPosition(
+                    actor,
+                    step.argsU4.getOrNull(0) ?: 0,
+                    step.argsU4.getOrNull(1) ?: 0,
+                ))
+                24 -> { turn(actor, randomDirection()); route.index++ }
+                25 -> { turn(actor, towardHero(actor, flee = false)); route.index++ }
+                26 -> { turn(actor, towardHero(actor, flee = true)); route.index++ }
+                27 -> { turn(actor, opposite(actor.facing)); route.index++ }
+                0x1d -> { route.moveSpeed = routeSpeed(arg); route.index++ }
+                0x26 -> { actor.slipThrough = true; route.index++ }
+                0x27 -> { actor.slipThrough = false; route.index++ }
+                40 -> { actor.aboveHero = true; route.index++ }
+                41 -> { actor.aboveHero = false; route.index++ }
+                0x2d -> { actor.opacity = arg.coerceIn(0, 255); route.index++ }
+                0x2f -> {
+                    route.waitFrames = arg.coerceIn(0, 3600)
+                    route.index++
+                    return
+                }
+                0x30 -> { route.halfTileMovement = true; route.index++ }
+                0x31 -> { route.halfTileMovement = false; route.index++ }
+                else -> route.index++ // graphic/sound/variable steps: not applied yet
+            }
+            if (route.remainingPx > 0.0) return
+        }
+        if (route.index >= route.steps.size) {
+            if (route.repeat && route.steps.isNotEmpty()) {
+                route.index = 0
+            } else {
+                actor.route = null
+            }
+        }
+    }
+
+    private fun finishStep(actor: Actor, route: RoutePlayback) {
+        if (route.index >= route.steps.size) {
+            if (route.repeat && route.steps.isNotEmpty()) {
+                route.index = 0
+            } else {
+                actor.route = null
+                return
+            }
+        }
+        if (route.pauseAfterStepFrames > 0) route.waitFrames = route.pauseAfterStepFrames
+    }
+
+    private fun turn(actor: Actor, direction: Direction) {
+        if (!actor.fixedDirection) actor.facing = direction
+    }
+
+    private fun startTileStep(actor: Actor, route: RoutePlayback, direction: Direction) =
+        startTileStep(actor, route, dxOf(direction), dyOf(direction))
+
+    private fun startTileStep(actor: Actor, route: RoutePlayback, dirX: Int, dirY: Int) {
+        if (dirX == 0 && dirY == 0) {
+            route.index++
+            return
+        }
+        if (!actor.fixedDirection) {
+            actor.facing = when {
+                dirY > 0 && dirX == 0 -> Direction.DOWN
+                dirY < 0 && dirX == 0 -> Direction.UP
+                dirX < 0 -> Direction.LEFT
+                else -> Direction.RIGHT
+            }
+        }
+        route.dirX = dirX
+        route.dirY = dirY
+        route.blockedFrames = 0
+        route.remainingPx = project.tileSize * if (route.halfTileMovement) 0.5 else 1.0
+    }
+
+    private fun towardHero(actor: Actor, flee: Boolean): Direction {
+        val ts = project.tileSize.toDouble()
+        val dx = floor(hero.pixelX / ts).toInt() - floor(actor.pixelX / ts).toInt()
+        val dy = floor(hero.pixelY / ts).toInt() - floor(actor.pixelY / ts).toInt()
+        val toward = when {
+            dx == 0 && dy == 0 -> actor.facing
+            abs(dx) >= abs(dy) && dx != 0 -> if (dx > 0) Direction.RIGHT else Direction.LEFT
+            else -> if (dy > 0) Direction.DOWN else Direction.UP
+        }
+        return if (flee) opposite(toward) else toward
+    }
+
+    private fun towardEvent(actor: Actor, eventId: Int): Direction {
+        val target = eventActors.firstOrNull { it.event.eventId == eventId }?.actor
+            ?: return actor.facing
+        val ts = project.tileSize.toDouble()
+        val dx = floor(target.pixelX / ts).toInt() - floor(actor.pixelX / ts).toInt()
+        val dy = floor(target.pixelY / ts).toInt() - floor(actor.pixelY / ts).toInt()
+        return when {
+            dx == 0 && dy == 0 -> actor.facing
+            abs(dx) >= abs(dy) && dx != 0 -> if (dx > 0) Direction.RIGHT else Direction.LEFT
+            else -> if (dy > 0) Direction.DOWN else Direction.UP
+        }
+    }
+
+    private fun towardPosition(actor: Actor, tileX: Int, tileY: Int): Direction {
+        val ts = project.tileSize.toDouble()
+        val dx = tileX - floor(actor.pixelX / ts).toInt()
+        val dy = tileY - floor(actor.pixelY / ts).toInt()
+        return when {
+            dx == 0 && dy == 0 -> actor.facing
+            abs(dx) >= abs(dy) && dx != 0 -> if (dx > 0) Direction.RIGHT else Direction.LEFT
+            else -> if (dy > 0) Direction.DOWN else Direction.UP
+        }
+    }
+
+    private fun jump(actor: Actor, step: MoveRoute.Step) {
+        val ts = project.tileSize.toDouble()
+        val dx = step.argsU4.getOrNull(0) ?: 0
+        val dy = step.argsU4.getOrNull(1) ?: 0
+        val destX = floor(actor.pixelX / ts).toInt() + dx
+        val destY = floor(actor.pixelY / ts).toInt() + dy
+        if (destX !in 0 until map.width || destY !in 0 until map.height) return
+        actor.pixelX = destX * ts
+        actor.pixelY = destY * ts
+    }
+
+    private fun opposite(direction: Direction): Direction = when (direction) {
+        Direction.UP -> Direction.DOWN
+        Direction.DOWN -> Direction.UP
+        Direction.LEFT -> Direction.RIGHT
+        Direction.RIGHT -> Direction.LEFT
+    }
+
+    private fun dxOf(direction: Direction): Int = when (direction) {
+        Direction.LEFT -> -1
+        Direction.RIGHT -> 1
+        else -> 0
+    }
+
+    private fun dyOf(direction: Direction): Int = when (direction) {
+        Direction.UP -> -1
+        Direction.DOWN -> 1
+        else -> 0
+    }
+
+    private fun orderedDirection(directions: Set<Direction>): Direction = when {
+        Direction.UP in directions -> Direction.UP
+        Direction.DOWN in directions -> Direction.DOWN
+        Direction.LEFT in directions -> Direction.LEFT
+        else -> Direction.RIGHT
+    }
+
+    // ---- Movement and collision -------------------------------------------
+
+    /**
+     * Attempts to move [actor] by [distance] px per axis. Returns the
+     * per-axis distance actually moved (0 when blocked).
+     */
+    private fun tryMove(actor: Actor, isHero: Boolean, dirX: Int, dirY: Int, distance: Double): Double {
+        if (distance <= 0.0 || (dirX == 0 && dirY == 0)) return 0.0
+        val ts = project.tileSize.toDouble()
+        val targetX = actor.pixelX + dirX * distance
+        val targetY = actor.pixelY + dirY * distance
+        val destTileX = when {
+            dirX > 0 -> floor((targetX + ts - 0.01) / ts).toInt()
+            dirX < 0 -> floor(targetX / ts).toInt()
+            else -> floor(actor.pixelX / ts).toInt()
+        }
+        val destTileY = when {
+            dirY > 0 -> floor((targetY + ts - 0.01) / ts).toInt()
+            dirY < 0 -> floor(targetY / ts).toInt()
+            else -> floor(actor.pixelY / ts).toInt()
+        }
+        val currentTileX = floor(actor.pixelX / ts).toInt()
+        val currentTileY = floor(actor.pixelY / ts).toInt()
+        val slip = actor.slipThrough || (isHero && noClip)
+        if (!slip && (destTileX != currentTileX || destTileY != currentTileY)) {
+            val terrainOk = when {
+                dirX != 0 && dirY != 0 ->
+                    walkable(destTileX, destTileY, if (dirX > 0) Direction.RIGHT else Direction.LEFT) &&
+                        walkable(destTileX, destTileY, if (dirY > 0) Direction.DOWN else Direction.UP) &&
+                        walkable(destTileX, currentTileY, if (dirX > 0) Direction.RIGHT else Direction.LEFT) &&
+                        walkable(currentTileX, destTileY, if (dirY > 0) Direction.DOWN else Direction.UP)
+                dirX != 0 -> walkable(destTileX, destTileY, if (dirX > 0) Direction.RIGHT else Direction.LEFT)
+                else -> walkable(destTileX, destTileY, if (dirY > 0) Direction.DOWN else Direction.UP)
+            }
+            if (!terrainOk || occupied(destTileX, destTileY, self = actor)) {
+                if (isHero) onHeroRefused(destTileX, destTileY)
+                return 0.0
+            }
+        }
+        actor.pixelX = targetX.coerceIn(0.0, ((map.width - 1) * ts).coerceAtLeast(0.0))
+        actor.pixelY = targetY.coerceIn(0.0, ((map.height - 1) * ts).coerceAtLeast(0.0))
+        if (isHero) {
+            lastRefusedTouch = null
+            hero.moving = true
+            hero.walkFrames++
+        }
+        return distance
+    }
+
+    /** Solid events (visible graphic, not slip-through/above-hero) block tiles. */
+    private fun occupied(tileX: Int, tileY: Int, self: Actor): Boolean {
+        val ts = project.tileSize.toDouble()
+        if (self !== hero &&
+            floor(hero.pixelX / ts).toInt() == tileX &&
+            floor(hero.pixelY / ts).toInt() == tileY
+        ) return true
+        return eventActors.any { ea ->
+            ea.actor !== self && ea.page != null && isSolid(ea) &&
+                floor(ea.actor.pixelX / ts).toInt() == tileX &&
+                floor(ea.actor.pixelY / ts).toInt() == tileY
+        }
+    }
+
+    private fun isSolid(ea: EventActor): Boolean {
+        val page = ea.page ?: return false
+        if (ea.actor.slipThrough || ea.actor.aboveHero || ea.actor.opacity <= 0) return false
+        return page.graphicFile.isNotBlank() || page.graphicChipId > 0
+    }
+
+    private fun onHeroRefused(destTileX: Int, destTileY: Int) {
+        // Player-touch fires on the attempt to enter (doors on blocked
+        // cells), once per held attempt. Event-touch repeats while the
+        // hero keeps pressing into the event.
+        val key = destTileX to destTileY
+        if (lastRefusedTouch != key) {
+            lastRefusedTouch = key
+            fireTriggerAt(destTileX, destTileY, Trigger.PLAYER_TOUCH)
+        }
+        fireTriggerAt(destTileX, destTileY, Trigger.EVENT_TOUCH)
+    }
+
+    /**
+     * Passability entry deciding a cell (with its effective raw chip, after
+     * 242 overwrites), top layer first; null = no entry.
+     */
+    private fun entryAt(tileX: Int, tileY: Int): Pair<TileSetData.Passability, Int>? {
+        val entries = passability ?: return null
+        for (layerIndex in map.layers.indices.reversed()) {
+            val raw = chipState.chipAt(
+                layerIndex, tileX, tileY,
+                map.layers[layerIndex][tileY * map.width + tileX],
+            )
+            if (raw == 0 && layerIndex > 0) continue // empty upper cell
+            val entry = if (raw >= 100000) {
+                val autoIndex = raw / 100000 - 1
+                if (autoIndex < 0) continue
+                entries.getOrNull(baseTileCount + autoIndex)
+            } else {
+                entries.getOrNull(raw)
+            } ?: continue
+            if (entry.downArrow && layerIndex > 0) continue // defer to lower layer
+            return entry to raw
+        }
+        return null
+    }
+
+    internal fun walkable(tileX: Int, tileY: Int, direction: Direction): Boolean {
+        if (tileX < 0 || tileY < 0 || tileX >= map.width || tileY >= map.height) return false
+        if (noClip) return true
+        val (entry, raw) = entryAt(tileX, tileY) ?: return true
+        if (entry.counterEnabled) return false
+        // 240 settings replace the entry's direction bits wholesale. Chip
+        // numbers 0..15 name autotile slots; 16+ name base chips directly.
+        val chipNumber = if (raw >= 100000) raw / 100000 - 1 else raw
+        chipState.chipSettings[chipNumber]?.let { bits ->
+            return !when (direction) {
+                Direction.DOWN -> bits and 0x01 != 0
+                Direction.LEFT -> bits and 0x02 != 0
+                Direction.RIGHT -> bits and 0x04 != 0
+                Direction.UP -> bits and 0x08 != 0
+            }
+        }
+        if (entry.quarterTile) {
+            // Entry-side quarters must both be passable.
+            return when (direction) {
+                Direction.RIGHT -> entry.topLeftPassable && entry.bottomLeftPassable
+                Direction.LEFT -> entry.topRightPassable && entry.bottomRightPassable
+                Direction.DOWN -> entry.topLeftPassable && entry.topRightPassable
+                Direction.UP -> entry.bottomLeftPassable && entry.bottomRightPassable
+            }
+        }
+        return !when (direction) {
+            Direction.UP -> entry.upwardsNotPassable
+            Direction.DOWN -> entry.downwardsNotPassable
+            Direction.LEFT -> entry.leftwardsNotPassable
+            Direction.RIGHT -> entry.rightwardsNotPassable
+        }
+    }
+
+    internal fun isCounterTile(tileX: Int, tileY: Int): Boolean {
+        if (tileX !in 0 until map.width || tileY !in 0 until map.height) return false
+        return entryAt(tileX, tileY)?.first?.counterEnabled == true
+    }
+
+    internal fun eventAt(tileX: Int, tileY: Int): MapFile.MapEvent? {
+        val ts = project.tileSize.toDouble()
+        return eventActors.firstOrNull {
+            floor(it.actor.pixelX / ts).toInt() == tileX &&
+                floor(it.actor.pixelY / ts).toInt() == tileY
+        }?.event
+    }
+
+    // ---- Triggers ----------------------------------------------------------
+
+    private fun areaContains(ea: EventActor, tileX: Int, tileY: Int): Boolean {
+        val page = ea.page ?: return false
+        val ts = project.tileSize.toDouble()
+        val ex = floor(ea.actor.pixelX / ts).toInt()
+        val ey = floor(ea.actor.pixelY / ts).toInt()
+        return abs(tileX - ex) <= page.rangeExtensionX.coerceAtLeast(0) &&
+            abs(tileY - ey) <= page.rangeExtensionY.coerceAtLeast(0)
+    }
+
+    private fun triggerMatches(page: MapFile.Page, trigger: Trigger): Boolean = when (trigger) {
+        Trigger.CONFIRM_KEY -> page.triggerCondition == 0
+        Trigger.PLAYER_TOUCH -> page.triggerCondition == 3
+        Trigger.EVENT_TOUCH -> page.triggerCondition == 4
+        else -> false
+    }
+
+    /** Fires the first matching event whose trigger area covers the tile. */
+    private fun fireTriggerAt(tileX: Int, tileY: Int, trigger: Trigger): Boolean {
+        if (tileX !in 0 until map.width || tileY !in 0 until map.height) return false
+        val ea = eventActors.firstOrNull { ea ->
+            ea.page?.let { triggerMatches(it, trigger) } == true && areaContains(ea, tileX, tileY)
+        } ?: return false
+        firedTriggers.add(FiredTrigger(ea.event.eventId, ea.page!!, trigger))
+        return true
     }
 
     private fun checkActionTrigger() {
         if (!confirmPressedThisTick) return
-        val ts = project.tileSize.toDouble()
-        val standX = (playerPixelX / ts).toInt()
-        val standY = (playerPixelY / ts).toInt()
-        // Title menus place options under the cursor/hero; field events are
-        // usually faced. Try standing tile first, then the faced neighbor.
-        fireTriggerAt(standX, standY, Trigger.CONFIRM_KEY)
-        val tx = standX + when (facing) {
-            Direction.LEFT -> -1
-            Direction.RIGHT -> 1
-            else -> 0
-        }
-        val ty = standY + when (facing) {
-            Direction.UP -> -1
-            Direction.DOWN -> 1
-            else -> 0
-        }
-        if (tx != standX || ty != standY) {
-            fireTriggerAt(tx, ty, Trigger.CONFIRM_KEY)
+        val pos = position()
+        // Standing tile first (menus place options under the hero), then the
+        // faced tile, then through a counter chip to the tile beyond it.
+        if (fireTriggerAt(pos.tileX, pos.tileY, Trigger.CONFIRM_KEY)) return
+        val facedX = pos.tileX + dxOf(hero.facing)
+        val facedY = pos.tileY + dyOf(hero.facing)
+        if (fireTriggerAt(facedX, facedY, Trigger.CONFIRM_KEY)) return
+        if (isCounterTile(facedX, facedY)) {
+            fireTriggerAt(facedX + dxOf(hero.facing), facedY + dyOf(hero.facing), Trigger.CONFIRM_KEY)
         }
     }
 
-    private fun detectTouchTriggersOnAdjacentTiles() {
-        val ts = project.tileSize.toDouble()
-        val tx = (playerPixelX / ts).toInt()
-        val ty = (playerPixelY / ts).toInt()
-        for ((dx, dy, trigger) in listOf(
-            Triple(-1, 0, Trigger.EVENT_TOUCH),
-            Triple(1, 0, Trigger.EVENT_TOUCH),
-            Triple(0, -1, Trigger.EVENT_TOUCH),
-            Triple(0, 1, Trigger.EVENT_TOUCH),
-            Triple(0, 0, Trigger.PLAYER_TOUCH),
-        )) {
-            fireTriggerAt(tx + dx, ty + dy, trigger)
+    private fun detectTouchTriggers() {
+        val pos = position()
+        // Player touch: entry edge into the trigger area only.
+        val nowInside = HashSet<Int>()
+        for (ea in eventActors) {
+            val page = ea.page ?: continue
+            if (page.triggerCondition == 3 && areaContains(ea, pos.tileX, pos.tileY)) {
+                nowInside.add(ea.event.eventId)
+                if (ea.event.eventId !in insidePlayerTouch) {
+                    firedTriggers.add(FiredTrigger(ea.event.eventId, page, Trigger.PLAYER_TOUCH))
+                }
+            }
+            // Event touch: overlap, repeating while the overlap holds.
+            if (page.triggerCondition == 4 && areaContains(ea, pos.tileX, pos.tileY)) {
+                firedTriggers.add(FiredTrigger(ea.event.eventId, page, Trigger.EVENT_TOUCH))
+            }
         }
+        insidePlayerTouch.clear()
+        insidePlayerTouch.addAll(nowInside)
     }
 
-    private fun detectStandingTriggers(@Suppress("UNUSED_PARAMETER") ignored: Trigger) {
-        // Parallel pages may re-fire while active. Autorun pages run one at a
-        // time and only once; marking happens when the host starts them so a
-        // later autorun is not discarded by draining siblings early.
+    private fun detectStandingTriggers() {
         var autorunQueued = firedTriggers.any { it.trigger == Trigger.AUTORUN }
-        for (event in map.events) {
-            val page = activePage(event) ?: continue
+        for (ea in eventActors) {
+            val page = ea.page ?: continue
             when (page.triggerCondition) {
                 1 -> {
-                    if (!autorunQueued && event.eventId !in completedAutoruns) {
-                        firedTriggers.add(FiredTrigger(event.eventId, page, Trigger.AUTORUN))
+                    if (!autorunQueued && completedAutoruns[ea.event.eventId] != ea.pageIndex) {
+                        firedTriggers.add(FiredTrigger(ea.event.eventId, page, Trigger.AUTORUN))
                         autorunQueued = true
                     }
                 }
-                2 -> firedTriggers.add(FiredTrigger(event.eventId, page, Trigger.PARALLEL))
+                2 -> firedTriggers.add(FiredTrigger(ea.event.eventId, page, Trigger.PARALLEL))
             }
         }
     }
 
     /** Records that an autorun event has been started by the host. */
     fun markAutorunStarted(eventId: Int) {
-        completedAutoruns.add(eventId)
+        val ea = eventActors.firstOrNull { it.event.eventId == eventId } ?: return
+        completedAutoruns[eventId] = ea.pageIndex
     }
 
-    private fun fireTriggerAt(tileX: Int, tileY: Int, trigger: Trigger) {
-        if (tileX < 0 || tileY < 0 || tileX >= map.width || tileY >= map.height) return
-        val event = eventAt(tileX, tileY) ?: return
-        val page = activePage(event) ?: return
-        val matches = when (trigger) {
-            Trigger.CONFIRM_KEY -> page.triggerCondition == 0
-            Trigger.PLAYER_TOUCH -> page.triggerCondition == 3
-            Trigger.EVENT_TOUCH -> page.triggerCondition == 4
-            else -> false
-        }
-        if (matches) firedTriggers.add(FiredTrigger(event.eventId, page, trigger))
-    }
-
-    /** Applies a queued transfer result; used by tests and the future interpreter. */
+    /** Applies a queued transfer result; used by tests and the interpreter. */
     internal fun queueTransfer(mapId: Int, tileX: Int, tileY: Int) {
         pendingTransfer = mapId to (tileX to tileY)
     }

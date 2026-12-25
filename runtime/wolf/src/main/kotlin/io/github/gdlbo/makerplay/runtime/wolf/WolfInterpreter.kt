@@ -28,7 +28,11 @@ class WolfInterpreter(
     sharedVariables: MutableMap<Int, Int>? = null,
     sharedStrings: MutableMap<Int, String>? = null,
     private val fps: Int = 60,
+    randomSeed: Int = DEFAULT_RANDOM_SEED,
 ) {
+    /** LCG state for 121 random / 8M random refs; identical in the Rust mirror. */
+    var randomState: Int = if (randomSeed == 0) DEFAULT_RANDOM_SEED else randomSeed
+
     interface Host {
         fun database(): WolfDatabase? = null
 
@@ -37,6 +41,11 @@ class WolfInterpreter(
 
         /** Shows a choice window; call [choose] with the selected option index. */
         fun onChoices(options: List<String>)
+
+        /** Force Close Message (105) dismissed the message window. */
+        fun onMessageClosed() {}
+        /** 105 from a parallel runner: close the main event's window. */
+        fun onForceCloseMessage() { onMessageClosed() }
 
         /** Expand escape tags in message / choice text before presentation. */
         fun expandText(text: String): String = text
@@ -52,6 +61,15 @@ class WolfInterpreter(
 
         /** Player transfer request; the engine applies it after the event ends. */
         fun onTeleport(mapId: Int, tileX: Int, tileY: Int) {}
+
+        /**
+         * Location move with an explicit target: -2 hero, -1 calling event,
+         * >= 0 map event id, -3..-7 party members. Default keeps the legacy
+         * hero-only behaviour for hosts that do not implement targets.
+         */
+        fun onTeleportTarget(mapId: Int, tileX: Int, tileY: Int, target: Int) {
+            if (target == -2) onTeleport(mapId, tileX, tileY)
+        }
 
         /** Save/load hooks; return true when the operation succeeded. */
         fun onSave(slot: Int): Boolean = true
@@ -73,7 +91,8 @@ class WolfInterpreter(
         fun onKeyWait(command: EventCommand): Boolean = true
 
         /** InputKey poll (123): currently-pressed WOLF key id, 0 = none.
-         *  WOLF ids: 1 up, 2 down, 3 left, 4 right, 5 decide, 6 cancel, 7 shift. */
+         *  Ids as published by the backend mapping: 8 up, 2 down, 4 left,
+         *  6 right, 10 confirm, 11 cancel, 7 shift, 17 menu, 20 pointer. */
         fun onKeyPoll(): Int = 0
 
         /** Clears a one-shot key latch after a waiting InputKey accepts it. */
@@ -82,6 +101,11 @@ class WolfInterpreter(
         /** Input gating (125 auto input, 126 ban/unban). */
         fun onAutoInput(command: EventCommand) {}
         fun onBanInput(banned: Boolean) {}
+
+        /** Full 126 command; the default collapses it to the legacy flag. */
+        fun onBanInputCommand(command: EventCommand) {
+            onBanInput(command.params.firstOrNull() != 0)
+        }
 
         /** Event movement (201 move, 202 wait-for-move poll). */
         fun onMove(command: EventCommand) {}
@@ -126,7 +150,23 @@ class WolfInterpreter(
 
     sealed class Blocking {
         data class Message(val text: String) : Blocking()
-        data class Choices(val options: List<String>) : Blocking()
+        data class Choices(
+            val options: List<String>,
+            /** Original 102 position of each visible option (blanks filtered). */
+            val optionPositions: List<Int> = options.indices.toList(),
+            /** Cancel behaviour from the 102 options word. */
+            val cancelMode: Int = CANCEL_SEPARATE,
+            val cancelChoice: Int = -1,
+            val leftCase: Boolean = false,
+            val rightCase: Boolean = false,
+            val forceExitCase: Boolean = false,
+        ) : Blocking() {
+            companion object {
+                const val CANCEL_SEPARATE = 0
+                const val CANCEL_NONE = 1
+                const val CANCEL_CHOICE = 2
+            }
+        }
         data class Wait(val remainingTicks: Int, val deadlineElapsedMs: Long = 0L) : Blocking()
         data class KeyWait(val command: EventCommand) : Blocking()
         data class MoveWait(val command: EventCommand) : Blocking()
@@ -170,11 +210,19 @@ class WolfInterpreter(
         /** Parallel pages/CEs must not stall the frame; they resume next tick. */
         const val MAX_PARALLEL_COMMANDS_PER_TICK = 4_000
 
+        /** Longest single Wait: ten minutes at 60 fps (movie-length waits). */
+        const val MAX_WAIT_FRAMES = 36_000
+
         /** Commands that open a skippable body closed by 499. */
         val BRANCH_OPENERS = setOf(111, 112, 170, 176, 179, 401, 402, 420, 421)
 
         /** Case headers of a condition/choice branch (401 family). */
         val CASE_HEADERS = setOf(401, 402, 420, 421)
+
+        const val DEFAULT_RANDOM_SEED = 123456789
+        private const val EXTRA_LEFT = -2
+        private const val EXTRA_RIGHT = -3
+        private const val EXTRA_FORCE = -4
 
         /** Decoded keys for CSelf 1600000..1600099 (see decodeVariableRef). */
         val SELF_VAR_KEYS = (-1_000_000 downTo -1_000_099).toSet()
@@ -182,6 +230,8 @@ class WolfInterpreter(
 
     private var pendingChoiceTargets: List<Pair<Int, Boolean>> = emptyList() // (jumpOffset, isCancel)
     private var pendingChoiceCancel = false
+    private var pendingChoiceCancelMode = Blocking.Choices.CANCEL_SEPARATE
+    private var pendingChoiceExtra = 0
 
     /** Result of the most recent 102 choice, for inline 401/402/420/421 cases. */
     private var lastChoiceIndex = -1
@@ -283,21 +333,88 @@ class WolfInterpreter(
         if (blocking is Blocking.Message) blocking = null
     }
 
-    /** Selects a choice option (0-based host index); out-of-range selects cancel. */
+    /** Force-closes this runner's message/choice window (105 from parallel). */
+    fun forceCloseWindow(): Boolean = when (blocking) {
+        is Blocking.Message -> {
+            blocking = null
+            true
+        }
+        is Blocking.Choices -> forceExitChoice()
+        else -> false
+    }
+
+    /** Ends this run immediately (return to title / end game / load). */
+    fun stopRun() {
+        frames.clear()
+        loops.clear()
+        blocking = null
+        finished = true
+    }
+
+    /** Selects a visible choice option (0-based host index). */
     fun choose(index: Int) {
         val choices = blocking as? Blocking.Choices ?: return
+        if (index < 0 || index >= choices.options.size) {
+            cancelChoice()
+            return
+        }
+        val position = choices.optionPositions.getOrElse(index) { index }
+        finishChoice(position, cancel = false)
+    }
+
+    /**
+     * Cancel key on a choice window. Returns false when the 102 command
+     * forbids cancelling, so the host keeps the window open.
+     */
+    fun cancelChoice(): Boolean {
+        val choices = blocking as? Blocking.Choices ?: return false
+        return when (choices.cancelMode) {
+            Blocking.Choices.CANCEL_NONE -> false
+            Blocking.Choices.CANCEL_CHOICE -> {
+                finishChoice(choices.cancelChoice, cancel = false)
+                true
+            }
+            else -> {
+                finishChoice(-1, cancel = true)
+                true
+            }
+        }
+    }
+
+    /** Left/right key case of a choice window; false when not declared. */
+    fun chooseExtraCase(left: Boolean): Boolean {
+        val choices = blocking as? Blocking.Choices ?: return false
+        if (left && !choices.leftCase) return false
+        if (!left && !choices.rightCase) return false
+        finishChoice(if (left) EXTRA_LEFT else EXTRA_RIGHT, cancel = true)
+        return true
+    }
+
+    /** Force-exit case, issued by a parallel event; false when not declared. */
+    fun forceExitChoice(): Boolean {
+        val choices = blocking as? Blocking.Choices ?: return false
+        if (!choices.forceExitCase) return false
+        finishChoice(EXTRA_FORCE, cancel = true)
+        return true
+    }
+
+    private fun finishChoice(position: Int, cancel: Boolean) {
         blocking = null
-        lastChoiceCancel = index < 0 || index >= choices.options.size
+        lastChoiceCancel = cancel
         lastBranchWasChoice = true
         val bodies = extractChoiceBodies()
         // Case headers are not always 1..N (title menus use 2/3/4); map the
-        // host's ordinal onto the sorted case ids actually present.
+        // option's original position onto the sorted case ids actually present.
         val orderedIds = bodies.cases.keys.sorted()
-        val wolfIndex = orderedIds.getOrNull(index) ?: (index + 1)
+        val wolfIndex = orderedIds.getOrNull(position) ?: (position + 1)
         lastChoiceIndex = wolfIndex
-        val body = bodies.cases[wolfIndex]
-            ?: bodies.cancel
-            ?: emptyList()
+        val body = when {
+            position == EXTRA_LEFT -> bodies.left
+            position == EXTRA_RIGHT -> bodies.right
+            position == EXTRA_FORCE -> bodies.forceExit
+            cancel -> bodies.cancel
+            else -> bodies.cases[wolfIndex] ?: bodies.cancel
+        } ?: emptyList()
         if (body.isNotEmpty()) frames.addLast(Frame(body))
         else if (bodies.resumedFromPc >= 0) frames.lastOrNull()?.let { it.pc = bodies.resumedFromPc }
     }
@@ -343,7 +460,20 @@ class WolfInterpreter(
             101 -> showMessage(command)
             102 -> showChoices(command)
             103, 104 -> Unit // comment, and parameterless 104 lines in the example games
-            105, 106, 107 -> Unit // force-stop-message / debug message / clear debug text
+            105 -> {
+                // Force Close Message: a parallel event dismisses the window
+                // the main event is blocked on, so route through the host
+                // when this runner is not the one showing it.
+                if (blocking is Blocking.Message) {
+                    blocking = null
+                    host.onMessageClosed()
+                } else if (blocking is Blocking.Choices) {
+                    if (!forceExitChoice()) host.onForceCloseMessage()
+                } else {
+                    host.onForceCloseMessage()
+                }
+            }
+            106, 107 -> Unit // debug message / clear debug text
             111 -> evaluateNumberCondition(command)
             112 -> evaluateStringCondition(command)
             121 -> setVariable(command)
@@ -366,11 +496,14 @@ class WolfInterpreter(
             }
             124 -> setVariablePlus(command)
             125 -> host.onAutoInput(command)
-            126 -> host.onBanInput(command.params.firstOrNull() != 0)
+            126 -> host.onBanInputCommand(command)
             130 -> teleport(command)
             140 -> host.onSound(command)
             150, 152 -> emitPicture(command)
-            151, 160, 161, 162 -> host.onScreenEffect(command)
+            // Tone/transition parameters may be variable references in any
+            // position (fade common events pass the duration that way).
+            151, 160 -> host.onScreenEffect(resolveAllRefs(command))
+            161, 162 -> host.onScreenEffect(command)
             170 -> beginLoop(command, remaining = null)
             171 -> breakLoop()
             172, 173 -> {
@@ -386,8 +519,14 @@ class WolfInterpreter(
                     if (frames.isEmpty()) finished = true
                 }
             }
-            174 -> host.onReturnToTitle()
-            175 -> host.onEndGame()
+            174 -> {
+                host.onReturnToTitle()
+                stopRun()
+            }
+            175 -> {
+                host.onEndGame()
+                stopRun()
+            }
             176 -> beginLoop2(command)
             177, 178 -> Unit // StopNonPic / ResumeNonPic
             179 -> beginLoop(command, remaining = loopCount(command))
@@ -402,7 +541,9 @@ class WolfInterpreter(
                 // Title/New Game scripts issue field/file 221 probes; only a
                 // full-slot load may replace the live map.
                 if (isFullSlotLoad(command)) {
-                    host.onLoad(saveLoadSlot(command))
+                    // A successful load replaces the session; the issuing
+                    // event does not resume. A missing slot just continues.
+                    if (host.onLoad(saveLoadSlot(command))) stopRun()
                 } else {
                     // Field probe: params[0]=result var, params[1]=filename string.
                     val dest = command.params.getOrNull(0)
@@ -656,14 +797,47 @@ class WolfInterpreter(
     }
 
     private fun showChoices(command: EventCommand) {
-        val options = command.strings.ifEmpty { listOf("…") }.map(host::expandText)
-        blocking = Blocking.Choices(options)
+        // 102 options word (wolfrpg-map-parser Options): low byte packs the
+        // choice count in the low nibble and the cancel case in the high
+        // nibble (0 separate, 1 none, n+2 = choice n); the next byte flags
+        // left/right/force-exit cases. Commands without params keep the
+        // legacy separate-cancel behaviour.
+        val word = command.params.getOrNull(0)
+        val cancelNibble = if (word == null) 0 else (word ushr 4) and 0x0F
+        val extra = if (word == null) 0 else (word ushr 8) and 0xFF
+        val cancelMode = when {
+            word == null || cancelNibble == 0 -> Blocking.Choices.CANCEL_SEPARATE
+            cancelNibble == 1 -> Blocking.Choices.CANCEL_NONE
+            else -> Blocking.Choices.CANCEL_CHOICE
+        }
+        // Blank options (including \s[?]/\v[?] expanding to nothing) are not
+        // shown or selectable; keep each visible option's original position
+        // so it still maps onto its case body.
+        val expanded = command.strings.map(host::expandText)
+        val visible = expanded.withIndex().filter { it.value.isNotBlank() }
+        val options = if (visible.isEmpty()) listOf("…") else visible.map { it.value }
+        val positions = if (visible.isEmpty()) listOf(0) else visible.map { it.index }
+        blocking = Blocking.Choices(
+            options = options,
+            optionPositions = positions,
+            cancelMode = cancelMode,
+            cancelChoice = if (cancelMode == Blocking.Choices.CANCEL_CHOICE) cancelNibble - 2 else -1,
+            leftCase = extra and 0x01 != 0,
+            rightCase = extra and 0x02 != 0,
+            forceExitCase = extra and 0x04 != 0,
+        )
+        pendingChoiceCancelMode = cancelMode
+        pendingChoiceExtra = extra
         host.onChoices(options)
     }
 
     private class ChoiceBodies(
         val cases: MutableMap<Int, List<EventCommand>> = mutableMapOf(),
         var cancel: List<EventCommand>? = null,
+        val specials: MutableList<List<EventCommand>> = mutableListOf(),
+        var left: List<EventCommand>? = null,
+        var right: List<EventCommand>? = null,
+        var forceExit: List<EventCommand>? = null,
         /** Position after the full choices region; -1 while unknown. */
         var resumedFromPc: Int = -1,
     )
@@ -704,7 +878,7 @@ class WolfInterpreter(
             // Sibling case headers end this body; they are not nested openers.
             if (nesting == 1 && command.commandType in CASE_HEADERS) {
                 val collected = requireNotNull(segment)
-                if (isCancel) result.cancel = collected
+                if (isCancel) result.specials += collected
                 else activeIndex?.let { result.cases[it] = collected }
                 segment = null
                 activeIndex = null
@@ -718,7 +892,7 @@ class WolfInterpreter(
                 nesting--
                 if (nesting == 0) {
                     val collected = requireNotNull(segment)
-                    if (isCancel) result.cancel = collected
+                    if (isCancel) result.specials += collected
                     else activeIndex?.let { result.cases[it] = collected }
                     segment = mutableListOf()
                     activeIndex = null
@@ -731,6 +905,19 @@ class WolfInterpreter(
             requireNotNull(segment).add(command)
         }
         result.resumedFromPc = frame.pc
+        // Special bodies follow the choice cases in declaration order:
+        // separate cancel first, then left, right and force-exit cases for
+        // whichever of those the 102 options word declared.
+        var specialIndex = 0
+        if (pendingChoiceCancelMode == Blocking.Choices.CANCEL_SEPARATE) {
+            result.cancel = result.specials.getOrNull(specialIndex++)
+        }
+        if (pendingChoiceExtra and 0x01 != 0) result.left = result.specials.getOrNull(specialIndex++)
+        if (pendingChoiceExtra and 0x02 != 0) result.right = result.specials.getOrNull(specialIndex++)
+        if (pendingChoiceExtra and 0x04 != 0) result.forceExit = result.specials.getOrNull(specialIndex++)
+        // Legacy streams without declared extras: any remaining special body
+        // is the cancel body.
+        if (result.cancel == null) result.cancel = result.specials.getOrNull(specialIndex)
         return result
     }
 
@@ -880,48 +1067,95 @@ class WolfInterpreter(
     }
 
     private fun setVariable(command: EventCommand) {
-        // WolfTL SetVariable: arg[3] packs the modify-op for arg[0] in the low
-        // byte-pair (0x000 =, 0x100 +=, 0x200 -=, 0x300 *=, 0x400 /=, 0x500 %=,
-        // 0x600 floor, 0x700 ceil, 0x800 abs) and the operator between arg[1]
-        // and arg[2] in the high nibble (0x0000 +, 0x1000 -, 0x2000 *,
-        // 0x3000 %, 0x5000 &, 0x7000 |, 0x8000 ^, 0x9000 <<).
+        // Set Variable (121), wolfrpg-map-parser Calculation/Assignment:
+        // params[3] packs the assignment op in bits 8..11 and the calculation
+        // between params[1] and params[2] in bits 12..15.
+        //   calculation: 0 +, 1 -, 2 *, 3 /, 4 %, 5 bitwise AND,
+        //                6 random in [a, b] inclusive, 15 nothing (a)
+        //   assignment:  0 =, 1 +=, 2 -=, 3 *=, 4 /=, 5 %=,
+        //                6 lower bound (max), 7 upper bound (min), 8 abs,
+        //                9 angle[x10] of slope (a = X, b = Y),
+        //                10 sin[x1000] of angle[x10] a, 11 cos[x1000] of a
         val p = command.params
         if (p.isEmpty()) return
         val target = decodeVariableRef(p[0])
         val a = operandValue(p.getOrElse(1) { 0 })
         val b = operandValue(p.getOrElse(2) { 0 })
         val packed = p.getOrElse(3) { 0 }
-        val value = when (packed and 0xF000) {
-            0x0000 -> a + b
-            0x1000 -> a - b
-            0x2000 -> a * b
-            0x3000 -> if (b != 0) a % b else 0
-            0x5000 -> a and b
-            0x7000 -> a or b
-            0x8000 -> a xor b
-            0x9000 -> if (b in 0..31) a shl b else a
-            else -> a + b
+        val assignment = (packed ushr 8) and 0x0F
+        val value = when ((packed ushr 12) and 0x0F) {
+            0 -> a + b
+            1 -> a - b
+            2 -> a * b
+            3 -> if (b != 0) a / b else 0
+            4 -> if (b != 0) a % b else 0
+            5 -> a and b
+            6 -> randomInRange(a, b)
+            else -> a // 15 nothing, and unknown calculations keep the left side
         }
         val current = variables[target] ?: 0
-        variables[target] = when (packed and 0x0F00) {
-            0x0000 -> value
-            0x0100 -> current + value
-            0x0200 -> current - value
-            0x0300 -> current * value
-            0x0400 -> if (value != 0) current / value else 0
-            0x0500 -> if (value != 0) current % value else 0
-            0x0600 -> kotlin.math.floor(value.toDouble()).toInt()
-            0x0700 -> kotlin.math.ceil(value.toDouble()).toInt()
-            0x0800 -> kotlin.math.abs(value)
+        variables[target] = when (assignment) {
+            0 -> value
+            1 -> current + value
+            2 -> current - value
+            3 -> current * value
+            4 -> if (value != 0) current / value else 0
+            5 -> if (value != 0) current % value else 0
+            6 -> maxOf(current, value)
+            7 -> minOf(current, value)
+            8 -> kotlin.math.abs(value)
+            9 -> angleOfSlope(a, b)
+            10 -> sinX1000(a)
+            11 -> cosX1000(a)
             else -> value
         }
+    }
+
+    /** Angle[x10] of the slope (x, y); 0 = right, growing clockwise (y down). */
+    private fun angleOfSlope(x: Int, y: Int): Int {
+        if (x == 0 && y == 0) return 0
+        val degrees = kotlin.math.atan2(y.toDouble(), x.toDouble()) * 180.0 / kotlin.math.PI
+        val scaled = kotlin.math.round(degrees * 10.0).toInt()
+        return ((scaled % 3600) + 3600) % 3600
+    }
+
+    private fun sinX1000(angleX10: Int): Int =
+        kotlin.math.round(kotlin.math.sin(angleX10 * kotlin.math.PI / 1800.0) * 1000.0).toInt()
+
+    private fun cosX1000(angleX10: Int): Int =
+        kotlin.math.round(kotlin.math.cos(angleX10 * kotlin.math.PI / 1800.0) * 1000.0).toInt()
+
+    /**
+     * Inclusive random in [low, high] (either order). One LCG step per roll;
+     * the Rust mirror uses the identical recurrence so the differential
+     * corpus can pin random results.
+     */
+    fun randomInRange(low: Int, high: Int): Int {
+        val lo = minOf(low, high).toLong()
+        val hi = maxOf(low, high).toLong()
+        randomState = randomState * 1103515245 + 12345
+        val roll = (randomState ushr 1).toLong() and 0x7FFF_FFFFL
+        return (lo + roll % (hi - lo + 1)).toInt()
     }
 
     /** Resolves a 121 operand: values in variable-reference ranges are refs. */
     private fun operandValue(raw: Int): Int =
         if (raw >= 1_000_000) varValue(raw) else raw
 
-    private fun varValue(ref: Int): Int = variables[decodeVariableRef(ref)] ?: 0
+    private fun varValue(ref: Int): Int = when (ref) {
+        // 8000000+X: random value from 0 to X, rolled on every read.
+        in 8_000_000..8_999_999 -> randomInRange(0, ref - 8_000_000)
+        // 3000000+X: string variable read as a number (leading numeric prefix).
+        in 3_000_000..3_999_999 -> stringToNumber(strings[ref - 3_000_000].orEmpty())
+        else -> variables[decodeVariableRef(ref)] ?: 0
+    }
+
+    /** "234" -> 234, "82g1A" -> 82, "A42" -> 0, "-7x" -> -7. */
+    private fun stringToNumber(text: String): Int {
+        val match = Regex("""^\s*([+-]?\d+)""").find(text) ?: return 0
+        return match.groupValues[1].toLongOrNull()
+            ?.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())?.toInt() ?: 0
+    }
 
     private fun setVariablePlus(command: EventCommand) {
         // SetVariableEx shapes seen in real deployments (the 0x4000 low word picks
@@ -972,9 +1206,10 @@ class WolfInterpreter(
 
     /**
      * WolfRPG variable references pack their namespace in the millions digit:
-     * 2000000-2999999 are normal variables, 8000000+ system variables. Both
-     * map into the numeric variable space (system vars offset to negative ids
-     * until engine state lands).
+     * 2000000-2999999 are normal variables, 9000000+ system variables (offset
+     * to negative ids). Reads of 8000000+X (random) and 3000000+X (string as
+     * number) are intercepted in [varValue] before decoding; a write to an
+     * 8M ref still lands in the negative bank below.
      */
     private fun decodeVariableRef(raw: Int): Int = when (raw) {
         in 2_000_000..2_999_999 -> raw - 2_000_000
@@ -1005,12 +1240,17 @@ class WolfInterpreter(
         val mapId = p.getOrNull(mapIndex)?.let(::operandValue) ?: return
         val tileX = p.getOrNull(xIndex)?.let(::operandValue) ?: return
         val tileY = p.getOrNull(yIndex)?.let(::operandValue) ?: return
-        if (mapId >= 0) host.onTeleport(mapId, tileX, tileY)
+        val target = if (p.size >= 4) operandValue(p[0]) else -2
+        if (mapId >= 0) host.onTeleportTarget(mapId, tileX, tileY, target)
     }
 
     private fun beginWait(command: EventCommand) {
         // Duration may be a CSelf/variable ref (fade CEs use 1600000).
-        val frames_ = operandValue(command.params.firstOrNull() ?: 0).coerceIn(0, 600)
+        // The cap must cover a movie-length Wait (an opening video is
+        // waited out in frames: 60 s at 60 fps is 3600), while still
+        // bounding a malformed duration instead of hanging forever.
+        val frames_ = operandValue(command.params.firstOrNull() ?: 0)
+            .coerceIn(0, MAX_WAIT_FRAMES)
         if (frames_ > 0) {
             val ms = frames_ * 1000L / fps.coerceAtLeast(1)
             val deadline = System.nanoTime() / 1_000_000L + ms
@@ -1186,6 +1426,28 @@ class WolfInterpreter(
         if (second in 1_600_000..1_699_999 || dest in 1_600_000..1_699_999) return false
         if (p.size >= 3 && second >= 1_000_000) return false
         return true
+    }
+
+    /** Like [resolveCommandRefs], but params[0] may also be a reference. */
+    private fun resolveAllRefs(command: EventCommand): EventCommand {
+        val resolved = IntArray(command.params.size) { i ->
+            val raw = command.params[i]
+            if (raw in 1_600_000..1_699_999 || raw in 2_000_000..2_999_999 ||
+                raw in 8_000_000..9_999_999
+            ) {
+                varValue(raw)
+            } else {
+                raw
+            }
+        }
+        return EventCommand(
+            paramCount = command.paramCount,
+            commandType = command.commandType,
+            params = resolved,
+            branchDepth = command.branchDepth,
+            strings = command.strings,
+            route = command.route,
+        )
     }
 
     /**

@@ -56,8 +56,8 @@ impl Anchor {
     pub fn y_factor(self) -> f64 {
         match self {
             Anchor::TopLeft | Anchor::TopRight | Anchor::CenterTop => 0.0,
-            Anchor::Center | Anchor::BottomLeft | Anchor::BottomRight | Anchor::CenterBottom => 0.5,
-            _ => 0.0,
+            Anchor::Center => 0.5,
+            Anchor::BottomLeft | Anchor::BottomRight | Anchor::CenterBottom => 1.0,
         }
     }
 
@@ -77,6 +77,167 @@ pub const BLEND_SUBTRACT: i32 = 2;
 pub const BLEND_MULTIPLY: i32 = 3;
 /// "Keep the previous mode".
 pub const BLEND_SAME: i32 = 0x0F;
+
+/// Zoom mode nibble (option bits 20..23): separate X/Y zoom.
+pub const ZOOM_DIFFERENT: i32 = 3;
+/// Zoom mode nibble: keep the previous picture's zoom.
+pub const ZOOM_SAME: i32 = 4;
+
+/// Everything one picture slot carries from a show/move command or a scene
+/// spec line to the compositor. This is the single carrier for
+/// anchor/blend/opacity/zoom/angle so no hop can silently drop a field by
+/// shrinking it back to a `(slot, name, x, y, option)` tuple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PictureSpec {
+    pub slot: i32,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    /// Packed option word: display/process low byte, blend bits 8..11,
+    /// anchor bits 12..15, relative bit 16, zoom mode bits 20..23.
+    pub option: i32,
+    /// 0..255.
+    pub opacity: i32,
+    /// Percent, 100 = native, 0 = collapsed (draws nothing).
+    pub zoom_x: i32,
+    pub zoom_y: i32,
+    /// Tenths of a degree; wraps.
+    pub angle_tenths: i32,
+    pub columns: i32,
+    pub rows: i32,
+    /// Zero-based cell index into the divided sheet.
+    pub pattern: i32,
+    /// Per-channel colour correction, percent with 100 neutral.
+    pub colour: (i32, i32, i32),
+    /// 4 = easy window (9-slice); other values draw normally.
+    pub display_type: i32,
+}
+
+impl PictureSpec {
+    pub fn new(slot: i32, name: String, x: i32, y: i32, option: i32) -> Self {
+        let low = option & 0xFF;
+        Self {
+            slot, name, x, y, option,
+            opacity: 255,
+            zoom_x: 100,
+            zoom_y: 100,
+            angle_tenths: 0,
+            columns: 1,
+            rows: 1,
+            pattern: 0,
+            colour: (COLOUR_NEUTRAL, COLOUR_NEUTRAL, COLOUR_NEUTRAL),
+            display_type: if (0..=4).contains(&low) { low } else { 0 },
+        }
+    }
+
+    /// Decodes an opcode-150/152 command's resolved parameters.
+    ///
+    /// Layout (same anchors the Kotlin `WolfPictureState` parser uses):
+    /// `[option, slot, fileRef, columns, rows, pattern(1-based), opacity,
+    /// x, y, zoom, angle, ..., colourR@15, colourG@16, colourB@17]`.
+    /// Short/legacy forms fall back to the documented defaults instead of
+    /// guessing: opacity 255, zoom 100, angle 0, no division.
+    pub fn from_params(params: &[i32], name: String) -> Self {
+        let get = |i: usize| params.get(i).copied();
+        let option = get(0).unwrap_or(0);
+        let mut spec = Self::new(
+            get(1).unwrap_or(0),
+            name,
+            get(7).or_else(|| get(2)).unwrap_or(0),
+            get(8).or_else(|| get(3)).unwrap_or(0),
+            option,
+        );
+        if let Some(v) = get(6).filter(|v| (0..=255).contains(v)) { spec.opacity = v; }
+        if let Some(v) = get(9).filter(|v| (0..=1000).contains(v)) {
+            spec.zoom_x = v;
+            spec.zoom_y = v;
+        }
+        if let Some(v) = get(10) { spec.angle_tenths = v; }
+        if let Some(v) = get(3) { spec.columns = v.clamp(1, 64); }
+        if let Some(v) = get(4) { spec.rows = v.clamp(1, 64); }
+        if let Some(v) = get(5) { spec.pattern = v.max(1) - 1; }
+        let colour = |i: usize| get(i).filter(|v| *v != -1_000_000).unwrap_or(COLOUR_NEUTRAL);
+        spec.colour = (colour(15), colour(16), colour(17));
+        spec
+    }
+
+    /// Parses `slot|file|x|y|option[|columns|rows|pattern[|opacity|zoomX|
+    /// zoomY|angle[|colourR|colourG|colourB|displayType]]]`.
+    /// The 5- and 8-field forms are the legacy scene spec and keep working.
+    pub fn parse_pipe(parts: &[&str]) -> Option<Self> {
+        if parts.len() < 5 { return None; }
+        let num = |i: usize, fallback: i32| parts.get(i)
+            .and_then(|v| v.trim().parse().ok()).unwrap_or(fallback);
+        let mut spec = Self::new(num(0, 0), parts[1].to_string(), num(2, 0), num(3, 0), num(4, 0));
+        spec.columns = num(5, 1).clamp(1, 64);
+        spec.rows = num(6, 1).clamp(1, 64);
+        spec.pattern = num(7, 0).max(0);
+        spec.opacity = num(8, 255).clamp(0, 255);
+        spec.zoom_x = num(9, 100).clamp(0, 1000);
+        spec.zoom_y = num(10, spec.zoom_x).clamp(0, 1000);
+        spec.angle_tenths = num(11, 0);
+        spec.colour = (num(12, COLOUR_NEUTRAL), num(13, COLOUR_NEUTRAL), num(14, COLOUR_NEUTRAL));
+        if parts.len() > 15 { spec.display_type = num(15, 0); }
+        Some(spec)
+    }
+
+    pub fn anchor(&self) -> Anchor { Anchor::from_code((self.option >> 12) & 0xF) }
+    pub fn blend(&self) -> i32 { (self.option >> 8) & 0xF }
+    pub fn zoom_mode(&self) -> i32 { (self.option >> 20) & 0xF }
+    pub fn relative(&self) -> bool { self.option & 0x1_0000 != 0 }
+
+    /// Resolves "same as before" blend/zoom against the slot's previous
+    /// picture, in place. Without a previous picture they fall back to
+    /// normal blend / the spec's own zoom.
+    pub fn resolve_same(&mut self, previous: Option<&PictureSpec>) {
+        if self.blend() == BLEND_SAME {
+            let blend = previous.map(|p| p.blend()).filter(|b| *b != BLEND_SAME)
+                .unwrap_or(BLEND_NORMAL);
+            self.option = (self.option & !0xF00) | (blend << 8);
+        }
+        if self.zoom_mode() == ZOOM_SAME {
+            if let Some(previous) = previous {
+                self.zoom_x = previous.zoom_x;
+                self.zoom_y = previous.zoom_y;
+            }
+        }
+    }
+
+    /// Applies a move (process 1) onto the shown picture: position (relative
+    /// when the option word says so), anchor, blend, opacity, zoom and angle
+    /// come from the move; the sheet, division, pattern and colour stay.
+    pub fn apply_move(&mut self, incoming: &PictureSpec) {
+        let mut incoming = incoming.clone();
+        incoming.resolve_same(Some(self));
+        if incoming.relative() {
+            self.x += incoming.x;
+            self.y += incoming.y;
+        } else {
+            self.x = incoming.x;
+            self.y = incoming.y;
+        }
+        // Keep the shown picture's display/process bits; take anchor, blend
+        // and zoom mode from the move.
+        self.option = (self.option & 0xFF) | (incoming.option & !0xFF);
+        self.opacity = incoming.opacity;
+        self.zoom_x = incoming.zoom_x;
+        self.zoom_y = incoming.zoom_y;
+        self.angle_tenths = incoming.angle_tenths;
+    }
+
+    pub fn to_draw(&self) -> PictureDraw {
+        let mut draw = PictureDraw::new(self.slot, self.x, self.y);
+        draw.anchor = self.anchor();
+        draw.blend = if self.blend() == BLEND_SAME { BLEND_NORMAL } else { self.blend() };
+        draw.opacity = self.opacity.clamp(0, 255);
+        draw.zoom_x = self.zoom_x;
+        draw.zoom_y = self.zoom_y;
+        draw.angle_tenths = self.angle_tenths;
+        draw.colour = self.colour;
+        draw.display_type = self.display_type;
+        draw
+    }
+}
 
 /// Range of the per-channel colour correction parameters, as the deployment passes
 /// them (percent, 100 neutral).
@@ -405,6 +566,9 @@ impl PictureDraw {
 /// Composites one picture into `frame`.
 pub fn draw_picture(frame: &mut Image, sheet: &Image, picture: &PictureDraw) {
     let (zx, zy) = picture.effective_zoom();
+    if zx <= 0.0 || zy <= 0.0 || picture.opacity <= 0 {
+        return;
+    }
     let base_w = (sheet.width as f32 * zx).round().max(1.0) as i32;
     let base_h = (sheet.height as f32 * zy).round().max(1.0) as i32;
 
@@ -451,9 +615,16 @@ pub fn draw_picture(frame: &mut Image, sheet: &Image, picture: &PictureDraw) {
     let angle = (picture.angle_tenths as f32) * std::f32::consts::PI / 1800.0;
     let (cos, sin) = (angle.cos(), angle.sin());
     let (ax, ay) = (picture.x as f32, picture.y as f32);
-    let half_w = base_w as f32 / 2.0;
-    let half_h = base_h as f32 / 2.0;
-    let reach = ((half_w * half_w + half_h * half_h).sqrt()).ceil() as i32 + 1;
+    // Rotation is about the anchor point, wherever the anchor sits inside
+    // the picture — not always about the centre.
+    let anchor_x = base_w as f32 * picture.anchor.x_factor() as f32;
+    let anchor_y = base_h as f32 * picture.anchor.y_factor() as f32;
+    let reach = [(0.0, 0.0), (base_w as f32, 0.0), (0.0, base_h as f32),
+        (base_w as f32, base_h as f32)]
+        .iter()
+        .map(|(cx, cy)| ((cx - anchor_x).powi(2) + (cy - anchor_y).powi(2)).sqrt())
+        .fold(0.0f32, f32::max)
+        .ceil() as i32 + 1;
     for dy in -reach..=reach {
         for dx in -reach..=reach {
             let px = ax + dx as f32;
@@ -461,8 +632,8 @@ pub fn draw_picture(frame: &mut Image, sheet: &Image, picture: &PictureDraw) {
             // Undo the rotation about the anchor.
             let rx = px - ax;
             let ry = py - ay;
-            let ux = rx * cos + ry * sin + half_w;
-            let uy = -rx * sin + ry * cos + half_h;
+            let ux = rx * cos + ry * sin + anchor_x;
+            let uy = -rx * sin + ry * cos + anchor_y;
             if ux < 0.0 || uy < 0.0 || ux >= base_w as f32 || uy >= base_h as f32 {
                 continue;
             }
@@ -671,11 +842,11 @@ mod tests {
         let cases = [
             (Anchor::TopLeft, (100, 200)),
             (Anchor::Center, (50, 180)),
-            (Anchor::BottomLeft, (100, 180)),
+            (Anchor::BottomLeft, (100, 160)),
             (Anchor::TopRight, (0, 200)),
-            (Anchor::BottomRight, (0, 180)),
+            (Anchor::BottomRight, (0, 160)),
             (Anchor::CenterTop, (50, 200)),
-            (Anchor::CenterBottom, (50, 180)),
+            (Anchor::CenterBottom, (50, 160)),
         ];
         for (anchor, expected) in cases {
             assert_eq!(
@@ -1098,5 +1269,110 @@ mod tests {
         draw_picture(&mut frame, &sheet, &q);
         // Nothing changed.
         assert_eq!(frame.pixel(0, 0), [0, 0, 0, 255]);
+    }
+
+    // --- picture spec ----------------------------------------------------
+
+    #[test]
+    fn spec_decodes_opacity_zoom_angle_anchor_and_blend_from_params() {
+        // option: anchor 1 (centre) <<12 | blend 1 (add) <<8
+        let params = [0x1100, 7, 0, 2, 3, 4, 128, 30, 40, 200, 450,
+            0, 0, 0, 0, 120, 100, 80];
+        let spec = PictureSpec::from_params(&params, "a.png".into());
+        assert_eq!((spec.slot, spec.x, spec.y), (7, 30, 40));
+        assert_eq!(spec.anchor(), Anchor::Center);
+        assert_eq!(spec.blend(), BLEND_ADD);
+        assert_eq!(spec.opacity, 128);
+        assert_eq!((spec.zoom_x, spec.zoom_y), (200, 200));
+        assert_eq!(spec.angle_tenths, 450);
+        assert_eq!((spec.columns, spec.rows, spec.pattern), (2, 3, 3));
+        assert_eq!(spec.colour, (120, 100, 80));
+        let draw = spec.to_draw();
+        assert_eq!((draw.opacity, draw.zoom_x, draw.angle_tenths, draw.blend),
+            (128, 200, 450, BLEND_ADD));
+    }
+
+    #[test]
+    fn spec_short_form_uses_documented_defaults() {
+        let spec = PictureSpec::from_params(&[0, 1], "a.png".into());
+        assert_eq!((spec.opacity, spec.zoom_x, spec.angle_tenths), (255, 100, 0));
+        // Out-of-range sentinels fall back rather than clamping to extremes.
+        let spec = PictureSpec::from_params(
+            &[0, 1, 0, 1, 1, 1, -1_000_000, 0, 0, 99_999, 0], "a.png".into());
+        assert_eq!((spec.opacity, spec.zoom_x), (255, 100));
+    }
+
+    #[test]
+    fn spec_pipe_legacy_and_extended_forms_parse() {
+        let legacy = PictureSpec::parse_pipe(&["3", "a.png", "10", "20", "4096"]).unwrap();
+        assert_eq!((legacy.opacity, legacy.zoom_x, legacy.angle_tenths), (255, 100, 0));
+        let full = PictureSpec::parse_pipe(&["3", "a.png", "10", "20", "4352",
+            "2", "2", "1", "64", "150", "50", "900", "100", "100", "100", "0"]).unwrap();
+        assert_eq!(full.anchor(), Anchor::Center);
+        assert_eq!(full.blend(), BLEND_ADD);
+        assert_eq!((full.opacity, full.zoom_x, full.zoom_y, full.angle_tenths),
+            (64, 150, 50, 900));
+        assert!(PictureSpec::parse_pipe(&["3", "a.png"]).is_none());
+    }
+
+    #[test]
+    fn spec_same_blend_and_zoom_resolve_against_previous() {
+        let mut previous = PictureSpec::new(1, "a.png".into(), 0, 0, BLEND_ADD << 8);
+        previous.zoom_x = 200;
+        previous.zoom_y = 50;
+        // blend 0xF (same) and zoom mode 4 (same)
+        let mut next = PictureSpec::new(1, "b.png".into(), 0, 0,
+            (BLEND_SAME << 8) | (ZOOM_SAME << 20));
+        next.resolve_same(Some(&previous));
+        assert_eq!(next.blend(), BLEND_ADD);
+        assert_eq!((next.zoom_x, next.zoom_y), (200, 50));
+        let mut orphan = PictureSpec::new(1, "b.png".into(), 0, 0, BLEND_SAME << 8);
+        orphan.resolve_same(None);
+        assert_eq!(orphan.blend(), BLEND_NORMAL);
+    }
+
+    #[test]
+    fn spec_move_keeps_sheet_and_applies_relative_offset() {
+        let mut shown = PictureSpec::from_params(
+            &[0x1000, 5, 0, 2, 1, 2, 255, 100, 100, 100, 0], "sheet.png".into());
+        // Move: relative bit 16, anchor centre, opacity 90, zoom 200, angle 900.
+        let incoming = PictureSpec::from_params(
+            &[0x1_1000, 5, 0, 1, 1, 1, 90, 10, -5, 200, 900], String::new());
+        shown.apply_move(&incoming);
+        assert_eq!((shown.x, shown.y), (110, 95));
+        assert_eq!(shown.name, "sheet.png");
+        assert_eq!((shown.columns, shown.pattern), (2, 1));
+        assert_eq!((shown.opacity, shown.zoom_x, shown.angle_tenths), (90, 200, 900));
+        assert_eq!(shown.anchor(), Anchor::Center);
+    }
+
+    #[test]
+    fn zero_zoom_and_zero_opacity_draw_nothing() {
+        let sheet = solid(4, 4, [255, 0, 0, 255]);
+        for (zoom, opacity) in [(0, 255), (100, 0), (-50, 255)] {
+            let mut frame = solid(10, 10, [0, 0, 0, 255]);
+            let mut p = PictureDraw::new(1, 0, 0);
+            p.zoom_x = zoom;
+            p.zoom_y = zoom;
+            p.opacity = opacity;
+            draw_picture(&mut frame, &sheet, &p);
+            assert_eq!(frame.pixel(0, 0), [0, 0, 0, 255], "zoom={zoom} opacity={opacity}");
+        }
+    }
+
+    #[test]
+    fn rotated_picture_turns_about_its_anchor_not_its_centre() {
+        // 20x4 bar anchored top-left at (30,30), rotated 90 degrees: it must
+        // extend downward from the anchor, not straddle it.
+        let mut frame = solid(80, 80, [0, 0, 0, 255]);
+        let sheet = solid(20, 4, [255, 0, 0, 255]);
+        let mut p = PictureDraw::new(1, 30, 30);
+        p.anchor = Anchor::TopLeft;
+        p.angle_tenths = 900;
+        draw_picture(&mut frame, &sheet, &p);
+        let ys: Vec<i32> = (0..80).filter(|y| (0..80).any(|x| frame.pixel(x, *y as u32) == [255, 0, 0, 255])).collect();
+        assert!(!ys.is_empty());
+        assert!(*ys.iter().min().unwrap() >= 28, "nothing above the anchor: {ys:?}");
+        assert!(*ys.iter().max().unwrap() >= 44, "bar extends below: {ys:?}");
     }
 }

@@ -141,14 +141,14 @@ fn read_passability(r: &mut BoundedReader<'_>) -> Result<Passability> {
 
 /// Number of base-chip passability entries.
 ///
-/// Every tileset stores `base_chip_tiles + AUTOTILE_SLOTS` entries, so the base
-/// count is recoverable as `passability.len() - AUTOTILE_SLOTS`. Verified across
-/// all 53 tilesets in the deployment with zero mismatches.
-pub fn base_tile_count(tileset: &Tileset, auto_tile_slots: usize) -> usize {
+/// Entries are the base chips followed by one entry per autotile file plus
+/// the reserved blank slot, so the base count is
+/// `passability.len() - (auto_tile_files.len() + 1)`.
+pub fn base_tile_count(tileset: &Tileset) -> usize {
     tileset
         .tile_passability
         .len()
-        .saturating_sub(auto_tile_slots)
+        .saturating_sub(tileset.auto_tile_files.len() + 1)
 }
 
 #[cfg(test)]
@@ -218,10 +218,8 @@ mod tests {
     fn base_tile_count_is_total_minus_autotile_slots() {
         let data = tileset_data(0xD3, AUTOTILE_SLOTS_V3, 63);
         let parsed = TileSetData::parse(&data).unwrap();
-        assert_eq!(
-            base_tile_count(&parsed.tilesets[0], AUTOTILE_SLOTS_V3),
-            32
-        );
+        // 63 entries, 31 autotile files + blank slot: 31 base chips.
+        assert_eq!(base_tile_count(&parsed.tilesets[0]), 31);
     }
 
     #[test]
