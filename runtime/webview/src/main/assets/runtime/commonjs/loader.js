@@ -3,13 +3,23 @@
   // forwarding and teardown of the native bridge queues.
   // Module cache keyed by resolved /game path.
   var cache = Object.create(null);
+  var resolutionCache = Object.create(null);
   function readText(path) { return fsModule.readFileSync(path, "utf8"); }
+  // existsSync is true for directories too; a module candidate must be a file,
+  // otherwise package.json/index resolution below is unreachable.
+  function isFile(path) {
+    try {
+      return fsModule.statSync(path).isFile();
+    } catch (_) {
+      return false;
+    }
+  }
   // Resolve a request: exact name, .js/.json, package main, then index.
   function fileCandidate(path) {
     var candidates = [path, path + ".js", path + ".json"];
-    for (var i = 0; i < candidates.length; i++) if (fsModule.existsSync(candidates[i])) return candidates[i];
+    for (var i = 0; i < candidates.length; i++) if (isFile(candidates[i])) return candidates[i];
     var packagePath = pathModule.join(path, "package.json");
-    if (fsModule.existsSync(packagePath)) {
+    if (isFile(packagePath)) {
       var manifest = JSON.parse(readText(packagePath));
       if (manifest.main) {
         var main = fileCandidate(pathModule.join(path, manifest.main));
@@ -17,7 +27,7 @@
       }
     }
     var indexes = [pathModule.join(path, "index.js"), pathModule.join(path, "index.json")];
-    for (var j = 0; j < indexes.length; j++) if (fsModule.existsSync(indexes[j])) return indexes[j];
+    for (var j = 0; j < indexes.length; j++) if (isFile(indexes[j])) return indexes[j];
     return null;
   }
 
@@ -27,6 +37,8 @@
     if (id.indexOf("node:") === 0) id = id.slice(5);
     if (Object.prototype.hasOwnProperty.call(builtins, id)) return "node:" + id;
     var parentDirectory = parentFilename ? pathModule.dirname(parentFilename) : "/game";
+    var cacheKey = parentDirectory + "\n" + id;
+    if (resolutionCache[cacheKey]) return resolutionCache[cacheKey];
     var resolved;
     if (id.charAt(0) === "/") resolved = fileCandidate(normalize(id));
     else if (id.indexOf("./") === 0 || id.indexOf("../") === 0) resolved = fileCandidate(pathModule.resolve(parentDirectory, id));
@@ -46,6 +58,7 @@
     if (!resolved || (resolved !== "/game" && resolved.indexOf("/game/") !== 0)) {
       var error = new Error("Cannot find module '" + id + "'"); error.code = "MODULE_NOT_FOUND"; throw error;
     }
+    resolutionCache[cacheKey] = resolved;
     return resolved;
   }
 
@@ -136,6 +149,7 @@
     queuedAsync.length = 0;
     fileDescriptors = Object.create(null);
     Object.keys(cache).forEach(function(key) { delete cache[key]; });
+    resolutionCache = Object.create(null);
     mainModule.children.length = 0;
     nwWindow.removeAllListeners();
     nwApp.removeAllListeners();

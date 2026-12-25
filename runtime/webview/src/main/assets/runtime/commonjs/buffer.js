@@ -234,7 +234,7 @@ Buffer.alloc = function (size, fill) {
   size = Number(size);
   if (!Number.isSafeInteger(size) || size < 0 || size > MAX_BUFFER_BYTES)
     throw new RangeError("Invalid Buffer size");
-  var value = Buffer.from(new Uint8Array(size));
+  var value = asBuffer(new Uint8Array(size));
   if (fill !== undefined) value.fill(fill);
   return value;
 };
@@ -271,9 +271,9 @@ Buffer.concat = function (values, length) {
   var offset = 0;
   values.forEach(function (value) {
     if (offset >= length) return;
-    value = Buffer.from(value);
-    output.set(value.subarray(0, length - offset), offset);
-    offset += value.length;
+    var bytes = asBytes(value);
+    output.set(bytes.subarray(0, length - offset), offset);
+    offset += bytes.length;
   });
   return output;
 };
@@ -341,16 +341,16 @@ Buffer.prototype.copy = function (target, targetStart, sourceStart, sourceEnd) {
 };
 // Length check plus byte equality.
 Buffer.prototype.equals = function (other) {
-  other = Buffer.from(other);
+  other = asBytes(other);
   if (other.length !== this.length) return false;
   for (var i = 0; i < this.length; i++) if (this[i] !== other[i]) return false;
   return true;
 };
 Buffer.compare = function (left, right) {
-  return compareBytes(Buffer.from(left), Buffer.from(right));
+  return compareBytes(asBytes(left), asBytes(right));
 };
 Buffer.prototype.compare = function (target, targetStart, targetEnd, sourceStart, sourceEnd) {
-  var right = Buffer.from(target);
+  var right = asBytes(target);
   var leftValue = this;
   if (
     targetStart !== undefined ||
@@ -370,15 +370,20 @@ Buffer.prototype.indexOf = function (value, byteOffset, encoding) {
   if (this.length === 0 && needle.length === 0) return 0;
   var start = Number(byteOffset) || 0;
   if (start < 0) start = Math.max(0, this.length + start);
-  for (var i = start; i + needle.length <= this.length; i++) {
+  if (needle.length === 0) return Math.min(start, this.length);
+  var from = start;
+  while (from + needle.length <= this.length) {
+    var i = Uint8Array.prototype.indexOf.call(this, needle[0], from);
+    if (i < 0 || i + needle.length > this.length) return -1;
     var matched = true;
-    for (var j = 0; j < needle.length; j++) {
+    for (var j = 1; j < needle.length; j++) {
       if (this[i + j] !== needle[j]) {
         matched = false;
         break;
       }
     }
     if (matched) return i;
+    from = i + 1;
   }
   return -1;
 };

@@ -23,6 +23,8 @@
     nameConfirmLatch: false,
     suppressedActions: new Set(),
     suppressedKeys: new Set(),
+    lastApplied: null,
+    dirty: true,
   };
   // Host overlay pointers are normalized 0..1 fractions of the fullscreen overlay /
   // WebView viewport. Expand to CSS client space, then through GameCanvas's client
@@ -64,10 +66,15 @@
     if (payload.actions.length > 16 || payload.keys.length > 80 || payload.pointers.length > 16)
       return;
     state.current = payload;
+    // The engine poll re-applies the same snapshot object every frame; skip
+    // the rebuild until a new snapshot arrives or suppression changes.
+    if (payload === state.lastApplied && !state.dirty) return;
     // Some MV/MZ plugins poll input during boot before game objects exist.
     // Keep the latest snapshot and apply it on the next engine input poll.
     if (!globalThis.$gameVariables || typeof globalThis.$gameVariables.setValue !== "function")
       return;
+    state.lastApplied = payload;
+    state.dirty = false;
     const wanted = Object.create(null);
     const nextKeys = new Map();
     for (const descriptor of payload.keys) {
@@ -105,9 +112,13 @@
       if (!nextKeys.has(code)) state.suppressedKeys.delete(code);
     for (const name of state.suppressedActions) delete wanted[name];
     for (const code of state.suppressedKeys) nextKeys.delete(code);
-    const wantsOk =
-      wanted.ok ||
-      Array.from(nextKeys.values()).some(key => key && (key.d === 13 || key.k === "Enter"));
+    let wantsOk = !!wanted.ok;
+    if (!wantsOk)
+      for (const key of nextKeys.values())
+        if (key && (key.d === 13 || key.k === "Enter")) {
+          wantsOk = true;
+          break;
+        }
     if (!wantsOk) state.nameConfirmLatch = false;
     else if (!state.nameConfirmLatch) {
       state.nameConfirmLatch = true;
@@ -133,9 +144,17 @@
         for (const name in wanted) delete wanted[name];
       }
     }
-    const shiftKey = Array.from(nextKeys.values()).some(key => key && key.d === 16);
-    const ctrlKey = Array.from(nextKeys.values()).some(key => key && key.d === 17);
-    const altKey = Array.from(nextKeys.values()).some(key => key && key.d === 18);
+    let shiftKey = false;
+    let ctrlKey = false;
+    let altKey = false;
+    let escapeKeyDown = false;
+    for (const key of nextKeys.values()) {
+      if (!key) continue;
+      if (key.d === 16) shiftKey = true;
+      else if (key.d === 17) ctrlKey = true;
+      else if (key.d === 18) altKey = true;
+      else if (key.d === 27) escapeKeyDown = true;
+    }
     const dispatchKey = (descriptor, down) => {
       const event = new KeyboardEvent(down ? "keydown" : "keyup", {
         bubbles: true,
@@ -163,10 +182,14 @@
     // RPG Maker opens the map menu from isTriggered('menu'), which is true
     // only when _latestButton is 'escape'. A cancel action is recorded after
     // the Escape key and would otherwise steal that trigger.
-    const escapeDown =
-      !!wanted.escape || Array.from(nextKeys.values()).some(key => key && key.d === 27);
-    const escapeWasDown =
-      !!state.actions.escape || Array.from(state.keys.values()).some(key => key && key.d === 27);
+    const escapeDown = !!wanted.escape || escapeKeyDown;
+    let escapeWasDown = !!state.actions.escape;
+    if (!escapeWasDown)
+      for (const key of state.keys.values())
+        if (key && key.d === 27) {
+          escapeWasDown = true;
+          break;
+        }
     if (escapeDown && !escapeWasDown && globalThis.Input) Input._virtualButton = "escape";
     state.keys = nextKeys;
     if (globalThis.Input && Input._currentState) {
@@ -326,6 +349,7 @@
       }
     });
   const suppressHeld = () => {
+    state.dirty = true;
     const suppressAction = name => {
       if (typeof name !== "string" || !/^[a-z]+$/.test(name)) return;
       state.suppressedActions.add(name);
