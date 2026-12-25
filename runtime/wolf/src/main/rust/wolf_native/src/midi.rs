@@ -4,7 +4,8 @@
 //! a General MIDI synth). There is no soundfont in the deployment, so this
 //! renders with a small built-in synth: harmonic oscillators with
 //! program-family envelopes, a noise/sine drum kit on channel 10, channel
-//! volume/pan/expression, sustain pedal, and pitch bend. It will not sound
+//! volume/pan/expression, sustain pedal, pitch bend, and modulation, all
+//! applied continuously over each note. It will not sound
 //! like the Windows GS synth, but notes, timing, and balance are faithful.
 //!
 //! Rendering splits the timeline into chunks rendered in parallel; each
@@ -17,7 +18,6 @@ pub fn is_midi(data: &[u8]) -> bool {
     data.len() >= 14 && &data[..4] == b"MThd"
 }
 
-#[derive(Clone, Copy)]
 struct Note {
     start: f64,
     end: f64,
@@ -25,9 +25,27 @@ struct Note {
     key: u8,
     velocity: u8,
     program: u8,
-    volume: f32,
-    pan: f32,
+    /// Channel controls over the note, sorted by absolute time; the first
+    /// point is the state at note-on.
+    controls: Vec<ControlPoint>,
+}
+
+#[derive(Clone, Copy)]
+struct ControlPoint {
+    time: f64,
     bend_semitones: f32,
+    gain: f32,
+    pan: f32,
+    modulation: f32,
+}
+
+struct ControlEvent {
+    tick: u64,
+    channel: u8,
+    bend_semitones: f32,
+    gain: f32,
+    pan: f32,
+    modulation: f32,
 }
 
 struct ChannelState {
@@ -36,6 +54,7 @@ struct ChannelState {
     expression: f32,
     pan: f32,
     bend: f32,
+    modulation: f32,
     sustain: bool,
 }
 
@@ -47,6 +66,7 @@ impl Default for ChannelState {
             expression: 1.0,
             pan: 0.0,
             bend: 0.0,
+            modulation: 0.0,
             sustain: false,
         }
     }
@@ -142,7 +162,7 @@ struct RawNote {
     bend_semitones: f32,
 }
 
-fn parse(data: &[u8]) -> Result<(TempoMap, Vec<RawNote>, u64), String> {
+fn parse(data: &[u8]) -> Result<(TempoMap, Vec<RawNote>, Vec<ControlEvent>, u64), String> {
     if !is_midi(data) {
         return Err("not a Standard MIDI File".into());
     }
@@ -182,6 +202,7 @@ fn parse(data: &[u8]) -> Result<(TempoMap, Vec<RawNote>, u64), String> {
 
     let mut tempos: Vec<(u64, u32)> = Vec::new();
     let mut notes: Vec<RawNote> = Vec::new();
+    let mut controls: Vec<ControlEvent> = Vec::new();
     let mut end_tick = 0u64;
 
     for _ in 0..track_count {
@@ -200,6 +221,7 @@ fn parse(data: &[u8]) -> Result<(TempoMap, Vec<RawNote>, u64), String> {
                     track_end,
                     &mut tempos,
                     &mut notes,
+                    &mut controls,
                     &mut end_tick,
                 )?;
                 reader.offset = track_end;
@@ -209,7 +231,8 @@ fn parse(data: &[u8]) -> Result<(TempoMap, Vec<RawNote>, u64), String> {
         }
     }
     tempos.sort_by_key(|&(tick, _)| tick);
-    Ok((TempoMap { division, tempos }, notes, end_tick))
+    controls.sort_by_key(|event| event.tick);
+    Ok((TempoMap { division, tempos }, notes, controls, end_tick))
 }
 
 fn parse_track(
@@ -218,6 +241,7 @@ fn parse_track(
     end: usize,
     tempos: &mut Vec<(u64, u32)>,
     notes: &mut Vec<RawNote>,
+    controls: &mut Vec<ControlEvent>,
     end_tick: &mut u64,
 ) -> Result<(), String> {
     let mut reader = Reader {
@@ -309,9 +333,22 @@ fn parse_track(
                         }
                     }
                     0xb0 => match first {
-                        7 => state.volume = f32::from(second) / 127.0,
-                        10 => state.pan = (f32::from(second) - 64.0) / 64.0,
-                        11 => state.expression = f32::from(second) / 127.0,
+                        1 | 7 | 10 | 11 => {
+                            match first {
+                                1 => state.modulation = f32::from(second) / 127.0,
+                                7 => state.volume = f32::from(second) / 127.0,
+                                10 => state.pan = (f32::from(second) - 64.0) / 64.0,
+                                _ => state.expression = f32::from(second) / 127.0,
+                            }
+                            controls.push(ControlEvent {
+                                tick,
+                                channel,
+                                bend_semitones: state.bend,
+                                gain: state.volume * state.expression,
+                                pan: state.pan,
+                                modulation: state.modulation,
+                            });
+                        }
                         64 => {
                             let down = second >= 64;
                             if state.sustain && !down {
@@ -333,7 +370,16 @@ fn parse_track(
                             state.expression = 1.0;
                             state.pan = 0.0;
                             state.bend = 0.0;
+                            state.modulation = 0.0;
                             state.sustain = false;
+                            controls.push(ControlEvent {
+                                tick,
+                                channel,
+                                bend_semitones: state.bend,
+                                gain: state.volume * state.expression,
+                                pan: state.pan,
+                                modulation: state.modulation,
+                            });
                         }
                         123 => {
                             let keys: Vec<(u8, u8)> = open
@@ -355,6 +401,14 @@ fn parse_track(
                     0xe0 => {
                         let value = (i32::from(second) << 7) | i32::from(first);
                         state.bend = (value - 8192) as f32 / 8192.0 * 2.0;
+                        controls.push(ControlEvent {
+                            tick,
+                            channel,
+                            bend_semitones: state.bend,
+                            gain: state.volume * state.expression,
+                            pan: state.pan,
+                            modulation: state.modulation,
+                        });
                     }
                     _ => {}
                 }
@@ -417,8 +471,38 @@ fn note_sample(note: &Note, time: f64) -> f32 {
         return drum_sample(note.key, local) * velocity;
     }
     let (harmonics, attack, release) = voice_profile(note.program);
-    let frequency =
-        440.0 * 2f64.powf((f64::from(note.key) - 69.0 + f64::from(note.bend_semitones)) / 12.0);
+    // Phase is the integral of the bent frequency over the note, so a bend
+    // or modulation change mid-note shifts pitch without a phase click.
+    let base_frequency = 440.0 * 2f64.powf((f64::from(note.key) - 69.0) / 12.0);
+    let mut cycles = 0.0f64;
+    let mut segment_start = 0.0f64;
+    let mut current = note.controls[0];
+    for point in &note.controls[1..] {
+        let segment_end = (point.time - note.start).min(local);
+        if segment_end > segment_start {
+            cycles += base_frequency
+                * 2f64.powf(f64::from(current.bend_semitones) / 12.0)
+                * (segment_end - segment_start);
+            segment_start = segment_end;
+        }
+        if point.time - note.start >= local {
+            break;
+        }
+        current = *point;
+    }
+    if local > segment_start {
+        cycles += base_frequency
+            * 2f64.powf(f64::from(current.bend_semitones) / 12.0)
+            * (local - segment_start);
+    }
+    if current.modulation > 0.0 {
+        // 5 Hz vibrato, up to half a semitone at full modulation.
+        let depth = f64::from(current.modulation) * 0.5;
+        cycles += base_frequency * (std::f64::consts::LN_2 / 12.0) * depth
+            * (1.0 - (2.0 * std::f64::consts::PI * 5.0 * local).cos())
+            / (2.0 * std::f64::consts::PI * 5.0);
+    }
+    let frequency = base_frequency * 2f64.powf(f64::from(current.bend_semitones) / 12.0);
     let mut sample = 0.0f64;
     let mut weight_sum = 0.0f64;
     for (index, &weight) in harmonics.iter().enumerate() {
@@ -426,8 +510,8 @@ fn note_sample(note: &Note, time: f64) -> f32 {
         if frequency * harmonic > 18_000.0 {
             break;
         }
-        sample +=
-            f64::from(weight) * (2.0 * std::f64::consts::PI * frequency * harmonic * local).sin();
+        sample += f64::from(weight)
+            * (2.0 * std::f64::consts::PI * cycles * harmonic).sin();
         weight_sum += f64::from(weight);
     }
     if weight_sum > 0.0 {
@@ -484,22 +568,44 @@ fn drum_sample(key: u8, local: f64) -> f32 {
 
 /// Renders a Standard MIDI File to interleaved stereo float PCM.
 pub fn render_midi(data: &[u8]) -> Result<(u32, u32, Vec<f32>), String> {
-    let (tempo_map, raw_notes, end_tick) = parse(data)?;
+    let (tempo_map, raw_notes, control_events, end_tick) = parse(data)?;
     if raw_notes.is_empty() {
         return Err("MIDI file contains no notes".into());
     }
     let mut notes: Vec<Note> = raw_notes
         .iter()
-        .map(|note| Note {
-            start: tempo_map.seconds(note.start_tick),
-            end: tempo_map.seconds(note.end_tick),
-            channel: note.channel,
-            key: note.key,
-            velocity: note.velocity,
-            program: note.program,
-            volume: note.volume,
-            pan: note.pan,
-            bend_semitones: note.bend_semitones,
+        .map(|note| {
+            let start = tempo_map.seconds(note.start_tick);
+            let mut controls = vec![ControlPoint {
+                time: start,
+                bend_semitones: note.bend_semitones,
+                gain: note.volume,
+                pan: note.pan,
+                modulation: 0.0,
+            }];
+            for event in &control_events {
+                if event.channel == note.channel
+                    && event.tick > note.start_tick
+                    && event.tick <= note.end_tick
+                {
+                    controls.push(ControlPoint {
+                        time: tempo_map.seconds(event.tick),
+                        bend_semitones: event.bend_semitones,
+                        gain: event.gain,
+                        pan: event.pan,
+                        modulation: event.modulation,
+                    });
+                }
+            }
+            Note {
+                start,
+                end: tempo_map.seconds(note.end_tick),
+                channel: note.channel,
+                key: note.key,
+                velocity: note.velocity,
+                program: note.program,
+                controls,
+            }
         })
         .collect();
     notes.sort_by(|left, right| left.start.total_cmp(&right.start));
@@ -530,15 +636,22 @@ pub fn render_midi(data: &[u8]) -> Result<(u32, u32, Vec<f32>), String> {
                     if note.end + 0.25 < chunk_start || note.start > chunk_end {
                         continue;
                     }
-                    let gain = note.volume * 0.5;
-                    let left_gain = gain * (1.0 - note.pan.max(0.0));
-                    let right_gain = gain * (1.0 + note.pan.min(0.0));
                     let first_frame = ((note.start * f64::from(SAMPLE_RATE)).floor() as usize)
                         .max(chunk_start_frame);
                     let last_frame = (((note.end + 0.25) * f64::from(SAMPLE_RATE)).ceil() as usize)
                         .min(chunk_start_frame + chunk.len() / 2);
+                    let mut control_index = 0usize;
                     for frame in first_frame..last_frame {
                         let time = frame as f64 / f64::from(SAMPLE_RATE);
+                        while control_index + 1 < note.controls.len()
+                            && note.controls[control_index + 1].time <= time
+                        {
+                            control_index += 1;
+                        }
+                        let control = note.controls[control_index];
+                        let gain = control.gain * 0.5;
+                        let left_gain = gain * (1.0 - control.pan.max(0.0));
+                        let right_gain = gain * (1.0 + control.pan.min(0.0));
                         let sample = note_sample(note, time);
                         let offset = (frame - chunk_start_frame) * 2;
                         chunk[offset] += sample * left_gain;
@@ -645,6 +758,43 @@ mod tests {
             .iter()
             .fold(0f32, |peak, s| peak.max(s.abs()));
         assert!(window_peak > 0.01, "window peak {window_peak}");
+    }
+
+    #[test]
+    fn pitch_bend_and_volume_apply_mid_note() {
+        // A4 held for 2 quarters (1 s); at 0.5 s bend fully up (+2
+        // semitones, ~494 Hz) and drop channel volume to near silence
+        // after another quarter, so the last stretch is quiet.
+        let melody = track(&[
+            (0, vec![0x90, 69, 110]),
+            (480, vec![0xe0, 0x7f, 0x7f]),
+            (240, vec![0xb0, 7, 4]),
+            (240, vec![0x80, 69, 64]),
+        ]);
+        let data = midi(vec![melody], 480);
+        let (rate, _, samples) = render_midi(&data).unwrap();
+        let crossings = |from: f64, to: f64| {
+            let start = (from * f64::from(rate)) as usize * 2;
+            let end = (to * f64::from(rate)) as usize * 2;
+            samples[start..end]
+                .iter()
+                .step_by(2)
+                .collect::<Vec<_>>()
+                .windows(2)
+                .filter(|pair| pair[0].signum() != pair[1].signum())
+                .count() as f64
+                / 2.0
+                / (to - from)
+        };
+        let before = crossings(0.1, 0.4);
+        let after = crossings(0.55, 0.7);
+        assert!((400.0..480.0).contains(&before), "before {before}");
+        assert!(after > before * 1.08, "after {after} vs before {before}");
+        let quiet_start = (0.85 * f64::from(rate)) as usize * 2;
+        let quiet_peak = samples[quiet_start..quiet_start + 4410]
+            .iter()
+            .fold(0f32, |peak, s| peak.max(s.abs()));
+        assert!(quiet_peak < 0.02, "quiet peak {quiet_peak}");
     }
 
     #[test]

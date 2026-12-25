@@ -98,8 +98,8 @@ Runtime (`runtime/wolf`):
 - BGM/SE playback for Ogg/Vorbis, WAV, and MP3 audio, loose or inside
   `.wolf` archives
 - MIDI BGM/SE rendered by a built-in Rust synth (no soundfont, so timbre
-  differs from the Windows GS synth; pitch bend and channel controls are
-  captured at note-on)
+  differs from the Windows GS synth; pitch bend, modulation, volume,
+  expression and pan apply continuously over each note)
 - Video pictures (`mp4`/`ogv`/`avi`/`mpg` through the Picture command,
   `_loop.` names loop) played over the game surface with Android's
   MediaPlayer, loose or from `.wolf` archives; actual codec coverage is
