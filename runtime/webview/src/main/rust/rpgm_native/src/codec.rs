@@ -78,7 +78,13 @@ pub fn read_file_fully(path: &str) -> Result<Vec<u8>, DecodeError> {
         return Err(decode_error("Path is empty"));
     }
     let mut file = fs::File::open(path).map_err(|_| decode_error("Unable to open file"))?;
-    let mut bytes = Vec::new();
+    // Size the buffer from metadata so read_to_end does not grow by doubling;
+    // the cap keeps a bogus length from forcing a huge up-front allocation.
+    let capacity = file
+        .metadata()
+        .map(|meta| meta.len().min(256 * 1024 * 1024) as usize)
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
     file.read_to_end(&mut bytes)
         .map_err(|_| decode_error("Unable to read file"))?;
     Ok(bytes)
