@@ -102,7 +102,10 @@ class PersistentRuntimeLogger(
     private fun appendTo(file: File, bytes: ByteArray) {
         FileOutputStream(file, true).use { output ->
             output.write(bytes)
-            output.fd.sync()
+            output.flush()
+            // External storage (FUSE) can reject fsync even though the
+            // bytes landed; durability is best-effort, the write is not.
+            runCatching { output.fd.sync() }
         }
     }
 

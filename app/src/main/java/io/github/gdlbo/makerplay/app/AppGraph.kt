@@ -59,8 +59,11 @@ class AppGraph(context: Context) {
     private val wolfRuntimeBackend: GameRuntimeBackend = WolfRuntimeBackend(
         logger = logger,
         gameDirectory = ::resolveGameDirectory,
-        gameLoggerFactory = { gameRoot ->
-            PersistentRuntimeLogger(gameRoot, AndroidRuntimeLogger("MakerPlay"))
+        gameLoggerFactory = { gameId, gameRoot ->
+            PersistentRuntimeLogger(
+                runtimeLogDirectory(gameId) ?: gameRoot,
+                AndroidRuntimeLogger("MakerPlay"),
+            )
         },
     )
     private val webViewRuntimeBackend: GameRuntimeBackend = WebViewRuntimeBackend(
@@ -69,8 +72,11 @@ class AppGraph(context: Context) {
         commonJsDataDirectory = ::commonJsDataDirectory,
         gameIndexDirectory = gameStore::findIndexDirectory,
         saveStore = saveStore,
-        gameLoggerFactory = { gameRoot ->
-            PersistentRuntimeLogger(gameRoot, AndroidRuntimeLogger("MakerPlay"))
+        gameLoggerFactory = { gameId, gameRoot ->
+            PersistentRuntimeLogger(
+                runtimeLogDirectory(gameId) ?: gameRoot,
+                AndroidRuntimeLogger("MakerPlay"),
+            )
         },
         scriptOverrideProvider = ::scriptOverrides,
     )
@@ -174,7 +180,25 @@ class AppGraph(context: Context) {
     }
 
     fun runtimeLogFile(gameId: String): File? {
-        return resolveGameDirectory(gameId)?.let { File(it, PersistentRuntimeLogger.CURRENT_FILE) }
+        return runtimeLogDirectory(gameId)?.let { File(it, PersistentRuntimeLogger.CURRENT_FILE) }
+    }
+
+    /**
+     * Folder `logs.txt` is written to and read back from. Direct games log
+     * into the folder the user picked, not the `www/` content root the
+     * runtime mounts; the same external-storage gate as launching applies.
+     */
+    private fun runtimeLogDirectory(gameId: String): File? {
+        val directory = gameStore.findLogDirectory(gameId) ?: return null
+        if (!gameStore.isDirectGame(gameId)) return directory
+        if (!Environment.isExternalStorageManager()) return null
+        return directory.takeIf { source ->
+            StorageRoots.available(appContext).any { root ->
+                runCatching {
+                    source.toPath().startsWith(root.canonicalFile.toPath())
+                }.getOrDefault(false)
+            }
+        }
     }
 
     fun clearGameWebData(gameId: String) {

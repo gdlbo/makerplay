@@ -33,7 +33,7 @@ class WebViewRuntimeBackend(
     private val logger: RuntimeLogger,
     private val saveStore: GameSaveStore? = null,
     private val gameIndexDirectory: ((String) -> File?)? = null,
-    private val gameLoggerFactory: ((File) -> RuntimeLogger)? = null,
+    private val gameLoggerFactory: ((String, File) -> RuntimeLogger)? = null,
     private val commonJsDataDirectory: (String) -> File? = { null },
     private val gameDirectory: (String) -> File? = { null },
     private val scriptOverrideProvider:
@@ -71,8 +71,20 @@ class WebViewRuntimeBackend(
             )
         }
         val root = File(importedRoot, "www").takeIf { File(it, "index.html").isFile } ?: importedRoot
+        // Diagnostics must never block a launch: a read-only direct folder
+        // falls back to the base logger instead of failing prepare.
         val gameLogger = if (request.settings.recordLogs) {
-            gameLoggerFactory?.invoke(root) ?: logger
+            runCatching { gameLoggerFactory?.invoke(request.gameId, importedRoot) }
+                .onFailure { failure ->
+                    logger.error(
+                        "diagnostics.file_unavailable",
+                        mapOf(
+                            "gameId" to request.gameId,
+                            "failureClass" to failure.javaClass.name,
+                        ),
+                    )
+                }
+                .getOrNull() ?: logger
         } else {
             logger
         }

@@ -13,8 +13,8 @@ import io.github.gdlbo.makerplay.vfs.GameFileSystem
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -97,7 +97,7 @@ class WebViewRuntimeBackendTest {
             var loggerFactoryCalls = 0
             val backend = WebViewRuntimeBackend(
                 logger = NoOpLogger,
-                gameLoggerFactory = {
+                gameLoggerFactory = { _, _ ->
                     loggerFactoryCalls++
                     NoOpLogger
                 },

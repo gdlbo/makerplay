@@ -54,6 +54,10 @@ class GameImportEngineTest {
         assertEquals("icon/icon.png", result.game.artworkRelativePath)
         assertEquals(result.game, PrivateGameStore(root).listGames().single())
         assertEquals(java.io.File(root, result.game.id).canonicalFile, store.findInstalledGame(result.game.id))
+        assertEquals(
+            java.io.File(root, result.game.id).canonicalFile,
+            store.findLogDirectory(result.game.id),
+        )
         assertNull(store.findInstalledGame("../outside"))
     }
 
@@ -131,6 +135,8 @@ class GameImportEngineTest {
             val contentRoot = java.io.File(sourceRoot, "www").canonicalFile
             assertEquals(contentRoot, store.findInstalledGame(result.game.id))
             assertTrue(store.isDirectGame(result.game.id))
+            // logs.txt belongs in the picked game folder, not inside www/.
+            assertEquals(sourceRoot.canonicalFile, store.findLogDirectory(result.game.id))
             assertTrue(java.io.File(root, "direct-fixture/${GameFileIndex.INDEX_FILE}").isFile)
             assertFalse(java.io.File(contentRoot, GameFileIndex.INDEX_FILE).exists())
             val index = GameFileIndex.loadOrBuild(

@@ -81,7 +81,7 @@ class WolfRuntimeBackend(
     private val gameDirectory: (String) -> File? = { null },
     private val bridge: WolfNativeBridgeProvider = WolfNativeBridgeProvider { WolfNativeJni.tryCreate() },
     /** Creates a per-game file logger when [LaunchRequest.settings.recordLogs] is set. */
-    private val gameLoggerFactory: ((File) -> RuntimeLogger)? = null,
+    private val gameLoggerFactory: ((String, File) -> RuntimeLogger)? = null,
     @Suppress("unused") private val saveStore: GameSaveStore? = null,
 ) : GameRuntimeBackend {
 
@@ -160,8 +160,28 @@ class WolfRuntimeBackend(
         val archiveOnly = hasWolfArchives(root)
         if (!archiveOnly) validateWolfDeployment(root)
         val project = loadProjectSettings(root, archiveOnly)
+        // Diagnostics must never block a launch: a read-only direct folder
+        // falls back to the base logger instead of failing prepare.
         val sessionLogger =
-            if (request.settings.recordLogs) gameLoggerFactory?.invoke(root) ?: logger else logger
+            if (request.settings.recordLogs) {
+                runCatching { gameLoggerFactory?.invoke(request.gameId, root) }
+                    .onFailure { failure ->
+                        logger.error(
+                            "diagnostics.file_unavailable",
+                            mapOf(
+                                "gameId" to request.gameId,
+                                "failureClass" to failure.javaClass.name,
+                            ),
+                        )
+                    }
+                    .getOrNull() ?: logger
+            } else {
+                logger
+            }
+        sessionLogger.info(
+            "runtime.session",
+            mapOf("backend" to descriptor.id, "gameId" to request.gameId),
+        )
         val sessionId = UUID.randomUUID().toString()
         sessions[sessionId] = WolfNativeSession(
             id = sessionId,
@@ -2000,10 +2020,14 @@ class WolfRuntimeBackend(
         session.nativeCleanup = null
         session.pictureCleanup?.close()
         session.pictureCleanup = null
-        logger.info(
+        val sessionLogger = session.logger ?: logger
+        sessionLogger.info(
             "runtime.destroy",
             mapOf("backend" to descriptor.id, "gameId" to session.gameId),
         )
+        if (sessionLogger !== logger) {
+            (sessionLogger as? AutoCloseable)?.close()
+        }
         RuntimeMemoryCleaner.cleanUpMemory()
     }
 

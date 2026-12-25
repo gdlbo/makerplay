@@ -153,6 +153,34 @@ class PrivateGameStore(private val gamesRoot: File) {
 
     fun findIndexDirectory(gameId: String): File? = findCatalogDirectory(gameId)
 
+    /**
+     * Directory that receives the per-game `logs.txt`.
+     *
+     * A DIRECT link to a `www/` deployment stores the content root
+     * (`<game>/www`) as the installed game, so logging there would bury
+     * `logs.txt` inside `www/` instead of the folder the user picked.
+     * For direct games the picked folder wins when the content root is
+     * that folder or its `www` child; copied games log into their
+     * private install directory.
+     */
+    fun findLogDirectory(gameId: String): File? {
+        val directory = findCatalogDirectory(gameId) ?: return null
+        val stored = readStoredGame(directory) ?: return null
+        val directSource = stored.directSourcePath ?: return directory
+        if (!isAvailableDirectSource(directSource)) return null
+        val contentRoot = runCatching { File(directSource).canonicalFile }.getOrNull()
+            ?: return null
+        val picked = stored.sourceLocation
+            ?.takeUnless { it.startsWith("content:", ignoreCase = true) }
+            ?.let { runCatching { File(it).canonicalFile }.getOrNull() }
+            ?.takeIf { !Files.isSymbolicLink(it.toPath()) && it.isDirectory }
+            ?: return contentRoot
+        val contentIsPicked = contentRoot == picked
+        val contentIsWwwChild = contentRoot.parentFile == picked &&
+            contentRoot.name.equals("www", ignoreCase = true)
+        return if (contentIsPicked || contentIsWwwChild) picked else contentRoot
+    }
+
     fun isDirectGame(gameId: String): Boolean {
         val directory = findCatalogDirectory(gameId) ?: return false
         return readStoredGame(directory)?.directSourcePath != null
