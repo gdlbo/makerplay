@@ -1846,8 +1846,8 @@ class WolfRuntimeBackend(
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                stored.logger ?: logger
-                logger.error("runtime.loop_crashed", mapOf("error" to (e.message ?: "unknown")))
+                (stored.logger ?: logger)
+                    .error("runtime.loop_crashed", mapOf("error" to (e.message ?: "unknown")))
             } finally {
                 activeAudio?.release()
                 stored.loopJob = null

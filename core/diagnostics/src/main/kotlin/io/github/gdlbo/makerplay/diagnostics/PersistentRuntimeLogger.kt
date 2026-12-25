@@ -19,6 +19,10 @@ class PersistentRuntimeLogger(
     private val root = root.absoluteFile
     private val current = File(this.root, CURRENT_FILE)
     private val writeLock = Any()
+    // One append stream for the whole session: reopening and fsyncing per
+    // line is slow enough on external-storage FUSE/SD to overflow the
+    // queue and drop entries. Guarded by writeLock.
+    private var stream: FileOutputStream? = null
     private val writer = ThreadPoolExecutor(
         1,
         1,
@@ -45,6 +49,7 @@ class PersistentRuntimeLogger(
             StandardOpenOption.CREATE,
             StandardOpenOption.TRUNCATE_EXISTING,
         )
+        stream = FileOutputStream(current, true)
     }
 
     override fun info(event: String, fields: Map<String, String>) {
@@ -75,6 +80,16 @@ class PersistentRuntimeLogger(
             writer.shutdownNow()
             delegate.error("diagnostics.file_close_timeout", emptyMap())
         }
+        synchronized(writeLock) {
+            runCatching {
+                stream?.let { output ->
+                    output.flush()
+                    runCatching { output.fd.sync() }
+                    output.close()
+                }
+            }
+            stream = null
+        }
     }
 
     private fun enqueue(level: String, event: String, fields: Map<String, String>) {
@@ -88,24 +103,23 @@ class PersistentRuntimeLogger(
                 fields.toSortedMap().forEach { (key, value) -> put(key, JsonPrimitive(value)) }
             })
         }.toString() + "\n"
-        writer.execute { append(line.toByteArray(StandardCharsets.UTF_8)) }
+        writer.execute { append(line.toByteArray(StandardCharsets.UTF_8), sync = level == "error") }
     }
 
-    private fun append(bytes: ByteArray) = synchronized(writeLock) {
+    private fun append(bytes: ByteArray, sync: Boolean) = synchronized(writeLock) {
         runCatching {
-            appendTo(current, bytes)
-        }.getOrElse { failure ->
-            delegate.error("diagnostics.file_write_failed", failure)
-        }
-    }
-
-    private fun appendTo(file: File, bytes: ByteArray) {
-        FileOutputStream(file, true).use { output ->
+            val output = stream ?: FileOutputStream(current, true).also { stream = it }
             output.write(bytes)
             output.flush()
-            // External storage (FUSE) can reject fsync even though the
-            // bytes landed; durability is best-effort, the write is not.
-            runCatching { output.fd.sync() }
+            if (sync) {
+                // External storage (FUSE) can reject fsync even though the
+                // bytes landed; durability is best-effort, the write is not.
+                runCatching { output.fd.sync() }
+            }
+        }.getOrElse { failure ->
+            runCatching { stream?.close() }
+            stream = null
+            delegate.error("diagnostics.file_write_failed", failure)
         }
     }
 
