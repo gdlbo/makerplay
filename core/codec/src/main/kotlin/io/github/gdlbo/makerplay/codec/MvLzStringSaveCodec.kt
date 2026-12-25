@@ -28,6 +28,8 @@ class MvLzStringSaveCodec(
         val text = LzStringBase64.decompress(value, maxDecodedBytes)
         val decoded = encodeUtf8(text)
         requireWithinLimit(decoded.size, maxDecodedBytes, "Decoded save")
+        // Decompression ignores trailing bits after the end marker, so the
+        // canonical form is verified by recompressing the decoded text.
         if (LzStringBase64.compress(text, maxEncodedBytes) != value) {
             throw SaveCodecException("MV save is not canonical LZ-String Base64")
         }
@@ -71,26 +73,26 @@ private object LzStringBase64 {
     private const val ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
 
     fun compress(input: String, maxBytes: Int): String {
-        val dictionary = HashMap<String, Int>()
-        val pending = HashSet<String>()
-        var dictionarySize = 3
+        val dictionary = CompressDictionary(input.length)
         var numberOfBits = 2
         var enlargeIn = 2
-        var w = ""
+        var w = CompressDictionary.ROOT
         val output = BitWriter(maxBytes)
 
         for (character in input) {
-            val c = character.toString()
-            if (!dictionary.containsKey(c)) {
-                dictionary[c] = dictionarySize++
-                pending += c
+            if (w == CompressDictionary.ROOT) {
+                w = dictionary.charNode(character)
+                continue
             }
-            val wc = w + c
-            if (dictionary.containsKey(wc)) {
+            val wc = dictionary.child(w, character)
+            if (wc >= 0) {
                 w = wc
                 continue
             }
-            if (writeDictionaryValue(w, pending, dictionary, numberOfBits, output)) {
+            // The single character enters the dictionary before the longer
+            // string so both receive the same codes as the reference encoder.
+            val charNode = dictionary.charNode(character)
+            if (writeDictionaryValue(w, dictionary, numberOfBits, output)) {
                 enlargeIn--
                 if (enlargeIn == 0) {
                     enlargeIn = 1 shl numberOfBits
@@ -102,12 +104,12 @@ private object LzStringBase64 {
                 enlargeIn = 1 shl numberOfBits
                 numberOfBits++
             }
-            dictionary[wc] = dictionarySize++
-            w = c
+            dictionary.addChild(w, character)
+            w = charNode
         }
 
-        if (w.isNotEmpty()) {
-            if (writeDictionaryValue(w, pending, dictionary, numberOfBits, output)) {
+        if (w != CompressDictionary.ROOT) {
+            if (writeDictionaryValue(w, dictionary, numberOfBits, output)) {
                 enlargeIn--
                 if (enlargeIn == 0) {
                     enlargeIn = 1 shl numberOfBits
@@ -205,14 +207,13 @@ private object LzStringBase64 {
     }
 
     private fun writeDictionaryValue(
-        value: String,
-        pending: MutableSet<String>,
-        dictionary: Map<String, Int>,
+        node: Int,
+        dictionary: CompressDictionary,
         numberOfBits: Int,
         output: BitWriter,
     ): Boolean {
-        if (pending.remove(value)) {
-            val character = value[0].code
+        if (dictionary.consumePending(node)) {
+            val character = dictionary.charOf(node).code
             if (character < 256) {
                 output.write(0, numberOfBits)
                 output.write(character, 8)
@@ -222,7 +223,7 @@ private object LzStringBase64 {
             }
             return true
         }
-        output.write(dictionary.getValue(value), numberOfBits)
+        output.write(dictionary.codeOf(node), numberOfBits)
         return false
     }
 
@@ -255,6 +256,141 @@ private object LzStringBase64 {
 
     private fun checkOutputSize(size: Long, maxChars: Int) {
         if (size > maxChars) throw SaveCodecException("Decoded save exceeds the configured limit")
+    }
+
+    /**
+     * Compression dictionary as a trie: each node is one dictionary string and
+     * each edge appends one character. Edges live in a primitive open-addressing
+     * table keyed by (node, character), so extending the current match costs
+     * one hash lookup instead of allocating and hashing the whole string.
+     * Node 0 is the empty string; codes are assigned from 3 in insertion order.
+     */
+    private class CompressDictionary(expectedEntries: Int) {
+        private var codes =
+            IntArray((expectedEntries + 1).coerceIn(MIN_NODE_CAPACITY, MAX_INITIAL_NODE_CAPACITY))
+        private var pending = BooleanArray(codes.size)
+        private var chars = CharArray(codes.size)
+        private var nodeCount = 1
+        private var nextCode = 3
+
+        private var edgeKeys: LongArray
+        private var edgeValues: IntArray
+        private var edgeMask: Int
+        private var edgeShift: Int
+        private var edgeCount = 0
+
+        init {
+            var capacity = MIN_EDGE_CAPACITY
+            while (capacity < MAX_INITIAL_EDGE_CAPACITY &&
+                capacity.toLong() < expectedEntries.toLong() * 2
+            ) {
+                capacity = capacity shl 1
+            }
+            edgeKeys = LongArray(capacity) { EMPTY_EDGE }
+            edgeValues = IntArray(capacity)
+            edgeMask = capacity - 1
+            edgeShift = 64 - capacity.countTrailingZeroBits()
+        }
+
+        /** Returns the node for [node] extended by [character], or -1 if absent. */
+        fun child(node: Int, character: Char): Int {
+            val key = edgeKey(node, character)
+            var index = edgeIndex(key)
+            while (true) {
+                val existing = edgeKeys[index]
+                if (existing == EMPTY_EDGE) return -1
+                if (existing == key) return edgeValues[index]
+                index = (index + 1) and edgeMask
+            }
+        }
+
+        /** Returns the single-character node, creating it as pending if new. */
+        fun charNode(character: Char): Int {
+            val existing = child(ROOT, character)
+            return if (existing >= 0) existing else addNode(ROOT, character, pending = true)
+        }
+
+        /** Adds [parent] extended by [character]; the edge must not exist yet. */
+        fun addChild(parent: Int, character: Char): Int =
+            addNode(parent, character, pending = false)
+
+        fun codeOf(node: Int): Int = codes[node]
+
+        fun charOf(node: Int): Char = chars[node]
+
+        /** Clears the pending flag of a not-yet-emitted character, if set. */
+        fun consumePending(node: Int): Boolean {
+            if (!pending[node]) return false
+            pending[node] = false
+            return true
+        }
+
+        private fun addNode(parent: Int, character: Char, pending: Boolean): Int {
+            if (nodeCount == codes.size) growNodes()
+            val node = nodeCount++
+            codes[node] = nextCode++
+            this.pending[node] = pending
+            chars[node] = character
+            putEdge(edgeKey(parent, character), node)
+            return node
+        }
+
+        private fun putEdge(key: Long, value: Int) {
+            if (edgeCount + 1 > edgeKeys.size / 2) growEdges()
+            var index = edgeIndex(key)
+            while (edgeKeys[index] != EMPTY_EDGE) {
+                index = (index + 1) and edgeMask
+            }
+            edgeKeys[index] = key
+            edgeValues[index] = value
+            edgeCount++
+        }
+
+        private fun growEdges() {
+            val oldKeys = edgeKeys
+            val oldValues = edgeValues
+            val capacity = oldKeys.size shl 1
+            edgeKeys = LongArray(capacity) { EMPTY_EDGE }
+            edgeValues = IntArray(capacity)
+            edgeMask = capacity - 1
+            edgeShift = 64 - capacity.countTrailingZeroBits()
+            for (i in oldKeys.indices) {
+                val key = oldKeys[i]
+                if (key == EMPTY_EDGE) continue
+                var index = edgeIndex(key)
+                while (edgeKeys[index] != EMPTY_EDGE) {
+                    index = (index + 1) and edgeMask
+                }
+                edgeKeys[index] = key
+                edgeValues[index] = oldValues[i]
+            }
+        }
+
+        private fun growNodes() {
+            val capacity = codes.size shl 1
+            codes = codes.copyOf(capacity)
+            pending = pending.copyOf(capacity)
+            chars = chars.copyOf(capacity)
+        }
+
+        private fun edgeKey(node: Int, character: Char): Long =
+            (node.toLong() shl 16) or character.code.toLong()
+
+        private fun edgeIndex(key: Long): Int =
+            ((key * EDGE_HASH_MULTIPLIER) ushr edgeShift).toInt()
+
+        companion object {
+            const val ROOT = 0
+
+            private const val EMPTY_EDGE = -1L
+            private const val MIN_NODE_CAPACITY = 16
+            private const val MAX_INITIAL_NODE_CAPACITY = 1 shl 16
+            private const val MIN_EDGE_CAPACITY = 16
+            private const val MAX_INITIAL_EDGE_CAPACITY = 1 shl 21
+
+            // 2^64 divided by the golden ratio, as a signed odd multiplier.
+            private const val EDGE_HASH_MULTIPLIER = -7046029254386353131L
+        }
     }
 
     private class BitWriter(private val maxBytes: Int) {

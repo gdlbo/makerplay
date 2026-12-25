@@ -2,6 +2,7 @@ package io.github.gdlbo.makerplay.wolfformat
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EvbVirtualFileSystemTest {
@@ -79,6 +80,88 @@ class EvbVirtualFileSystemTest {
         }
     }
 
+    @Test
+    fun `parses table larger than cursor window from file`() {
+        // 3000 records make the table larger than the 256KB parse window.
+        val files = (0 until 3000).map { i ->
+            FakeFile("file" + i.toString().padStart(4, '0') + ".txt", byteArrayOf((i and 0xFF).toByte()))
+        }
+        val tmp = java.io.File.createTempFile("evb", ".bin").apply { writeBytes(buildEvbImage(files)) }
+        try {
+            EvbVirtualFileSystem.open(tmp).use { vfs ->
+                val entries = vfs.entries()
+                assertEquals(3000, entries.size)
+                assertEquals("file0000.txt", entries.first().path)
+                assertEquals("file2999.txt", entries.last().path)
+                assertArrayEquals(byteArrayOf(0), vfs.extract(entries.first()))
+                assertArrayEquals(byteArrayOf((2999 and 0xFF).toByte()), vfs.extract(entries.last()))
+            }
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test
+    fun `parses name crossing cursor window boundary`() {
+        // Folder record (76 bytes) plus 2047 filler records (128 bytes each)
+        // place the target name across the 256KB window boundary.
+        val fillers = (0 until 2047).map { i ->
+            val base = "filler" + i.toString().padStart(4, '0') + ".txt"
+            FakeFile(base + "x".repeat(28 - base.length), byteArrayOf(1))
+        }
+        val targetName = "t".repeat(60) + ".txt"
+        val image = buildEvbImage(
+            fillers + listOf(
+                FakeFile(targetName, "target".toByteArray()),
+                FakeFile("tail.txt", "tail".toByteArray()),
+            ),
+        )
+        val vfs = EvbVirtualFileSystem.fromMemory(image)
+        val entries = vfs.entries()
+        assertEquals(2049, entries.size)
+        assertEquals(targetName, entries[2047].path)
+        assertEquals("tail.txt", entries[2048].path)
+        assertArrayEquals("target".toByteArray(), vfs.extract(entries[2047]))
+        assertArrayEquals("tail".toByteArray(), vfs.extract(entries[2048]))
+    }
+
+    @Test
+    fun `finds magic crossing scan chunk boundary`() {
+        // The magic scan reads 1MB chunks; place the magic so it straddles one.
+        for (back in 1..3) {
+            val image = buildEvbImage(
+                listOf(FakeFile("a.txt", "a".toByteArray())),
+                prefixLength = (1 shl 20) - back,
+            )
+            val entries = EvbVirtualFileSystem.fromMemory(image).entries()
+            assertEquals(listOf("a.txt"), entries.map { it.path })
+        }
+    }
+
+    @Test
+    fun `truncated name returns no entries`() {
+        val image = buildEvbImage(listOf(FakeFile("a.txt", "a".toByteArray())))
+        // Prefix + pack header + main node + record header + partial folder name.
+        val truncated = image.copyOf(18 + 64 + 15 + 16 + 10)
+        assertTrue(EvbVirtualFileSystem.fromMemory(truncated).entries().isEmpty())
+    }
+
+    @Test
+    fun `name at cap parses and name over cap returns no entries`() {
+        val atCap = "a".repeat(16 * 1024 - 4) + ".txt"
+        val entries = EvbVirtualFileSystem.fromMemory(
+            buildEvbImage(listOf(FakeFile(atCap, "a".toByteArray()))),
+        ).entries()
+        assertEquals(1, entries.size)
+        assertEquals(16 * 1024, entries[0].path.length)
+
+        val overCap = "a".repeat(16 * 1024 - 3) + ".txt"
+        val overEntries = EvbVirtualFileSystem.fromMemory(
+            buildEvbImage(listOf(FakeFile(overCap, "a".toByteArray()))),
+        ).entries()
+        assertTrue(overEntries.isEmpty())
+    }
+
     @Test(expected = WolfFormatException::class)
     fun `missing magic throws`() {
         EvbVirtualFileSystem.fromMemory(ByteArray(1024)).entries()
@@ -93,7 +176,7 @@ class EvbVirtualFileSystemTest {
      * junk PE prefix + magic + pack header + main node + records + file data,
      * including the off-by-one record start position used after the main node.
      */
-    private fun buildEvbImage(files: List<FakeFile>): ByteArray {
+    private fun buildEvbImage(files: List<FakeFile>, prefixLength: Int = 18): ByteArray {
         val folderName = "%DEFAULT FOLDER%"
 
         fun record(name: String, type: Int, count: Int, original: Int = 0, stored: Int = 0): List<Byte> {
@@ -128,7 +211,8 @@ class EvbVirtualFileSystemTest {
         }
         val recordsLength = allRecords.sumOf { it.size }
 
-        val prefix = "MZ-fake-pe-payload".toByteArray()
+        val prefix = ByteArray(prefixLength)
+        "MZ-fake-pe-payload".toByteArray().copyInto(prefix, 0, 0, minOf(prefixLength, 18))
         val magicPos = prefix.size
         val mainNodePos = magicPos + 64
         val firstRecordPos = mainNodePos + 15           // off-by-one quirk after seek(-1,1)

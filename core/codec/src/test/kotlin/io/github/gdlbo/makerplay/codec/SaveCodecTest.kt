@@ -7,6 +7,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.charset.StandardCharsets
+import kotlin.random.Random
 
 class SaveCodecTest {
     @Test
@@ -62,6 +63,70 @@ class SaveCodecTest {
         }
         assertThrows(SaveCodecException::class.java) {
             codec.decode("BIUwNmD2AEDukCcwBMh=".toByteArray(StandardCharsets.US_ASCII))
+        }
+    }
+
+    @Test
+    fun mvCompressMatchesGoldenVectors() {
+        val codec = MvLzStringSaveCodec()
+        val cases = listOf(
+            "a" to "IZA=",
+            ("a".repeat(1000)) to "IY18ZXTt/DFOS1b0c17Pd/wYUcSaWeRZVdTbXTEA",
+            "\u0414\u0430\u043D\u043D\u044B\u0435 \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u044F" to
+                "igggYQS8IGjSIIrCAASIIgg+EEKIggBEHNMgOEEPIgQ=",
+            ("\u3053\u3093\u306B\u3061\u306F\u4E16\u754C".repeat(20)) to
+                "soMmSGTWDIhgyPYMhocoMq6krB5r0WlT2uRvuO2Wm+RphJBxZV51FxQA",
+            ("\uD83D\uDE00".repeat(10) + "abc\uD83D\uDE00") to "rwbgA93tIiEMCMDGog==",
+            ("{\"hp\":100,\"mp\":50}".repeat(50)) to
+                "N4IgFgDiBcCMAM8A0IC2VoFZ4F9SRgWTQ2z3AyJXRjP0sWtN3sMZNpYreJqy4Jx2fOtyG9m5" +
+                    "QVQ78pDCZ3k8mS1uNVz1MkQIWbR04ZO3G1YnSYtmt1xbaP3D+2c5Wu973co0efl80cDT19vU" +
+                    "ycQgIcXMLtg/xs3UKsgv3D49LS4rNTY3JSYgq8i5MDCsuKK0ujKmuqkqIbEyOacIA===",
+        )
+        for ((plain, encoded) in cases) {
+            val plainBytes = plain.toByteArray(StandardCharsets.UTF_8)
+            assertEquals(
+                encoded,
+                String(codec.encode(plainBytes), StandardCharsets.US_ASCII),
+            )
+            assertArrayEquals(
+                plainBytes,
+                codec.decode(encoded.toByteArray(StandardCharsets.US_ASCII)),
+            )
+        }
+    }
+
+    @Test
+    fun mvRejectsNonCanonicalPadding() {
+        val codec = MvLzStringSaveCodec()
+        // Both decode to an empty save but are not the canonical "Q===".
+        listOf("QQ==", "QAAA").forEach { nonCanonical ->
+            assertThrows(SaveCodecException::class.java) {
+                codec.decode(nonCanonical.toByteArray(StandardCharsets.US_ASCII))
+            }
+        }
+    }
+
+    @Test
+    fun mvRoundTripsBoundaryCharactersAndDeterministicRandomSaves() {
+        val codec = MvLzStringSaveCodec()
+        val boundary = (0..255).map { it.toChar() }.joinToString("") + "\u0100\uFFFF"
+        val boundaryBytes = boundary.toByteArray(StandardCharsets.UTF_8)
+        assertArrayEquals(boundaryBytes, codec.decode(codec.encode(boundaryBytes)))
+
+        val pool = listOf(
+            "a", "b", "{", "}", ",", ":", "\"", "0", "9", " ",
+            "\u0414", "\u3053", "\uD83D\uDE00",
+        )
+        val random = Random(42)
+        for (size in listOf(0, 1, 2, 17, 100, 1000, 20000)) {
+            val plain = StringBuilder()
+            while (plain.length < size) {
+                plain.append(pool[random.nextInt(pool.size)])
+            }
+            val plainBytes = plain.toString().toByteArray(StandardCharsets.UTF_8)
+            val encoded = codec.encode(plainBytes)
+            assertArrayEquals(encoded, codec.encode(plainBytes))
+            assertArrayEquals(plainBytes, codec.decode(encoded))
         }
     }
 

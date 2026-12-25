@@ -132,13 +132,14 @@ class EvbVirtualFileSystem private constructor(private val input: SeekableInput)
     }
 
     private fun parse(): List<Entry> {
-        val magicOffset = findMagic()
+        val size = input.size
+        val magicOffset = findMagic(size)
             ?: throw WolfFormatException("EVB filesystem magic not found")
         var pos = (magicOffset + PACK_HEADER_SIZE).toLong()
 
         // Main node: size(I) + pad(8s) + objects_count(I)
-        if (pos + HEADER_NODE_SIZE > input.size) throw WolfFormatException("EVB truncated at main node")
-        val mainNode = input.readAt(pos.toLong(), HEADER_NODE_SIZE)
+        if (pos + HEADER_NODE_SIZE > size) throw WolfFormatException("EVB truncated at main node")
+        val mainNode = input.readAt(pos, HEADER_NODE_SIZE)
         val mainSize = readU32(mainNode, 0).toInt()
         val mainObjectsCount = readU32(mainNode, 12).toInt()
         pos += HEADER_NODE_SIZE
@@ -147,45 +148,34 @@ class EvbVirtualFileSystem private constructor(private val input: SeekableInput)
         pos -= 1
 
         // Flat sequential enumeration of all records until object budget exhausted
+        val cursor = TableCursor(input, pos, size)
         val records = mutableListOf<Record>()
         var maxObjectCount = 0
         var currentObjectCount = 0
         while (true) {
-            if (pos + HEADER_NODE_SIZE > input.size) break
+            if (cursor.remaining() < HEADER_NODE_SIZE) break
 
             // Header node: size(I) + padding(8s) + objects_count(I)
-            val header = input.readAt(pos.toLong(), HEADER_NODE_SIZE)
-            val objectsCount = readU32(header, 12).toInt()
-            pos += HEADER_NODE_SIZE
+            val objectsCount = cursor.u32At(12)
+            cursor.skip(HEADER_NODE_SIZE)
 
             // Named node: UTF-16LE chars until double-null, then 1 type byte
-            val nameBytes = mutableListOf<Byte>()
-            var terminated = false
-            while (!terminated) {
-                if (pos + 2 > input.size) return emptyList() // corrupted table
-                val pair = input.readAt(pos, 2)
-                pos += 2
-                if (pair[0] == ZERO_BYTE && pair[1] == ZERO_BYTE) terminated = true
-                else { nameBytes.add(pair[0]); nameBytes.add(pair[1]) }
-            }
-            if (pos >= input.size) break
-            val type = input.readAt(pos, 1)[0].toInt() and 0xFF
-            pos += 1L
-            val name = decodeUtf16Le(nameBytes.toByteArray())
+            val name = cursor.utf16z() ?: return emptyList() // corrupted table
+            if (cursor.remaining() <= 0) break
+            val type = cursor.u8()
 
             when (type) {
                 NODE_TYPE_FILE -> {
-                    if (pos + OPTIONAL_FILE_NODE_SIZE > input.size) break
-                    val optional = input.readAt(pos.toLong(), OPTIONAL_FILE_NODE_SIZE)
-                    val originalSize = readU32(optional, 2).toInt()
-                    val storedSize = readU32(optional, 49).toInt()
-                    pos += OPTIONAL_FILE_NODE_SIZE
+                    if (cursor.remaining() < OPTIONAL_FILE_NODE_SIZE) break
+                    val originalSize = cursor.u32At(2)
+                    val storedSize = cursor.u32At(49)
+                    cursor.skip(OPTIONAL_FILE_NODE_SIZE)
                     records.add(Record(name, type, objectsCount, absDataOffset, storedSize, originalSize))
                     absDataOffset += storedSize
                     currentObjectCount++
                 }
                 NODE_TYPE_FOLDER -> {
-                    pos += FOLDER_SKIP_SIZE
+                    cursor.skip(FOLDER_SKIP_SIZE)
                     maxObjectCount += objectsCount
                     currentObjectCount++
                     records.add(Record(name, type, objectsCount, 0, 0, 0))
@@ -228,19 +218,27 @@ class EvbVirtualFileSystem private constructor(private val input: SeekableInput)
         return files
     }
 
-    private fun findMagic(): Int? {
-        // Scan in chunks to avoid loading the whole image
-        val chunkSize = 1 shl 20
+    private fun findMagic(size: Long): Int? {
+        // Scan in chunks to avoid loading the whole image. Chunks are searched
+        // as read; only the few bytes that can straddle a chunk boundary are copied.
         var base = 0L
-        val prevTail = MAGIC.size - 1
         var carry = ByteArray(0)
-        while (base < input.size) {
-            val len = minOf(chunkSize, (input.size - base).toInt())
+        while (base < size) {
+            val len = minOf(MAGIC_SCAN_CHUNK_BYTES.toLong(), size - base).toInt()
             val chunk = input.readAt(base, len)
-            val window = carry + chunk
-            val idx = indexOf(window, MAGIC)
-            if (idx >= 0) return (base - carry.size).toInt() + idx
-            carry = window.copyOfRange(maxOf(0, window.size - prevTail), window.size)
+            if (carry.isNotEmpty()) {
+                val overlap = carry + chunk.copyOf(minOf(MAGIC.size - 1, chunk.size))
+                val idx = indexOf(overlap, MAGIC)
+                if (idx in 0 until carry.size) return (base - carry.size + idx).toInt()
+            }
+            val idx = indexOf(chunk, MAGIC)
+            if (idx >= 0) return (base + idx).toInt()
+            carry = if (chunk.size >= MAGIC.size - 1) {
+                chunk.copyOfRange(chunk.size - (MAGIC.size - 1), chunk.size)
+            } else {
+                val tail = carry + chunk
+                tail.copyOfRange(maxOf(0, tail.size - (MAGIC.size - 1)), tail.size)
+            }
             base += len
         }
         return null
@@ -256,7 +254,9 @@ class EvbVirtualFileSystem private constructor(private val input: SeekableInput)
         private const val OPTIONAL_FILE_NODE_SIZE = 53
         private const val FOLDER_SKIP_SIZE = 25
         private const val COPY_CHUNK_BYTES = 1024 * 1024
-        private val ZERO_BYTE: Byte = 0
+        private const val MAGIC_SCAN_CHUNK_BYTES = 1024 * 1024
+        private const val TABLE_WINDOW_BYTES = 256 * 1024
+        private const val MAX_NAME_CHARS = 16 * 1024
         private val MAGIC = byteArrayOf('E'.code.toByte(), 'V'.code.toByte(), 'B'.code.toByte(), 0)
 
         private val FOLDER_ALTNAMES = mapOf("%DEFAULT FOLDER%" to "")
@@ -264,8 +264,11 @@ class EvbVirtualFileSystem private constructor(private val input: SeekableInput)
         /** Opens an EVB filesystem backed by [file] (memory-efficient). */
         fun open(file: File): EvbVirtualFileSystem {
             val raf = RandomAccessFile(file, "r")
+            // The image is treated as immutable while open, so its length is
+            // read once instead of stat-ing the file on every bounds check.
+            val length = raf.length()
             return EvbVirtualFileSystem(object : SeekableInput, Closeable {
-                override val size: Long get() = raf.length()
+                override val size: Long get() = length
                 override fun readAt(offset: Long, length: Int): ByteArray {
                     raf.seek(offset)
                     val buf = ByteArray(length)
@@ -279,7 +282,7 @@ class EvbVirtualFileSystem private constructor(private val input: SeekableInput)
         /** Opens an EVB filesystem over an in-memory image. */
         fun fromMemory(data: ByteArray): EvbVirtualFileSystem =
             EvbVirtualFileSystem(object : SeekableInput {
-                override val size: Long get() = data.size.toLong()
+                override val size: Long = data.size.toLong()
                 override fun readAt(offset: Long, length: Int): ByteArray =
                     data.copyOfRange(offset.toInt(), offset.toInt() + length)
             })
@@ -334,18 +337,6 @@ class EvbVirtualFileSystem private constructor(private val input: SeekableInput)
                 ((data[offset + 2].toLong() and 0xFF) shl 16) or
                 ((data[offset + 3].toLong() and 0xFF) shl 24)
 
-        private fun decodeUtf16Le(bytes: ByteArray): String {
-            val sb = StringBuilder()
-            var i = 0
-            while (i + 1 < bytes.size) {
-                val ch = (bytes[i].toInt() and 0xFF) or ((bytes[i + 1].toInt() and 0xFF) shl 8)
-                if (ch == 0) break
-                sb.append(ch.toChar())
-                i += 2
-            }
-            return sb.toString()
-        }
-
         private fun indexOf(haystack: ByteArray, needle: ByteArray): Int {
             outer@ for (i in 0..haystack.size - needle.size) {
                 for (j in needle.indices) {
@@ -354,6 +345,71 @@ class EvbVirtualFileSystem private constructor(private val input: SeekableInput)
                 return i
             }
             return -1
+        }
+
+        /**
+         * Sequential reader over the record table. Records are read through one
+         * bounded window instead of a seek and read per name character. The
+         * image size is captured once by the caller.
+         */
+        private class TableCursor(
+            private val input: SeekableInput,
+            start: Long,
+            private val size: Long,
+        ) {
+            private var pos = start
+            private var windowStart = -1L
+            private var window = ByteArray(0)
+
+            fun remaining(): Long = size - pos
+
+            fun skip(count: Int) {
+                pos += count
+            }
+
+            /** Reads a little-endian u32 at [delta] from the cursor without advancing it. */
+            fun u32At(delta: Int): Int {
+                ensure(delta + 4)
+                val offset = (pos + delta - windowStart).toInt()
+                return (window[offset].toInt() and 0xFF) or
+                    ((window[offset + 1].toInt() and 0xFF) shl 8) or
+                    ((window[offset + 2].toInt() and 0xFF) shl 16) or
+                    ((window[offset + 3].toInt() and 0xFF) shl 24)
+            }
+
+            fun u8(): Int {
+                ensure(1)
+                val value = window[(pos - windowStart).toInt()].toInt() and 0xFF
+                pos += 1
+                return value
+            }
+
+            /**
+             * Reads a UTF-16LE name up to its double-null terminator, or null when
+             * the table ends first or the name exceeds [MAX_NAME_CHARS].
+             */
+            fun utf16z(): String? {
+                val name = StringBuilder()
+                while (true) {
+                    if (pos + 2 > size) return null
+                    ensure(2)
+                    val offset = (pos - windowStart).toInt()
+                    val ch = (window[offset].toInt() and 0xFF) or
+                        ((window[offset + 1].toInt() and 0xFF) shl 8)
+                    pos += 2
+                    if (ch == 0) return name.toString()
+                    if (name.length >= MAX_NAME_CHARS) return null
+                    name.append(ch.toChar())
+                }
+            }
+
+            // Callers check remaining() first, so the window always covers count bytes.
+            private fun ensure(count: Int) {
+                if (pos >= windowStart && pos + count <= windowStart + window.size) return
+                val length = minOf(TABLE_WINDOW_BYTES.toLong(), size - pos).toInt()
+                window = input.readAt(pos, length)
+                windowStart = pos
+            }
         }
     }
 }
