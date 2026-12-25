@@ -487,7 +487,10 @@ internal fun RuntimeSettings.configScript(disableVibrationScript: String): Strin
             "pixelSmoothing:${pixelSmoothing}," +
             "fpsLimit:${fpsLimit ?: "null"}," +
             "showFpsCounter:${showFpsCounter}," +
-            "vibrationEnabled:${vibrationEnabled}" +
+            "vibrationEnabled:${vibrationEnabled}," +
+            "bitmapDownscaleCap:${
+                if (modules.performanceOptimization) BitmapDownscalePolicy.MAX_DIMENSION else 0
+            }" +
             "};\n" +
             if (vibrationEnabled) "" else disableVibrationScript
 

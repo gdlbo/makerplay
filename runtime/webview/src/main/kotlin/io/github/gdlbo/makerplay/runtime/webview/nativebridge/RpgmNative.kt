@@ -81,6 +81,33 @@ internal object RpgmNative {
 
     @JvmStatic
     external fun nativeListFiles(rootPath: String): Array<String>
+
+    /**
+     * Area-average downscale of premultiplied RGBA pixels, split across
+     * native worker threads. Returns null when the library is unavailable
+     * or the request is invalid; callers fall back to Skia scaling.
+     */
+    fun downscaleRgbaOrNull(
+        pixels: ByteArray,
+        srcWidth: Int,
+        srcHeight: Int,
+        dstWidth: Int,
+        dstHeight: Int,
+    ): ByteArray? {
+        if (!isAvailable()) return null
+        return runCatching {
+            nativeDownscaleRgba(pixels, srcWidth, srcHeight, dstWidth, dstHeight)
+        }.getOrNull()
+    }
+
+    @JvmStatic
+    external fun nativeDownscaleRgba(
+        pixels: ByteArray,
+        srcWidth: Int,
+        srcHeight: Int,
+        dstWidth: Int,
+        dstHeight: Int,
+    ): ByteArray
 }
 
 /** Compatibility wrapper using bounded streaming decryption, including byte-range reads. */

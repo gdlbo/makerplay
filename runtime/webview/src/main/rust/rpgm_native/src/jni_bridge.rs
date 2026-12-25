@@ -299,3 +299,43 @@ mod tests {
         assert_eq!(parse_hex_key(&two_byte).unwrap_err(), KEY_ERROR);
     }
 }
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_webview_nativebridge_RpgmNative_nativeDownscaleRgba<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    pixels: JByteArray<'local>,
+    src_w: jni::sys::jint,
+    src_h: jni::sys::jint,
+    dst_w: jni::sys::jint,
+    dst_h: jni::sys::jint,
+) -> jbyteArray {
+    let dims = [src_w, src_h, dst_w, dst_h];
+    if dims.iter().any(|&dim| dim <= 0) {
+        throw_illegal_argument(&mut env, "dimensions must be positive");
+        return std::ptr::null_mut();
+    }
+    let src = match env.convert_byte_array(&pixels) {
+        Ok(v) => v,
+        Err(_) => {
+            throw_illegal_argument(&mut env, "pixels are null");
+            return std::ptr::null_mut();
+        }
+    };
+    match crate::downscale::downscale_rgba(
+        &src,
+        src_w as u32,
+        src_h as u32,
+        dst_w as u32,
+        dst_h as u32,
+    ) {
+        Ok(dst) => match env.byte_array_from_slice(&dst) {
+            Ok(arr) => arr.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        },
+        Err(err) => {
+            throw_illegal_argument(&mut env, err.0);
+            std::ptr::null_mut()
+        }
+    }
+}

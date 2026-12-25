@@ -30,11 +30,31 @@
       typeof graphics.pageToCanvasY !== "function"
     )
       return false;
+    // Touch move events call this per axis; the rect only changes when the
+    // canvas or viewport geometry does, so cache it against that geometry
+    // instead of forcing a layout read on every event.
+    let cachedRect = null;
+    let cachedRectKey = "";
+    const canvasRect = canvas => {
+      const key = [
+        canvas.width,
+        canvas.height,
+        canvas.style && canvas.style.width,
+        canvas.style && canvas.style.height,
+        window.innerWidth,
+        window.innerHeight,
+      ].join("|");
+      if (!cachedRect || key !== cachedRectKey) {
+        cachedRect = canvas.getBoundingClientRect();
+        cachedRectKey = key;
+      }
+      return cachedRect;
+    };
     const pageToCanvas = (pageCoordinate, axis) => {
       const canvas = graphics._canvas;
       if (!canvas) return 0;
       // getBoundingClientRect is viewport-relative; page coords include scroll.
-      const rect = canvas.getBoundingClientRect();
+      const rect = canvasRect(canvas);
       const displayedSize = axis === "x" ? rect.width : rect.height;
       const canvasSize = axis === "x" ? canvas.width : canvas.height;
       const clientCoordinate = pageCoordinate - (axis === "x" ? window.scrollX : window.scrollY);
