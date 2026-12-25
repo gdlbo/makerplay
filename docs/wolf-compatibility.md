@@ -59,6 +59,7 @@ read; there is no way to recover such a key from the archives alone.
   rejected with an explicit error.
 - The custom archive key is taken from `Game.dat`'s encryption key when
   `Game.dat` is loose or readable from the archives with a standard key.
+  The exact stored key bytes are used, so non-ASCII (Shift-JIS) keys work.
   If the archive holding `Game.dat` itself is protected by an unknown
   custom key, no key source exists and the deployment cannot be read.
 - Entry names are decoded with the archive's declared code page: Shift-JIS

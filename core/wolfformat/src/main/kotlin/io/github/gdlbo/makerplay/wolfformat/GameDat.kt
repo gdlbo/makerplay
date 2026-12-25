@@ -27,6 +27,9 @@ data class GameDat(
     /** Raw hero/allies move speed byte (4 = 1x, up to 8 = 2x, 9 = custom). */
     val heroMoveSpeed: Int,
 ) {
+    /** Exact stored bytes of [encryptionKey], for archive key derivation. */
+    var encryptionKeyBytes: ByteArray = ByteArray(0)
+
     companion object {
         fun parse(data: ByteArray): GameDat {
             if (data.size > BoundedReader.Limits.DEFAULT.maxFileBytes) {
@@ -74,13 +77,17 @@ data class GameDat(
             var title = ""
             var serial = ""
             var encryptionKey = ""
+            var encryptionKeyBytes = ByteArray(0)
             var startingHeroGraphic = ""
             repeat(stringCount) { index ->
-                val value = stringReader.readString(v3)
+                val (value, rawBytes) = stringReader.readStringWithBytes(v3)
                 when (index) {
                     0 -> title = value
                     1 -> serial = value
-                    2 -> encryptionKey = value
+                    2 -> {
+                        encryptionKey = value
+                        encryptionKeyBytes = rawBytes
+                    }
                     7 -> startingHeroGraphic = value
                 }
             }
@@ -122,7 +129,7 @@ data class GameDat(
                 tileSize = tileSize,
                 fps = if (fpsByte == 60) 60 else 30,
                 heroMoveSpeed = heroMoveSpeedByte,
-            )
+            ).apply { this.encryptionKeyBytes = encryptionKeyBytes }
         }
 
         /**

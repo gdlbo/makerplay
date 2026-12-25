@@ -89,7 +89,14 @@ class BoundedReader(
      * Length-prefixed WOLF string: u4 length then that many bytes holding a
      * NUL-terminated string. v2 files use Shift-JIS; v3 files use UTF-8.
      */
-    fun readString(v3: Boolean): String {
+    fun readString(v3: Boolean): String = readStringWithBytes(v3).first
+
+    /**
+     * Like [readString] but also returns the raw stored bytes. Archive keys
+     * are derived from the exact key bytes, which a decode/re-encode round
+     * trip through Shift-JIS would not preserve.
+     */
+    fun readStringWithBytes(v3: Boolean): Pair<String, ByteArray> {
         val length = readU4()
         if (length > limits.maxStringBytes) {
             throw WolfFormatException("String length $length exceeds limit ${limits.maxStringBytes}")
@@ -104,9 +111,10 @@ class BoundedReader(
             bytes
         }
         val charset = if (v3) Charsets.UTF_8 else CharsetShiftJis
-        return runCatching { String(effective, charset) }.getOrElse {
+        val decoded = runCatching { String(effective, charset) }.getOrElse {
             throw WolfFormatException("Undecodable string in ${if (v3) "v3" else "v2"} file", it)
         }
+        return decoded to effective
     }
 
     fun skip(bytes: Long, what: String) {

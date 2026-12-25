@@ -10,7 +10,7 @@ use jni::JNIEnv;
 
 use crate::wolfformat::archive::DeploymentArchives;
 
-type Cache = Mutex<HashMap<(String, String), Arc<DeploymentArchives>>>;
+type Cache = Mutex<HashMap<(String, Vec<u8>), Arc<DeploymentArchives>>>;
 
 fn cache() -> &'static Cache {
     static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -19,16 +19,12 @@ fn cache() -> &'static Cache {
 
 /// Opened archives are cached per deployment so picture/file reads do not
 /// reparse every archive table; `nativeClose` evicts the entry.
-fn deployment(root: &str, key: &str) -> Result<Arc<DeploymentArchives>, String> {
-    let cache_key = (root.to_string(), key.to_string());
+fn deployment(root: &str, key: &[u8]) -> Result<Arc<DeploymentArchives>, String> {
+    let cache_key = (root.to_string(), key.to_vec());
     if let Some(opened) = cache().lock().unwrap().get(&cache_key) {
         return Ok(Arc::clone(opened));
     }
-    let custom_key = if key.is_empty() {
-        None
-    } else {
-        Some(key.as_bytes())
-    };
+    let custom_key = if key.is_empty() { None } else { Some(key) };
     let opened = Arc::new(DeploymentArchives::open(Path::new(root), custom_key)?);
     let mut guard = cache().lock().unwrap();
     if guard.len() >= 4 && !guard.contains_key(&cache_key) {
@@ -42,6 +38,10 @@ fn deployment(root: &str, key: &str) -> Result<Arc<DeploymentArchives>, String> 
 
 fn jstring_to_string(env: &mut JNIEnv, value: &JString) -> String {
     env.get_string(value).map(|s| s.into()).unwrap_or_default()
+}
+
+fn jbyte_array_to_vec(env: &JNIEnv, value: &JByteArray) -> Vec<u8> {
+    env.convert_byte_array(value).unwrap_or_default()
 }
 
 fn to_jstring(env: &JNIEnv, value: Option<String>) -> jstring {
@@ -71,10 +71,10 @@ pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfArchiveNa
     mut env: JNIEnv<'local>,
     _this: JObject<'local>,
     root: JString<'local>,
-    key: JString<'local>,
+    key: JByteArray<'local>,
 ) -> jstring {
     let root = jstring_to_string(&mut env, &root);
-    let key = jstring_to_string(&mut env, &key);
+    let key = jbyte_array_to_vec(&env, &key);
     let paths = deployment(&root, &key).ok().map(|opened| {
         opened
             .list_paths()
@@ -93,10 +93,10 @@ pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfArchiveNa
     mut env: JNIEnv<'local>,
     _this: JObject<'local>,
     root: JString<'local>,
-    key: JString<'local>,
+    key: JByteArray<'local>,
 ) -> jstring {
     let root = jstring_to_string(&mut env, &root);
-    let key = jstring_to_string(&mut env, &key);
+    let key = jbyte_array_to_vec(&env, &key);
     let summaries = match deployment(&root, &key) {
         Ok(opened) => opened.summaries().join("\n"),
         Err(error) => error,
@@ -111,11 +111,11 @@ pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfArchiveNa
     mut env: JNIEnv<'local>,
     _this: JObject<'local>,
     root: JString<'local>,
-    key: JString<'local>,
+    key: JByteArray<'local>,
     path: JString<'local>,
 ) -> jbyteArray {
     let root = jstring_to_string(&mut env, &root);
-    let key = jstring_to_string(&mut env, &key);
+    let key = jbyte_array_to_vec(&env, &key);
     let path = jstring_to_string(&mut env, &path);
     let bytes = deployment(&root, &key)
         .and_then(|opened| opened.read(&path))
@@ -130,10 +130,10 @@ pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfArchiveNa
     mut env: JNIEnv<'local>,
     _this: JObject<'local>,
     root: JString<'local>,
-    key: JString<'local>,
+    key: JByteArray<'local>,
 ) {
     let root = jstring_to_string(&mut env, &root);
-    let key = jstring_to_string(&mut env, &key);
+    let key = jbyte_array_to_vec(&env, &key);
     cache().lock().unwrap().remove(&(root, key));
 }
 
