@@ -65,6 +65,8 @@ import io.github.gdlbo.makerplay.runtime.api.SUPPORTED_FPS_LIMITS
 fun SettingsScreen(
     themeMode: ThemeMode,
     onThemeModeChange: (ThemeMode) -> Unit,
+    themeAccent: ThemeAccent = ThemeAccent.SYSTEM,
+    onThemeAccentChange: (ThemeAccent) -> Unit = {},
     defaultGameFolder: String,
     onDefaultGameFolderChange: (String) -> Unit,
     onChooseDefaultGameFolder: () -> Unit,
@@ -128,6 +130,24 @@ fun SettingsScreen(
                             )
                         },
                         onSelected = onThemeModeChange,
+                    )
+                    ChoiceSetting(
+                        title = stringResource(R.string.app_theme_accent),
+                        values = ThemeAccent.entries,
+                        selected = themeAccent,
+                        label = { accent ->
+                            stringResource(
+                                when (accent) {
+                                    ThemeAccent.SYSTEM -> R.string.theme_accent_system
+                                    ThemeAccent.VIOLET -> R.string.theme_accent_violet
+                                    ThemeAccent.TEAL -> R.string.theme_accent_teal
+                                    ThemeAccent.AMBER -> R.string.theme_accent_amber
+                                    ThemeAccent.ROSE -> R.string.theme_accent_rose
+                                    ThemeAccent.AMOLED -> R.string.theme_accent_amoled
+                                },
+                            )
+                        },
+                        onSelected = onThemeAccentChange,
                     )
                 }
 

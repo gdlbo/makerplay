@@ -119,4 +119,11 @@
     <string name="plugins_restore">Restore original plugin list</string>
     <string name="plugins_restore_title">Restore original plugin list?</string>
     <string name="plugins_restore_message">The backup taken before the first change will replace the current js/plugins.js</string>
+    <string name="app_theme_accent">Accent</string>
+    <string name="theme_accent_system">System colors</string>
+    <string name="theme_accent_violet">Violet</string>
+    <string name="theme_accent_teal">Teal</string>
+    <string name="theme_accent_amber">Amber</string>
+    <string name="theme_accent_rose">Rose</string>
+    <string name="theme_accent_amoled">AMOLED black</string>
 </resources>

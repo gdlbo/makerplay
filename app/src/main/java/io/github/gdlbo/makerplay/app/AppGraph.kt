@@ -15,6 +15,7 @@ import io.github.gdlbo.makerplay.feature.importer.ImportCoordinator
 import io.github.gdlbo.makerplay.feature.importer.PluginManifestEditor
 import io.github.gdlbo.makerplay.feature.importer.PrivateGameStore
 import io.github.gdlbo.makerplay.feature.importer.StorageRoots
+import io.github.gdlbo.makerplay.feature.settings.ThemeAccent
 import io.github.gdlbo.makerplay.feature.settings.ThemeMode
 import io.github.gdlbo.makerplay.model.GameSummary
 import io.github.gdlbo.makerplay.model.PluginListError
@@ -114,6 +115,12 @@ class AppGraph(context: Context) {
         get() = preferences.enum(THEME_MODE, ThemeMode.SYSTEM)
         set(value) {
             preferences.edit { putString(THEME_MODE, value.name) }
+        }
+
+    var themeAccent: ThemeAccent
+        get() = preferences.enum(THEME_ACCENT, ThemeAccent.SYSTEM)
+        set(value) {
+            preferences.edit { putString(THEME_ACCENT, value.name) }
         }
 
     fun gameRuntimeSettings(gameId: String): RuntimeSettings? {

@@ -118,4 +118,11 @@
     <string name="plugins_restore">Восстановить исходный список плагинов</string>
     <string name="plugins_restore_title">Восстановить исходный список плагинов?</string>
     <string name="plugins_restore_message">Резервная копия, сделанная перед первым изменением, заменит текущий js/plugins.js</string>
+    <string name="app_theme_accent">Акцент</string>
+    <string name="theme_accent_system">Цвета системы</string>
+    <string name="theme_accent_violet">Фиолетовый</string>
+    <string name="theme_accent_teal">Бирюзовый</string>
+    <string name="theme_accent_amber">Янтарный</string>
+    <string name="theme_accent_rose">Розовый</string>
+    <string name="theme_accent_amoled">AMOLED чёрный</string>
 </resources>

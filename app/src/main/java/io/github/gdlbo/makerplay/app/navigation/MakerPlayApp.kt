@@ -87,6 +87,7 @@ fun MakerPlayApp(graph: AppGraph) {
     var defaultInstallMode by remember { mutableStateOf(graph.defaultInstallMode) }
     var runtimeSettings by remember { mutableStateOf(graph.runtimeSettings) }
     var themeMode by remember { mutableStateOf(graph.themeMode) }
+    var themeAccent by remember { mutableStateOf(graph.themeAccent) }
     var defaultControllerRevision by remember { mutableIntStateOf(0) }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -181,7 +182,7 @@ fun MakerPlayApp(graph: AppGraph) {
             }
         },
     )
-    MakerPlayTheme(themeMode = themeMode) {
+    MakerPlayTheme(themeMode = themeMode, themeAccent = themeAccent) {
         Surface(modifier = Modifier.fillMaxSize()) {
             NavHost(
                 navController = navController,
@@ -293,6 +294,11 @@ fun MakerPlayApp(graph: AppGraph) {
                         onThemeModeChange = { mode ->
                             themeMode = mode
                             graph.themeMode = mode
+                        },
+                        themeAccent = themeAccent,
+                        onThemeAccentChange = { accent ->
+                            themeAccent = accent
+                            graph.themeAccent = accent
                         },
                         defaultGameFolder = defaultGameFolder,
                         defaultInstallDirect = defaultInstallMode == GameInstallMode.DIRECT,
