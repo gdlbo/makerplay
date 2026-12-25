@@ -13,6 +13,8 @@ data class CheatFlags(
     val gameSpeedMultiplier: Double = 1.0,
     val noClip: Boolean = false,
     val holdToSkipDialog: Boolean = true,
+    val noEncounters: Boolean = false,
+    val oneHitKill: Boolean = false,
 ) {
     fun toSetFlags(): CheatOperation.SetFlags = CheatOperation.SetFlags(
         godMode = godMode,
@@ -22,6 +24,8 @@ data class CheatFlags(
         gameSpeedMultiplier = gameSpeedMultiplier,
         noClip = noClip,
         holdToSkipDialog = holdToSkipDialog,
+        noEncounters = noEncounters,
+        oneHitKill = oneHitKill,
     )
 }
 
@@ -82,6 +86,8 @@ sealed interface CheatOperation {
         val gameSpeedMultiplier: Double = 1.0,
         val noClip: Boolean = false,
         val holdToSkipDialog: Boolean = true,
+        val noEncounters: Boolean = false,
+        val oneHitKill: Boolean = false,
     ) : CheatOperation
 
     data class AddGold(val amount: Int) : CheatOperation

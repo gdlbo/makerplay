@@ -124,6 +124,11 @@
     <string name="hide_manual_editor">Скрыть редактор ID</string>
     <string name="no_clip">Проход сквозь препятствия</string>
     <string name="no_clip_description">Игнорирует столкновения на карте, пока включено</string>
+    <string name="no_encounters">Без случайных встреч</string>
+    <string name="no_encounters_description">Блокирует случайные бои; сюжетные бои всё равно начнутся</string>
+    <string name="one_hit_kill">Убийство с одного удара</string>
+    <string name="one_hit_kill_description">Урон партии побеждает врагов с одного удара</string>
+    <string name="cheat_modified_engine_note">Читы патчат живые объекты игры и могут вести себя странно на сильно модифицированных движках</string>
     <string name="show_advanced_cheats">Показать расширенные читы</string>
     <string name="hide_advanced_cheats">Скрыть расширенные читы</string>
     <string name="character_progress">Развитие персонажа</string>
@@ -181,6 +186,13 @@
     <string name="controller_reset_confirm">Сбросить</string>
     <string name="controller_reset_cancel">Отмена</string>
     <string name="controller_dpad">8-позиционная крестовина</string>
+    <string name="controller_preset">Пресет раскладки</string>
+    <string name="controller_preset_compact">Компактная</string>
+    <string name="controller_preset_standard">Стандартная</string>
+    <string name="controller_preset_large">Крупная</string>
+    <string name="controller_global_opacity">Прозрачность всех кнопок</string>
+    <string name="controller_global_size">Размер всех кнопок</string>
+    <string name="controller_diagonal">Движение по диагонали</string>
     <string name="renderer_stopped_unexpectedly">Рендерер игры неожиданно остановился</string>
     <string name="renderer_stopped_by_system">Рендерер игры остановлен системой</string>
     <string name="renderer_became_unresponsive">Рендерер игры перестал отвечать</string>

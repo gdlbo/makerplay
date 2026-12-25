@@ -10,6 +10,8 @@
     gameSpeedMultiplier: 1,
     noClip: false,
     holdToSkipDialog: true,
+    noEncounters: false,
+    oneHitKill: false,
     pending: [],
     forcedMutationDepth: 0,
     savedPositions: [null, null, null],
@@ -35,6 +37,8 @@
         state.playerSpeedMultiplier !== 1 ||
         state.gameSpeedMultiplier !== 1 ||
         state.noClip ||
+        state.noEncounters ||
+        state.oneHitKill ||
         state.holdToSkipDialog;
       if (state.pending.length === 0 && !flagsActive && (hooksReady || idleAttempts >= 200)) {
         clearInterval(flushTimer);
@@ -226,6 +230,16 @@
           const wrapper = function (target, value) {
             if (protectionEnabled(target) && (state.godMode || state.infiniteHp) && value > 0)
               return;
+            if (
+              state.oneHitKill &&
+              state.forcedMutationDepth === 0 &&
+              target &&
+              !affectsPlayer(target) &&
+              value > 0 &&
+              Number.isFinite(target.hp)
+            ) {
+              return original.call(this, target, Math.max(value, target.hp));
+            }
             return original.call(this, target, value);
           };
           proto.executeHpDamage = wrapper;
@@ -294,6 +308,34 @@
         });
       }
       ready = true;
+    }
+    // Random encounters: MV/MZ gate them through canEncounter/executeEncounter
+    // on Game_Player; scripted battles bypass both and stay untouched.
+    if (typeof proto.canEncounter === "function") {
+      const original = proto.canEncounter;
+      if (proto.__makerplayCheatCanEncounter !== original) {
+        const wrapper = function () {
+          return state.noEncounters ? false : original.call(this);
+        };
+        proto.canEncounter = wrapper;
+        Object.defineProperty(proto, "__makerplayCheatCanEncounter", {
+          value: wrapper,
+          writable: true,
+        });
+      }
+    }
+    if (typeof proto.executeEncounter === "function") {
+      const original = proto.executeEncounter;
+      if (proto.__makerplayCheatExecuteEncounter !== original) {
+        const wrapper = function () {
+          return state.noEncounters ? false : original.call(this);
+        };
+        proto.executeEncounter = wrapper;
+        Object.defineProperty(proto, "__makerplayCheatExecuteEncounter", {
+          value: wrapper,
+          writable: true,
+        });
+      }
     }
     return ready;
   };
@@ -795,6 +837,8 @@
       state.gameSpeedMultiplier = clampSpeed(payload.gameSpeedMultiplier);
       state.noClip = payload.noClip === true;
       state.holdToSkipDialog = payload.holdToSkipDialog === true;
+      state.noEncounters = payload.noEncounters === true;
+      state.oneHitKill = payload.oneHitKill === true;
       if (globalThis.$gamePlayer) $gamePlayer._through = state.noClip;
       install();
       scheduleFlush();

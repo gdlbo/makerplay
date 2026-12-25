@@ -93,6 +93,8 @@ internal object RuntimeCheatBridge {
                     append(",\"gameSpeedMultiplier\":$gameSpeedMultiplier")
                     append(",\"noClip\":${operation.noClip}")
                     append(",\"holdToSkipDialog\":${operation.holdToSkipDialog}")
+                    append(",\"noEncounters\":${operation.noEncounters}")
+                    append(",\"oneHitKill\":${operation.oneHitKill}")
                 }
             }
 

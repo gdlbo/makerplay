@@ -419,6 +419,11 @@ private fun BoostTab(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         SectionLabel(stringResource(R.string.cheat_live_modifiers))
+        Text(
+            text = stringResource(R.string.cheat_modified_engine_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         if (landscape) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -462,6 +467,18 @@ private fun BoostTab(
                         description = stringResource(R.string.hold_to_skip_dialog_description),
                         checked = flags.holdToSkipDialog,
                         onCheckedChange = { onFlagsChanged(flags.copy(holdToSkipDialog = it)) },
+                    )
+                    CompactToggle(
+                        title = stringResource(R.string.no_encounters),
+                        description = stringResource(R.string.no_encounters_description),
+                        checked = flags.noEncounters,
+                        onCheckedChange = { onFlagsChanged(flags.copy(noEncounters = it)) },
+                    )
+                    CompactToggle(
+                        title = stringResource(R.string.one_hit_kill),
+                        description = stringResource(R.string.one_hit_kill_description),
+                        checked = flags.oneHitKill,
+                        onCheckedChange = { onFlagsChanged(flags.copy(oneHitKill = it)) },
                     )
                 }
             }
@@ -512,6 +529,18 @@ private fun BoostTab(
                 description = stringResource(R.string.hold_to_skip_dialog_description),
                 checked = flags.holdToSkipDialog,
                 onCheckedChange = { onFlagsChanged(flags.copy(holdToSkipDialog = it)) },
+            )
+            CompactToggle(
+                title = stringResource(R.string.no_encounters),
+                description = stringResource(R.string.no_encounters_description),
+                checked = flags.noEncounters,
+                onCheckedChange = { onFlagsChanged(flags.copy(noEncounters = it)) },
+            )
+            CompactToggle(
+                title = stringResource(R.string.one_hit_kill),
+                description = stringResource(R.string.one_hit_kill_description),
+                checked = flags.oneHitKill,
+                onCheckedChange = { onFlagsChanged(flags.copy(oneHitKill = it)) },
             )
             SpeedControl(
                 title = stringResource(R.string.game_speed),

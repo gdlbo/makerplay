@@ -125,6 +125,11 @@
     <string name="hide_manual_editor">Hide ID editor</string>
     <string name="no_clip">Walk through obstacles</string>
     <string name="no_clip_description">Ignore map collision while enabled</string>
+    <string name="no_encounters">No random encounters</string>
+    <string name="no_encounters_description">Block random battles; scripted battles still start</string>
+    <string name="one_hit_kill">One-hit kill</string>
+    <string name="one_hit_kill_description">Party damage defeats enemies in one hit</string>
+    <string name="cheat_modified_engine_note">Cheats patch live game objects and may misbehave on heavily modified engines</string>
     <string name="show_advanced_cheats">Show advanced cheats</string>
     <string name="hide_advanced_cheats">Hide advanced cheats</string>
     <string name="character_progress">Character progress</string>
@@ -184,6 +189,13 @@
     <string name="controller_reset_confirm">Reset</string>
     <string name="controller_reset_cancel">Cancel</string>
     <string name="controller_dpad">8-way D-pad</string>
+    <string name="controller_preset">Layout preset</string>
+    <string name="controller_preset_compact">Compact</string>
+    <string name="controller_preset_standard">Standard</string>
+    <string name="controller_preset_large">Large</string>
+    <string name="controller_global_opacity">All controls opacity</string>
+    <string name="controller_global_size">All controls size</string>
+    <string name="controller_diagonal">Diagonal movement</string>
     <string name="renderer_stopped_unexpectedly">The game renderer stopped unexpectedly</string>
     <string name="renderer_stopped_by_system">The game renderer was stopped by the system</string>
     <string name="renderer_became_unresponsive">The game renderer became unresponsive</string>

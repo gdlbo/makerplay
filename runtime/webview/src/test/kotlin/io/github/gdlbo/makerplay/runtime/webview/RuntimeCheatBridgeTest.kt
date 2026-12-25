@@ -47,6 +47,24 @@ class RuntimeCheatBridgeTest {
         assertTrue(flags.contains("\"godMode\":true"))
         assertTrue(flags.contains("\"infiniteMp\":true"))
         assertTrue(flags.contains("\"holdToSkipDialog\":true"))
+        assertTrue(flags.contains("\"noEncounters\":false"))
+        assertTrue(flags.contains("\"oneHitKill\":false"))
+
+        val encounterFlags = RuntimeCheatBridge.script(
+            session,
+            CheatCommand(
+                20,
+                CheatOperation.SetFlags(
+                    godMode = false,
+                    infiniteHp = false,
+                    infiniteMp = false,
+                    noEncounters = true,
+                    oneHitKill = true,
+                ),
+            ),
+        )
+        assertTrue(encounterFlags.contains("\"noEncounters\":true"))
+        assertTrue(encounterFlags.contains("\"oneHitKill\":true"))
 
         val maximumSpeed = RuntimeCheatBridge.script(
             session,
