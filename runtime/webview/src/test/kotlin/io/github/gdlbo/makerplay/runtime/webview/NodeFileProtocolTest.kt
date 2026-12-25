@@ -42,6 +42,100 @@ class NodeFileProtocolTest {
     }
 
     @Test
+    fun scannedRequestsAcceptAnyFieldOrderAndUnknownFlatFields() {
+        val protocol = protocol(temporaryFolder.newFolder("game"))
+        val write = Json.parseToJsonElement(
+            protocol.handle(
+                """{"data":"${base64("payload")}","path":"/game/order.txt","op":"write","id":"s1","v":1,"note":"x","attempt":2}""",
+            ),
+        )
+        assertTrue(write.ok())
+        assertEquals("payload", readText(protocol, "/game/order.txt"))
+
+        // String-encoded integers read through primitive content, as they
+        // did through the DOM parser.
+        val range = Json.parseToJsonElement(
+            protocol.handle(
+                """{"v":"1","id":"s2","op":"readRange","path":"/game/order.txt","position":"1","size":"3"}""",
+            ),
+        ).jsonObject
+        assertTrue(range.ok())
+        assertEquals(
+            "ayl",
+            Base64.getDecoder().decode(range.getValue("data").jsonPrimitive.content).decodeToString(),
+        )
+    }
+
+    @Test
+    fun scannedRequestsDecodeEscapedPathsAndPayloads() {
+        val protocol = protocol(temporaryFolder.newFolder("game"))
+        val write = Json.parseToJsonElement(
+            protocol.handle(
+                """{"v":1,"id":"e1","op":"write","path":"/game/esc\u0061ped.txt","data":"\u0061GVsbG8="}""",
+            ),
+        )
+        assertTrue(write.ok())
+        assertEquals("hello", readText(protocol, "/game/escaped.txt"))
+    }
+
+    @Test
+    fun duplicateKeysKeepLastValueAndNestedFieldsFallBackToDom() {
+        val protocol = protocol(temporaryFolder.newFolder("game"))
+        val duplicate = Json.parseToJsonElement(
+            protocol.handle(
+                """{"v":1,"id":"d1","op":"write","path":"/game/dup.txt","data":"aGk=","op":"exists"}""",
+            ),
+        )
+        assertTrue(duplicate.ok())
+        assertFalse(duplicate.dataBoolean())
+
+        val nested = Json.parseToJsonElement(
+            protocol.handle(
+                """{"v":1,"id":"n1","op":"write","path":"/game/nested.txt","data":"aGk=","meta":{"tags":[1,2]}}""",
+            ),
+        )
+        assertTrue(nested.ok())
+        assertEquals("hi", readText(protocol, "/game/nested.txt"))
+    }
+
+    @Test
+    fun malformedScannedRequestsStayInvalid() {
+        val protocol = protocol(temporaryFolder.newFolder("game"))
+        listOf(
+            """{"v":1,"id":"m1","op":"exists","path":"/game/x"} trailing""",
+            """{"v":1,"id":"m1","op":"exists","path":"/game/x",}""",
+            """{'v':1,'id':'m1','op':'exists','path':'/game/x'}""",
+            """{"v":1e2,"id":"m1","op":"exists","path":"/game/x"}""",
+            """{"v":1,"id":"m1","op":"write","path":"/game/x","data":"\q=="}""",
+        ).forEach { message ->
+            val result = Json.parseToJsonElement(protocol.handle(message))
+            assertFalse(message, result.ok())
+        }
+    }
+
+    @Test
+    fun largeScannedWriteRoundTripsAndBusyExtractsId() {
+        val protocol = protocol(temporaryFolder.newFolder("game"))
+        val payload = ByteArray(1024 * 1024) { index -> (index * 31 % 251).toByte() }
+        val message =
+            """{"data":"${base64(payload)}","path":"/game/big.bin","op":"write","id":"big-1","v":1}"""
+        assertTrue(Json.parseToJsonElement(protocol.handle(message)).ok())
+        val read = Json.parseToJsonElement(
+            protocol.handle("""{"v":1,"id":"big-2","op":"read","path":"/game/big.bin"}"""),
+        ).jsonObject
+        assertArrayEquals(
+            payload,
+            Base64.getDecoder().decode(read.getValue("data").jsonPrimitive.content),
+        )
+
+        val busy = Json.parseToJsonElement(protocol.busy(message)).jsonObject
+        assertEquals("big-1", busy.getValue("id").jsonPrimitive.content)
+        assertEquals("busy", busy.getValue("error").jsonPrimitive.content)
+        val busyMalformed = Json.parseToJsonElement(protocol.busy("not-json")).jsonObject
+        assertEquals("invalid", busyMalformed.getValue("id").jsonPrimitive.content)
+    }
+
+    @Test
     fun generatedOverlayHeadProbeReturnsOnlyMetadata() {
         val protocol = protocol(temporaryFolder.newFolder("game"))
         response(protocol, "write", "/game/generated.txt", data = base64("payload"))

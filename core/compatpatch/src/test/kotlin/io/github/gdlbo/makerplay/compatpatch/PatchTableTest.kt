@@ -302,6 +302,42 @@ class PatchTableTest {
     }
 
     @Test
+    fun markerProbesPreserveTableOrderAcrossGatedOutPatches() {
+        // Gated-out patches between gated-in ones must not reorder the
+        // rest, and a marker shared by several patches gates each of them.
+        val table = PatchTable(
+            listOf(
+                literalPatch(id = "first", find = "a()", replace = "A()", requiredMarkers = listOf("shared")),
+                literalPatch(id = "skipped", find = "b()", replace = "B()", requiredMarkers = listOf("absent")),
+                literalPatch(id = "second", find = "c()", replace = "C()", requiredMarkers = listOf("shared")),
+                literalPatch(
+                    id = "third",
+                    find = "d()",
+                    replace = "D()",
+                    anyMarkers = listOf("nope", "shared"),
+                    absentMarkers = listOf("blocked"),
+                ),
+            ),
+        )
+        val result = table.apply("js/plugins/Foo.js", "shared a(); b(); c(); d();")
+        assertEquals("shared A(); b(); C(); D();", result.text)
+        assertEquals(listOf("first", "second", "third"), result.applied.map { it.id })
+
+        val blocked = table.apply("js/plugins/Foo.js", "shared blocked a(); b(); c(); d();")
+        assertEquals(listOf("first", "second"), blocked.applied.map { it.id })
+    }
+
+    @Test
+    fun markerMatchesAsSubstringOfLongerWord() {
+        // Markers are plain substrings, not word-boundary matches.
+        val table = PatchTable(
+            listOf(literalPatch(requiredMarkers = listOf("call"))),
+        )
+        assertTrue(table.apply("js/plugins/Foo.js", "recall(); oldCall();").changed)
+        assertFalse(table.apply("js/plugins/Foo.js", "old();").changed)
+    }
+
+    @Test
     fun largeScriptWithoutMarkersStaysUnchanged() {
         val table = PatchTable.default
         val source = buildString {

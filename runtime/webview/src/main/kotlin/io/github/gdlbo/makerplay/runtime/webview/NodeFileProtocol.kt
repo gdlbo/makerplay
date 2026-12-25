@@ -164,12 +164,14 @@ internal class NodeFileProtocol(
         if (!io.github.gdlbo.makerplay.runtime.webview.nativebridge.RpgmNative.isAvailable()) {
             return false
         }
-        val request = runCatching {
-            Json.parseToJsonElement(message).jsonObject
+        // Scanned, not DOM-parsed: this probe also runs for multi-megabyte
+        // writes, which it only has to decline.
+        val request = scanBridgeRequest(message, PAYLOAD_KEYS) ?: runCatching {
+            JsonObjectBridgeRequest(Json.parseToJsonElement(message).jsonObject)
         }.getOrNull() ?: return false
-        val requestId = request["id"]?.jsonPrimitive?.contentOrNull ?: return false
-        if (request["op"]?.jsonPrimitive?.contentOrNull != "read") return false
-        val rawPath = request["path"]?.jsonPrimitive?.contentOrNull ?: return false
+        val requestId = request.primitiveContentOrNull("id") ?: return false
+        if (request.primitiveContentOrNull("op") != "read") return false
+        val rawPath = request.primitiveContentOrNull("path") ?: return false
         val absolute = synchronized(lock) {
             val path = runCatching { virtualPath(rawPath) }.getOrNull() ?: return@synchronized null
             if (path !is VirtualPath.Game) return@synchronized null
@@ -202,8 +204,25 @@ internal class NodeFileProtocol(
     }
 
     fun handle(message: String): String {
-        runCatching { readOperation(message) }.getOrNull()?.let { operation ->
-            return handleReadOperation(operation)
+        // One scan (or, for messages the scanner declines, one DOM parse)
+        // feeds both the read fast path and the locked dispatch; the
+        // payload string is never tree-parsed on the scanned path.
+        if (message.length <= MAX_MESSAGE_CHARS) {
+            scanBridgeRequest(message, PAYLOAD_KEYS)?.let { request ->
+                readOperation(request)?.let { operation ->
+                    return handleReadOperation(operation)
+                }
+                return synchronized(lock) { handleLocked(request) }
+            }
+            val request = runCatching {
+                JsonObjectBridgeRequest(Json.parseToJsonElement(message).jsonObject)
+            }.getOrNull()
+            if (request != null) {
+                runCatching { readOperation(request) }.getOrNull()?.let { operation ->
+                    return handleReadOperation(operation)
+                }
+                return synchronized(lock) { handleLocked(request) }
+            }
         }
         return synchronized(lock) { handleLocked(message) }
     }
@@ -226,18 +245,15 @@ internal class NodeFileProtocol(
         failure(operation.id, "invalid")
     }
 
-    private fun readOperation(message: String): ReadOperation? {
-        if (message.length > MAX_MESSAGE_CHARS) return null
-        val request = runCatching { Json.parseToJsonElement(message).jsonObject }.getOrNull() ?: return null
-        val requestId = request["id"]?.jsonPrimitive?.takeIf { it.isString }?.content ?: return null
-        if (!ID.matches(requestId) || request["v"]?.jsonPrimitive?.intOrNull != VERSION) return null
-        return when (request["op"]?.jsonPrimitive?.takeIf { it.isString }?.content) {
-            "read" -> request["path"]?.jsonPrimitive?.takeIf { it.isString }?.content
-                ?.let { ReadOperation.File(requestId, it) }
+    private fun readOperation(request: BridgeRequestFields): ReadOperation? {
+        val requestId = request.stringOrNull("id") ?: return null
+        if (!ID.matches(requestId) || request.intOrNull("v") != VERSION) return null
+        return when (request.stringOrNull("op")) {
+            "read" -> request.stringOrNull("path")?.let { ReadOperation.File(requestId, it) }
             "readRange" -> {
-                val path = request["path"]?.jsonPrimitive?.takeIf { it.isString }?.content ?: return null
-                val position = request["position"]?.jsonPrimitive?.intOrNull ?: return null
-                val size = request["size"]?.jsonPrimitive?.intOrNull ?: return null
+                val path = request.stringOrNull("path") ?: return null
+                val position = request.intOrNull("position") ?: return null
+                val size = request.intOrNull("size") ?: return null
                 ReadOperation.Range(requestId, path, position, size)
             }
 
@@ -245,11 +261,20 @@ internal class NodeFileProtocol(
         }
     }
 
-    private fun handleLocked(message: String): String {
+    /**
+     * Entry for messages that were neither scanned nor DOM-parsed by
+     * [handle]: oversized (rejected before any parse) or unparseable.
+     */
+    private fun handleLocked(message: String): String = try {
+        require(message.length <= MAX_MESSAGE_CHARS) { "Message is too large" }
+        handleLocked(JsonObjectBridgeRequest(Json.parseToJsonElement(message).jsonObject))
+    } catch (_: Exception) {
+        failure(INVALID_ID, "invalid")
+    }
+
+    private fun handleLocked(request: BridgeRequestFields): String {
         var requestId = INVALID_ID
         return try {
-            require(message.length <= MAX_MESSAGE_CHARS) { "Message is too large" }
-            val request = Json.parseToJsonElement(message).jsonObject
             requestId = request.string("id")
             require(ID.matches(requestId)) { "Invalid request ID" }
             require(request.int("v") == VERSION) { "Unsupported protocol version" }
@@ -415,9 +440,12 @@ internal class NodeFileProtocol(
 
     fun busy(message: String): String {
         if (message.length > MAX_MESSAGE_CHARS) return failure(INVALID_ID, "busy")
-        val id = runCatching {
-            Json.parseToJsonElement(message).jsonObject.string("id").takeIf(ID::matches)
-        }.getOrNull() ?: INVALID_ID
+        val request = scanBridgeRequest(message, PAYLOAD_KEYS) ?: runCatching {
+            JsonObjectBridgeRequest(Json.parseToJsonElement(message).jsonObject)
+        }.getOrNull()
+        val id = request?.let {
+            runCatching { it.string("id").takeIf(ID::matches) }.getOrNull()
+        } ?: INVALID_ID
         return failure(id, "busy")
     }
 
@@ -1172,22 +1200,9 @@ internal class NodeFileProtocol(
         }
     }
 
-    private fun JsonObject.string(name: String): String =
-        get(name)?.jsonPrimitive?.takeIf { it.isString }?.content
-            ?: throw IllegalArgumentException("Missing field")
+    private fun BridgeRequestFields.payload(): ByteArray = base64("data")
 
-    private fun JsonObject.int(name: String): Int =
-        get(name)?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing field")
-
-    private fun JsonObject.intOr(name: String, fallback: Int): Int =
-        get(name)?.jsonPrimitive?.intOrNull ?: fallback
-
-    private fun JsonObject.boolean(name: String, fallback: Boolean): Boolean =
-        get(name)?.jsonPrimitive?.booleanOrNull ?: fallback
-
-    private fun JsonObject.payload(): ByteArray = base64("data")
-
-    private fun JsonObject.base64(name: String): ByteArray {
+    private fun BridgeRequestFields.base64(name: String): ByteArray {
         val value = string(name)
         require(value.length <= MAX_BASE64_CHARS && value.length % 4 == 0) { "Invalid payload" }
         return Base64.getDecoder().decode(value).also {
@@ -1326,6 +1341,9 @@ internal class NodeFileProtocol(
         const val CLEANUP_MARKER = ".makerplay-last-cleanup"
         const val CLEANUP_INTERVAL_MILLIS = 6 * 60 * 60 * 1000L
         const val MAX_CLEANUP_ENTRIES = 2048
+        // Fields whose Base64 string may be arbitrarily long in a scanned
+        // request: the payload itself and the HMAC key.
+        val PAYLOAD_KEYS = setOf("data", "key")
         val ID = Regex("[A-Za-z0-9-]{1,64}")
         val DRIVE_PATH = Regex("^[a-zA-Z]:.*")
         val SAVE_FILENAME = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -1350,4 +1368,320 @@ internal class NodeFileProtocol(
         val maxAgeMillis: Long,
         val maxBytes: Long,
     )
+}
+
+/**
+ * Field access over one bridge request message, whether it was scanned or
+ * DOM-parsed. The accessor semantics mirror the previous JsonObject
+ * extensions exactly, including that [intOrNull] and [booleanOrNull] parse
+ * the primitive content, so a string `"1"` reads as version 1 just as it
+ * did through kotlinx JsonPrimitive.
+ */
+internal interface BridgeRequestFields {
+    /** String field value; throws IllegalArgumentException when absent or not a string. */
+    fun string(name: String): String
+
+    /** String field value, or null when absent or not a string. */
+    fun stringOrNull(name: String): String?
+
+    /** Primitive content as JsonPrimitive.contentOrNull: null when absent or JSON null. */
+    fun primitiveContentOrNull(name: String): String?
+
+    fun intOrNull(name: String): Int?
+
+    fun booleanOrNull(name: String): Boolean?
+
+    fun int(name: String): Int = intOrNull(name) ?: throw IllegalArgumentException("Missing field")
+
+    fun intOr(name: String, fallback: Int): Int = intOrNull(name) ?: fallback
+
+    fun boolean(name: String, fallback: Boolean): Boolean = booleanOrNull(name) ?: fallback
+}
+
+/** DOM-backed [BridgeRequestFields]; the fallback for anything the scanner declines. */
+internal class JsonObjectBridgeRequest(private val request: JsonObject) : BridgeRequestFields {
+    override fun string(name: String): String =
+        request[name]?.jsonPrimitive?.takeIf { it.isString }?.content
+            ?: throw IllegalArgumentException("Missing field")
+
+    override fun stringOrNull(name: String): String? =
+        request[name]?.jsonPrimitive?.takeIf { it.isString }?.content
+
+    override fun primitiveContentOrNull(name: String): String? =
+        request[name]?.jsonPrimitive?.contentOrNull
+
+    override fun intOrNull(name: String): Int? = request[name]?.jsonPrimitive?.intOrNull
+
+    override fun booleanOrNull(name: String): Boolean? =
+        request[name]?.jsonPrimitive?.booleanOrNull
+}
+
+/**
+ * Single-scan alternative to DOM-parsing a bridge message.
+ *
+ * Bridge messages are flat JSON objects whose only large member is a
+ * Base64 payload string. DOM-parsing one builds a tree node and an
+ * unescaped copy of that payload, and the Node protocol used to do it up
+ * to three times per write (async-read probe, read probe, dispatch). This
+ * scanner walks the object once, recording each primitive field's raw
+ * range in [message]; string values are materialized only when read, so
+ * the payload is copied once, as the substring handed to the Base64
+ * decoder. [payloadKeys] names the fields allowed to be arbitrarily long
+ * without content validation.
+ *
+ * The scanner is deliberately conservative: anything it does not model
+ * exactly returns null and the caller falls back to the DOM parse, which
+ * then decides validity and errors as before. That covers nested
+ * object/array values, malformed structure, invalid escapes or numbers,
+ * trailing content, oversized keys, and long non-payload strings.
+ * Duplicate keys keep the last value, matching JsonObject.
+ *
+ * One accepted leniency: raw control characters inside a payload string
+ * are not checked (that would need a char loop over megabytes). The
+ * Base64 decoder still rejects them when the payload is consumed; only
+ * the error id/code of such a malformed message can differ from a DOM
+ * parse failure. The bridge peer generates messages with JSON.stringify,
+ * which never emits raw control characters.
+ */
+internal fun scanBridgeRequest(message: String, payloadKeys: Set<String>): BridgeRequestFields? =
+    BridgeRequestScanner(message, payloadKeys).scan()
+
+private enum class BridgeFieldKind { STRING, NUMBER, BOOLEAN, NULL }
+
+private class ScannedBridgeField(
+    val kind: BridgeFieldKind,
+    /** Raw content range in the message, quotes excluded for strings. */
+    val start: Int,
+    val end: Int,
+    val escapes: Boolean,
+)
+
+private class ScannedBridgeRequest(
+    private val message: String,
+    private val fields: Map<String, ScannedBridgeField>,
+) : BridgeRequestFields {
+    override fun string(name: String): String =
+        stringOrNull(name) ?: throw IllegalArgumentException("Missing field")
+
+    override fun stringOrNull(name: String): String? =
+        fields[name]?.takeIf { it.kind == BridgeFieldKind.STRING }?.let(::decodeString)
+
+    override fun primitiveContentOrNull(name: String): String? = fields[name]?.let { field ->
+        when (field.kind) {
+            BridgeFieldKind.STRING -> decodeString(field)
+            BridgeFieldKind.NULL -> null
+            BridgeFieldKind.NUMBER, BridgeFieldKind.BOOLEAN ->
+                message.substring(field.start, field.end)
+        }
+    }
+
+    override fun intOrNull(name: String): Int? = primitiveContentOrNull(name)?.toIntOrNull()
+
+    override fun booleanOrNull(name: String): Boolean? =
+        primitiveContentOrNull(name)?.toBooleanStrictOrNull()
+
+    private fun decodeString(field: ScannedBridgeField): String =
+        if (field.escapes) {
+            unescapeBridgeString(message, field.start, field.end)
+        } else {
+            message.substring(field.start, field.end)
+        }
+}
+
+/** Unescapes a string content range whose escapes the scanner already validated. */
+private fun unescapeBridgeString(message: String, start: Int, end: Int): String {
+    val out = StringBuilder(end - start)
+    var index = start
+    while (index < end) {
+        val char = message[index]
+        if (char != '\\') {
+            out.append(char)
+            index++
+            continue
+        }
+        when (val escaped = message[index + 1]) {
+            '"' -> out.append('"')
+            '\\' -> out.append('\\')
+            '/' -> out.append('/')
+            'b' -> out.append('\b')
+            'f' -> out.append('\u000C')
+            'n' -> out.append('\n')
+            'r' -> out.append('\r')
+            't' -> out.append('\t')
+            'u' -> {
+                out.append(message.substring(index + 2, index + 6).toInt(16).toChar())
+                index += 4
+            }
+
+            else -> out.append(escaped)
+        }
+        index += 2
+    }
+    return out.toString()
+}
+
+private class BridgeRequestScanner(
+    private val message: String,
+    private val payloadKeys: Set<String>,
+) {
+    private var pos = 0
+
+    fun scan(): BridgeRequestFields? {
+        skipWhitespace()
+        if (!consume('{')) return null
+        val fields = HashMap<String, ScannedBridgeField>()
+        skipWhitespace()
+        if (consume('}')) return finish(fields)
+        while (true) {
+            skipWhitespace()
+            val keyField = scanString(validateContent = true) ?: return null
+            if (keyField.end - keyField.start > MAX_KEY_CHARS) return null
+            val key = if (keyField.escapes) {
+                unescapeBridgeString(message, keyField.start, keyField.end)
+            } else {
+                message.substring(keyField.start, keyField.end)
+            }
+            skipWhitespace()
+            if (!consume(':')) return null
+            skipWhitespace()
+            val value = scanValue(isPayload = key in payloadKeys) ?: return null
+            fields[key] = value
+            skipWhitespace()
+            when {
+                consume(',') -> continue
+                consume('}') -> return finish(fields)
+                else -> return null
+            }
+        }
+    }
+
+    private fun finish(fields: Map<String, ScannedBridgeField>): BridgeRequestFields? {
+        skipWhitespace()
+        return if (pos == message.length) ScannedBridgeRequest(message, fields) else null
+    }
+
+    private fun scanValue(isPayload: Boolean): ScannedBridgeField? {
+        if (pos >= message.length) return null
+        return when (message[pos]) {
+            '"' -> scanString(validateContent = !isPayload)
+            't' -> scanLiteral("true", BridgeFieldKind.BOOLEAN)
+            'f' -> scanLiteral("false", BridgeFieldKind.BOOLEAN)
+            'n' -> scanLiteral("null", BridgeFieldKind.NULL)
+            '-', in '0'..'9' -> scanNumber()
+            // Nested objects/arrays and anything else: DOM fallback decides.
+            else -> null
+        }
+    }
+
+    private fun scanLiteral(literal: String, kind: BridgeFieldKind): ScannedBridgeField? {
+        if (!message.startsWith(literal, pos)) return null
+        val start = pos
+        pos += literal.length
+        return ScannedBridgeField(kind, start, pos, escapes = false)
+    }
+
+    private fun scanNumber(): ScannedBridgeField? {
+        val start = pos
+        if (message[pos] == '-') pos++
+        if (pos >= message.length) return null
+        when {
+            message[pos] == '0' -> pos++
+            message[pos] in '1'..'9' -> while (pos < message.length && message[pos].isDigit()) pos++
+            else -> return null
+        }
+        if (pos < message.length && message[pos] == '.') {
+            pos++
+            if (pos >= message.length || !message[pos].isDigit()) return null
+            while (pos < message.length && message[pos].isDigit()) pos++
+        }
+        if (pos < message.length && (message[pos] == 'e' || message[pos] == 'E')) {
+            pos++
+            if (pos < message.length && (message[pos] == '+' || message[pos] == '-')) pos++
+            if (pos >= message.length || !message[pos].isDigit()) return null
+            while (pos < message.length && message[pos].isDigit()) pos++
+        }
+        return ScannedBridgeField(BridgeFieldKind.NUMBER, start, pos, escapes = false)
+    }
+
+    /**
+     * Scans a string starting at the opening quote. The common case (no
+     * escapes, which includes every Base64 payload) is two intrinsic
+     * indexOf passes; escapes switch to a validating char loop.
+     * [validateContent] additionally rejects raw control characters and
+     * caps the length, so only payload strings skip the char loop.
+     */
+    private fun scanString(validateContent: Boolean): ScannedBridgeField? {
+        if (pos >= message.length || message[pos] != '"') return null
+        val contentStart = pos + 1
+        val quote = message.indexOf('"', contentStart)
+        if (quote < 0) return null
+        val backslash = message.indexOf('\\', contentStart)
+        if (backslash < 0 || backslash > quote) {
+            if (validateContent) {
+                if (quote - contentStart > MAX_VALIDATED_STRING_CHARS) return null
+                for (index in contentStart until quote) {
+                    if (message[index] < ' ') return null
+                }
+            }
+            pos = quote + 1
+            return ScannedBridgeField(BridgeFieldKind.STRING, contentStart, quote, escapes = false)
+        }
+        var index = contentStart
+        while (index < message.length) {
+            val char = message[index]
+            when {
+                char == '"' -> {
+                    if (validateContent && index - contentStart > MAX_VALIDATED_STRING_CHARS) {
+                        return null
+                    }
+                    pos = index + 1
+                    return ScannedBridgeField(
+                        BridgeFieldKind.STRING, contentStart, index, escapes = true,
+                    )
+                }
+
+                char == '\\' -> {
+                    if (index + 1 >= message.length) return null
+                    when (message[index + 1]) {
+                        '"', '\\', '/', 'b', 'f', 'n', 'r', 't' -> index += 2
+                        'u' -> {
+                            if (index + 5 >= message.length) return null
+                            for (hexIndex in index + 2..index + 5) {
+                                if (!message[hexIndex].isHexDigit()) return null
+                            }
+                            index += 6
+                        }
+
+                        else -> return null
+                    }
+                }
+
+                char < ' ' -> return null
+                else -> index++
+            }
+        }
+        return null
+    }
+
+    private fun Char.isHexDigit(): Boolean =
+        this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'
+
+    private fun skipWhitespace() {
+        while (pos < message.length) {
+            val char = message[pos]
+            if (char != ' ' && char != '\t' && char != '\n' && char != '\r') return
+            pos++
+        }
+    }
+
+    private fun consume(char: Char): Boolean {
+        if (pos >= message.length || message[pos] != char) return false
+        pos++
+        return true
+    }
+
+    private companion object {
+        const val MAX_KEY_CHARS = 1024
+        const val MAX_VALIDATED_STRING_CHARS = 8192
+    }
 }

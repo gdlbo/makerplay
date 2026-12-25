@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
-use crate::codec::{decode_asset, DecodeError, KEY_SIZE};
+use crate::codec::{DecodeError, HEADER, HEADER_SIZE, KEY_SIZE, XOR_LENGTH};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DecryptCopyReport {
@@ -71,7 +71,11 @@ fn collect_jobs(
             }
             let name = entry.file_name();
             if file_type.is_dir() {
-                stack.push((entry.path(), dest_dir.join(&name), depth + 1));
+                let child_dest = dest_dir.join(&name);
+                fs::create_dir_all(&child_dest).map_err(|_| DecodeError {
+                    message: "Unable to create output folder",
+                })?;
+                stack.push((entry.path(), child_dest, depth + 1));
             } else if file_type.is_file() {
                 let name_str = name.to_string_lossy();
                 match decrypted_name(&name_str) {
@@ -95,11 +99,6 @@ fn collect_jobs(
 }
 
 fn run_job(job: &Job, key: &[u8; KEY_SIZE]) -> Result<(bool, u64), DecodeError> {
-    if let Some(parent) = job.destination.parent() {
-        fs::create_dir_all(parent).map_err(|_| DecodeError {
-            message: "Unable to create output folder",
-        })?;
-    }
     // Write to a sibling temp file, then rename, so an interrupted copy never
     // leaves a truncated asset under its final name.
     let temporary = job.destination.with_extension("makerplay-tmp");
@@ -107,36 +106,42 @@ fn run_job(job: &Job, key: &[u8; KEY_SIZE]) -> Result<(bool, u64), DecodeError> 
         let mut output = fs::File::create(&temporary).map_err(|_| DecodeError {
             message: "Unable to create output file",
         })?;
-        let bytes = if job.encrypted {
-            let stored = fs::read(&job.source).map_err(|_| DecodeError {
-                message: "Unable to read encrypted asset",
+        let mut input = fs::File::open(&job.source).map_err(|_| DecodeError {
+            message: if job.encrypted {
+                "Unable to read encrypted asset"
+            } else {
+                "Unable to read game file"
+            },
+        })?;
+        if job.encrypted {
+            // Only the first XOR_LENGTH payload bytes are encrypted, so a large
+            // asset streams instead of loading whole into memory.
+            let mut head = [0u8; HEADER_SIZE + XOR_LENGTH];
+            input.read_exact(&mut head).map_err(|_| DecodeError {
+                message: "Encrypted asset is truncated",
             })?;
-            let plain = decode_asset(key, stored)?;
-            output.write_all(plain.as_slice()).map_err(|_| DecodeError {
+            if head[..HEADER_SIZE] != HEADER {
+                return Err(DecodeError {
+                    message: "Encrypted asset header is invalid",
+                });
+            }
+            for i in 0..XOR_LENGTH {
+                head[HEADER_SIZE + i] ^= key[i];
+            }
+            output
+                .write_all(&head[HEADER_SIZE..])
+                .map_err(|_| DecodeError {
+                    message: "Unable to write decrypted asset",
+                })?;
+            let rest = std::io::copy(&mut input, &mut output).map_err(|_| DecodeError {
                 message: "Unable to write decrypted asset",
             })?;
-            plain.len() as u64
+            Ok(XOR_LENGTH as u64 + rest)
         } else {
-            let mut input = fs::File::open(&job.source).map_err(|_| DecodeError {
-                message: "Unable to read game file",
-            })?;
-            let mut buffer = [0u8; 64 * 1024];
-            let mut total = 0u64;
-            loop {
-                let read = input.read(&mut buffer).map_err(|_| DecodeError {
-                    message: "Unable to read game file",
-                })?;
-                if read == 0 {
-                    break;
-                }
-                output.write_all(&buffer[..read]).map_err(|_| DecodeError {
-                    message: "Unable to write copied file",
-                })?;
-                total += read as u64;
-            }
-            total
-        };
-        Ok(bytes)
+            std::io::copy(&mut input, &mut output).map_err(|_| DecodeError {
+                message: "Unable to write copied file",
+            })
+        }
     })();
     match written {
         Ok(bytes) => {
@@ -337,6 +342,20 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with("makerplay-tmp"))
             .collect();
         assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn copy_streams_large_encrypted_asset() {
+        let root = temp_dir("large-src");
+        let dest = temp_dir("large-dst");
+        let key = [3u8; KEY_SIZE];
+        let plain: Vec<u8> = (0..(1024 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
+        fs::write(root.join("theme.ogg_"), encrypted_asset(&key, &plain)).unwrap();
+        let report = decrypt_copy_tree(&root, &dest, &key).unwrap();
+        assert_eq!(report.written_bytes, plain.len() as u64);
+        assert_eq!(fs::read(dest.join("theme.ogg")).unwrap(), plain);
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&dest);
     }

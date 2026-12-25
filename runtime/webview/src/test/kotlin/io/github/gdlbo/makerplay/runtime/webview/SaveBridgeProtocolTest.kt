@@ -102,6 +102,66 @@ class SaveBridgeProtocolTest {
     }
 
     @Test
+    fun scannedRequestsAcceptAnyFieldOrderEscapesAndStringVersion() {
+        val store = MemoryStore()
+        val protocol = SaveBridgeProtocol("game", store)
+        val payload = byteArrayOf(9, 8, 7)
+        assertOk(
+            protocol.handle(
+                """{"data":"${Base64.getEncoder().encodeToString(payload)}","key":"file\u0031","op":"write","id":"s1","v":"1"}""",
+            ),
+        )
+        assertArrayEquals(payload, store.read("game", "file1"))
+    }
+
+    @Test
+    fun duplicateKeysKeepLastValueAndNestedFieldsFallBackToDom() {
+        val store = MemoryStore()
+        val protocol = SaveBridgeProtocol("game", store)
+        assertOk(
+            protocol.handle(
+                """{"v":1,"id":"d1","op":"write","key":"file1","data":"AA==","op":"list","meta":{"x":[1]}}""",
+            ),
+        )
+        assertNull(store.read("game", "file1"))
+    }
+
+    @Test
+    fun malformedScannedRequestsStayInvalid() {
+        val failures = mutableListOf<Pair<String, String?>>()
+        val protocol = SaveBridgeProtocol("game", MemoryStore()) { code, failureClass ->
+            failures += code to failureClass
+        }
+        listOf(
+            """{"v":1,"id":"r1","op":"list"} trailing""",
+            """{"v":1,"id":"r1","op":"list",}""",
+            """{"v":1,"id":"r1","op":"write","key":"file1","data":"\q=="}""",
+        ).forEach { message ->
+            assertFalse(
+                message,
+                response(protocol.handle(message)).getValue("ok").jsonPrimitive.boolean,
+            )
+        }
+        assertEquals(3, failures.size)
+        assertTrue(failures.all { it.first == "invalid" && it.second?.isNotBlank() == true })
+    }
+
+    @Test
+    fun largeScannedWriteRoundTripsAndBusyExtractsId() {
+        val store = MemoryStore()
+        val protocol = SaveBridgeProtocol("game", store)
+        val payload = ByteArray(512 * 1024) { index -> (index * 17 % 241).toByte() }
+        val message =
+            """{"data":"${Base64.getEncoder().encodeToString(payload)}","key":"file1","op":"write","id":"big-1","v":1}"""
+        assertOk(protocol.handle(message))
+        assertArrayEquals(payload, store.read("game", "file1"))
+
+        val busy = response(protocol.busy(message))
+        assertEquals("big-1", busy.getValue("id").jsonPrimitive.content)
+        assertEquals("busy", busy.getValue("error").jsonPrimitive.content)
+    }
+
+    @Test
     fun nativeBridgePayloadSurvivesStoreAndProtocolRecreation() {
         val root = Files.createTempDirectory("makerplay-save-bridge").toFile()
         try {

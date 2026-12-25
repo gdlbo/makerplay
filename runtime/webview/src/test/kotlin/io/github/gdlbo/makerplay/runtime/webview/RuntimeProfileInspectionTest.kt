@@ -105,6 +105,115 @@ class RuntimeProfileInspectionTest {
     }
 
     @Test
+    fun `marker substrings inside longer words do not count as requirements`() = runBlocking {
+        val root = fixtureRoot(
+            RpgMakerFixtureGenerator.mz() + mapOf(
+                "js/rmmz_core.js" to "Utils.RPGMAKER_VERSION = '1.8.0';".encodeToByteArray(),
+                "package.json" to "{}".encodeToByteArray(),
+                "js/plugins.js" to "var ${'$'}plugins = [{\"name\":\"Probe\",\"status\":true}];".encodeToByteArray(),
+                "js/plugins/Probe.js" to (
+                    "var required = 1; xwindow; windowx; xnw.Window; xprocess.spawn(); " +
+                        "DataManagerX; clusterX; module.exportsX = 1;"
+                    ).encodeToByteArray(),
+            ),
+        )
+        try {
+            val fingerprint = inspector.inspect(fileSystem(root))
+            assertTrue(fingerprint.requiredGlobals.isEmpty())
+            assertEquals(RequirementStatus.NOT_DETECTED, fingerprint.storageStyle)
+            assertEquals(RequirementStatus.NOT_DETECTED, fingerprint.commonJs)
+            assertEquals(RequirementStatus.NOT_DETECTED, fingerprint.nwJs)
+            assertEquals(RequirementStatus.NOT_DETECTED, fingerprint.unsupportedProcessApis)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `whole word markers and call shapes count as requirements`() = runBlocking {
+        val root = fixtureRoot(
+            RpgMakerFixtureGenerator.mz() + mapOf(
+                "js/rmmz_core.js" to "Utils.RPGMAKER_VERSION = '1.8.0';".encodeToByteArray(),
+                "package.json" to "{}".encodeToByteArray(),
+                "js/plugins.js" to "var ${'$'}plugins = [{\"name\":\"Probe\",\"status\":true}];".encodeToByteArray(),
+                "js/plugins/Probe.js" to (
+                    "window.document; localStorage; process.spawnX(); nw.Window; " +
+                        "module.exports = {}; require ('x');"
+                    ).encodeToByteArray(),
+            ),
+        )
+        try {
+            val fingerprint = inspector.inspect(fileSystem(root))
+            assertEquals(
+                setOf("window", "document", "localStorage", "nw", "process"),
+                fingerprint.requiredGlobals.toSet(),
+            )
+            assertEquals(RequirementStatus.REQUIRED, fingerprint.storageStyle)
+            assertEquals(RequirementStatus.REQUIRED, fingerprint.commonJs)
+            assertEquals(RequirementStatus.REQUIRED, fingerprint.nwJs)
+            assertEquals(RequirementStatus.REQUIRED, fingerprint.unsupportedProcessApis)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `manifest with non object element is unreliable and yields no plugins`() = runBlocking {
+        val root = fixtureRoot(
+            RpgMakerFixtureGenerator.mz() + mapOf(
+                "js/plugins.js" to "var ${'$'}plugins = [{\"name\":\"Probe\",\"status\":true}, 42];".encodeToByteArray(),
+                "js/plugins/Probe.js" to "require('x');".encodeToByteArray(),
+            ),
+        )
+        try {
+            val fingerprint = inspector.inspect(fileSystem(root))
+            assertTrue(fingerprint.plugins.isEmpty())
+            assertEquals(RequirementStatus.UNKNOWN, fingerprint.commonJs)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `reliable manifest with mistyped fields yields no plugins but known requirements`() = runBlocking {
+        val root = fixtureRoot(
+            RpgMakerFixtureGenerator.mz() + mapOf(
+                "js/rmmz_core.js" to "Utils.RPGMAKER_VERSION = '1.8.0';".encodeToByteArray(),
+                "package.json" to "{}".encodeToByteArray(),
+                "js/plugins.js" to "var ${'$'}plugins = [{\"name\":\"Probe\",\"status\":{}}];".encodeToByteArray(),
+                "js/plugins/Probe.js" to "require('x');".encodeToByteArray(),
+            ),
+        )
+        try {
+            val fingerprint = inspector.inspect(fileSystem(root))
+            assertTrue(fingerprint.plugins.isEmpty())
+            // The manifest itself parsed as an array of objects, so the
+            // absence of plugin sources is a fact, not an unknown.
+            assertEquals(RequirementStatus.NOT_DETECTED, fingerprint.commonJs)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `disabled plugins are filtered from the manifest`() = runBlocking {
+        val root = fixtureRoot(
+            RpgMakerFixtureGenerator.mz() + mapOf(
+                "js/plugins.js" to (
+                    "var ${'$'}plugins = [{\"name\":\"On\",\"status\":true}," +
+                        "{\"name\":\"Off\",\"status\":false},{\"name\":\"On\",\"status\":true}];"
+                    ).encodeToByteArray(),
+            ),
+        )
+        try {
+            val fingerprint = inspector.inspect(fileSystem(root))
+            assertEquals(listOf("On"), fingerprint.plugins)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `profile resolution is deterministic and retains existing save selection`() {
         val fingerprint = EngineFingerprint(
             engine = FingerprintEngine.MZ,

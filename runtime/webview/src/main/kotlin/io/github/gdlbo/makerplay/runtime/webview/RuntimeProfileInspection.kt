@@ -58,8 +58,9 @@ internal class DeploymentInspector(
         }
         val core = mzCore.text ?: mvCore.text
         val pluginManifest = read(fileSystem, "${prefix}js/plugins.js")
-        val plugins = parsePlugins(pluginManifest.text)
-        val pluginManifestUnknown = pluginManifest.found && !isReliablePluginManifest(pluginManifest.text)
+        val manifest = parsePluginManifest(pluginManifest.text)
+        val plugins = manifest.plugins
+        val pluginManifestUnknown = pluginManifest.found && !manifest.reliable
         val pluginSources = plugins.take(MAX_PLUGIN_FILES).mapNotNull { name ->
             coroutineContext.ensureActive()
             read(fileSystem, "${prefix}js/plugins/$name.js").text
@@ -69,18 +70,29 @@ internal class DeploymentInspector(
         return EngineFingerprint(
             engine = engine,
             deploymentLayout = layout,
-            coreVersion = core.versionValue(VERSION_PATTERN),
+            coreVersion = core.versionValue(VERSION_PATTERN, "RPGMAKER_VERSION"),
             pixiMajor = core.pixiMajorValue(),
             plugins = io.github.gdlbo.makerplay.runtime.api.ImmutableList.copyOf(plugins),
-            requiredGlobals = io.github.gdlbo.makerplay.runtime.api.ImmutableSet.copyOf(inspectedSources.flatMap { REQUIRED_GLOBAL_PATTERN.findAll(it).map { match -> match.groupValues[1] }.toList() }.toSet()),
-            storageStyle = inspectedSources.requirement(STORAGE_PATTERN, pluginManifestUnknown),
+            requiredGlobals = io.github.gdlbo.makerplay.runtime.api.ImmutableSet.copyOf(inspectedSources.flatMap { requiredGlobalsIn(it) }.toSet()),
+            storageStyle = inspectedSources.requirement(STORAGE_PATTERN, pluginManifestUnknown) { source ->
+                STORAGE_MARKERS.any { containsWord(source, it) }
+            },
             mzNativeSaves = if (supportsMzNativeSaves(fileSystem)) RequirementStatus.REQUIRED else RequirementStatus.NOT_DETECTED,
             mvNativeSaves = if (supportsMvNativeSaves(fileSystem)) RequirementStatus.REQUIRED else RequirementStatus.NOT_DETECTED,
             packageMetadata = packageResult.text?.let(::parsePackageMetadata),
-            commonJs = inspectedSources.requirement(COMMON_JS_PATTERN, pluginManifestUnknown),
-            nwJs = inspectedSources.requirement(NW_JS_PATTERN, pluginManifestUnknown),
-            nativeAddons = inspectedSources.requirement(NATIVE_ADDON_PATTERN, pluginManifestUnknown),
-            unsupportedProcessApis = inspectedSources.requirement(UNSUPPORTED_PROCESS_PATTERN, pluginManifestUnknown),
+            commonJs = inspectedSources.requirement(COMMON_JS_PATTERN, pluginManifestUnknown) { source ->
+                containsWord(source, "require") || containsWord(source, "module.exports")
+            },
+            nwJs = inspectedSources.requirement(NW_JS_PATTERN, pluginManifestUnknown) { source ->
+                containsAtWordStart(source, "nw.")
+            },
+            nativeAddons = inspectedSources.requirement(NATIVE_ADDON_PATTERN, pluginManifestUnknown) { source ->
+                NATIVE_ADDON_MARKERS.any { source.contains(it) }
+            },
+            unsupportedProcessApis = inspectedSources.requirement(UNSUPPORTED_PROCESS_PATTERN, pluginManifestUnknown) { source ->
+                UNSUPPORTED_PROCESS_MARKERS.any { containsWord(source, it) } ||
+                    UNSUPPORTED_PROCESS_CALLS.any { containsAtWordStart(source, it) }
+            },
         )
     }
 
@@ -119,28 +131,34 @@ internal class DeploymentInspector(
         }.getOrNull()
     }
 
-    private fun isReliablePluginManifest(script: String?): Boolean {
-        if (script == null) return false
-        val assignment = PLUGINS_ASSIGNMENT.find(script) ?: return false
-        val start = script.indexOf('[', assignment.range.last + 1)
-        val end = script.indexOf("];", start).takeIf { it >= start } ?: return false
-        return runCatching {
-            json.parseToJsonElement(script.substring(start, end + 1)).jsonArray.all { it is JsonObject }
-        }.getOrDefault(false)
-    }
+    private data class PluginManifest(val plugins: List<String>, val reliable: Boolean)
 
-    private fun parsePlugins(script: String?): List<String> {
-        if (script == null) return emptyList()
-        val assignment = PLUGINS_ASSIGNMENT.find(script) ?: return emptyList()
+    /**
+     * Parses the `$plugins` array of plugins.js exactly once, deriving both
+     * the enabled plugin names and whether the manifest is reliable (a JSON
+     * array of objects). The two results stay independent: a manifest of
+     * objects whose fields have unexpected types is reliable but yields no
+     * plugin names, matching the previous two-parse behaviour.
+     */
+    private fun parsePluginManifest(script: String?): PluginManifest {
+        val unreliable = PluginManifest(emptyList(), reliable = false)
+        if (script == null || !script.contains("\$plugins")) return unreliable
+        val assignment = PLUGINS_ASSIGNMENT.find(script) ?: return unreliable
         val start = script.indexOf('[', assignment.range.last + 1)
-        val end = script.indexOf("];", start).takeIf { it >= start } ?: return emptyList()
-        return runCatching {
-            json.parseToJsonElement(script.substring(start, end + 1)).jsonArray.mapNotNull { element ->
+        if (start < 0) return unreliable
+        val end = script.indexOf("];", start).takeIf { it >= start } ?: return unreliable
+        val array = runCatching {
+            json.parseToJsonElement(script.substring(start, end + 1)).jsonArray
+        }.getOrNull() ?: return unreliable
+        val reliable = array.all { it is JsonObject }
+        val plugins = runCatching {
+            array.mapNotNull { element ->
                 val plugin = element.jsonObject
                 val enabled = plugin["status"]?.jsonPrimitive?.booleanOrNull ?: true
                 plugin["name"]?.jsonPrimitive?.contentOrNull?.takeIf { enabled && it.isNotBlank() }
             }.distinct().take(MAX_PLUGINS)
         }.getOrDefault(emptyList())
+        return PluginManifest(plugins, reliable)
     }
 
     private fun parsePackageMetadata(text: String): PackageMetadata = runCatching {
@@ -156,20 +174,75 @@ internal class DeploymentInspector(
     private fun kotlinx.serialization.json.JsonObject.value(name: String): FingerprintValue<String>? =
         this[name]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { FingerprintValue.Known(it) }
 
-    private fun String?.versionValue(pattern: Regex): FingerprintValue<String> =
-        this?.let { pattern.find(it)?.groupValues?.getOrNull(1)?.let { version -> FingerprintValue.Known(version) } }
+    private fun String?.versionValue(pattern: Regex, marker: String): FingerprintValue<String> =
+        this?.takeIf { it.contains(marker) }
+            ?.let { pattern.find(it)?.groupValues?.getOrNull(1)?.let { version -> FingerprintValue.Known(version) } }
             ?: FingerprintValue.UNKNOWN
 
     private fun String?.pixiMajorValue(): FingerprintValue<Int> =
-        this?.let { PIXI_PATTERN.find(it)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { major -> FingerprintValue.Known(major) } }
+        this?.takeIf { it.contains("PIXI.VERSION") }
+            ?.let { PIXI_PATTERN.find(it)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { major -> FingerprintValue.Known(major) } }
             ?: FingerprintValue.UNKNOWN
 
-    private fun List<String>.requirement(pattern: Regex, pluginManifestUnknown: Boolean): RequirementStatus = when {
+    /**
+     * The regex stays the arbiter; [prefilter] is a necessary condition for
+     * it to match, checked with intrinsic substring search. Scanning up to
+     * 128 plugin files with six regexes is the expensive path (single-digit
+     * MB/s), while a source that fails the prefilter cannot match and is
+     * skipped without regex work.
+     */
+    private fun List<String>.requirement(
+        pattern: Regex,
+        pluginManifestUnknown: Boolean,
+        prefilter: (String) -> Boolean,
+    ): RequirementStatus = when {
         pluginManifestUnknown -> RequirementStatus.UNKNOWN
         isEmpty() -> RequirementStatus.UNKNOWN
-        any(pattern::containsMatchIn) -> RequirementStatus.REQUIRED
+        any { source -> prefilter(source) && pattern.containsMatchIn(source) } ->
+            RequirementStatus.REQUIRED
+
         else -> RequirementStatus.NOT_DETECTED
     }
+
+    /**
+     * Which of [REQUIRED_GLOBALS] appear as whole words. This replaces a
+     * `findAll` of `\b(window|document|...)\b` over every source: each
+     * marker starts and ends with a word character, so a regex match is
+     * exactly an occurrence flanked by non-word characters (or the string
+     * ends), and distinct whole-word occurrences never overlap.
+     */
+    private fun requiredGlobalsIn(source: String): List<String> =
+        REQUIRED_GLOBALS.filter { containsWord(source, it) }
+
+    /** True when [word] occurs flanked by non-word characters, as `\bword\b`. */
+    private fun containsWord(source: String, word: String): Boolean {
+        var from = 0
+        while (true) {
+            val index = source.indexOf(word, from)
+            if (index < 0) return false
+            val after = index + word.length
+            val beforeOk = index == 0 || !source[index - 1].isRegexWordChar()
+            val afterOk = after == source.length || !source[after].isRegexWordChar()
+            if (beforeOk && afterOk) return true
+            from = index + 1
+        }
+    }
+
+    /** True when [prefix] occurs at a word start, as `\bprefix`. */
+    private fun containsAtWordStart(source: String, prefix: String): Boolean {
+        var from = 0
+        while (true) {
+            val index = source.indexOf(prefix, from)
+            if (index < 0) return false
+            if (index == 0 || !source[index - 1].isRegexWordChar()) return true
+            from = index + 1
+        }
+    }
+
+    // Java regex \w without UNICODE_CHARACTER_CLASS, which Kotlin's Regex
+    // does not enable by default.
+    private fun Char.isRegexWordChar(): Boolean =
+        this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9' || this == '_'
 
     private data class ReadResult(val found: Boolean, val text: String? = null)
 
@@ -189,7 +262,14 @@ internal class DeploymentInspector(
         val VERSION_PATTERN = Regex("RPGMAKER_VERSION\\s*=\\s*[\\\"']([^\\\"']+)[\\\"']")
         val PIXI_PATTERN = Regex("PIXI\\.VERSION\\s*=\\s*[\\\"'](\\d+)")
         val PLUGINS_ASSIGNMENT = Regex("(?:var|let|const)?\\s*\\${'$'}plugins\\s*=")
-        val REQUIRED_GLOBAL_PATTERN = Regex("\\b(window|document|localStorage|indexedDB|nw|process)\\b")
+        // Prefilter markers for the patterns below: each is a necessary
+        // condition for its pattern, so a source without the marker cannot
+        // match and never reaches the regex.
+        val REQUIRED_GLOBALS = listOf("window", "document", "localStorage", "indexedDB", "nw", "process")
+        val STORAGE_MARKERS = listOf("localStorage", "indexedDB", "StorageManager", "DataManager")
+        val NATIVE_ADDON_MARKERS = listOf(".node", "bindings", "node-gyp-build", "prebuild-install")
+        val UNSUPPORTED_PROCESS_MARKERS = listOf("child_process", "worker_threads", "cluster")
+        val UNSUPPORTED_PROCESS_CALLS = listOf("process.spawn", "process.kill", "process.binding")
         val STORAGE_PATTERN = Regex("\\b(localStorage|indexedDB|StorageManager|DataManager)\\b")
         val COMMON_JS_PATTERN = Regex("\\brequire\\s*\\(|\\bmodule\\.exports\\b")
         val NW_JS_PATTERN = Regex("\\bnw\\.")

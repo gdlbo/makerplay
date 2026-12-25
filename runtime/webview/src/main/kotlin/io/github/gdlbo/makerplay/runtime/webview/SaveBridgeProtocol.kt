@@ -5,13 +5,10 @@ import io.github.gdlbo.makerplay.runtime.api.GameSaveLimitException
 import io.github.gdlbo.makerplay.runtime.api.GameSaveStorageException
 import io.github.gdlbo.makerplay.runtime.api.GameSaveStore
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import java.util.Base64
 
 class SaveBridgeProtocol(
@@ -23,7 +20,11 @@ class SaveBridgeProtocol(
         var requestId = INVALID_ID
         return try {
             require(message.length <= MAX_MESSAGE_CHARS) { "Message is too large" }
-            val request = Json.parseToJsonElement(message).jsonObject
+            // Single scan of the header fields; the Base64 payload is
+            // sliced out of the message instead of DOM-parsed. Anything
+            // the scanner declines falls back to the DOM parse.
+            val request = scanBridgeRequest(message, PAYLOAD_KEYS)
+                ?: JsonObjectBridgeRequest(Json.parseToJsonElement(message).jsonObject)
             requestId = request.string("id")
             require(ID.matches(requestId)) { "Invalid request ID" }
             require(request.int("v") == VERSION) { "Unsupported protocol version" }
@@ -73,9 +74,12 @@ class SaveBridgeProtocol(
 
     fun busy(message: String): String {
         if (message.length > MAX_MESSAGE_CHARS) return failure(INVALID_ID, "busy")
-        val id = runCatching {
-            Json.parseToJsonElement(message).jsonObject.string("id").takeIf(ID::matches)
-        }.getOrNull() ?: INVALID_ID
+        val request = scanBridgeRequest(message, PAYLOAD_KEYS) ?: runCatching {
+            JsonObjectBridgeRequest(Json.parseToJsonElement(message).jsonObject)
+        }.getOrNull()
+        val id = request?.let {
+            runCatching { it.string("id").takeIf(ID::matches) }.getOrNull()
+        } ?: INVALID_ID
         return failure(id, "busy")
     }
 
@@ -130,19 +134,13 @@ class SaveBridgeProtocol(
         }
     }
 
-    private fun JsonObject.string(name: String): String =
-        get(name)?.jsonPrimitive?.takeIf { it.isString }?.content
-            ?: throw IllegalArgumentException("Missing field")
-
-    private fun JsonObject.int(name: String): Int =
-        get(name)?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing field")
-
     companion object {
         const val VERSION = 1
         const val MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
         private const val MAX_BASE64_CHARS = ((MAX_PAYLOAD_BYTES + 2) / 3) * 4
         private const val MAX_MESSAGE_CHARS = MAX_BASE64_CHARS + 1024
         private const val INVALID_ID = "invalid"
+        private val PAYLOAD_KEYS = setOf("data")
         private val ID = Regex("[A-Za-z0-9-]{1,64}")
     }
 }

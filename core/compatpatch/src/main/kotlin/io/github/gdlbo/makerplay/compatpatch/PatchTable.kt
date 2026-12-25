@@ -1,6 +1,5 @@
 package io.github.gdlbo.makerplay.compatpatch
 
-import java.util.ArrayDeque
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.regex.Pattern
@@ -8,16 +7,19 @@ import java.util.regex.Pattern
 /**
  * An immutable, thread-safe table of [CompatPatch]es.
  *
- * Applying a table is stateless: compiled patterns and the marker automaton
- * are read-only after construction, so one table can serve every WebView
- * resource thread at once. Parallelism is across scripts (each request is
- * independent, and the responder already runs on parallel threads); patches
- * within one script stay sequential because table order is part of their
- * meaning.
+ * Applying a table is stateless: compiled patterns are read-only after
+ * construction, so one table can serve every WebView resource thread at
+ * once. Parallelism is across scripts (each request is independent, and
+ * the responder already runs on parallel threads); patches within one
+ * script stay sequential because table order is part of their meaning.
  *
- * Cost shape: one Aho-Corasick pass over the script finds which gating
- * markers are present, so scripts that match nothing (the common case) cost
- * a single linear scan and no regex work. Only gated-in patches run, in
+ * Cost shape: gating markers are probed with [String.contains], whose
+ * intrinsic substring search beats a hand-rolled Aho-Corasick automaton
+ * over a HashMap transition table at this marker count (measured ~2.6x on
+ * multi-megabyte scripts). Probes are lazy and memoized per script: a
+ * patch that fails its first required marker costs one scan, markers
+ * shared between patches scan once, and markers of patches whose path
+ * scope does not match never scan at all. Only gated-in patches run, in
  * table order. This is deliberately plain Kotlin on the already-decoded
  * script text: a Rust/JNI hop would copy every script across the boundary
  * and duplicate the table in native code to save a scan that is small next
@@ -28,7 +30,6 @@ class PatchTable(patches: List<CompatPatch>) {
     val patches: List<CompatPatch> = patches.toList()
 
     private val compiled: List<CompiledPatch>
-    private val markerAutomaton: MarkerAutomaton
 
     init {
         require(this.patches.isNotEmpty()) { "Patch table must not be empty" }
@@ -52,13 +53,6 @@ class PatchTable(patches: List<CompatPatch>) {
                 exactPaths = patch.exactPaths.mapTo(mutableSetOf()) { normalizePath(it) },
             )
         }
-        val markers = LinkedHashSet<String>()
-        compiled.forEach { entry ->
-            markers += entry.patch.effectiveRequiredMarkers
-            markers += entry.patch.anyMarkers
-            markers += entry.patch.absentMarkers
-        }
-        markerAutomaton = MarkerAutomaton(markers.toList())
     }
 
     fun apply(
@@ -71,11 +65,17 @@ class PatchTable(patches: List<CompatPatch>) {
         val candidates = compiled.filter { it.matchesPath(normalizedPath) }
         if (candidates.isEmpty()) return PatchResult(source, emptyList())
 
-        val presentMarkers = markerAutomaton.presentMarkers(source)
+        // Gating is evaluated against the original script text, before any
+        // patch runs; probes are memoized so each distinct marker scans the
+        // source at most once however many patches reference it.
+        val markerPresence = HashMap<String, Boolean>()
+        val markerPresent: (String) -> Boolean = { marker ->
+            markerPresence.getOrPut(marker) { source.contains(marker) }
+        }
         var text = source
         val applied = ArrayList<AppliedPatch>()
         for (entry in candidates) {
-            if (!entry.matchesMarkers(presentMarkers)) continue
+            if (!entry.matchesMarkers(markerPresent)) continue
             val replacement = context.render(entry.patch.replace, entry.patch.id)
             val (updated, count) = entry.applyTo(text, replacement)
             if (count > 0) {
@@ -143,14 +143,12 @@ class PatchTable(patches: List<CompatPatch>) {
             }
         }
 
-        fun matchesMarkers(presentMarkers: Set<String>): Boolean {
-            if (!presentMarkers.containsAll(patch.effectiveRequiredMarkers)) return false
-            if (patch.anyMarkers.isNotEmpty() &&
-                patch.anyMarkers.none { it in presentMarkers }
-            ) {
+        fun matchesMarkers(markerPresent: (String) -> Boolean): Boolean {
+            if (!patch.effectiveRequiredMarkers.all(markerPresent)) return false
+            if (patch.anyMarkers.isNotEmpty() && patch.anyMarkers.none(markerPresent)) {
                 return false
             }
-            return patch.absentMarkers.none { it in presentMarkers }
+            return patch.absentMarkers.none(markerPresent)
         }
 
         fun applyTo(text: String, replacement: String): Pair<String, Int> {
@@ -248,107 +246,5 @@ class PatchTable(patches: List<CompatPatch>) {
                 }
             }
         }
-    }
-}
-
-/**
- * Aho-Corasick automaton over the table's gating markers. One pass over a
- * script reports every marker it contains, including markers that are
- * suffixes of other markers.
- */
-private class MarkerAutomaton(private val markers: List<String>) {
-
-    private val transitions = ArrayList<HashMap<Char, Int>>()
-    private val failure = ArrayList<Int>()
-    private val output = ArrayList<MutableList<Int>>()
-
-    // Most script text is ASCII and most characters start no marker; the
-    // root row is an array so the common case is one bounds-checked load.
-    private val rootTransitions = IntArray(ASCII_SIZE) { -1 }
-
-    init {
-        transitions.add(HashMap())
-        failure.add(0)
-        output.add(mutableListOf())
-        markers.forEachIndexed { markerIndex, marker ->
-            var node = 0
-            for (char in marker) {
-                val next = transitions[node][char]
-                node = if (next != null) {
-                    next
-                } else {
-                    val created = transitions.size
-                    transitions[node][char] = created
-                    transitions.add(HashMap())
-                    failure.add(0)
-                    output.add(mutableListOf())
-                    created
-                }
-            }
-            output[node] += markerIndex
-        }
-        buildFailureLinks()
-        for ((char, node) in transitions[0]) {
-            if (char.code < ASCII_SIZE) rootTransitions[char.code] = node
-        }
-    }
-
-    private fun buildFailureLinks() {
-        val queue = ArrayDeque<Int>()
-        for ((_, child) in transitions[0]) {
-            failure[child] = 0
-            queue.add(child)
-        }
-        while (!queue.isEmpty()) {
-            val node = queue.removeFirst()
-            // Inherit the failure node's outputs so suffix markers report too.
-            val failNode = failure[node]
-            if (failNode != node && output[failNode].isNotEmpty()) {
-                output[node] += output[failNode]
-            }
-            for ((char, child) in transitions[node]) {
-                var candidate = failure[node]
-                while (candidate != 0 && char !in transitions[candidate]) {
-                    candidate = failure[candidate]
-                }
-                failure[child] = transitions[candidate][char] ?: 0
-                queue.add(child)
-            }
-        }
-    }
-
-    fun presentMarkers(text: String): Set<String> {
-        if (markers.isEmpty() || text.isEmpty()) return emptySet()
-        val found = HashSet<String>()
-        var node = 0
-        for (char in text) {
-            node = advance(node, char)
-            if (output[node].isNotEmpty()) {
-                for (markerIndex in output[node]) found += markers[markerIndex]
-                if (found.size == markers.size) break
-            }
-        }
-        return found
-    }
-
-    private fun advance(node: Int, char: Char): Int {
-        if (node == 0) {
-            if (char.code < ASCII_SIZE) {
-                val next = rootTransitions[char.code]
-                return if (next >= 0) next else 0
-            }
-            return transitions[0][char] ?: 0
-        }
-        var current = node
-        while (true) {
-            val next = transitions[current][char]
-            if (next != null) return next
-            if (current == 0) return advance(0, char)
-            current = failure[current]
-        }
-    }
-
-    private companion object {
-        const val ASCII_SIZE = 128
     }
 }
