@@ -15,6 +15,10 @@
         return nativeGetContext.apply(this, arguments);
       }
       if (type !== "2d") return nativeGetContext.apply(this, arguments);
+      // willReadFrequently forces a CPU canvas: worth it for small readback
+      // bitmaps, harmful for the fullscreen game canvas renderer.
+      const area = (this.width || 0) * (this.height || 0);
+      if (area > 512 * 512) return nativeGetContext.apply(this, arguments);
       return nativeGetContext.call(this, type, {
         ...(attributes || {}),
         willReadFrequently: true,

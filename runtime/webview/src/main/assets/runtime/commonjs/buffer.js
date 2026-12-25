@@ -30,8 +30,18 @@ function normalizeEncoding(encoding) {
   throw new TypeError("Unknown encoding: " + encoding);
 }
 
+// Native Uint8Array base64/hex (Chrome 140+) avoids binary-string detours;
+// older WebViews keep the chunked fallbacks below.
+var NATIVE_TO_BASE64 = typeof Uint8Array.prototype.toBase64 === "function";
+var NATIVE_FROM_BASE64 = typeof Uint8Array.fromBase64 === "function";
+var NATIVE_TO_HEX = typeof Uint8Array.prototype.toHex === "function";
+
 // Hex encode in chunks so no single huge intermediate string is built.
 function hexFromBytes(bytes) {
+  if (NATIVE_TO_HEX)
+    return Uint8Array.prototype.toHex.call(
+      bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
+    );
   var parts = [];
   for (var i = 0; i < bytes.length; i += CODEC_CHUNK_BYTES) {
     var chunk = bytes.subarray(i, Math.min(i + CODEC_CHUNK_BYTES, bytes.length));
@@ -74,6 +84,7 @@ function utf16leFromBytes(bytes) {
 // base64 encode per 3-byte-aligned chunk so every piece is independently valid.
 function base64FromBytes(value) {
   var bytes = value instanceof Uint8Array ? value : Buffer.from(value);
+  if (NATIVE_TO_BASE64) return Uint8Array.prototype.toBase64.call(bytes);
   var parts = [];
   for (var i = 0; i < bytes.length; i += BASE64_CHUNK_BYTES) {
     parts.push(
@@ -91,7 +102,22 @@ function base64FromBytes(value) {
 /** Node ignores characters that are not part of the base64 alphabet. */
 // Node-lenient base64 decode: stray characters are ignored and padding is repaired.
 function bytesFromBase64(value) {
-  var cleaned = String(value == null ? "" : value).replace(/[^A-Za-z0-9+/]/g, "");
+  var text = String(value == null ? "" : value);
+  // Bridge payloads are canonical base64: decode directly and only pay the
+  // lenient cleanup (regex scan + padding repair) when that rejects.
+  if (NATIVE_FROM_BASE64) {
+    try {
+      return Uint8Array.fromBase64(text);
+    } catch (_) {}
+  } else {
+    try {
+      var binary = atob(text);
+      var direct = new Uint8Array(binary.length);
+      for (var i = 0; i < binary.length; i++) direct[i] = binary.charCodeAt(i);
+      return direct;
+    } catch (_) {}
+  }
+  var cleaned = text.replace(/[^A-Za-z0-9+/]/g, "");
   var remainder = cleaned.length % 4;
   if (remainder === 1) cleaned = cleaned.slice(0, -1);
   else if (remainder > 0) cleaned += "==".slice(0, 4 - remainder);

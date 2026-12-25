@@ -461,6 +461,20 @@ class GameOriginResponderTest {
         assertTrue(script.contains("require(\"path\")"))
     }
 
+    @Test
+    fun scriptRewriteCacheKeysByPathAndTagAndEvictsByBytes() {
+        val cache = ScriptRewriteCache(maxTotalBytes = 8)
+        cache.put("js/a.js", "\"1\"", byteArrayOf(1, 2, 3, 4))
+        cache.put("js/b.js", "\"1\"", byteArrayOf(5, 6, 7, 8))
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4), cache.get("JS/A.JS", "\"1\""))
+        assertEquals(null, cache.get("js/a.js", "\"2\""))
+        cache.put("js/c.js", "\"1\"", byteArrayOf(9, 9, 9, 9))
+        assertEquals(null, cache.get("js/b.js", "\"1\""))
+        assertArrayEquals(byteArrayOf(9, 9, 9, 9), cache.get("js/c.js", "\"1\""))
+        cache.put("js/big.js", "\"1\"", ByteArray(9))
+        assertEquals(null, cache.get("js/big.js", "\"1\""))
+    }
+
     private fun request(
         method: String,
         path: String,

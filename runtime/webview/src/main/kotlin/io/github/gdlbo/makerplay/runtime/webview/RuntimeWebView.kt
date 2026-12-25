@@ -20,6 +20,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -156,6 +157,23 @@ fun RuntimeWebView(
                     settings.useWideViewPort = true
                     settings.loadWithOverviewMode = false
                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                    // Session URLs are unique per launch, so the HTTP cache can
+                    // never hit across sessions; skip its disk writes entirely.
+                    settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                    settings.geolocationEnabled = false
+                    settings.javaScriptCanOpenWindowsAutomatically = false
+                    settings.setSupportMultipleWindows(false)
+                    settings.builtInZoomControls = false
+                    settings.displayZoomControls = false
+                    settings.textZoom = 100
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE)) {
+                        // Fake local origin with network loads blocked: there
+                        // is no remote navigation for Safe Browsing to check.
+                        WebSettingsCompat.setSafeBrowsingEnabled(settings, false)
+                    }
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                        WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, false)
+                    }
                     if (profileSettings.desktopMode) {
                         settings.userAgentString = DESKTOP_USER_AGENT
                     }
@@ -373,7 +391,6 @@ fun RuntimeWebView(
                                 }
                                 settings.javaScriptEnabled = false
                                 clearHistory()
-                                clearCache(true)
                                 loadUrl("about:blank")
                                 onPause()
                                 (parent as? android.view.ViewGroup)?.removeView(this)

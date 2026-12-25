@@ -42,6 +42,7 @@ class GameOriginResponder(
     private val scriptOverrides: Map<String, ByteArray> =
         scriptOverrides.mapKeys { it.key.lowercase(Locale.ROOT) }
     private val systemJsonRewriteCache = RewrittenBytesCache(MAX_CACHED_SYSTEM_JSON_BYTES)
+    private val scriptRewriteCache = ScriptRewriteCache(MAX_CACHED_SCRIPT_BYTES)
 
     init {
         require(HOST.matches(host)) { "Invalid runtime origin host" }
@@ -184,9 +185,23 @@ class GameOriginResponder(
                 rewrittenLength = systemRewrite?.size?.toLong()
             }
             requestedRange == null -> {
-                val jsRewrite = rewriteBrowserIncompatibleJavaScript(path, opened.stream)
-                rewrittenStream = jsRewrite?.stream
-                rewrittenLength = jsRewrite?.length
+                val cached = scriptRewriteCache.get(path, opened.asset.entityTag)
+                if (cached != null) {
+                    opened.stream.close()
+                    rewrittenStream = ByteArrayInputStream(cached)
+                    rewrittenLength = cached.size.toLong()
+                } else {
+                    val jsRewrite = rewriteBrowserIncompatibleJavaScript(path, opened.stream)
+                    if (jsRewrite != null && jsRewrite.length <= MAX_CACHED_SCRIPT_BYTES) {
+                        val bytes = jsRewrite.stream.use(InputStream::readBytes)
+                        scriptRewriteCache.put(path, opened.asset.entityTag, bytes)
+                        rewrittenStream = ByteArrayInputStream(bytes)
+                        rewrittenLength = bytes.size.toLong()
+                    } else {
+                        rewrittenStream = jsRewrite?.stream
+                        rewrittenLength = jsRewrite?.length
+                    }
+                }
             }
             else -> {
                 rewrittenStream = null
@@ -603,6 +618,7 @@ class GameOriginResponder(
         // Mount already rejects System.json above 2 MiB; the extra room
         // covers the true -> false growth. Larger bodies rewrite per request.
         const val MAX_CACHED_SYSTEM_JSON_BYTES = 4 * 1024 * 1024
+        const val MAX_CACHED_SCRIPT_BYTES = 16 * 1024 * 1024
         val ENCRYPTED_IMAGES_TRUE = Regex("\"hasEncryptedImages\"\\s*:\\s*true")
         val ENCRYPTED_AUDIO_TRUE = Regex("\"hasEncryptedAudio\"\\s*:\\s*true")
     }
@@ -630,4 +646,35 @@ internal class RewrittenBytesCache(private val maxCachedBytes: Int) {
         entry = Entry(inputHash, stored)
         return stored.copyOf()
     }
+}
+
+/**
+ * Bounded LRU of compat-rewritten scripts keyed by path and entity tag, so a
+ * reload reuses the decode + patch-table result instead of recomputing it for
+ * every script. Stored bytes are private copies.
+ */
+internal class ScriptRewriteCache(private val maxTotalBytes: Int) {
+    private val entries = LinkedHashMap<String, ByteArray>(16, 0.75f, true)
+    private var totalBytes = 0
+
+    @Synchronized
+    fun get(path: String, entityTag: String): ByteArray? =
+        entries[key(path, entityTag)]?.copyOf()
+
+    @Synchronized
+    fun put(path: String, entityTag: String, bytes: ByteArray) {
+        if (bytes.size > maxTotalBytes) return
+        val key = key(path, entityTag)
+        entries.remove(key)?.let { totalBytes -= it.size }
+        while (totalBytes + bytes.size > maxTotalBytes && entries.isNotEmpty()) {
+            val eldest = entries.entries.first()
+            totalBytes -= eldest.value.size
+            entries.remove(eldest.key)
+        }
+        entries[key] = bytes.copyOf()
+        totalBytes += bytes.size
+    }
+
+    private fun key(path: String, entityTag: String): String =
+        path.lowercase(Locale.ROOT) + "\n" + entityTag
 }

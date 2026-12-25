@@ -73,7 +73,18 @@
       const pending = Array.from(callbacks.values());
       callbacks.clear();
       if (pending.length) sampledFrames += 1;
-      pending.forEach(callback => callback(timestamp));
+      // One throwing callback must not drop the rest or stop scheduling.
+      let firstError;
+      pending.forEach(callback => {
+        try {
+          callback(timestamp);
+        } catch (error) {
+          if (firstError === undefined) firstError = error;
+        }
+      });
+      schedule();
+      if (firstError !== undefined) throw firstError;
+      return;
     }
     schedule();
   };
