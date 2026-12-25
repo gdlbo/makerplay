@@ -1,11 +1,16 @@
 # MakerPlay
 
 > [!NOTE]
-> Early-access Android runtime for locally running RPG Maker MV and MZ games
+> Early-access Android runtime for locally running RPG Maker MV and MZ games,
+> with a native WOLF RPG Editor runtime
 
 ## Features
 
 - Play RPG Maker MV and MZ games locally on Android
+- Play WOLF RPG Editor games (2.x, 3.x, and 3.5 data, loose or in classic
+  `.wolf` archives) with the native runtime; see
+  [WOLF compatibility](docs/wolf-compatibility.md) for the version matrix
+  and known gaps
 - Automatic decryption of game images and audio: MV (`.rpgmvp`, `.rpgmvo`, `.rpgmvm`) and MZ (`.png_`, `.ogg_`, `.m4a_`)
 - Built-in support for LZ-String Base64 and Pako/zlib encoded game data
 - Multithreaded file loading for smoother gameplay and faster access to game assets
