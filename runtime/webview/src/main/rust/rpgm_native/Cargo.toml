@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 jni = "0.22"
 # Archive import: ZIP (incl. ZipCrypto/WinZip AES) and 7z (incl. AES-256
 # header/content encryption). Deflate/LZMA only; no bzip2/zstd payloads.
-zip = { version = "4.6", default-features = false, features = ["deflate-flate2-zlib-rs", "aes-crypto"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs", "aes-crypto"] }
 sevenz-rust2 = { version = "0.22", default-features = false, features = ["aes256", "util", "deflate"] }
 
 [dev-dependencies]
