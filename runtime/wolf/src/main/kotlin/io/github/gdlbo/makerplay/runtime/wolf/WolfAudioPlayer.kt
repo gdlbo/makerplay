@@ -119,7 +119,7 @@ class WolfAudioPlayer {
     /** Current (not fading-out) looping voices on channels 0 and 1. */
     @Synchronized
     fun loopingVoices(): List<LoopingVoice> = voices
-        .filter { it.looping && !it.removeAtFadeEnd }
+        .filter { it.looping && !it.removeAtFadeEnd && it.channel in 0..1 }
         .map { voice ->
             LoopingVoice(
                 channel = voice.channel,

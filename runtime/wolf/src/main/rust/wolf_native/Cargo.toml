@@ -6,7 +6,12 @@ publish = false
 
 [lib]
 # Linked whole-archive into CMake `libwolf_native.so` (with SDL3).
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+# Host build without SDL/GLES/JNI: the interpreter, compositor and format
+# parsers only, for tools/wolf-headless. Android builds never enable it.
+headless = []
 
 [dependencies]
 

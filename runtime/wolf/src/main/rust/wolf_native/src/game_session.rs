@@ -387,14 +387,14 @@ impl GameSession {
     /// Opens a deployment. `root` is the game root (the folder containing `Data`).
     pub fn open(root: &Path, map_name: &str) -> Result<Self, String> {
         let data = root.join("Data");
-        let project = GameDat::parse(&std::fs::read(data.join("BasicData/Game.dat")).map_err(|e| format!("Game.dat: {e}"))?)
+        let project = GameDat::parse(&crate::deployment_files::read_file(root, "Data/BasicData/Game.dat").ok_or("Game.dat: missing")?)
             .map_err(|e| format!("Game.dat: {e}"))?;
         let tilesets = TileSetData::parse(
-            &std::fs::read(data.join("BasicData/TileSetData.dat")).map_err(|e| format!("TileSetData: {e}"))?,
+            &crate::deployment_files::read_file(root, "Data/BasicData/TileSetData.dat").ok_or("TileSetData: missing")?,
         )
         .map_err(|e| format!("TileSetData: {e}"))?;
-        let map_bytes = std::fs::read(data.join(format!("MapData/{map_name}.mps")))
-            .map_err(|e| format!("{map_name}.mps: {e}"))?;
+        let map_bytes = crate::deployment_files::read_file(root, &format!("Data/MapData/{map_name}.mps"))
+            .ok_or_else(|| format!("{map_name}.mps: missing"))?;
         let map = MapFile::parse(&map_bytes).map_err(|e| format!("{map_name}.mps: {e}"))?;
 
         let mut session = Self {

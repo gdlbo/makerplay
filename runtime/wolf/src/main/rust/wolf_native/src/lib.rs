@@ -24,21 +24,22 @@ pub mod png;
 pub mod scene;
 pub mod wolfformat;
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(feature = "headless")))]
 mod gles;
-#[cfg(not(test))]
+#[cfg(all(not(test), not(feature = "headless")))]
 mod renderer;
-#[cfg(not(test))]
+#[cfg(all(not(test), not(feature = "headless")))]
 pub mod sdl;
 pub mod sdl_event;
 pub mod text;
-#[cfg(not(test))]
+#[cfg(all(not(test), not(feature = "headless")))]
 mod archive_jni;
-#[cfg(not(test))]
+#[cfg(all(not(test), not(feature = "headless")))]
 mod jni_bridge;
 mod frame_host;
 
 pub use session::smoke_test_registry;
+pub use frame_host::LoopHost;
 
 #[no_mangle]
 pub extern "C" fn wolf_rust_abi_version() -> i32 {

@@ -398,7 +398,8 @@ impl Database {
     /// still runs, and a database command against the absent bank is a no-op
     /// exactly as it is in the original when the file is unreadable.
     pub fn load(data_dir: &std::path::Path) -> Self {
-        let basic = data_dir.join("BasicData");
+        let basic = crate::deployment_files::resolve_dir(data_dir, "BasicData")
+            .unwrap_or_else(|| data_dir.join("BasicData"));
         let changeable = load_bank(&basic, "CDataBase");
         let system = load_bank(&basic, "SysDatabase");
         let user = load_bank(&basic, "DataBase");
@@ -407,7 +408,8 @@ impl Database {
 
     /// Strict deployment load for gameplay startup: missing/corrupt banks are errors.
     pub fn load_checked(data_dir: &std::path::Path) -> Result<Self, String> {
-        let basic = data_dir.join("BasicData");
+        let basic = crate::deployment_files::resolve_dir(data_dir, "BasicData")
+            .unwrap_or_else(|| data_dir.join("BasicData"));
         Ok(Self::new(
             Some(load_bank_checked(&basic, "CDataBase")?),
             Some(load_bank_checked(&basic, "SysDatabase")?),
@@ -715,10 +717,14 @@ fn load_bank_checked(basic: &std::path::Path, stem: &str) -> Result<Bank, String
 }
 
 fn load_bank_impl(basic: &std::path::Path, stem: &str, strict: bool) -> Result<Bank, String> {
-    let dat_path = basic.join(format!("{stem}.dat"));
+    let dat_name = format!("{stem}.dat");
+    let dat_path = crate::deployment_files::resolve_path(basic, &dat_name)
+        .unwrap_or_else(|| basic.join(&dat_name));
     let dat_bytes = std::fs::read(&dat_path).map_err(|e| format!("{}: {e}", dat_path.display()))?;
     let dat = DataBaseDat::parse(&dat_bytes).map_err(|e| format!("{}: {e}", dat_path.display()))?;
-    let project_path = basic.join(format!("{stem}.project"));
+    let project_name = format!("{stem}.project");
+    let project_path = crate::deployment_files::resolve_path(basic, &project_name)
+        .unwrap_or_else(|| basic.join(&project_name));
     let project = match std::fs::read(&project_path) {
         Ok(bytes) => match DataBaseProject::parse(&bytes, dat.v3) {
             Ok(project) => Some(project),

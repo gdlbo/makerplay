@@ -232,7 +232,8 @@ impl Interpreter {
     /// initial map event only after all deployment data has parsed successfully.
     pub fn load_deployment(&mut self, data_dir: &std::path::Path) -> Result<(), String> {
         let database = database::Database::load_checked(data_dir)?;
-        let path = data_dir.join("BasicData/CommonEvent.dat");
+        let path = crate::deployment_files::resolve_path(data_dir, "BasicData/CommonEvent.dat")
+            .unwrap_or_else(|| data_dir.join("BasicData/CommonEvent.dat"));
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let common = crate::wolfformat::common_event::CommonEventDat::parse(&bytes)
             .map_err(|e| format!("{}: {e}", path.display()))?;

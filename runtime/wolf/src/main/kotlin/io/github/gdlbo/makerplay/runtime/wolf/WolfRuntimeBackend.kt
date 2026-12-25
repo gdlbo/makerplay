@@ -17,10 +17,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -923,6 +921,51 @@ class WolfRuntimeBackend(
                     machineVariables[key] = value
                 }
                 var forceCompose = true
+                fun needsRustDecode(path: String): Boolean =
+                    WolfAudioFiles.extensionOf(path) in
+                        setOf("mid", "midi", "aiff", "aif", "ogv", "wma", "asf")
+
+                /**
+                 * Resolves a transition mask id through system database
+                 * type 11 (transition types): entry name plus its
+                 * registered image when one loads. Null for fade/reuse
+                 * ids and unresolvable entries; the effect state then
+                 * uses a crossfade or a procedural pattern.
+                 */
+                fun resolveTransitionMaskById(
+                    maskId: Int,
+                ): WolfScreenEffectState.MaskSource? {
+                    if (maskId < 0) return null
+                    if (transitionMasks.containsKey(maskId)) {
+                        return transitionMasks[maskId]
+                    }
+                    val resolved = runCatching {
+                        val type = ensureDatabase()
+                            .bank(WolfDatabase.Kind.SYSTEM)
+                            ?.typeAt(WolfScreenEffectState.TRANSITION_TYPE_INDEX)
+                            ?: return@runCatching null
+                        if (maskId !in type.entries.indices) return@runCatching null
+                        val entryName = type.entryNames.getOrElse(maskId) { "" }
+                        val file = if (type.isStringField(0)) {
+                            type.readString(maskId, 0).trim()
+                        } else {
+                            ""
+                        }
+                        val image = if (file.isEmpty()) {
+                            null
+                        } else {
+                            pictures.resolvePath(source, file)?.let { path ->
+                                WolfSceneLoader.decodeImageRgba(source, path)?.let {
+                                    WolfScreenEffectState.Snapshot(it.rgba, it.width, it.height)
+                                }
+                            }
+                        }
+                        WolfScreenEffectState.MaskSource(image, entryName)
+                    }.getOrNull()
+                    transitionMasks[maskId] = resolved
+                    return resolved
+                }
+
                 /** Restarts saved BGM/BGS at their positions; stops channels
                  *  the save had silent so a load never keeps the old track. */
                 fun restoreLoopingAudio(saved: List<WolfSaveFormat.LoopingAudio>) {
@@ -943,14 +986,19 @@ class WolfRuntimeBackend(
                             looping = true,
                         )
                         val file = File(stored.gameRoot, track.path)
-                        val isMidi = track.path.endsWith(".mid", true) ||
-                            track.path.endsWith(".midi", true)
-                        if (file.isFile && !isMidi) {
+                        if (file.isFile && !needsRustDecode(track.path)) {
                             audio.play(request, file, track.positionMs)
                         } else {
                             val bytes = runCatching { source.read(track.path) }.getOrNull()
                                 ?.let { raw ->
-                                    if (isMidi) WolfArchiveNative.renderMidiWav(raw) else raw
+                                    if (needsRustDecode(track.path)) {
+                                        WolfArchiveNative.decodeAudioWav(
+                                            raw,
+                                            WolfAudioFiles.extensionOf(track.path),
+                                        )
+                                    } else {
+                                        raw
+                                    }
                                 }
                             if (bytes != null) {
                                 audio.playBytes(request, track.path, bytes, track.positionMs)
@@ -1063,6 +1111,8 @@ class WolfRuntimeBackend(
                                 it, state.transitionFrames, state.transitionFlag,
                             )
                         },
+                        state.transitionMaskId.takeIf { it >= 0 }
+                            ?.let { resolveTransitionMaskById(it) },
                     )
                     party.restoreSavedSnapshot(
                         state.partySavedMembers?.map { it.ifBlank { null } },
@@ -1695,54 +1745,12 @@ class WolfRuntimeBackend(
                         )
                     }
 
-                    /**
-                     * Resolves a 160 mask id through system database type
-                     * 11 (transition types): entry name plus its registered
-                     * image when one loads. Null for fade/reuse ids and
-                     * unresolvable entries; the effect state then uses a
-                     * crossfade or a procedural pattern.
-                     */
-                    fun resolveTransitionMask(
-                        command: EventCommand,
-                    ): WolfScreenEffectState.MaskSource? {
-                        val maskId = command.params.firstOrNull() ?: return null
-                        if (maskId < 0) return null
-                        if (transitionMasks.containsKey(maskId)) {
-                            return transitionMasks[maskId]
-                        }
-                        val resolved = runCatching {
-                            val type = ensureDatabase()
-                                .bank(WolfDatabase.Kind.SYSTEM)
-                                ?.typeAt(WolfScreenEffectState.TRANSITION_TYPE_INDEX)
-                                ?: return@runCatching null
-                            if (maskId !in type.entries.indices) return@runCatching null
-                            val entryName = type.entryNames.getOrElse(maskId) { "" }
-                            val file = if (type.isStringField(0)) {
-                                type.readString(maskId, 0).trim()
-                            } else {
-                                ""
-                            }
-                            val image = if (file.isEmpty()) {
-                                null
-                            } else {
-                                pictures.resolvePath(source, file)?.let { path ->
-                                    WolfSceneLoader.decodeImageRgba(source, path)?.let {
-                                        WolfScreenEffectState.Snapshot(it.rgba, it.width, it.height)
-                                    }
-                                }
-                            }
-                            WolfScreenEffectState.MaskSource(image, entryName)
-                        }.getOrNull()
-                        transitionMasks[maskId] = resolved
-                        return resolved
-                    }
-
                     override fun onScreenEffect(command: EventCommand) {
                         // 151 tone, 160 transition select, 161 capture,
                         // 162 execute. Picture slots are untouched (title
                         // menus keep art through tone changes and fades).
                         val mask = if (command.commandType == 160) {
-                            resolveTransitionMask(command)
+                            command.params.firstOrNull()?.let { resolveTransitionMaskById(it) }
                         } else {
                             null
                         }
@@ -1966,9 +1974,6 @@ class WolfRuntimeBackend(
                         // MIDI, AIFF, an OGV's audio track, and WMA
                         // (renamed content only; real WMA has no decoder)
                         // — are decoded to WAV by the Rust decoders first.
-                        fun needsRustDecode(path: String): Boolean =
-                            WolfAudioFiles.extensionOf(path) in
-                                setOf("mid", "midi", "aiff", "aif", "ogv", "wma", "asf")
                         fun mediaBytes(path: String): ByteArray? {
                             val bytes = runCatching { source.read(path) }.getOrNull()
                                 ?: return null
@@ -2744,8 +2749,7 @@ class WolfRuntimeBackend(
                                         composePartyGraphic != project.startingHeroGraphic) ||
                                     composeChipState.chipSettings.isNotEmpty() ||
                                     composeChipState.chipsetOverride != null ||
-                                    composeChipState.overwritten.isNotEmpty() ||
-                                    composeFollowers.isNotEmpty()
+                                    composeChipState.overwritten.isNotEmpty()
                                 ) {
                                     null
                                 } else rustCompose(

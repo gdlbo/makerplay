@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::audio::DecodedAudio;
 #[repr(C)]
 struct AudioSpec { format: u32, channels: i32, freq: i32 }
-#[cfg(not(test))]
+#[cfg(all(not(test), not(feature = "headless")))]
 extern "C" {
     fn SDL_InitSubSystem(flags: u32) -> bool;
     fn SDL_QuitSubSystem(flags: u32);
@@ -31,7 +31,7 @@ extern "C" {
 /// so mixer/envelope/cursor logic runs without a device. Queue-depth
 /// behaviour against a real device is covered by the pure
 /// `frames_to_queue` bound below.
-#[cfg(test)]
+#[cfg(any(test, feature = "headless"))]
 mod sdl_stub {
     use super::{c_char, c_void, AudioSpec};
     pub unsafe fn SDL_InitSubSystem(_flags: u32) -> bool { true }
@@ -55,7 +55,7 @@ mod sdl_stub {
     pub unsafe fn SDL_GetAudioStreamQueued(_s: *mut c_void) -> i32 { 0 }
     pub unsafe fn SDL_SetAudioStreamGain(_s: *mut c_void, _g: f32) -> bool { true }
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "headless"))]
 use sdl_stub::*;
 const AUDIO: u32 = 0x10;
 /// Simultaneous voices; past this the oldest one-shot is stolen.

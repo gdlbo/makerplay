@@ -285,12 +285,17 @@ class WolfScreenEffectState {
 
     /** Restores a saved tone instantly, dropping any transition/flash. */
     @Synchronized
-    fun restoreTone(saved: Tone, config: TransitionConfig?) {
+    fun restoreTone(
+        saved: Tone,
+        config: TransitionConfig?,
+        maskSource: MaskSource? = null,
+    ) {
         reset()
         tone = saved
         toneFrom = saved
         toneTo = saved
         transitionConfig = config
+        mask = config?.let { TransitionMask.resolve(it.maskId, maskSource) }
         version++
     }
 

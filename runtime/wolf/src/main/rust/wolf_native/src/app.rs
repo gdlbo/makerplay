@@ -48,7 +48,7 @@ pub struct AppState {
     /// Last fatal runtime failure. The driver must surface it before shutting down.
     pub runtime_error: Option<String>,
     /// Original-engine route requests whose current-event target does not exist.
-    #[cfg(not(test))]
+    #[cfg(all(not(test), not(feature = "headless")))]
     audio_mixer: Option<crate::audio_output::AudioMixer>,
     pub map_transform: crate::map_transform::MapTransform,
     pub map_shake: crate::map_shake::MapShake,
@@ -77,6 +77,9 @@ pub struct AppState {
     ui_press_edges: u64,
     picture_specs: Vec<crate::picture::PictureSpec>,
     pub session: Option<GameSession>,
+    /// See `LoopHost::collect_unsupported`.
+    pub collect_unsupported: bool,
+    pub unsupported_ops: Vec<String>,
 }
 
 impl AppState {
@@ -89,7 +92,7 @@ impl AppState {
             events_applied: 0,
             frames: 0,
             runtime_error: None,
-            #[cfg(not(test))]
+            #[cfg(all(not(test), not(feature = "headless")))]
             audio_mixer: None,
             map_transform: crate::map_transform::MapTransform::default(),
             map_shake: crate::map_shake::MapShake::default(),
@@ -113,15 +116,17 @@ impl AppState {
             ui_press_edges: 0,
             picture_specs: Vec::new(),
             session: None,
+            collect_unsupported: false,
+            unsupported_ops: Vec::new(),
         }
     }
 
-    #[cfg(not(test))]
+    #[cfg(all(not(test), not(feature = "headless")))]
     pub fn disable_audio(&mut self) {
         self.audio_mixer = None;
     }
 
-    #[cfg(not(test))]
+    #[cfg(all(not(test), not(feature = "headless")))]
     pub fn enable_audio(&mut self) {
         self.audio_mixer = Some(crate::audio_output::AudioMixer::default());
     }
@@ -129,14 +134,23 @@ impl AppState {
     fn play_sound(&mut self, command: &crate::wolfformat::event_command::EventCommand) -> Result<(), String> {
         let database = self.interpreter.database().ok_or("sound requires loaded database")?;
         let request = crate::sound_command::resolve_resource(command, database)?;
-        #[cfg(not(test))]
+        #[cfg(all(not(test), not(feature = "headless")))]
         {
             let root = self.session.as_ref().ok_or("sound requires deployment session")?.deployment_root();
             let mixer = self.audio_mixer.as_mut().ok_or("native audio output is not enabled")?;
             mixer.play(root, &request)
         }
-        #[cfg(test)]
-        Err(format!("native audio output unavailable in test host: {request:?}"))
+        #[cfg(all(test, not(feature = "headless")))]
+        {
+            Err(format!("native audio output unavailable in test host: {request:?}"))
+        }
+        #[cfg(feature = "headless")]
+        {
+            // Headless runs resolve and validate the sound request, then drop
+            // it: there is no audio device, and silence must not fail a run.
+            let _ = &request;
+            Ok(())
+        }
     }
 
     /// Attaches a renderer session so the loop draws the game.
@@ -420,6 +434,7 @@ impl AppState {
             }
         }
         let mut host = crate::frame_host::LoopHost::from_input(&self.input);
+        host.collect_unsupported = self.collect_unsupported;
         host.save_root=self.save_root.clone();
         host.current_map_event = self.active_map_event.as_ref().map(|context| context.1);
         if let Some(session) = &self.session {
@@ -441,7 +456,7 @@ impl AppState {
                 eprintln!("wolf audio: {error}");
             }
         }
-        #[cfg(not(test))]
+        #[cfg(all(not(test), not(feature = "headless")))]
         if let Some(mixer) = self.audio_mixer.as_mut() {
             mixer.tick();
         }
@@ -568,6 +583,11 @@ impl AppState {
             if let Err(error)=result {if host.error.is_none() {host.error=Some(error);}}
         }
         self.empty_auto_inputs+=host.empty_auto_inputs;
+        for operation in &host.unsupported_ops {
+            if !self.unsupported_ops.contains(operation) {
+                self.unsupported_ops.push(operation.clone());
+            }
+        }
         if let Some(error) = &host.error {
             self.runtime_error = Some(error.clone());
             self.quit_requested = true;

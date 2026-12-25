@@ -4,7 +4,7 @@ use crate::interpreter::Host;
 use crate::picture::PictureSpec;
 use crate::wolfformat::event_command::EventCommand;
 
-pub(crate) enum PictureOp {
+pub enum PictureOp {
     Erase(i32,i32),
     ResetEffects(i32,i32),
     Update(PictureSpec),
@@ -13,7 +13,7 @@ pub(crate) enum PictureOp {
 }
 
 #[derive(Default)]
-pub(crate) struct LoopHost {
+pub struct LoopHost {
     pub message: Option<String>,
     pub pictures: Vec<PictureSpec>,
     pub pictures_changed: bool,
@@ -39,6 +39,12 @@ pub(crate) struct LoopHost {
     pub key_consumed: bool,
     /// Basic inputs banned by 126 during this frame step, by key id.
     pub banned_keys: Vec<i32>,
+    /// Host-checking mode: record unsupported operations and keep running
+    /// instead of failing the frame. The app leaves this off, so a gap in
+    /// the native host stays loud there; tools/wolf-headless turns it on
+    /// to see how far a game gets and what it hit on the way.
+    pub collect_unsupported: bool,
+    pub unsupported_ops: Vec<String>,
     /// Virtual key synthesised by 125 during this frame step.
     pub auto_key: i32,
 }
@@ -56,7 +62,14 @@ const BASIC_INPUT_BITS: [(i32, i32); 7] = [
 
 impl LoopHost {
     fn unsupported(&mut self, operation: &str) {
-        if self.error.is_none() { self.error = Some(format!("native host does not implement {operation}")); }
+        if self.collect_unsupported {
+            let operation = operation.to_string();
+            if !self.unsupported_ops.contains(&operation) {
+                self.unsupported_ops.push(operation);
+            }
+        } else if self.error.is_none() {
+            self.error = Some(format!("native host does not implement {operation}"));
+        }
     }
     pub fn from_input(input: &InputState) -> Self {
         Self { key: input.poll_key(), cursor: input.cursor(), ..Self::default() }
