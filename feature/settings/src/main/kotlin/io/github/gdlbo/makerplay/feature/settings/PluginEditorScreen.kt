@@ -4,32 +4,41 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -92,7 +101,13 @@ fun PluginEditorScreen(
         contentWindowInsets = WindowInsets(0.dp),
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.plugins_title, gameTitle)) },
+                title = {
+                    Text(
+                        stringResource(R.string.plugins_title, gameTitle),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
@@ -138,40 +153,80 @@ fun PluginEditorScreen(
                     LazyColumn(
                         modifier = Modifier
                             .widthIn(max = 680.dp)
-                            .fillMaxSize()
-                            .navigationBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                            .fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 12.dp,
+                            bottom = 32.dp,
+                        ),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         item {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(
-                                    stringResource(
-                                        R.string.plugins_summary,
-                                        state.plugins.count { it.enabled },
-                                        state.plugins.size,
-                                        state.manifestPath,
-                                    ),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Text(
-                                    stringResource(
-                                        if (state.editsOriginalFolder) {
-                                            R.string.plugins_direct_warning
-                                        } else {
-                                            R.string.plugins_copy_note
-                                        },
-                                    ),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = MaterialTheme.shapes.large,
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(16.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Surface(
+                                            modifier = Modifier.size(40.dp),
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.primaryContainer,
+                                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    Icons.Default.Extension,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(22.dp),
+                                                )
+                                            }
+                                        }
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Text(
+                                                stringResource(
+                                                    R.string.plugins_summary,
+                                                    state.plugins.count { it.enabled },
+                                                    state.plugins.size,
+                                                    state.manifestPath,
+                                                ),
+                                                style = MaterialTheme.typography.titleSmall,
+                                            )
+                                            Text(
+                                                stringResource(
+                                                    if (state.editsOriginalFolder) {
+                                                        R.string.plugins_direct_warning
+                                                    } else {
+                                                        R.string.plugins_copy_note
+                                                    },
+                                                ),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
                                 if (state.plugins.isNotEmpty()) {
-                                    OutlinedTextField(
+                                    TextField(
                                         value = query,
                                         onValueChange = { query = it },
                                         modifier = Modifier.fillMaxWidth(),
                                         singleLine = true,
+                                        shape = RoundedCornerShape(50),
+                                        colors = TextFieldDefaults.colors(
+                                            focusedIndicatorColor = Color.Transparent,
+                                            unfocusedIndicatorColor = Color.Transparent,
+                                            disabledIndicatorColor = Color.Transparent,
+                                        ),
                                         placeholder = {
                                             Text(stringResource(R.string.plugins_search))
                                         },
@@ -195,11 +250,20 @@ fun PluginEditorScreen(
                                     )
                                 }
                                 if (state.hasBackup) {
-                                    TextButton(
+                                    FilledTonalButton(
                                         onClick = { confirmRestore = true },
                                         enabled = !busy,
+                                        modifier = Modifier.fillMaxWidth(),
                                     ) {
-                                        Text(stringResource(R.string.plugins_restore))
+                                        Icon(
+                                            Icons.Default.RestartAlt,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            stringResource(R.string.plugins_restore),
+                                            modifier = Modifier.padding(start = 8.dp),
+                                        )
                                     }
                                 }
                             }
@@ -222,16 +286,55 @@ fun PluginEditorScreen(
                             }
                         }
                         items(visible, key = GamePlugin::index) { plugin ->
-                            Card(modifier = Modifier.fillMaxWidth()) {
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .animateItem(),
+                                shape = MaterialTheme.shapes.large,
+                                color = if (plugin.enabled) {
+                                    MaterialTheme.colorScheme.surfaceContainerLow
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerLowest
+                                },
+                            ) {
                                 ListItem(
                                     colors = ListItemDefaults.colors(
                                         containerColor = Color.Transparent,
                                     ),
+                                    leadingContent = {
+                                        Surface(
+                                            modifier = Modifier.size(40.dp),
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = if (plugin.enabled) {
+                                                MaterialTheme.colorScheme.secondaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.surfaceContainerHighest
+                                            },
+                                            contentColor = if (plugin.enabled) {
+                                                MaterialTheme.colorScheme.onSecondaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    Icons.Default.Extension,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(20.dp),
+                                                )
+                                            }
+                                        }
+                                    },
                                     headlineContent = {
                                         Text(
                                             plugin.name,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
+                                            color = if (plugin.enabled) {
+                                                MaterialTheme.colorScheme.onSurface
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
                                         )
                                     },
                                     supportingContent = if (plugin.description.isNotBlank()) {
@@ -253,6 +356,17 @@ fun PluginEditorScreen(
                                                 apply {
                                                     onPluginEnabledChange(plugin.index, enabled)
                                                 }
+                                            },
+                                            thumbContent = {
+                                                Icon(
+                                                    if (plugin.enabled) {
+                                                        Icons.Default.Check
+                                                    } else {
+                                                        Icons.Default.Close
+                                                    },
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
                                             },
                                         )
                                     },

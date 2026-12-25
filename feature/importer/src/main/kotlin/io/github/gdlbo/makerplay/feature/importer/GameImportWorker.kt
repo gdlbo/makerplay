@@ -11,8 +11,8 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
-import kotlinx.coroutines.CancellationException
 import java.io.File
+import kotlinx.coroutines.CancellationException
 
 class GameImportWorker(
     appContext: Context,
@@ -100,13 +100,34 @@ class GameImportWorker(
                     )
                 }
             }
-            Result.success(workDataOf(KEY_GAME_ID to result.game.id))
+            Result.success(
+                workDataOf(
+                    KEY_GAME_ID to result.game.id,
+                    KEY_LOG to "worker: kind=$sourceKind mode=$installMode source=$sourceLocation\n" +
+                        "worker: detected title=${result.game.title} engine=${result.game.engine} " +
+                        "version=${result.game.engineVersion} plugins=${result.game.plugins.size} " +
+                        "installed=${result.installedDirectoryName}",
+                ),
+            )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: ImportFailure) {
-            Result.failure(errorData(failure.userMessage))
-        } catch (_: Throwable) {
-            Result.failure(errorData(applicationContext.getString(R.string.import_failed)))
+            Result.failure(
+                errorData(
+                    failure.userMessage,
+                    "worker: kind=$sourceKind mode=$installMode source=$sourceLocation\n" +
+                        "worker: failed: ${failure.userMessage}" +
+                        (failure.cause?.let { "\nworker: cause: ${it.javaClass.name}: ${it.message}" } ?: ""),
+                ),
+            )
+        } catch (failure: Throwable) {
+            Result.failure(
+                errorData(
+                    applicationContext.getString(R.string.import_failed),
+                    "worker: kind=$sourceKind mode=$installMode source=$sourceLocation\n" +
+                        "worker: failed: ${failure.javaClass.name}: ${failure.message}",
+                ),
+            )
         }
     }
 
@@ -149,7 +170,8 @@ class GameImportWorker(
         )
     }
 
-    private fun errorData(message: String): Data = workDataOf(KEY_ERROR_MESSAGE to message)
+    private fun errorData(message: String, log: String? = null): Data =
+        workDataOf(KEY_ERROR_MESSAGE to message, KEY_LOG to log)
 
     companion object {
         const val TAG = "game-import"
@@ -163,6 +185,7 @@ class GameImportWorker(
         const val KEY_INSTALL_MODE = "installMode"
         const val KEY_GAME_ID = "gameId"
         const val KEY_ERROR_MESSAGE = "errorMessage"
+        const val KEY_LOG = "log"
         const val KEY_COPIED_BYTES = "copiedBytes"
         const val KEY_TOTAL_BYTES = "totalBytes"
         const val KEY_COPIED_FILES = "copiedFiles"

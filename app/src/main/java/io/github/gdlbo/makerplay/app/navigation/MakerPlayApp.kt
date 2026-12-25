@@ -59,9 +59,9 @@ import io.github.gdlbo.makerplay.feature.library.R
 import io.github.gdlbo.makerplay.feature.player.controller.ui.DefaultControllerLayoutScreen
 import io.github.gdlbo.makerplay.feature.player.runtime.RuntimeHostScreen
 import io.github.gdlbo.makerplay.feature.settings.GameSettingsScreen
+import io.github.gdlbo.makerplay.feature.settings.GameTranslationState
 import io.github.gdlbo.makerplay.feature.settings.PluginEditorScreen
 import io.github.gdlbo.makerplay.feature.settings.R.string
-import io.github.gdlbo.makerplay.feature.settings.GameTranslationState
 import io.github.gdlbo.makerplay.feature.settings.SettingsScreen
 import io.github.gdlbo.makerplay.model.GameEngine
 import io.github.gdlbo.makerplay.model.GameSummary
@@ -220,6 +220,7 @@ fun MakerPlayApp(graph: AppGraph) {
                         importState = importState,
                         onImport = { navController.navigate("storage-import") },
                         onCancelImport = graph.importCoordinator::cancel,
+                        onDismissImportStatus = graph.importCoordinator::clearFinished,
                         onPlay = { game -> navController.navigate("runtime/${game.id}") },
                         onGameSettings = { game -> navController.navigate("game-settings/${game.id}") },
                         onDelete = { game ->

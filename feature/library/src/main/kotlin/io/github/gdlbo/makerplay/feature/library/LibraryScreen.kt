@@ -5,9 +5,11 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -54,6 +56,7 @@ fun LibraryScreen(
     importState: ImportUiState,
     onImport: () -> Unit,
     onCancelImport: () -> Unit,
+    onDismissImportStatus: () -> Unit = {},
     onPlay: (GameSummary) -> Unit,
     onGameSettings: (GameSummary) -> Unit,
     onDelete: (GameSummary) -> Unit,
@@ -120,14 +123,22 @@ fun LibraryScreen(
         },
     ) { contentPadding ->
         if (games.isEmpty()) {
-            EmptyLibrary(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(contentPadding)
-                    .padding(24.dp),
-                importEnabled = importState !is ImportUiState.Running,
-                onImport = onImport,
-            )
+                    .padding(horizontal = 16.dp),
+            ) {
+                ImportStatus(importState, onCancelImport, onDismissImportStatus)
+                EmptyLibrary(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(24.dp),
+                    importEnabled = importState !is ImportUiState.Running,
+                    onImport = onImport,
+                )
+            }
         } else {
             BoxWithConstraints(
                 modifier = Modifier
@@ -144,11 +155,11 @@ fun LibraryScreen(
                         start = 24.dp,
                         end = 24.dp,
                         top = 8.dp,
-                        bottom = 24.dp
+                        bottom = 96.dp
                     )
 
-                    maxWidth < 600.dp -> PaddingValues(16.dp)
-                    else -> PaddingValues(24.dp)
+                    maxWidth < 600.dp -> PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 96.dp)
+                    else -> PaddingValues(start = 24.dp, end = 24.dp, top = 24.dp, bottom = 96.dp)
                 }
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(minSize = minCardSize),
@@ -159,7 +170,7 @@ fun LibraryScreen(
                     verticalArrangement = Arrangement.spacedBy(if (maxWidth < 600.dp && !isLandscape) 12.dp else 16.dp),
                 ) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
-                        ImportStatus(importState, onCancelImport)
+                        ImportStatus(importState, onCancelImport, onDismissImportStatus)
                     }
                     itemsIndexed(orderedGames, key = { _, game -> game.id }) { index, game ->
                         val isDragged = draggedGameId == game.id

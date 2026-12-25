@@ -3,18 +3,20 @@ package io.github.gdlbo.makerplay.feature.importer.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.FolderOff
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -22,8 +24,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -41,12 +43,12 @@ import io.github.gdlbo.makerplay.feature.importer.R
 import io.github.gdlbo.makerplay.feature.importer.components.DirectoryRow
 import io.github.gdlbo.makerplay.feature.importer.components.InstallModeSelector
 import io.github.gdlbo.makerplay.feature.importer.components.StoragePermissionContent
+import io.github.gdlbo.makerplay.feature.importer.storage.hasNwRuntime
 import io.github.gdlbo.makerplay.feature.importer.storage.isInside
 import io.github.gdlbo.makerplay.feature.importer.storage.listDirectories
-import io.github.gdlbo.makerplay.feature.importer.storage.hasNwRuntime
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -145,6 +147,48 @@ fun StorageBrowserScreen(
                 },
             )
         },
+        bottomBar = {
+            if (canBrowse && !browseOnly && onSelectDirectory == null &&
+                installMode == GameInstallMode.COPY
+            ) {
+                Surface(color = MaterialTheme.colorScheme.surface) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = onUseSystemPicker,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null)
+                            Text(
+                                stringResource(R.string.use_system_picker),
+                                Modifier.padding(start = 8.dp),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (onUseArchivePicker != null) {
+                            FilledTonalButton(
+                                onClick = onUseArchivePicker,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Default.FolderOpen, contentDescription = null)
+                                Text(
+                                    stringResource(R.string.import_archive),
+                                    Modifier.padding(start = 8.dp),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
     ) { contentPadding ->
         Column(
             modifier = Modifier
@@ -222,6 +266,7 @@ fun StorageBrowserScreen(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
+                    contentPadding = PaddingValues(bottom = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     items(visibleDirectories, key = File::getPath) { directory ->
@@ -231,36 +276,6 @@ fun StorageBrowserScreen(
                             isGameFolder = directory.path in gameDirectories,
                             onClick = { currentPath = directory.path },
                         )
-                    }
-                }
-                if (!browseOnly && onSelectDirectory == null && installMode == GameInstallMode.COPY) {
-                    FilledTonalButton(
-                        onClick = onUseSystemPicker,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(bottom = 8.dp),
-                    ) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = null)
-                        Text(
-                            stringResource(R.string.use_system_picker),
-                            Modifier.padding(start = 8.dp)
-                        )
-                    }
-                    if (onUseArchivePicker != null) {
-                        FilledTonalButton(
-                            onClick = onUseArchivePicker,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .navigationBarsPadding()
-                                .padding(bottom = 8.dp),
-                        ) {
-                            Icon(Icons.Default.FolderOpen, contentDescription = null)
-                            Text(
-                                stringResource(R.string.import_archive),
-                                Modifier.padding(start = 8.dp)
-                            )
-                        }
                     }
                 }
             }

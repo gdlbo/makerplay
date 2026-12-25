@@ -24,6 +24,10 @@
     <string name="finalizing_game_import">Finishing game setup…</string>
     <string name="cancel_import">Cancel import</string>
     <string name="import_completed">Game added to your library</string>
+    <string name="import_not_completed">Game was not added</string>
+    <string name="copy_import_log">Copy log</string>
+    <string name="import_log_copied">Log copied</string>
+    <string name="dismiss_import_status">Dismiss</string>
     <string name="delete_game">Delete game</string>
     <string name="delete_game_title">Delete %1$s?</string>
     <string name="delete_game_message">The game will be removed from the library and its saved data deleted. The originally selected folder will not be changed</string>

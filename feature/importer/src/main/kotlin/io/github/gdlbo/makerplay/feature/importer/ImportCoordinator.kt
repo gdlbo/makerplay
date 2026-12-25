@@ -8,11 +8,11 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.workDataOf
+import java.io.File
+import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.io.File
-import java.util.UUID
 
 class ImportCoordinator(
     context: Context,
@@ -25,6 +25,8 @@ class ImportCoordinator(
     val state: StateFlow<ImportUiState> = mutableState.asStateFlow()
     private val observer = Observer<List<WorkInfo>>(::onWorkInfoChanged)
     private var currentWorkId: UUID? = null
+    private val logLines = mutableListOf<String>()
+    private var lastLoggedPhase: ImportPhase? = null
 
     init {
         workManager.getWorkInfosForUniqueWorkLiveData(GameImportWorker.UNIQUE_WORK_NAME)
@@ -85,6 +87,9 @@ class ImportCoordinator(
         persistedUri: Uri?,
         installMode: GameInstallMode,
     ) {
+        logLines.clear()
+        lastLoggedPhase = null
+        log("import started: kind=$sourceKind mode=$installMode source=$sourceLocation")
         val importId = UUID.randomUUID().toString()
         val request = OneTimeWorkRequestBuilder<GameImportWorker>()
             .setInputData(
@@ -114,12 +119,28 @@ class ImportCoordinator(
         }
     }
 
+    fun clearFinished() {
+        if (mutableState.value !is ImportUiState.Running) {
+            mutableState.value = ImportUiState.Idle
+            logLines.clear()
+            lastLoggedPhase = null
+        }
+    }
+
+    private fun log(line: String) {
+        logLines += line
+    }
+
+    private fun logText(extra: String? = null): String =
+        (logLines + listOfNotNull(extra?.takeIf { it.isNotBlank() })).joinToString("\n")
+
     fun cancel() {
         workManager.cancelUniqueWork(GameImportWorker.UNIQUE_WORK_NAME)
     }
 
     fun reportFailure(message: String) {
-        mutableState.value = ImportUiState.Failed(message)
+        log("import failed: $message")
+        mutableState.value = ImportUiState.Failed(message, logText())
     }
 
     private fun onWorkInfoChanged(workInfos: List<WorkInfo>) {
@@ -132,37 +153,50 @@ class ImportCoordinator(
             }
         mutableState.value = when (info.state) {
             WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED, WorkInfo.State.RUNNING -> {
-                ImportUiState.Running(
-                    ImportProgress(
-                        phase = info.progress.getString(GameImportWorker.KEY_PHASE)
-                            ?.let { runCatching { ImportPhase.valueOf(it) }.getOrNull() }
-                            ?: ImportPhase.SCANNING,
-                        copiedBytes = info.progress.getLong(GameImportWorker.KEY_COPIED_BYTES, 0L),
-                        totalBytes = info.progress.getLong(GameImportWorker.KEY_TOTAL_BYTES, 0L),
-                        copiedFiles = info.progress.getLong(GameImportWorker.KEY_COPIED_FILES, 0L),
-                        totalFiles = info.progress.getLong(GameImportWorker.KEY_TOTAL_FILES, 0L),
-                    ),
+                val progress = ImportProgress(
+                    phase = info.progress.getString(GameImportWorker.KEY_PHASE)
+                        ?.let { runCatching { ImportPhase.valueOf(it) }.getOrNull() }
+                        ?: ImportPhase.SCANNING,
+                    copiedBytes = info.progress.getLong(GameImportWorker.KEY_COPIED_BYTES, 0L),
+                    totalBytes = info.progress.getLong(GameImportWorker.KEY_TOTAL_BYTES, 0L),
+                    copiedFiles = info.progress.getLong(GameImportWorker.KEY_COPIED_FILES, 0L),
+                    totalFiles = info.progress.getLong(GameImportWorker.KEY_TOTAL_FILES, 0L),
                 )
+                if (progress.phase != lastLoggedPhase) {
+                    lastLoggedPhase = progress.phase
+                    log(
+                        "phase=${progress.phase} files=${progress.copiedFiles}/${progress.totalFiles} " +
+                            "bytes=${progress.copiedBytes}/${progress.totalBytes}",
+                    )
+                }
+                ImportUiState.Running(progress)
             }
 
             WorkInfo.State.SUCCEEDED -> {
                 catalog.refresh()
                 currentWorkId = null
+                val gameId = info.outputData.getString(GameImportWorker.KEY_GAME_ID).orEmpty()
+                log("import succeeded: gameId=$gameId")
                 ImportUiState.Succeeded(
-                    info.outputData.getString(GameImportWorker.KEY_GAME_ID).orEmpty()
+                    gameId,
+                    logText(info.outputData.getString(GameImportWorker.KEY_LOG)),
                 )
             }
 
             WorkInfo.State.FAILED -> {
                 currentWorkId = null
+                val message = info.outputData.getString(GameImportWorker.KEY_ERROR_MESSAGE)
+                    ?: appContext.getString(R.string.import_failed)
+                log("import failed: $message")
                 ImportUiState.Failed(
-                    info.outputData.getString(GameImportWorker.KEY_ERROR_MESSAGE)
-                        ?: appContext.getString(R.string.import_failed),
+                    message,
+                    logText(info.outputData.getString(GameImportWorker.KEY_LOG)),
                 )
             }
 
             WorkInfo.State.CANCELLED -> {
                 currentWorkId = null
+                log("import cancelled")
                 ImportUiState.Idle
             }
         }

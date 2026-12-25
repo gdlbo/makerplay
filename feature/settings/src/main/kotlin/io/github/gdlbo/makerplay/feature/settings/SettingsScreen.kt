@@ -125,8 +125,8 @@ fun SettingsScreen(
                     .widthIn(max = 680.dp)
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .navigationBarsPadding(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 SettingsSection(stringResource(R.string.appearance_section))
@@ -340,7 +340,13 @@ fun GameSettingsScreen(
         contentWindowInsets = WindowInsets(0.dp),
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.game_settings_title, gameTitle)) },
+                title = {
+                    Text(
+                        stringResource(R.string.game_settings_title, gameTitle),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
@@ -364,8 +370,8 @@ fun GameSettingsScreen(
                     .widthIn(max = 680.dp)
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .navigationBarsPadding(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (!gameFolderPath.isNullOrBlank()) {

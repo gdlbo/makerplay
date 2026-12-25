@@ -40,8 +40,8 @@ enum class ImportPhase {
 sealed interface ImportUiState {
     data object Idle : ImportUiState
     data class Running(val progress: ImportProgress) : ImportUiState
-    data class Succeeded(val gameId: String) : ImportUiState
-    data class Failed(val userMessage: String) : ImportUiState
+    data class Succeeded(val gameId: String, val log: String = "") : ImportUiState
+    data class Failed(val userMessage: String, val log: String = "") : ImportUiState
 }
 
 data class ImportEntry(

@@ -23,6 +23,10 @@
     <string name="finalizing_game_import">Завершение добавления игры…</string>
     <string name="cancel_import">Отменить импорт</string>
     <string name="import_completed">Игра добавлена в библиотеку</string>
+    <string name="import_not_completed">Игра не добавлена</string>
+    <string name="copy_import_log">Скопировать лог</string>
+    <string name="import_log_copied">Лог скопирован</string>
+    <string name="dismiss_import_status">Скрыть</string>
     <string name="delete_game">Удалить игру</string>
     <string name="delete_game_title">Удалить %1$s?</string>
     <string name="delete_game_message">Игра будет удалена из библиотеки вместе с сохранениями. Исходная папка не изменится</string>
