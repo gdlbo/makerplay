@@ -892,9 +892,13 @@ class WolfRuntimeBackend(
                         if (cleaned.isEmpty()) return false
                         val saveRel = cleaned.removePrefix("Save/").removePrefix("Data/")
                         return runCatching {
+                            if (!isSafeSaveRel(saveRel)) return@runCatching false
                             val saveDir = File(stored.gameRoot, "Data/Save")
                             saveDir.mkdirs()
-                            File(saveDir, saveRel).writeBytes(byteArrayOf(1))
+                            val marker = File(saveDir, saveRel)
+                            marker.parentFile?.mkdirs()
+                            // Never overwrite a shipped official save.
+                            if (!marker.exists()) marker.writeBytes(byteArrayOf(1))
                             // Mirror AUTO snapshots into MakerPlay slots so Continue
                             // can restore a real map instead of a title probe.
                             val auto = Regex("""AUTO(\d+)\.sav""", RegexOption.IGNORE_CASE)
@@ -907,6 +911,17 @@ class WolfRuntimeBackend(
                             true
                         }.getOrDefault(false)
                     }
+
+                    override fun onReadSaveNumber(name: String, field: Int): Int =
+                        WolfNamedSaveFields.read(stored.gameRoot, name, field)
+
+                    override fun onWriteSaveNumber(name: String, field: Int, value: Int): Boolean =
+                        WolfNamedSaveFields.write(stored.gameRoot, name, field, value)
+
+                    private fun isSafeSaveRel(rel: String): Boolean =
+                        rel.isNotBlank() && rel.split('/').none {
+                            it.isEmpty() || it == "." || it == ".." || ':' in it
+                        }
 
                     override fun onSave(slot: Int): Boolean {
                         return runCatching {
@@ -938,7 +953,8 @@ class WolfRuntimeBackend(
                                     0 -> "System.sav"
                                     else -> "AUTO$slot.sav"
                                 }
-                                File(saveDir, name).writeBytes(byteArrayOf(0))
+                                val marker = File(saveDir, name)
+                                if (!marker.exists()) marker.writeBytes(byteArrayOf(0))
                             }
                             ok
                         }.isSuccess
@@ -986,18 +1002,22 @@ class WolfRuntimeBackend(
                             val state = WolfOfficialSave.officialSlotState(plain, sysDat)
                                 ?: return@runCatching false
                             if (!source.has(state.mapPath)) return@runCatching false
-                            database?.applySavedUserRows(
-                                WolfOfficialSave.userDatabaseRows(plain, WolfOfficialSave.header(plain)),
-                            )
+                            val officialHeader = WolfOfficialSave.header(plain)
+                            if (officialHeader.version > WolfOfficialSave.HIGHEST_SUPPORTED_VERSION) {
+                                return@runCatching false
+                            }
+                            val parsedMap = MapFile.parse(source.read(state.mapPath))
+                            val savedPictures = WolfOfficialSave.part5Pictures(plain, officialHeader)
+                            val savedRows = WolfOfficialSave.userDatabaseRows(plain, officialHeader)
+                            database?.applySavedUserRows(savedRows)
                             WolfOfficialSave.mergeNormalVariables(machineVariables, state.variables)
                             interpreter?.variables?.let {
                                 WolfOfficialSave.mergeNormalVariables(it, state.variables)
                             }
-                            map = MapFile.parse(source.read(state.mapPath))
+                            map = parsedMap
                             mapPath = state.mapPath
                             pictures.clear()
-                            val officialHeader = WolfOfficialSave.header(plain)
-                            for (picture in WolfOfficialSave.part5Pictures(plain, officialHeader)) {
+                            for (picture in savedPictures) {
                                 pictures.restoreSaved(picture)
                             }
                             WolfSceneLoader.clearCache()

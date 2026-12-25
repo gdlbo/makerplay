@@ -65,6 +65,10 @@ class WolfInterpreter(
         /** Writes a named save probe file (System.sav / AUTOn.sav markers). */
         fun onSaveFile(name: String): Boolean = false
 
+        /** Field form of 221/222: one numeric field of a named save file. */
+        fun onReadSaveNumber(name: String, field: Int): Int = 0
+        fun onWriteSaveNumber(name: String, field: Int, value: Int): Boolean = false
+
         /** Key-wait poll (123); return true once the awaited key is pressed. */
         fun onKeyWait(command: EventCommand): Boolean = true
 
@@ -407,8 +411,19 @@ class WolfInterpreter(
                         val name = strings[decodeStringRef(nameRef)]
                             ?: strings[decodeVariableRef(nameRef)]
                             .orEmpty()
-                        val exists = name.isNotBlank() && host.onFileExists(name)
-                        variables[decodeVariableRef(dest)] = if (exists) 1 else 0
+                        val rawField = command.params.getOrNull(2)
+                        variables[decodeVariableRef(dest)] = when {
+                            name.isBlank() -> 0
+                            rawField != null -> host.onReadSaveNumber(
+                                name,
+                                if ((command.params.getOrNull(3) ?: 0) and 1 != 0) {
+                                    varValue(rawField)
+                                } else {
+                                    rawField
+                                },
+                            )
+                            else -> if (host.onFileExists(name)) 1 else 0
+                        }
                     }
                 }
             }
@@ -421,7 +436,23 @@ class WolfInterpreter(
                         val name = strings[decodeStringRef(nameRef)]
                             ?: strings[decodeVariableRef(nameRef)]
                             .orEmpty()
-                        if (name.isNotBlank()) host.onSaveFile(name)
+                        if (name.isNotBlank()) {
+                            val rawField = command.params.getOrNull(2)
+                            if (rawField != null) {
+                                val field = if ((command.params.getOrNull(3) ?: 0) and 1 != 0) {
+                                    varValue(rawField)
+                                } else {
+                                    rawField
+                                }
+                                host.onWriteSaveNumber(
+                                    name,
+                                    field,
+                                    varValue(command.params[0]),
+                                )
+                            } else {
+                                host.onSaveFile(name)
+                            }
+                        }
                     }
                 }
             }

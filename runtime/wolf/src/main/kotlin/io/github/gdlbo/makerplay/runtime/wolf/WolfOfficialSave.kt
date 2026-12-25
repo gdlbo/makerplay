@@ -46,7 +46,7 @@ object WolfOfficialSave {
         if (length !in 2..120 || offset + 2 + length + 2 > plain.size) return false
         val blob = plain.copyOfRange(offset + 2, offset + 2 + length)
         if (blob.last() != 0.toByte()) return false
-        if (blob.dropLast(1).any { (it.toInt() and 0xFF) !in 32..126 }) return false
+        if (blob.dropLast(1).any { val v = it.toInt() and 0xFF; v < 32 || v == 127 }) return false
         val version = u16(plain, offset + 2 + length)
         return version in 1..HIGHEST_SUPPORTED_VERSION
     }
