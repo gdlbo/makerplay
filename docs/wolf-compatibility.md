@@ -1,11 +1,10 @@
 # WOLF RPG compatibility
 
-MakerPlay includes a native WOLF RPG Editor runtime alongside the RPG Maker
-MV/MZ runtime. This page describes what the current code in `core/wolfformat`
-and `runtime/wolf` actually accepts. It is a compatibility statement, not a
-promise that every game in a supported family plays correctly: event-command
-coverage is still growing, so individual games can hit unimplemented behaviour
-even when their files parse.
+MakerPlay includes a WOLF RPG Editor runtime alongside the RPG Maker MV/MZ
+runtime. This page describes what it actually accepts. It is a compatibility
+statement, not a promise that every game in a supported family plays
+correctly: event-command coverage is still growing, so individual games can
+hit unimplemented behaviour even when their files parse.
 
 ## Version matrix
 
@@ -13,7 +12,8 @@ The parsers distinguish two data generations by the version byte in each
 `.dat`/`.mps` header: `0x00` for editor v2 (Shift-JIS strings) and `0x55` for
 editor v3 (UTF-8 strings). Any other version byte is rejected. Finer editor
 revisions are recognised only where the format changes (footers, LZ4-packed
-bodies); the importer labels games simply as WOLF RPG v2 or v3.
+bodies); the importer labels games as WOLF RPG v2 or v3, or as encrypted archives
+when only `.wolf` files are present.
 
 | Editor family | Loose files (`Data/` folder) | `.wolf` archives | Notes |
 | --- | --- | --- | --- |
@@ -38,8 +38,9 @@ read; there is no way to recover such a key from the archives alone.
   the usual `Data/BasicData/*.dat` databases, `Data/MapData/*.mps` maps, and
   media folders. Detection requires `CommonEvent.dat` or `MapTree.dat` next
   to `Game.dat`; `Game.exe` is optional and is never executed.
-- Files nested under an extra `Data/` level are also resolved, and path
-  lookup is case-insensitive where the runtime probes deployment files.
+- Files nested under an extra `Data/` level are also resolved. Archive
+  entries are matched case-insensitively; loose files are probed by exact
+  candidate paths, so a loose deployment with wrongly-cased names can miss
 - A game packed into a single EVB-style executable is expanded at import
   time (stored and aPLib-compressed entries); the extracted loose files are
   what gets imported.
@@ -63,10 +64,11 @@ read; there is no way to recover such a key from the archives alone.
   If the archive holding `Game.dat` itself is protected by an unknown
   custom key, no key source exists and the deployment cannot be read.
 - Entry names are decoded with the archive's declared code page: Shift-JIS
-  (932), Windows-1252 (1252) or UTF-8 (65001).
+  (932, also the default when none is declared), Windows-1252 (1252) or
+  UTF-8 (65001)
 - Entries may be stored, LZ-pressed, Huffman coded, partially Huffman
   coded (head/tail edges only), or press+Huffman; the DX8 table block may
-  itself be Huffman+LZ compressed. A single entry is capped at 512 MiB.
+  itself be Huffman+LZ compressed. A single entry is capped at 512 MiB, an archive at 500,000 entries.
   Archive opening and extraction run in parallel across archives/entries.
 - The importer probes archive headers (family and crypt version) instead
   of decoding tables, so a corrupt archive with a plausible header imports
@@ -84,8 +86,9 @@ Format layer (`core/wolfformat`, mirrored in Rust under
   `.project` sidecars, plus the generic record-archive layout used by
   `MapTree.dat` and `SysDatabase.dat`
 - `MapTree.dat` map tree and `TileSetData.dat` tilesets
-- `.mps` maps: three tile layers with autotiles, events, pages, triggers,
-  move routes, and event-command lists
+- `.mps` maps: tile layers with autotiles (three in classic data, up to
+  eight in newer revisions), events, pages, triggers, move routes, and
+  event-command lists
 - `.wolf` archives (legacy/classic/modern/ChaCha/Pro, compressed entries)
   and EVB-packed executables, as above
 - Strict bounds checking throughout: malformed lengths, counts, and footers
@@ -93,19 +96,25 @@ Format layer (`core/wolfformat`, mirrored in Rust under
 
 Runtime (`runtime/wolf`):
 
-- Native Rust engine with SDL3/GLES rendering, map scene composition,
-  pictures, screen effects, and an event interpreter
-- BGM/SE playback for Ogg/Vorbis, WAV, and MP3 audio, loose or inside
-  `.wolf` archives
-- MIDI BGM/SE rendered by a built-in Rust synth (no soundfont, so timbre
+- Event interpreter, pictures, and screen effects; rendering goes through
+  SDL3/GLES
+- BGM/SE playback loose or inside `.wolf` archives; which audio codecs
+  actually play depends on the device
+- MIDI BGM/SE rendered by a built-in synth (no soundfont, so timbre
   differs from the Windows GS synth; pitch bend, modulation, volume,
-  expression and pan apply continuously over each note)
-- Video pictures (`mp4`/`ogv`/`avi`/`mpg` through the Picture command,
-  `_loop.` names loop) played over the game surface with Android's
-  MediaPlayer, loose or from `.wolf` archives; actual codec coverage is
-  the device's, so AVI/MPG only play where a device codec exists
-- MakerPlay's own save format in the per-game sandbox; official WOLF save
-  files are not a compatibility target yet
+  expression, pan and sustain apply continuously over each note)
+- Video pictures (`mp4`/`ogv`/`avi`/`mpg`/`mpeg`/`webm` through the
+  Picture command, `_loop.` names loop) played over the game surface with
+  Android's MediaPlayer, loose or from `.wolf` archives; actual codec
+  coverage is the device's, so AVI/MPG only play where a device codec
+  exists
+- MakerPlay's own saves in a `MakerPlaySaves/` folder inside the game root
+  (so direct installs write into the original folder). Shipped official
+  `Save/SaveDataNN.sav` files are loaded partially when no MakerPlay save
+  exists — map, position, variables and pictures come back, but not every
+  piece of state, so treat it as a starting point, not full compatibility
+- A subset of the cheat module: teleport by map ID, set variables,
+  no-clip, save/recall position
 
 ## Known gaps
 
@@ -119,3 +128,6 @@ Runtime (`runtime/wolf`):
 - WOLF 1.x games are not recognised
 - `SysDataBaseBasic.dat` record bodies are not decoded (no runtime consumer
   needs them)
+- Pro-specific event commands are not implemented; parsing Pro data does
+  not mean Pro features work
+- Official save loading is partial, as described above

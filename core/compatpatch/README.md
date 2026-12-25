@@ -8,23 +8,26 @@ plugin parameters) without editing each game by hand.
 
 ## How it runs
 
-`GameOriginResponder` passes every `.js`/`.mjs` response through
-`PatchTable.default` (see `RuntimeJavaScriptCompatibility`). Non-scripts
-stream untouched. Scripts that are not valid UTF-8 (some shipped plugins
-are Shift_JIS) or larger than 32 MiB are served byte-for-byte.
+`GameOriginResponder` passes `.js`/`.mjs` responses through
+`PatchTable.default` (see `RuntimeJavaScriptCompatibility`), except
+script overrides, translation overlay files, and range requests, which
+are served as-is. Non-scripts stream untouched. Scripts that are not
+valid UTF-8 (some shipped plugins are Shift_JIS) or larger than 32 MiB
+are served byte-for-byte. Rewritten scripts are kept in a 16 MiB LRU
+cache keyed by path and ETag, so patching and its log line happen on the
+first request, not every request.
 
 Gating is evaluated on the original script text: scope (`ANY_SCRIPT`,
 `CORE_SCRIPT` for `js/rpg_*.js`/`js/rmmz_*.js`, `PLUGIN_SCRIPT` for
 `js/plugins/`), exact paths, required/any/absent literal markers. A patch
 cannot be triggered by text an earlier patch inserted. Transformations run
 in table order, each on the previous output. Applied patch ids are logged
-as `compat.patch path=... patches=id xN,...`.
+as `compat.patch path=... patches=idxN,...`.
 
-One Aho-Corasick pass over the script finds which markers are present, so a
-script that matches nothing costs one linear scan and no regex work. The
-table is immutable and `apply` is stateless, so responder threads share it
-without locking; `applyAll` parallelizes across scripts for callers that
-batch (boot prefetch, diagnostics). Patching stays in Kotlin on the decoded
+Marker presence is probed with memoized `String.contains` checks, so a
+script that matches nothing costs a few substring scans and no regex
+work. The table is immutable and `apply` is stateless, so responder
+threads share it without locking. Patching stays in Kotlin on the decoded
 text: the Rust native library owns codec/prefetch work where bytes are
 already native, but here a JNI hop would copy every script across the
 boundary and duplicate the table to save a scan that is small next to the
@@ -51,7 +54,9 @@ is 4096 because the responder does not probe the GPU limit.
    cannot be an assignment target.
 5. Add a synthetic fragment to `DefaultCompatPatchesTest` (the test fails
    if a patch has no case) and check the transformed fragment still parses.
-   Fragments are written for the test, not copied from a game.
+   Fragments are written for the test, not copied from a game. The parse
+   check needs `node` in PATH and is skipped without it, so run it where
+   node exists before pushing
 6. The `comment` field is the review record: what breaks, why the
    replacement is safe.
 
@@ -59,7 +64,8 @@ is 4096 because the responder does not probe the GPU limit.
 
 Categories: parser hazards (`import.meta` in a classic script), encrypted
 assets (Decrypter header), oversized canvases (wordwrap bitmaps past max
-texture size), missing optional libraries (FPSMeter, FontFaceObserver),
+texture size), audio workers (Vorbis decoder worker stub), missing
+optional libraries (FPSMeter, FontFaceObserver),
 blocking plugin dialogs (FOSSIL first-plugin block, keyword `alert()`,
 `Graphics.printError` from plugins), missing globals (`Imported`,
 `loadidset`, `SaveLoadMenuFlg`), null accesses (`$gameSwitches`/
