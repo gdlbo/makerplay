@@ -22,6 +22,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -89,6 +90,7 @@ internal object ControllerLayoutJsonCodec {
                 put("cornerRadius", if (control.shape == VirtualControlShape.CIRCLE) .5f else .08f)
                 put("isUndeletable", false)
                 put("isUnmovable", false)
+                put("diagonal", control.diagonalEnabled)
             })
         }
     }
@@ -185,6 +187,7 @@ internal object ControllerLayoutJsonCodec {
                 ?: VirtualControlShape.ROUNDED_RECTANGLE,
             color = value.int("color") ?: 0xFFE7E7E7.toInt(),
             keyCode = storedKeyCode,
+            diagonalEnabled = value.boolean("diagonal") ?: true,
         )
     }.getOrNull()
 
@@ -243,6 +246,7 @@ internal object ControllerLayoutJsonCodec {
     private fun JsonObject.string(name: String) = get(name)?.jsonPrimitive?.contentOrNull
     private fun JsonObject.float(name: String) = get(name)?.jsonPrimitive?.floatOrNull
     private fun JsonObject.int(name: String) = get(name)?.jsonPrimitive?.intOrNull
+    private fun JsonObject.boolean(name: String) = get(name)?.jsonPrimitive?.booleanOrNull
 
     private fun String.sanitizeId(fallback: String): String =
         filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(64).ifBlank { fallback }

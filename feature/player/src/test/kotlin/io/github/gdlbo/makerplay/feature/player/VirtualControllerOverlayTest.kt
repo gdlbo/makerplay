@@ -74,6 +74,14 @@ class VirtualControllerOverlayTest {
         assertEquals(setOf(GameAction.UP, GameAction.LEFT), dPadActionsForPosition(.2f, .2f))
         assertEquals(emptySet<GameAction>(), dPadActionsForPosition(.5f, .5f))
         assertEquals(emptySet<GameAction>(), dPadActionsForPosition(0f, 0f))
+        assertEquals(
+            setOf(GameAction.RIGHT),
+            dPadActionsForPosition(.8f, .2f, diagonalEnabled = false),
+        )
+        assertEquals(
+            setOf(GameAction.UP),
+            dPadActionsForPosition(.65f, .1f, diagonalEnabled = false),
+        )
     }
 
     @Test

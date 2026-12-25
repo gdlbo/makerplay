@@ -51,7 +51,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -73,6 +75,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import io.github.gdlbo.makerplay.feature.player.R
+import io.github.gdlbo.makerplay.feature.player.controller.model.GamepadPreset
+import io.github.gdlbo.makerplay.feature.player.controller.model.gamepadPresetProfile
+import io.github.gdlbo.makerplay.feature.player.controller.model.scaledBy
+import io.github.gdlbo.makerplay.feature.player.controller.model.withGlobalOpacity
 import io.github.gdlbo.makerplay.input.GameAction
 import io.github.gdlbo.makerplay.input.VirtualControl
 import io.github.gdlbo.makerplay.input.VirtualControlShape
@@ -200,10 +206,16 @@ internal fun ControllerEditorPanel(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         ControlPicker(profile.controls, selected.id, controlListState, onSelected)
-                        if (selected.type == VirtualControlType.D_PAD) DPadSummary()
-                        else ButtonOptions(profile, selected, onProfileChanged, onKeyCapture)
+                        if (profile.id == "gamepad") {
+                            GamepadPresetRow(profile, onProfileChanged, onSelected)
+                        }
+                        if (selected.type == VirtualControlType.D_PAD) {
+                            DPadSummary()
+                            DiagonalToggle(profile, selected, onProfileChanged)
+                        } else ButtonOptions(profile, selected, onProfileChanged, onKeyCapture)
                         ControlSliders(profile, selected, onProfileChanged)
                         PositionSliders(profile, selected, onProfileChanged)
+                        GlobalLayoutSliders(profile, onProfileChanged)
                     }
                 }
             }
@@ -710,6 +722,97 @@ private fun ShapeIcon(
         Box(contentAlignment = Alignment.Center) {
             Icon(icon, description, modifier = Modifier.size(18.dp))
         }
+    }
+}
+
+@Composable
+private fun GamepadPresetRow(
+    profile: VirtualControllerProfile,
+    onProfileChanged: (VirtualControllerProfile) -> Unit,
+    onSelected: (String?) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            stringResource(R.string.controller_preset),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.labelMedium,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            GamepadPreset.entries.forEach { preset ->
+                val presetProfile = gamepadPresetProfile(preset)
+                FilterChip(
+                    selected = profile.controls == presetProfile.controls,
+                    onClick = {
+                        onProfileChanged(presetProfile)
+                        onSelected(presetProfile.controls.firstOrNull()?.id)
+                    },
+                    label = {
+                        Text(
+                            stringResource(
+                                when (preset) {
+                                    GamepadPreset.COMPACT -> R.string.controller_preset_compact
+                                    GamepadPreset.STANDARD -> R.string.controller_preset_standard
+                                    GamepadPreset.LARGE -> R.string.controller_preset_large
+                                },
+                            ),
+                        )
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagonalToggle(
+    profile: VirtualControllerProfile,
+    selected: VirtualControl,
+    onProfileChanged: (VirtualControllerProfile) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            stringResource(R.string.controller_diagonal),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.labelMedium,
+        )
+        Switch(
+            checked = selected.diagonalEnabled,
+            onCheckedChange = { enabled ->
+                onProfileChanged(profile.update(selected.copy(diagonalEnabled = enabled)))
+            },
+        )
+    }
+}
+
+@Composable
+private fun GlobalLayoutSliders(
+    profile: VirtualControllerProfile,
+    onProfileChanged: (VirtualControllerProfile) -> Unit,
+) {
+    val meanOpacity = profile.controls.map { it.opacity }.average().toFloat()
+    var sizeScale by remember(profile.id) { mutableFloatStateOf(1f) }
+    Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
+        ControlSlider(
+            R.string.controller_global_opacity,
+            "${(meanOpacity * 100).roundToInt()}%",
+            meanOpacity.coerceIn(.2f, 1f),
+            .2f..1f,
+            onValueChange = { value -> onProfileChanged(profile.withGlobalOpacity(value)) },
+        )
+        ControlSlider(
+            R.string.controller_global_size,
+            "${(sizeScale * 100).roundToInt()}%",
+            sizeScale,
+            .6f..1.6f,
+            onValueChange = { value ->
+                if (sizeScale > 0f) onProfileChanged(profile.scaledBy(value / sizeScale))
+                sizeScale = value
+            },
+        )
     }
 }
 

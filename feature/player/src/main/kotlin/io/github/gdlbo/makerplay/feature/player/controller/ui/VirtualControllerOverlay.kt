@@ -430,6 +430,7 @@ private fun VirtualDPad(
         (boxX - dPadLeftInBoxPx) / dPadSizePx,
         (boxY - dPadTopInBoxPx) / dPadSizePx,
         captured = true,
+        diagonalEnabled = control.diagonalEnabled,
     )
 
     val padLabel = stringResource(R.string.controller_dpad)
@@ -824,13 +825,21 @@ internal fun isLiteralKeyCode(keyCode: Int?): Boolean = when (keyCode) {
 internal fun dPadActionsForPosition(
     x: Float,
     y: Float,
-    captured: Boolean = false
+    captured: Boolean = false,
+    diagonalEnabled: Boolean = true,
 ): Set<GameAction> {
     val deltaX = x - .5f
     val deltaY = y - .5f
     val distance = hypot(deltaX, deltaY)
     if (!captured && distance > .5f) return emptySet()
     if (distance < .12f) return emptySet()
+    if (!diagonalEnabled) {
+        return if (kotlin.math.abs(deltaX) >= kotlin.math.abs(deltaY)) {
+            setOf(if (deltaX < 0f) GameAction.LEFT else GameAction.RIGHT)
+        } else {
+            setOf(if (deltaY < 0f) GameAction.UP else GameAction.DOWN)
+        }
+    }
     // Wider cardinal sectors reduce accidental diagonals while keeping all eight directions.
     return buildSet {
         if (kotlin.math.abs(deltaX) >= kotlin.math.abs(deltaY) * .6f) {

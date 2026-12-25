@@ -20,6 +20,8 @@ data class VirtualControl(
     val shape: VirtualControlShape = VirtualControlShape.ROUNDED_RECTANGLE,
     val color: Int = 0xFFE7E7E7.toInt(),
     val keyCode: Int? = null,
+    /** D-pad only: allow two-axis (diagonal) directions instead of cardinal-only. */
+    val diagonalEnabled: Boolean = true,
 )
 
 data class VirtualControllerProfile(

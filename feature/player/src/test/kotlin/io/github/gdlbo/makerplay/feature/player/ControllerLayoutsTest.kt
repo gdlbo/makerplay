@@ -4,9 +4,15 @@ import io.github.gdlbo.makerplay.feature.player.controller.model.ControllerLayou
 import io.github.gdlbo.makerplay.feature.player.controller.model.ControllerMode
 import io.github.gdlbo.makerplay.feature.player.controller.model.DefaultGamepadProfile
 import io.github.gdlbo.makerplay.feature.player.controller.model.DefaultKeyboardProfile
+import io.github.gdlbo.makerplay.feature.player.controller.model.GamepadPreset
+import io.github.gdlbo.makerplay.feature.player.controller.model.gamepadPresetProfile
+import io.github.gdlbo.makerplay.feature.player.controller.model.scaledBy
+import io.github.gdlbo.makerplay.feature.player.controller.model.withGlobalOpacity
+import io.github.gdlbo.makerplay.input.VirtualControllerProfileValidator
 import io.github.gdlbo.makerplay.input.GameAction
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ControllerLayoutsTest {
@@ -58,5 +64,38 @@ class ControllerLayoutsTest {
 
         assertEquals(customDefault, reset.gamepad)
         assertEquals(DefaultKeyboardProfile, reset.keyboard)
+    }
+
+    @Test
+    fun `gamepad presets are valid and sized compact standard large`() {
+        val compact = gamepadPresetProfile(GamepadPreset.COMPACT)
+        val standard = gamepadPresetProfile(GamepadPreset.STANDARD)
+        val large = gamepadPresetProfile(GamepadPreset.LARGE)
+        listOf(compact, standard, large).forEach(VirtualControllerProfileValidator::validate)
+        fun dpadWidth(profile: io.github.gdlbo.makerplay.input.VirtualControllerProfile) =
+            profile.controls.first { it.id == "dpad" }.width
+        assertTrue(dpadWidth(compact) < dpadWidth(standard))
+        assertTrue(dpadWidth(standard) < dpadWidth(large))
+        assertEquals(
+            compact.controls.map { it.id },
+            large.controls.map { it.id },
+        )
+    }
+
+    @Test
+    fun `global opacity and size keep controls inside the canvas`() {
+        val faded = DefaultGamepadProfile.withGlobalOpacity(.35f)
+        assertTrue(faded.controls.all { it.opacity == .35f })
+
+        val grown = DefaultGamepadProfile.scaledBy(1.6f)
+        VirtualControllerProfileValidator.validate(grown)
+        assertTrue(grown.controls.all { it.x + it.width <= 1f && it.y + it.height <= 1f })
+        assertTrue(
+            grown.controls.first { it.id == "enter" }.width >
+                DefaultGamepadProfile.controls.first { it.id == "enter" }.width,
+        )
+
+        val shrunk = grown.scaledBy(.5f)
+        VirtualControllerProfileValidator.validate(shrunk)
     }
 }
