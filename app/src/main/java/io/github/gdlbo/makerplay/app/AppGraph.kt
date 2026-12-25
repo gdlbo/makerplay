@@ -427,6 +427,7 @@ class AppGraph(context: Context) {
         const val DEFAULT_GAME_FOLDER = "default_game_folder"
         const val DEFAULT_INSTALL_MODE = "default_install_mode"
         const val THEME_MODE = "theme_mode"
+        const val THEME_ACCENT = "theme_accent"
         const val ORIENTATION = "runtime_orientation"
         const val SCALE_MODE = "runtime_scale_mode"
         const val PIXEL_SMOOTHING = "runtime_pixel_smoothing"
