@@ -56,6 +56,7 @@ import io.github.gdlbo.makerplay.feature.library.R
 import io.github.gdlbo.makerplay.feature.player.controller.ui.DefaultControllerLayoutScreen
 import io.github.gdlbo.makerplay.feature.player.runtime.RuntimeHostScreen
 import io.github.gdlbo.makerplay.feature.settings.GameSettingsScreen
+import io.github.gdlbo.makerplay.feature.settings.PluginEditorScreen
 import io.github.gdlbo.makerplay.feature.settings.R.string
 import io.github.gdlbo.makerplay.feature.settings.SettingsScreen
 import io.github.gdlbo.makerplay.runtime.api.LaunchRequest
@@ -382,6 +383,22 @@ fun MakerPlayApp(graph: AppGraph) {
                                 ).show()
                             }
                         },
+                        onOpenPlugins = {
+                            navController.navigate("game-plugins/$gameId")
+                        },
+                        onBack = navController::popBackStack,
+                    )
+                }
+                composable("game-plugins/{gameId}") { entry ->
+                    val gameId = requireNotNull(entry.arguments?.getString("gameId"))
+                    val game = games.firstOrNull { it.id == gameId }
+                    PluginEditorScreen(
+                        gameTitle = game?.title ?: gameId,
+                        loadPlugins = { graph.loadGamePlugins(gameId) },
+                        onPluginEnabledChange = { index, enabled ->
+                            graph.setGamePluginEnabled(gameId, index, enabled)
+                        },
+                        onRestoreBackup = { graph.restoreGamePlugins(gameId) },
                         onBack = navController::popBackStack,
                     )
                 }

@@ -6,7 +6,9 @@ plugins {
 android { namespace = "io.github.gdlbo.makerplay.feature.settings" }
 
 dependencies {
+    implementation(project(":core:model"))
     implementation(project(":runtime:api"))
+    implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.foundation)

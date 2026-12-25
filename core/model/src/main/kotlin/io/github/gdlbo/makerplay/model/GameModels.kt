@@ -17,6 +17,29 @@ fun GameEngine.defaultBackendId(): RuntimeBackendId = when (this) {
     -> RuntimeBackendId.WEBVIEW
 }
 
+/** One entry of an MV/MZ `js/plugins.js` manifest, in load order. */
+data class GamePlugin(
+    val index: Int,
+    val name: String,
+    val enabled: Boolean,
+    val description: String = "",
+)
+
+data class PluginListState(
+    val plugins: List<GamePlugin>,
+    val manifestPath: String,
+    val hasBackup: Boolean,
+    /** True for direct installs, where edits land in the user's own folder. */
+    val editsOriginalFolder: Boolean,
+)
+
+enum class PluginListError { NOT_FOUND, UNPARSEABLE, IO }
+
+sealed interface PluginListResult {
+    data class Loaded(val state: PluginListState) : PluginListResult
+    data class Failed(val error: PluginListError) : PluginListResult
+}
+
 data class GameSummary(
     val id: String,
     val title: String,

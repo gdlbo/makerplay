@@ -62,6 +62,20 @@ class GameCatalogRepositoryTest {
         assertEquals("/storage/games/Other", store.addedFromLocation("copied"))
     }
 
+    @Test
+    fun enabledPluginsUpdateKeepsOtherMetadata() {
+        installGame("copied", installedAt = 1L)
+
+        assertEquals(true, store.updateEnabledPlugins("copied", listOf("A", "B")))
+        assertEquals(listOf("A", "B"), store.listGames().single().plugins)
+
+        assertEquals(true, store.updateEnabledPlugins("copied", listOf("B")))
+        val game = store.listGames().single()
+        assertEquals(listOf("B"), game.plugins)
+        assertEquals("copied", game.title)
+        assertEquals(false, store.updateEnabledPlugins("missing", listOf("A")))
+    }
+
     private fun installGame(
         id: String,
         installedAt: Long,

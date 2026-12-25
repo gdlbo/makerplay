@@ -89,4 +89,20 @@
     <string name="module_cheats_description">Adds the cheats menu while playing</string>
     <string name="module_diagnostics">Graphics monitoring</string>
     <string name="module_diagnostics_description">Detects picture failures and reports them to the app</string>
+    <string name="plugins_entry">Plugins</string>
+    <string name="plugins_entry_description">Turn this game\'s RPG Maker plugins on or off</string>
+    <string name="plugins_title">%1$s plugins</string>
+    <string name="plugins_summary">%1$d of %2$d enabled · %3$s</string>
+    <string name="plugins_copy_note">Changes are saved to the imported copy and apply on the next launch. The original file is kept as a backup next to it</string>
+    <string name="plugins_direct_warning">This game runs from its original folder, so changes are saved there and apply on the next launch. The original file is kept as a backup next to it</string>
+    <string name="plugins_search">Search plugins</string>
+    <string name="plugins_search_clear">Clear search</string>
+    <string name="plugins_empty">This game lists no plugins</string>
+    <string name="plugins_no_matches">No plugins match the search</string>
+    <string name="plugins_not_found">No js/plugins.js was found in this game</string>
+    <string name="plugins_unparseable">This game\'s js/plugins.js could not be read safely, so it was left unchanged</string>
+    <string name="plugins_io_error">The plugin list could not be saved. Check that the game folder is writable</string>
+    <string name="plugins_restore">Restore original plugin list</string>
+    <string name="plugins_restore_title">Restore original plugin list?</string>
+    <string name="plugins_restore_message">The backup taken before the first change will replace the current js/plugins.js</string>
 </resources>
