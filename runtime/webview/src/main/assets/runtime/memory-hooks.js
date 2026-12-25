@@ -55,8 +55,59 @@
     owner[name] = wrapped;
   }
 
+  var iconRefreshWaiters = typeof WeakMap === "function" ? new WeakMap() : null;
+
+  function hookDrawIcon() {
+    var base = globalThis.Window_Base;
+    if (!base || !base.prototype || typeof base.prototype.drawIcon !== "function") return;
+    if (base.prototype.drawIcon.__makerplayIconHook) return;
+    var original = base.prototype.drawIcon;
+    var wrapped = function () {
+      var result = original.apply(this, arguments);
+      var bitmap = null;
+      try {
+        if (globalThis.ImageManager && typeof ImageManager.loadSystem === "function") {
+          bitmap = ImageManager.loadSystem("IconSet");
+        }
+      } catch (error) {
+        bitmap = null;
+      }
+      var ready = !bitmap ||
+        (typeof bitmap.isReady === "function" ? bitmap.isReady() : bitmap.width > 0);
+      if (!ready && typeof bitmap.addLoadListener === "function" &&
+          this && typeof this.refresh === "function") {
+        var waiters = iconRefreshWaiters && iconRefreshWaiters.get(bitmap);
+        if (!waiters) {
+          waiters = typeof WeakSet === "function" ? new WeakSet() : null;
+          if (iconRefreshWaiters && waiters) iconRefreshWaiters.set(bitmap, waiters);
+        }
+        var owner = this;
+        var pending = waiters ? waiters.has(owner) : owner.__makerplayIconSetPending === bitmap;
+        if (!pending) {
+          if (waiters) waiters.add(owner);
+          else owner.__makerplayIconSetPending = bitmap;
+          bitmap.addLoadListener(function () {
+            if (waiters) waiters.delete(owner);
+            else if (owner.__makerplayIconSetPending === bitmap) {
+              delete owner.__makerplayIconSetPending;
+            }
+            try {
+              owner.refresh();
+            } catch (error) {
+              /* window may already be disposed */
+            }
+          });
+        }
+      }
+      return result;
+    };
+    wrapped.__makerplayIconHook = true;
+    base.prototype.drawIcon = wrapped;
+  }
+
   function install() {
     stabilizeFonts();
+    hookDrawIcon();
     if (globalThis.Scene_Base && Scene_Base.prototype) hook(Scene_Base.prototype, "terminate");
     if (globalThis.SceneManager) {
       hook(SceneManager, "goto");
@@ -70,7 +121,9 @@
   var timer = setInterval(function () {
     install();
     tries += 1;
-    var hooked =
+    var iconHooked = !globalThis.Window_Base || !Window_Base.prototype ||
+      (Window_Base.prototype.drawIcon && Window_Base.prototype.drawIcon.__makerplayIconHook);
+    var hooked = iconHooked &&
       globalThis.SceneManager && SceneManager.goto && SceneManager.goto.__makerplayMemoryHook;
     if (hooked || tries > 40) clearInterval(timer);
   }, 250);

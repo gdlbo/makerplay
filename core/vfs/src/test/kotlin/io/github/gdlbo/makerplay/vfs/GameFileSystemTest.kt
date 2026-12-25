@@ -249,6 +249,78 @@ class GameFileSystemTest {
     }
 
     @Test
+    fun bracketDigitSpacingResolvesBothWays() {
+        write("img/pictures/Hero[8 8 8 8].png", "spaced-digits")
+        write("img/pictures/Villain[7777].png", "tight-digits")
+        val vfs = mount()
+
+        val spaced = vfs.resolve("img/pictures/Hero[8888].png")
+        assertEquals(ResolutionKind.NAME_VARIANT_FALLBACK, spaced?.kind)
+        assertEquals("img/pictures/Hero[8 8 8 8].png", spaced?.storedPath?.value)
+        val tight = vfs.resolve("img/pictures/Villain[7 7 7 7].png")
+        assertEquals(ResolutionKind.NAME_VARIANT_FALLBACK, tight?.kind)
+        assertEquals("img/pictures/Villain[7777].png", tight?.storedPath?.value)
+    }
+
+    @Test
+    fun spaceBeforeBracketResolvesBothWays() {
+        write("img/pictures/Hero [8888].png", "space-before")
+        write("img/pictures/Villain[7777].png", "no-space-before")
+        val vfs = mount()
+
+        assertEquals(
+            "img/pictures/Hero [8888].png",
+            vfs.resolve("img/pictures/Hero[8888].png")?.storedPath?.value,
+        )
+        assertEquals(
+            "img/pictures/Villain[7777].png",
+            vfs.resolve("img/pictures/Villain [7777].png")?.storedPath?.value,
+        )
+    }
+
+    @Test
+    fun bracketDigitSpacingAndSpaceBeforeBracketCombine() {
+        write("img/pictures/Mage [6 6 6 6].png", "both-spaced")
+        write("img/pictures/Cleric[5555].png", "neither-spaced")
+        val vfs = mount()
+
+        assertEquals(
+            "img/pictures/Mage [6 6 6 6].png",
+            vfs.resolve("img/pictures/Mage[6666].png")?.storedPath?.value,
+        )
+        assertEquals(
+            "img/pictures/Cleric[5555].png",
+            vfs.resolve("img/pictures/Cleric [5 5 5 5].png")?.storedPath?.value,
+        )
+    }
+
+    @Test
+    fun exactBracketNameBeatsBracketVariants() {
+        write("img/pictures/Hero[8888].png", "exact-tight")
+        write("img/pictures/Hero [8 8 8 8].png", "variant-spaced")
+        val vfs = mount()
+
+        val tight = vfs.resolve("img/pictures/Hero[8888].png")
+        assertEquals(ResolutionKind.EXACT, tight?.kind)
+        assertEquals("img/pictures/Hero[8888].png", tight?.storedPath?.value)
+        val spaced = vfs.resolve("img/pictures/Hero [8 8 8 8].png")
+        assertEquals(ResolutionKind.EXACT, spaced?.kind)
+        assertEquals("img/pictures/Hero [8 8 8 8].png", spaced?.storedPath?.value)
+    }
+
+    @Test
+    fun bracketSpacingOnlyAppliesBetweenDigitsInsideBrackets() {
+        write("img/pictures/[a b c d].png", "letters")
+        write("img/pictures/8 8 8 8.png", "bare-digits")
+        write("img/pictures/[ 8 8 8 8 ].png", "padded")
+        val vfs = mount()
+
+        assertNull(vfs.resolve("img/pictures/[abcd].png"))
+        assertNull(vfs.resolve("img/pictures/8888.png"))
+        assertNull(vfs.resolve("img/pictures/[8888].png"))
+    }
+
+    @Test
     fun encryptedAssetRequiresCodecInsteadOfServingStoredBytes() {
         write("img/Hero.png_", "encrypted")
         val result = mount().open("img/Hero.png")

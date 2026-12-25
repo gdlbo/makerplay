@@ -98,6 +98,7 @@ class WolfRuntimeBackend(
     }
 
     private val sessions = ConcurrentHashMap<String, WolfNativeSession>()
+    private val frameJni = WolfNativeJni()
 
     /** Per-session opcode census of commands that fell through to onUnhandled. */
     private val unhandled = ConcurrentHashMap<Int, Int>()
@@ -1775,11 +1776,19 @@ class WolfRuntimeBackend(
                                 // Present through the SDL loop that owns the
                                 // surface. `setStaticFrame` fed the old
                                 // GLSurfaceView renderer, which no longer exists.
-                                WolfNativeJni().loopSetExternalFrame(
-                                    frame.rgba,
-                                    frame.width,
-                                    frame.height,
-                                )
+                                runCatching {
+                                    frameJni.loopSetExternalFrame(
+                                        frame.rgba,
+                                        frame.width,
+                                        frame.height,
+                                    )
+                                }.onFailure { failure ->
+                                    android.util.Log.e(
+                                        "WolfRuntime",
+                                        "present failed: ${failure.message}",
+                                        failure,
+                                    )
+                                }
                                 if (!composeMapPath.contains("title", ignoreCase = true) &&
                                     composeMapPath != lastAutosavePath
                                 ) {

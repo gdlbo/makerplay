@@ -5,6 +5,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -27,7 +28,7 @@ class RuntimeBaselineTest {
         )
         assertTrue(defaults["steamCompatibility"]!!.jsonPrimitive.content.toBoolean())
         assertTrue(defaults["performanceOptimization"]!!.jsonPrimitive.content.toBoolean())
-        assertTrue(defaults["cheatBridge"]!!.jsonPrimitive.content.toBoolean())
+        assertFalse(defaults["cheatBridge"]!!.jsonPrimitive.content.toBoolean())
         assertTrue(defaults["diagnosticsBridge"]!!.jsonPrimitive.content.toBoolean())
     }
 }

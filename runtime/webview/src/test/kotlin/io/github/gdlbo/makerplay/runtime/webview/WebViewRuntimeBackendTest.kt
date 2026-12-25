@@ -14,6 +14,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -82,7 +83,7 @@ class WebViewRuntimeBackendTest {
         val defaultModules = RuntimeSettings().modules
         assertTrue(defaultModules.steamCompatibility)
         assertTrue(!defaultModules.limitWorkerCount)
-        assertTrue(defaultModules.cheatBridge)
+        assertFalse(defaultModules.cheatBridge)
         assertTrue(defaultModules.diagnosticsBridge)
         org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
             RuntimeSettings(fpsLimit = 75)

@@ -308,3 +308,84 @@ test("the keyboard bridge is installed once and returns a string", () => {
     restore();
   }
 });
+
+test("loadScript uses makeUrl when the manager provides it", () => {
+  const calls = [];
+  const manager = {
+    _path: "ignored/",
+    _scripts: [],
+    setup() {},
+    loadScript() {},
+    makeUrl(name) {
+      calls.push(name);
+      return "js/plugins/" + name + ".js";
+    },
+  };
+  const { appended, restore } = loadAsset({ PluginManager: manager });
+  try {
+    manager.loadScript("Foo");
+    manager.loadScript("Foo.js");
+    const srcs = appended.map((el) => el.src);
+    assert.ok(srcs.includes("js/plugins/Foo.js"), `srcs: ${srcs}`);
+    assert.ok(!srcs.some((src) => src.includes(".js.js")), `srcs: ${srcs}`);
+    assert.ok(calls.every((name) => !name.endsWith(".js")), `makeUrl calls: ${calls}`);
+    assert.ok(
+      srcs.includes("js/plugins/MessageTextSound.js"),
+      `unlisted plugin must load through makeUrl once; srcs: ${srcs}`,
+    );
+  } finally {
+    restore();
+  }
+});
+
+test("loadScript falls back to _path and adds .js only without an extension", () => {
+  const manager = { _path: "js/plugins/", _scripts: [], setup() {}, loadScript() {} };
+  const { appended, restore } = loadAsset({ PluginManager: manager });
+  try {
+    manager.loadScript("Bar");
+    manager.loadScript("Baz.js");
+    const srcs = appended.map((el) => el.src);
+    assert.ok(srcs.includes("js/plugins/Bar.js"), `srcs: ${srcs}`);
+    assert.ok(srcs.includes("js/plugins/Baz.js"), `srcs: ${srcs}`);
+    assert.ok(!srcs.some((src) => src.includes(".js.js")), `srcs: ${srcs}`);
+    assert.ok(
+      srcs.includes("js/plugins/MessageTextSound.js"),
+      `unlisted plugin must not get a doubled extension; srcs: ${srcs}`,
+    );
+  } finally {
+    restore();
+  }
+});
+
+test("vorbisdecoder errors are isolated even without an error object", () => {
+  const manager = { _path: "js/plugins/", _scripts: [], setup() {}, loadScript() {} };
+  const { listeners, restore } = loadAsset({ PluginManager: manager });
+  try {
+    const handler = listeners.find((l) => l.type === "error");
+    assert.ok(handler);
+    for (const error of [null, { name: "Error", message: "decode failed" }]) {
+      let prevented = false;
+      let stopped = false;
+      handler.fn({
+        filename: "js/libs/vorbisdecoder.js",
+        lineno: 1,
+        colno: 1,
+        error,
+        preventDefault: () => { prevented = true; },
+        stopImmediatePropagation: () => { stopped = true; },
+      });
+      assert.equal(prevented, true);
+      assert.equal(stopped, true);
+    }
+    let prevented = false;
+    handler.fn({
+      filename: "js/libs/other.js",
+      error: null,
+      preventDefault: () => { prevented = true; },
+      stopImmediatePropagation: () => {},
+    });
+    assert.equal(prevented, false);
+  } finally {
+    restore();
+  }
+});

@@ -242,7 +242,8 @@ class GameFileSystem(
     /**
      * Games reference assets by a name that differs from the stored file only in
      * spacing or character width: full-width space (U+3000) vs space, spaces
-     * before the extension, collapsed space runs, full-width alphanumerics.
+     * before the extension, collapsed space runs, full-width alphanumerics,
+     * digit spacing inside brackets and a space before a bracket.
      * Try those spellings, including their encrypted and media-format forms.
      */
     private fun resolveNameVariant(path: GamePath): CachedResolution.Found? {
@@ -319,6 +320,12 @@ class GameFileSystem(
         fun add(variant: String) {
             if (variant != value && variant.isNotBlank()) variants += variant
         }
+        val bracketVariants = bracketDigitVariants(value)
+        val spaceBeforeBracket = spaceBeforeBracketVariants(value)
+        bracketVariants.forEach(::add)
+        spaceBeforeBracket.forEach(::add)
+        bracketVariants.flatMap(::spaceBeforeBracketVariants).forEach(::add)
+        spaceBeforeBracket.flatMap(::bracketDigitVariants).forEach(::add)
         add(value.replace(FULL_WIDTH_SPACE, ' '))
         add(value.replace(' ', FULL_WIDTH_SPACE))
         add(PERCENT_FULL_WIDTH_SPACE.replace(value) { " " })
@@ -343,6 +350,47 @@ class GameFileSystem(
         add(value.replace(FULL_WIDTH_SPACE.toString(), "$FULL_WIDTH_SPACE$FULL_WIDTH_SPACE"))
         add(Normalizer.normalize(value, Normalizer.Form.NFKC))
         return variants
+    }
+
+    // "[8888]" and "[8 8 8 8]" name the same file in some games; spaces go
+    // only between the digits inside the brackets.
+    private fun bracketDigitVariants(value: String): List<String> {
+        val matches = BRACKET_DIGITS.findAll(value).toList()
+        if (matches.isEmpty()) return emptyList()
+        fun respaced(digits: String): String =
+            if (' ' in digits) digits.replace(" ", "") else digits.toCharArray().joinToString(" ")
+        val variants = ArrayList<String>()
+        for (match in matches) {
+            val digits = match.groupValues[1]
+            val changed = respaced(digits)
+            if (changed != digits) {
+                variants += value.replaceRange(match.groups[1]!!.range, changed)
+            }
+        }
+        if (matches.size > 1) {
+            variants += BRACKET_DIGITS.replace(value) { match ->
+                "[${respaced(match.groupValues[1])}]"
+            }
+        }
+        return variants.distinct()
+    }
+
+    private fun spaceBeforeBracketVariants(value: String): List<String> {
+        val variants = ArrayList<String>()
+        for (index in value.indices) {
+            if (value[index] != '[') continue
+            if (index == 0 || (value[index - 1] != ' ' && value[index - 1] != FULL_WIDTH_SPACE)) {
+                variants += value.substring(0, index) + " " + value.substring(index)
+            }
+        }
+        val spaced = SPACE_BEFORE_BRACKET.findAll(value).toList()
+        for (match in spaced) {
+            variants += value.removeRange(match.range)
+        }
+        if (spaced.size > 1) {
+            variants += SPACE_BEFORE_BRACKET.replace(value, "")
+        }
+        return variants.distinct()
     }
 
     private fun mediaFormatFallbacks(path: GamePath): List<GamePath> {
@@ -443,6 +491,8 @@ class GameFileSystem(
         val TRAILING_SPACES_AT_END = Regex("[ \u3000]+$")
         val SPACE_BEFORE_EXTENSION = Regex("[^/ \u3000](\\.[^/.]+_?)$")
         val SPACE_RUN = Regex("[ \u3000]{2,}")
+        val BRACKET_DIGITS = Regex("\\[(\\d+(?: \\d+)*)\\]")
+        val SPACE_BEFORE_BRACKET = Regex("[ \u3000]+(?=\\[)")
         val MV_SUFFIXES = mapOf(
             "png" to ".rpgmvp",
             "ogg" to ".rpgmvo",

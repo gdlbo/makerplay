@@ -21,6 +21,8 @@
     pointerTargets: new Map(),
     current: { v: 1, actions: [], keys: [], pointers: [] },
     nameConfirmLatch: false,
+    suppressedActions: new Set(),
+    suppressedKeys: new Set(),
   };
   // Host overlay pointers are normalized 0..1 fractions of the fullscreen overlay /
   // WebView viewport. Expand to CSS client space, then through GameCanvas's client
@@ -91,6 +93,18 @@
         }
       }
     }
+    if (globalThis.Input && Input.keyMapper) {
+      for (const descriptor of nextKeys.values()) {
+        const name = Input.keyMapper[descriptor.d];
+        if (typeof name === "string" && /^[a-z]+$/.test(name)) wanted[name] = true;
+      }
+    }
+    for (const name of state.suppressedActions)
+      if (!wanted[name]) state.suppressedActions.delete(name);
+    for (const code of state.suppressedKeys)
+      if (!nextKeys.has(code)) state.suppressedKeys.delete(code);
+    for (const name of state.suppressedActions) delete wanted[name];
+    for (const code of state.suppressedKeys) nextKeys.delete(code);
     const wantsOk =
       wanted.ok ||
       Array.from(nextKeys.values()).some(key => key && (key.d === 13 || key.k === "Enter"));
@@ -305,9 +319,38 @@
   globalThis.addEventListener("pagehide", clear);
   if (globalThis.document)
     globalThis.document.addEventListener("visibilitychange", () => {
-      if (globalThis.document.hidden) clear();
+      if (globalThis.document.hidden) {
+        state.suppressedActions.clear();
+        state.suppressedKeys.clear();
+        clear();
+      }
     });
+  const suppressHeld = () => {
+    const suppressAction = name => {
+      if (typeof name !== "string" || !/^[a-z]+$/.test(name)) return;
+      state.suppressedActions.add(name);
+      const defaultKey = ACTION_DEFAULT_KEYS[name];
+      if (defaultKey) state.suppressedKeys.add(defaultKey.a);
+    };
+    for (const name in state.actions) suppressAction(name);
+    for (const name of state.current.actions) suppressAction(name);
+    if (globalThis.Input && Input._currentState)
+      for (const name in Input._currentState)
+        if (Input._currentState[name]) suppressAction(name);
+    for (const code of state.keys.keys()) state.suppressedKeys.add(code);
+    for (const descriptor of state.current.keys)
+      if (descriptor && Number.isInteger(descriptor.a)) state.suppressedKeys.add(descriptor.a);
+  };
   const install = () => {
+    if (globalThis.Input && typeof Input.clear === "function" &&
+        !Input.clear.__makerplaySuppressHeld) {
+      const originalClear = Input.clear;
+      Input.clear = function () {
+        suppressHeld();
+        return originalClear.apply(this, arguments);
+      };
+      Input.clear.__makerplaySuppressHeld = true;
+    }
     if (!globalThis.Input || typeof Input._pollGamepads !== "function") return false;
     if (Input.__makerplayInputWrapped) return true;
     const pollGamepads = Input._pollGamepads;

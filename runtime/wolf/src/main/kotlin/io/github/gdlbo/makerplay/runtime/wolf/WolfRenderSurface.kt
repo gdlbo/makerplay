@@ -60,10 +60,16 @@ class WolfRenderSurface(context: Context) : SurfaceView(context), SurfaceHolder.
     var loopError: String = "loop not started"
         private set
 
+    private val loopLock = Any()
+
+    @Volatile
     private var renderThread: Thread? = null
 
     @Volatile
     private var running = false
+
+    @Volatile
+    private var loopGeneration = 0
 
     init {
         isFocusable = true
@@ -105,59 +111,100 @@ class WolfRenderSurface(context: Context) : SurfaceView(context), SurfaceHolder.
      * thread is what `GLSurfaceView` does for the same reason.
      */
     private fun startLoop(holder: SurfaceHolder, width: Int, height: Int) {
-        if (renderThread != null) return
         val surface = holder.surface
-        renderThread = Thread({
-            val jni = WolfNativeJni()
-            if (!jni.isAvailable) {
-                loopError = "native library unavailable"
-                Log.w(TAG, loopError)
-                return@Thread
-            }
-            val error = jni.loopStartOnSurface(
-                surface = surface,
-                title = loopTitle,
-                gameWidth = loopGameWidth,
-                gameHeight = loopGameHeight,
-                gameRoot = "",
-                mapName = "",
-            )
-            loopError = error
-            if (error.isNotEmpty()) {
-                Log.e(TAG, "loop start failed: $error")
-                return@Thread
-            }
+        lateinit var thread: Thread
+        val generation: Int
+        synchronized(loopLock) {
+            if (renderThread != null) return
+            generation = ++loopGeneration
+            thread = Thread({
+                try {
+                    runLoop(surface, width, height, generation)
+                } finally {
+                    synchronized(loopLock) {
+                        if (loopGeneration == generation) {
+                            running = false
+                            if (renderThread === thread) renderThread = null
+                        }
+                    }
+                }
+            }, "wolf-render")
+            thread.priority = Thread.MAX_PRIORITY
+            renderThread = thread
+        }
+        thread.start()
+    }
+
+    private fun runLoop(
+        surface: android.view.Surface,
+        width: Int,
+        height: Int,
+        generation: Int,
+    ) {
+        val jni = WolfNativeJni()
+        if (!jni.isAvailable) {
+            loopError = "native library unavailable"
+            Log.w(TAG, loopError)
+            return
+        }
+        val error = jni.loopStartOnSurface(
+            surface = surface,
+            title = loopTitle,
+            gameWidth = loopGameWidth,
+            gameHeight = loopGameHeight,
+            gameRoot = "",
+            mapName = "",
+        )
+        loopError = error
+        if (error.isNotEmpty()) {
+            Log.e(TAG, "loop start failed: $error")
+            return
+        }
+        synchronized(loopLock) {
+            if (loopGeneration != generation) return
             running = true
-            Log.i(TAG, "loop owns surface ${width}x${height}")
-            onLoopReady?.invoke()
-            while (running) {
-                val alive = runCatching { jni.loopStep() }.getOrElse { failure ->
-                    Log.e(TAG, "loop step failed", failure)
-                    false
-                }
-                if (!alive) {
-                    running = false
-                    break
-                }
-                val key = jni.loopPollKey()
-                val cursor = jni.loopCursor()
-                onLoopInput?.invoke(
-                    key,
-                    cursor?.first ?: -1,
-                    cursor?.second ?: -1,
-                    key == SDL_KEY_LEFT_DOWN,
-                )
+        }
+        Log.i(TAG, "loop owns surface ${width}x${height}")
+        onLoopReady?.invoke()
+        var pollFailureLogged = false
+        while (running && loopGeneration == generation) {
+            val alive = runCatching { jni.loopStep() }.getOrElse { failure ->
+                Log.e(TAG, "loop step failed", failure)
+                false
             }
-        }, "wolf-render").apply {
-            priority = Thread.MAX_PRIORITY
-            start()
+            if (!alive) break
+            val key = runCatching { jni.loopPollKey() }.getOrElse { failure ->
+                if (!pollFailureLogged) {
+                    pollFailureLogged = true
+                    Log.e(TAG, "loop key poll failed", failure)
+                }
+                0
+            }
+            val cursor = runCatching { jni.loopCursor() }.getOrElse { failure ->
+                if (!pollFailureLogged) {
+                    pollFailureLogged = true
+                    Log.e(TAG, "loop cursor poll failed", failure)
+                }
+                null
+            }
+            onLoopInput?.invoke(
+                key,
+                cursor?.first ?: -1,
+                cursor?.second ?: -1,
+                key == SDL_KEY_LEFT_DOWN,
+            )
         }
     }
 
     private fun stopLoop() {
-        running = false
-        renderThread?.join(1000)
-        renderThread = null
+        val thread: Thread?
+        synchronized(loopLock) {
+            loopGeneration++
+            running = false
+            thread = renderThread
+            renderThread = null
+        }
+        if (thread !== Thread.currentThread()) thread?.join(1000)
         runCatching { WolfNativeJni().loopStop() }
     }
 

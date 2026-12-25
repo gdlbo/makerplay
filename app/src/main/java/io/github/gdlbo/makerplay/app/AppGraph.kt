@@ -350,7 +350,7 @@ class AppGraph(context: Context) {
             limitWorkerCount = preferences.getBoolean(prefix + LIMIT_BACKGROUND_LOAD, false),
             performanceOptimization = preferences.getBoolean(prefix + MODULE_PERFORMANCE, true),
             visualBoosts = preferences.getBoolean(prefix + MODULE_VISUAL_BOOSTS, true),
-            cheatBridge = preferences.getBoolean(prefix + MODULE_CHEATS, true),
+            cheatBridge = preferences.getBoolean(prefix + MODULE_CHEATS, false),
             diagnosticsBridge = preferences.getBoolean(prefix + MODULE_DIAGNOSTICS, true),
         ),
     )

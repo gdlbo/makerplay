@@ -26,6 +26,15 @@
   if (!globalThis.__makerplayPluginErrorHandler && globalThis.addEventListener) {
     globalThis.__makerplayPluginErrorHandler = true;
     globalThis.addEventListener("error", event => {
+      const targetSrc = event.target &&
+        (event.target.src || (event.target.getAttribute && event.target.getAttribute("src")));
+      if (/(^|\/)vorbisdecoder\.js($|[?#])/i.test(event.filename || targetSrc || "")) {
+        reportRecovery("skip-script", event.filename || targetSrc,
+          event.error ? safeCause(event.error) : "no-error-object");
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
       const script = loadingPlugins.get(event.filename);
       if (!script || !event.error) {
         if (event.error) {
@@ -49,7 +58,11 @@
     // registration and ordering intact, but do not enqueue failed optional scripts.
     manager.loadScript = function (name) {
       const script = document.createElement("script");
-      const path = (this._path || "js/plugins/") + name;
+      const owner = this && (typeof this.makeUrl === "function" || this._path) ? this : manager;
+      const path = typeof owner.makeUrl === "function"
+        ? owner.makeUrl(String(name).replace(/\.js$/i, ""))
+        : (owner._path || "js/plugins/") + name +
+          (/\.[A-Za-z0-9]+$/.test(name) ? "" : ".js");
       script.src = path;
       script.async = false;
       script._url = path;
@@ -93,7 +106,7 @@
     const root = globalThis.document && (document.body || document.head);
     if (!root || typeof document.createElement !== "function") return;
     installPluginRecovery(manager);
-    manager.loadScript(name + ".js");
+    manager.loadScript(name);
     scripts.push(name);
   };
   const bindKeyboardRequest = () => {

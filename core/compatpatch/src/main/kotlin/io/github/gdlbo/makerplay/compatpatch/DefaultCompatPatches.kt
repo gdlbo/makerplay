@@ -102,6 +102,98 @@ object DefaultCompatPatches {
             requiredMarkers = listOf("FontFaceObserver"),
         ),
 
+        // -- Audio worker ------------------------------------------------------
+        CompatPatch(
+            id = "vorbis-decoder-worker-stub",
+            category = "audio-worker",
+            comment = "The bundled Vorbis decoder spawns a Worker to decode " +
+                "Ogg audio; that worker script cannot load from the game " +
+                "origin in the WebView, so audio setup fails instead of " +
+                "falling back. A stub worker that answers decode requests " +
+                "with an empty result keeps setup running and the track silent.",
+            scope = PatchScope.ANY_SCRIPT,
+            kind = PatchKind.REGEX,
+            find = """(?<![\w$.])new\s+(?:(?:window|self|globalThis)\s*\.\s*)?Worker\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)""",
+            replace = """
+                (function () {
+                    var listeners = {};
+                    var terminated = false;
+                    function emptyResult(request) {
+                        var result = {
+                            type: "decode",
+                            buffer: null,
+                            channels: [],
+                            sampleRate: 0,
+                            length: 0,
+                            duration: 0
+                        };
+                        if (request && typeof request === "object") {
+                            if ("id" in request) result.id = request.id;
+                            if ("requestId" in request) result.requestId = request.requestId;
+                        }
+                        return result;
+                    }
+                    function isDecodeRequest(data) {
+                        if (typeof data === "string") return /decode/i.test(data);
+                        if (!data || typeof data !== "object") return false;
+                        if (typeof ArrayBuffer !== "undefined" &&
+                                (data instanceof ArrayBuffer || ArrayBuffer.isView(data))) {
+                            return true;
+                        }
+                        var kind = data.type || data.command || data.action || data.cmd;
+                        if (typeof kind === "string") return /decode/i.test(kind);
+                        return true;
+                    }
+                    function emit(data) {
+                        var event = {
+                            type: "message",
+                            data: data,
+                            target: stub,
+                            currentTarget: stub
+                        };
+                        var handlers = (listeners.message || []).slice();
+                        handlers.forEach(function (handler) { handler.call(stub, event); });
+                        if (typeof stub.onmessage === "function") stub.onmessage(event);
+                    }
+                    function terminate() {
+                        terminated = true;
+                        listeners = {};
+                        stub.onmessage = null;
+                        stub.onerror = null;
+                    }
+                    var stub = {
+                        onmessage: null,
+                        onerror: null,
+                        postMessage: function (data) {
+                            if (terminated || !isDecodeRequest(data)) return;
+                            setTimeout(function () {
+                                if (!terminated) emit(emptyResult(data));
+                            }, 0);
+                        },
+                        decode: function () {
+                            return Promise.resolve(emptyResult(null));
+                        },
+                        addEventListener: function (type, handler) {
+                            if (typeof handler !== "function") return;
+                            (listeners[type] = listeners[type] || []).push(handler);
+                        },
+                        removeEventListener: function (type, handler) {
+                            var handlers = listeners[type];
+                            if (!handlers) return;
+                            var index = handlers.indexOf(handler);
+                            if (index >= 0) handlers.splice(index, 1);
+                        },
+                        terminate: terminate,
+                        close: terminate
+                    };
+                    return stub;
+                })()
+            """.trimIndent(),
+            exactPaths = setOf("js/libs/vorbisdecoder.js"),
+            requiredMarkers = listOf("Worker"),
+            maxReplacements = 1,
+        ),
+
         // -- Blocking plugin dialogs -----------------------------------------
         CompatPatch(
             id = "fossil-first-plugin-block",

@@ -13,6 +13,7 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.nio.file.Files
+import java.util.zip.Inflater
 
 class GameOriginResponderTest {
     private lateinit var root: File
@@ -125,6 +126,66 @@ class GameOriginResponderTest {
     }
 
     @Test
+    fun servesLiteralPercentParenSpaceAndBracketsInFileNames() {
+        write("img/pictures/Hero %(100).png", "percent-paren")
+        write("img/pictures/Villain [8888].png", "brackets")
+        write("img/pictures/Mage [8 8 8 8].png", "spaced-brackets")
+        write("img/pictures/Cleric[7777].png", "tight-brackets")
+        write("img/pictures/my hero.png", "space")
+        write("img/pictures/(Hero).png", "parens")
+        responder = GameOriginResponder(HOST, SESSION, GameFileSystem(GameFileIndex.build(root)))
+
+        val percentParen = request("GET", "img/pictures/Hero %(100).png")
+        assertEquals(200, percentParen.statusCode)
+        assertEquals("percent-paren", percentParen.body.bufferedReader().use { it.readText() })
+
+        val brackets = request("GET", "img/pictures/Villain [8888].png")
+        assertEquals(200, brackets.statusCode)
+        assertEquals("brackets", brackets.body.bufferedReader().use { it.readText() })
+
+        val spaced = request("GET", "img/pictures/Mage [8 8 8 8].png")
+        assertEquals(200, spaced.statusCode)
+        assertEquals("spaced-brackets", spaced.body.bufferedReader().use { it.readText() })
+
+        val tight = request("GET", "img/pictures/Cleric[7777].png")
+        assertEquals(200, tight.statusCode)
+        assertEquals("tight-brackets", tight.body.bufferedReader().use { it.readText() })
+
+        val space = request("GET", "img/pictures/my hero.png")
+        assertEquals(200, space.statusCode)
+        assertEquals("space", space.body.bufferedReader().use { it.readText() })
+
+        val escapedSpace = request("GET", "img/pictures/Hero%20%(100).png")
+        assertEquals(200, escapedSpace.statusCode)
+        assertEquals("percent-paren", escapedSpace.body.bufferedReader().use { it.readText() })
+
+        val escapedParens = request("GET", "img/pictures/%28Hero%29.png")
+        assertEquals(200, escapedParens.statusCode)
+        assertEquals("parens", escapedParens.body.bufferedReader().use { it.readText() })
+    }
+
+    @Test
+    fun literalNameFallbackKeepsOriginAndTraversalChecks() {
+        write("img/Hero %(100).png", "hero")
+        responder = GameOriginResponder(HOST, SESSION, GameFileSystem(GameFileIndex.build(root)))
+        fun raw(url: String) = responder.respond("GET", url, emptyMap()).statusCode
+        val asset = "session/$SESSION/asset/img/Hero %(100).png"
+
+        assertEquals(200, raw("https://$HOST:443/$asset"))
+        assertEquals(403, raw("https://other.test/$asset"))
+        assertEquals(403, raw("https://user@$HOST/$asset"))
+        assertEquals(403, raw("https://$HOST:8443/$asset"))
+        assertEquals(403, raw("http://$HOST/$asset"))
+        assertEquals(403, raw("https://$HOST/session/other/asset/img/Hero %(100).png"))
+        assertEquals(403, request("GET", "a b/../../index.html").statusCode)
+        assertEquals(403, request("GET", "img/a b/%2e%2e/%2e%2e/index.html").statusCode)
+        assertEquals(403, request("GET", "img/%(..%2f..%2findex.html").statusCode)
+        assertEquals(403, request("GET", "img/a b%5c..%5cindex.html").statusCode)
+        assertEquals(403, request("GET", "img/a b%00.png").statusCode)
+        assertEquals(403, request("GET", "img/bad%GG name.png").statusCode)
+    }
+
+    @Test
     fun rejectsSuffixAndMultipleRangesWithTheLogicalLength() {
         listOf("bytes=-5", "bytes=0-1,4-5", "items=0-1").forEach { range ->
             val response = request("GET", "audio/theme.ogg", mapOf("Range" to range))
@@ -211,6 +272,69 @@ class GameOriginResponderTest {
 
         assertEquals(404, response.statusCode)
         assertTrue(ignored.isEmpty())
+    }
+
+    @Test
+    fun missingImagesReturnTransparentPixelWhenIgnored() {
+        assertEquals(404, request("GET", "img/missing.png").statusCode)
+        val ignored = mutableListOf<Pair<String, String>>()
+        responder = GameOriginResponder(
+            HOST,
+            SESSION,
+            GameFileSystem(GameFileIndex.build(root)),
+            ignoreMissingFiles = true,
+            onMissingFileIgnored = { path, mimeType -> ignored += path to mimeType },
+        )
+
+        val png = request("GET", "img/missing.png")
+        val bytes = png.body.readBytes()
+        assertEquals(200, png.statusCode)
+        assertEquals("image/png", png.mimeType)
+        assertEquals(bytes.size.toString(), png.headers["Content-Length"])
+        assertArrayEquals(
+            byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a),
+            bytes.copyOfRange(0, 8),
+        )
+        assertArrayEquals(
+            byteArrayOf(0, 0, 0, 1, 0, 0, 0, 1, 8, 6),
+            bytes.copyOfRange(16, 26),
+        )
+        val idatType = (0..bytes.size - 4).first { index ->
+            bytes.copyOfRange(index, index + 4).contentEquals("IDAT".toByteArray())
+        }
+        val idatLength = (0..3).fold(0) { length, offset ->
+            (length shl 8) or (bytes[idatType - 4 + offset].toInt() and 0xff)
+        }
+        val inflated = ByteArray(5)
+        val inflater = Inflater()
+        try {
+            inflater.setInput(bytes, idatType + 4, idatLength)
+            assertEquals(5, inflater.inflate(inflated))
+        } finally {
+            inflater.end()
+        }
+        assertArrayEquals(ByteArray(5), inflated)
+
+        val jpeg = request("GET", "img/missing.jpg")
+        assertEquals(200, jpeg.statusCode)
+        assertEquals("image/png", jpeg.mimeType)
+        assertArrayEquals(bytes, jpeg.body.readBytes())
+
+        val head = request("HEAD", "img/missing.png")
+        assertEquals(200, head.statusCode)
+        assertEquals(bytes.size.toString(), head.headers["Content-Length"])
+        assertEquals(-1, head.body.read())
+
+        assertEquals(404, request("GET", "img/missing.png_").statusCode)
+        assertEquals(404, request("GET", "img/missing.rpgmvp").statusCode)
+        assertEquals(
+            listOf(
+                "img/missing.png" to "image/png",
+                "img/missing.jpg" to "image/jpeg",
+                "img/missing.png" to "image/png",
+            ),
+            ignored,
+        )
     }
 
     @Test

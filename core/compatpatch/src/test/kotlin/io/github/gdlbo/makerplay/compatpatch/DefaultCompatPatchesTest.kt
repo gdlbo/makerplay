@@ -83,6 +83,14 @@ class DefaultCompatPatchesTest {
             """.trimIndent(),
             expected = """new (typeof FontFaceObserver !== "undefined" ? FontFaceObserver :""",
         ),
+        "vorbis-decoder-worker-stub" to Case(
+            path = "js/libs/vorbisdecoder.js",
+            source = """
+                var decoderWorker = new Worker("js/libs/vorbisdecoder-worker.js");
+                decoderWorker.postMessage({ type: "decode" });
+            """.trimIndent(),
+            expected = "var decoderWorker = (function () {",
+        ),
         "fossil-first-plugin-block" to Case(
             path = "js/plugins/FOSSIL.js",
             source = """
@@ -251,6 +259,102 @@ class DefaultCompatPatchesTest {
             } finally {
                 file.delete()
             }
+        }
+    }
+
+    @Test
+    fun vorbisWorkerConstructionVariantsAreStubbedOnce() {
+        val variants = listOf(
+            """var w = new Worker("vorbis-worker.js");""",
+            """var w = new window.Worker(workerUrl);""",
+            "var w = new  self . Worker\n    (URL.createObjectURL(new Blob([source])));",
+            """var w = new globalThis.Worker(new URL("w.js", document.baseURI), { type: "module" });""",
+        )
+        for (source in variants) {
+            val result = PatchTable.default.apply("www/js/libs/vorbisdecoder.js", source)
+            assertEquals(
+                "variant not stubbed: $source -> ${result.text}",
+                listOf(AppliedPatch("vorbis-decoder-worker-stub", 1)),
+                result.applied,
+            )
+            assertFalse(result.text.contains("new Worker"))
+            assertFalse(result.text.contains("new window.Worker"))
+            assertTrue(result.text.contains("addEventListener"))
+            assertTrue(result.text.contains("removeEventListener"))
+            assertTrue(result.text.contains("terminate"))
+        }
+
+        val two = PatchTable.default.apply(
+            "js/libs/vorbisdecoder.js",
+            """var a = new Worker("a.js"); var b = new Worker("b.js");""",
+        )
+        assertEquals(
+            listOf(AppliedPatch("vorbis-decoder-worker-stub", 1)),
+            two.applied,
+        )
+        assertTrue(two.text.contains("""var b = new Worker("b.js");"""))
+
+        val elsewhere = PatchTable.default.apply(
+            "js/plugins/vorbisdecoder.js",
+            """var w = new Worker("vorbis-worker.js");""",
+        )
+        assertFalse(elsewhere.changed)
+    }
+
+    @Test
+    fun vorbisWorkerStubAnswersDecodeWithEmptyResult() {
+        val node = runCatching {
+            ProcessBuilder("node", "--version").redirectErrorStream(true).start()
+        }.getOrNull()
+        assumeTrue("node is not available for stub checks", node != null)
+        node!!.inputStream.readBytes()
+        assumeTrue("node is not available for stub checks", node.waitFor() == 0)
+
+        val patched = PatchTable.default.apply(
+            "js/libs/vorbisdecoder.js",
+            """var worker = new Worker("vorbis-worker.js");""",
+        ).text
+        val harness = patched + """
+            var assert = require("assert");
+            var received = [];
+            function listener(event) { received.push(event.data); }
+            worker.addEventListener("message", listener);
+            worker.postMessage({ type: "init" });
+            worker.postMessage({ type: "decode", id: 7 });
+            worker.decode().then(function (result) {
+                assert.deepStrictEqual(result.channels, []);
+                assert.strictEqual(result.buffer, null);
+            });
+            setTimeout(function () {
+                assert.strictEqual(received.length, 1);
+                assert.strictEqual(received[0].id, 7);
+                assert.deepStrictEqual(received[0].channels, []);
+                assert.strictEqual(received[0].sampleRate, 0);
+                worker.removeEventListener("message", listener);
+                var viaProperty = null;
+                worker.onmessage = function (event) { viaProperty = event.data; };
+                worker.postMessage(new ArrayBuffer(4));
+                setTimeout(function () {
+                    assert.strictEqual(received.length, 1);
+                    assert.deepStrictEqual(viaProperty.channels, []);
+                    worker.terminate();
+                    worker.postMessage({ type: "decode" });
+                    setTimeout(function () {
+                        assert.strictEqual(received.length, 1);
+                    }, 10);
+                }, 10);
+            }, 10);
+        """.trimIndent()
+        val file = Files.createTempFile("compat-patch-vorbis-stub", ".js").toFile()
+        try {
+            file.writeText(harness)
+            val process = ProcessBuilder("node", file.absolutePath)
+                .redirectErrorStream(true)
+                .start()
+            val output = process.inputStream.bufferedReader().readText()
+            assertEquals("vorbis stub harness failed:\n$output\n$harness", 0, process.waitFor())
+        } finally {
+            file.delete()
         }
     }
 

@@ -359,15 +359,8 @@ class GameOriginResponder(
     }
 
     private fun logicalPath(url: String): String? {
-        val uri = runCatching { URI(url) }.getOrNull() ?: return null
-        if (
-            !uri.scheme.equals("https", ignoreCase = true) ||
-            !uri.host.equals(host, ignoreCase = true) ||
-            uri.userInfo != null ||
-            (uri.port != -1 && uri.port != 443)
-        ) return null
         val prefix = "/session/$sessionId/asset/"
-        val rawPath = uri.rawPath ?: return null
+        val rawPath = rawPath(url) ?: return null
         if (!rawPath.startsWith(prefix)) return null
         val encodedPath = rawPath.removePrefix(prefix)
         val decoded = decodePath(encodedPath)?.takeIf { value ->
@@ -376,12 +369,49 @@ class GameOriginResponder(
         return runCatching { GamePath.parse(decoded).value }.getOrNull()
     }
 
+    private fun rawPath(url: String): String? {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return fallbackRawPath(url)
+        if (
+            !uri.scheme.equals("https", ignoreCase = true) ||
+            !uri.host.equals(host, ignoreCase = true) ||
+            uri.userInfo != null ||
+            (uri.port != -1 && uri.port != 443)
+        ) return null
+        return uri.rawPath
+    }
+
+    // File names with a literal space, brackets or "%(" are not valid URIs, so
+    // URI parsing rejects the whole request. Split such URLs by hand instead,
+    // keeping the same scheme, host, port and userinfo checks.
+    private fun fallbackRawPath(url: String): String? {
+        val schemeEnd = url.indexOf("://")
+        if (schemeEnd <= 0) return null
+        if (!url.substring(0, schemeEnd).equals("https", ignoreCase = true)) return null
+        val authorityStart = schemeEnd + 3
+        val pathStart = url.indexOf('/', authorityStart)
+        if (pathStart < 0) return null
+        val authority = url.substring(authorityStart, pathStart)
+        if ('@' in authority) return null
+        if (
+            !authority.equals(host, ignoreCase = true) &&
+            !authority.equals("$host:443", ignoreCase = true)
+        ) return null
+        val rest = url.substring(pathStart)
+        val queryOrFragment = rest.indexOfFirst { it == '?' || it == '#' }
+        return if (queryOrFragment >= 0) rest.substring(0, queryOrFragment) else rest
+    }
+
     private fun decodePath(value: String): String? {
         val bytes = ByteArrayOutputStream(value.length)
         var index = 0
         while (index < value.length) {
             val char = value[index]
             when {
+                char == '%' && index + 1 < value.length && value[index + 1] == '(' -> {
+                    bytes.write('%'.code)
+                    index++
+                }
+
                 char == '%' -> {
                     if (index + 2 >= value.length) return null
                     val high = value[index + 1].digitToIntOrNull(16) ?: return null
@@ -390,7 +420,7 @@ class GameOriginResponder(
                     index += 3
                 }
 
-                char.code in 0x21..0x7e -> {
+                char.code in 0x20..0x7e -> {
                     bytes.write(char.code)
                     index++
                 }
@@ -443,6 +473,20 @@ class GameOriginResponder(
                 mimeType = mimeType,
                 headers = mapOf("Content-Length" to jsonPlaceholder.size.toString()),
                 body = if (method == "HEAD") EMPTY_BODY else ByteArrayInputStream(jsonPlaceholder),
+            )
+        }
+        // An empty body fails image decoding; a transparent pixel loads cleanly.
+        if (mimeType.startsWith("image/")) {
+            return OriginResponse(
+                statusCode = 200,
+                reasonPhrase = "OK",
+                mimeType = "image/png",
+                headers = mapOf("Content-Length" to TRANSPARENT_PIXEL_PNG.size.toString()),
+                body = if (method == "HEAD") {
+                    EMPTY_BODY
+                } else {
+                    ByteArrayInputStream(TRANSPARENT_PIXEL_PNG)
+                },
             )
         }
         return OriginResponse(
@@ -524,6 +568,17 @@ class GameOriginResponder(
             ".m4a_",
         )
         val MAP_OBJECT_JSON = Regex("map\\d+\\.json")
+        val TRANSPARENT_PIXEL_PNG = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+            0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4.toByte(), 0x89.toByte(),
+            0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54,
+            0x78, 0xda.toByte(), 0x63, 0x60, 0x00, 0x02, 0x00, 0x00,
+            0x05, 0x00, 0x01, 0xe9.toByte(), 0xfa.toByte(), 0xdc.toByte(), 0xd8.toByte(),
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+            0xae.toByte(), 0x42, 0x60, 0x82.toByte(),
+        )
         val EMPTY_BODY = ByteArrayInputStream(ByteArray(0))
         const val IMAGE_PREFIX_BYTES = 128 * 1024
     }

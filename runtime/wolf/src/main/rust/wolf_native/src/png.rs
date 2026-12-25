@@ -2,8 +2,9 @@
 //!
 //! The deployment ships only PNG (map chips, autotile sheets, chara chips,
 //! pictures), so this covers the PNG subset those files actually use: 8-bit
-//! greyscale / RGB / palette / greyscale+alpha / RGBA, with all five filter types
-//! and Adam7 interlacing rejected rather than mis-decoded.
+//! greyscale / RGB / palette / greyscale+alpha / RGBA plus 1/2/4-bit packed
+//! greyscale and palette, with all five filter types and Adam7 interlacing
+//! rejected rather than mis-decoded.
 //!
 //! Deliberately strict. A silently wrong decode would surface as wrong colours on
 //! screen, which is far harder to diagnose than a hard failure, so anything
@@ -262,9 +263,6 @@ pub fn decode(data: &[u8]) -> Result<Image> {
     if !seen_end && idat.is_empty() {
         return err("PNG has no image data");
     }
-    if depth != 8 {
-        return err(format!("unsupported PNG bit depth {depth} (only 8)"));
-    }
     let channels: usize = match colour {
         0 => 1, // greyscale
         2 => 3, // RGB
@@ -273,13 +271,27 @@ pub fn decode(data: &[u8]) -> Result<Image> {
         6 => 4, // RGBA
         other => return err(format!("unsupported PNG colour type {other}")),
     };
+    let packed = match depth {
+        8 => false,
+        1 | 2 | 4 if colour == 0 || colour == 3 => true,
+        _ => {
+            return err(format!(
+                "unsupported PNG bit depth {depth} for colour type {colour}"
+            ))
+        }
+    };
 
     let mut raw = Vec::new();
     ZlibDecoder::new(&idat[..])
         .read_to_end(&mut raw)
         .map_err(|e| PngError(format!("PNG inflate failed: {e}")))?;
 
-    let stride = width as usize * channels;
+    let stride = if packed {
+        (width as usize * depth as usize).div_ceil(8)
+    } else {
+        width as usize * channels
+    };
+    let bpp = if packed { 1 } else { channels };
     let expected = (stride + 1) * height as usize;
     if raw.len() < expected {
         return err(format!(
@@ -299,8 +311,8 @@ pub fn decode(data: &[u8]) -> Result<Image> {
         match filter {
             0 => {}
             1 => {
-                for i in channels..stride {
-                    line[i] = line[i].wrapping_add(line[i - channels]);
+                for i in bpp..stride {
+                    line[i] = line[i].wrapping_add(line[i - bpp]);
                 }
             }
             2 => {
@@ -310,16 +322,16 @@ pub fn decode(data: &[u8]) -> Result<Image> {
             }
             3 => {
                 for i in 0..stride {
-                    let left = if i >= channels { line[i - channels] as u32 } else { 0 };
+                    let left = if i >= bpp { line[i - bpp] as u32 } else { 0 };
                     let up = prev[i] as u32;
                     line[i] = line[i].wrapping_add(((left + up) / 2) as u8);
                 }
             }
             4 => {
                 for i in 0..stride {
-                    let a = if i >= channels { line[i - channels] as i32 } else { 0 };
+                    let a = if i >= bpp { line[i - bpp] as i32 } else { 0 };
                     let b = prev[i] as i32;
-                    let c = if i >= channels { prev[i - channels] as i32 } else { 0 };
+                    let c = if i >= bpp { prev[i - bpp] as i32 } else { 0 };
                     let p = a + b - c;
                     let pa = (p - a).abs();
                     let pb = (p - b).abs();
@@ -340,6 +352,21 @@ pub fn decode(data: &[u8]) -> Result<Image> {
         lines.push(line);
     }
 
+    let sample = |line: &[u8], x: usize| -> u8 {
+        if !packed {
+            return line[x];
+        }
+        let bit = x * depth as usize;
+        let shift = 8 - depth as usize - (bit % 8);
+        (line[bit / 8] >> shift) & (((1u16 << depth) - 1) as u8)
+    };
+    let grey_scale: u8 = match depth {
+        1 => 255,
+        2 => 85,
+        4 => 17,
+        _ => 1,
+    };
+
     let mut image = Image::new(width, height);
     for y in 0..height as usize {
         let line = &lines[y];
@@ -347,12 +374,12 @@ pub fn decode(data: &[u8]) -> Result<Image> {
             let di = (y * width as usize + x) * 4;
             let (r, g, b, a) = match colour {
                 0 => {
-                    let v = line[x];
+                    let v = sample(line, x) * grey_scale;
                     (v, v, v, 255)
                 }
                 2 => (line[x * 3], line[x * 3 + 1], line[x * 3 + 2], 255),
                 3 => {
-                    let idx = line[x] as usize;
+                    let idx = sample(line, x) as usize;
                     let rgb = palette.get(idx).copied().unwrap_or([0, 0, 0]);
                     let alpha = trns
                         .as_ref()
@@ -392,13 +419,29 @@ mod tests {
         rows: &[Vec<u8>],
         palette: Option<&[[u8; 3]]>,
     ) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for row in rows {
+            raw.push(0);
+            raw.extend_from_slice(row);
+        }
+        build_png_raw(width, height, 8, colour, &raw, palette)
+    }
+
+    fn build_png_raw(
+        width: u32,
+        height: u32,
+        depth: u8,
+        colour: u8,
+        raw: &[u8],
+        palette: Option<&[[u8; 3]]>,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&SIGNATURE);
 
         let mut ihdr = Vec::new();
         ihdr.extend_from_slice(&width.to_be_bytes());
         ihdr.extend_from_slice(&height.to_be_bytes());
-        ihdr.push(8); // depth
+        ihdr.push(depth);
         ihdr.push(colour);
         ihdr.push(0); // compression
         ihdr.push(0); // filter
@@ -413,14 +456,8 @@ mod tests {
             push_chunk(&mut out, b"PLTE", &body);
         }
 
-        // Filter byte 0 then the row.
-        let mut raw = Vec::new();
-        for row in rows {
-            raw.push(0);
-            raw.extend_from_slice(row);
-        }
         let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        std::io::Write::write_all(&mut enc, &raw).unwrap();
+        std::io::Write::write_all(&mut enc, raw).unwrap();
         let compressed = enc.finish().unwrap();
         push_chunk(&mut out, b"IDAT", &compressed);
         push_chunk(&mut out, b"IEND", &[]);
@@ -487,6 +524,87 @@ mod tests {
         let img = decode(&png).unwrap();
         assert_eq!(img.pixel(0, 0), [100, 100, 100, 255]);
         assert_eq!(img.pixel(1, 0), [50, 50, 50, 0]);
+    }
+
+    #[test]
+    fn decodes_packed_greyscale_below_8_bit() {
+        let one = decode(&build_png_raw(
+            10,
+            1,
+            1,
+            0,
+            &[0, 0b1011_0010, 0b1100_0000],
+            None,
+        ))
+        .unwrap();
+        let row: Vec<u8> = (0..10).map(|x| one.pixel(x, 0)[0]).collect();
+        assert_eq!(row, vec![255, 0, 255, 255, 0, 0, 255, 0, 255, 255]);
+
+        let two = decode(&build_png_raw(5, 1, 2, 0, &[0, 0x1B, 0x80], None)).unwrap();
+        let row: Vec<u8> = (0..5).map(|x| two.pixel(x, 0)[0]).collect();
+        assert_eq!(row, vec![0, 85, 170, 255, 170]);
+
+        let four = decode(&build_png_raw(3, 1, 4, 0, &[0, 0x08, 0xF0], None)).unwrap();
+        let row: Vec<u8> = (0..3).map(|x| four.pixel(x, 0)[0]).collect();
+        assert_eq!(row, vec![0, 136, 255]);
+        assert_eq!(four.pixel(2, 0), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn decodes_packed_palette_below_8_bit() {
+        let palette = [[10u8, 20, 30], [40, 50, 60], [70, 80, 90], [100, 110, 120]];
+
+        let one = decode(&build_png_raw(
+            10,
+            1,
+            1,
+            3,
+            &[0, 0b1011_0010, 0b1100_0000],
+            Some(&palette),
+        ))
+        .unwrap();
+        assert_eq!(one.pixel(0, 0), [40, 50, 60, 255]);
+        assert_eq!(one.pixel(1, 0), [10, 20, 30, 255]);
+        assert_eq!(one.pixel(9, 0), [40, 50, 60, 255]);
+
+        let two = decode(&build_png_raw(5, 1, 2, 3, &[0, 0xE4, 0xC0], Some(&palette))).unwrap();
+        assert_eq!(two.pixel(0, 0), [100, 110, 120, 255]);
+        assert_eq!(two.pixel(1, 0), [70, 80, 90, 255]);
+        assert_eq!(two.pixel(2, 0), [40, 50, 60, 255]);
+        assert_eq!(two.pixel(3, 0), [10, 20, 30, 255]);
+        assert_eq!(two.pixel(4, 0), [100, 110, 120, 255]);
+
+        let four = decode(&build_png_raw(3, 1, 4, 3, &[0, 0x20, 0x10], Some(&palette))).unwrap();
+        assert_eq!(four.pixel(0, 0), [70, 80, 90, 255]);
+        assert_eq!(four.pixel(1, 0), [10, 20, 30, 255]);
+        assert_eq!(four.pixel(2, 0), [40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn packed_rows_use_a_one_byte_filter_offset() {
+        let sub = decode(&build_png_raw(5, 1, 4, 0, &[1, 0x12, 0x22, 0x1C], None)).unwrap();
+        let row: Vec<u8> = (0..5).map(|x| sub.pixel(x, 0)[0]).collect();
+        assert_eq!(row, vec![17, 34, 51, 68, 85]);
+
+        let paeth = decode(&build_png_raw(
+            5,
+            2,
+            2,
+            0,
+            &[0, 0x1B, 0x40, 4, 0xC9, 0x9C],
+            None,
+        ))
+        .unwrap();
+        let row: Vec<u8> = (0..5).map(|x| paeth.pixel(x, 1)[0]).collect();
+        assert_eq!(row, vec![255, 170, 85, 0, 170]);
+    }
+
+    #[test]
+    fn rejects_packed_depth_for_colour_types_without_it() {
+        let error = decode(&build_png_raw(1, 1, 4, 2, &[0, 0], None))
+            .unwrap_err()
+            .0;
+        assert!(error.contains("bit depth"), "got: {error}");
     }
 
     #[test]

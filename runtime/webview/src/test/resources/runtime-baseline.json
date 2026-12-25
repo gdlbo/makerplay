@@ -30,7 +30,7 @@
     "steamCompatibility": true,
     "limitWorkerCount": false,
     "performanceOptimization": true,
-    "cheatBridge": true,
+    "cheatBridge": false,
     "diagnosticsBridge": true
   }
 }
