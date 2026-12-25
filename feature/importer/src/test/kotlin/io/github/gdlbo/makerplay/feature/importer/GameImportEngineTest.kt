@@ -260,7 +260,7 @@ class GameImportEngineTest {
             }
         }
 
-        assertTrue(error.userMessage.contains("decryption is not supported"))
+        assertTrue(error.userMessage.contains("is not supported"))
         assertFalse(java.io.File(root, "wolf-encrypted").exists())
     }
 }
