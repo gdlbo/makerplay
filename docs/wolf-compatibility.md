@@ -97,8 +97,8 @@ Runtime (`runtime/wolf`):
 - BGM/SE playback for Ogg/Vorbis, WAV, and MP3 audio, loose or inside
   `.wolf` archives
 - MIDI BGM/SE rendered by a built-in Rust synth (no soundfont, so timbre
-  differs from the Windows GS synth; pitch bend and channel controls are
-  captured at note-on)
+  differs from the Windows GS synth; pitch bend, modulation, volume,
+  expression and pan apply continuously over each note)
 - MakerPlay's own save format in the per-game sandbox; official WOLF save
   files are not a compatibility target yet
 
