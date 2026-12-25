@@ -93,6 +93,7 @@ import io.github.gdlbo.makerplay.runtime.api.CheatFlags
 import io.github.gdlbo.makerplay.runtime.api.CheatInventoryKind
 import io.github.gdlbo.makerplay.runtime.api.CheatOperation
 import io.github.gdlbo.makerplay.runtime.api.CheatResource
+import io.github.gdlbo.makerplay.runtime.api.CheatScene
 import io.github.gdlbo.makerplay.runtime.api.RecoveryTarget
 import kotlin.math.abs
 import androidx.compose.foundation.lazy.items as lazyItems
@@ -480,6 +481,12 @@ private fun BoostTab(
                         checked = flags.oneHitKill,
                         onCheckedChange = { onFlagsChanged(flags.copy(oneHitKill = it)) },
                     )
+                    CompactToggle(
+                        title = stringResource(R.string.infinite_items),
+                        description = stringResource(R.string.infinite_items_description),
+                        checked = flags.infiniteItems,
+                        onCheckedChange = { onFlagsChanged(flags.copy(infiniteItems = it)) },
+                    )
                 }
             }
             Row(
@@ -541,6 +548,12 @@ private fun BoostTab(
                 description = stringResource(R.string.one_hit_kill_description),
                 checked = flags.oneHitKill,
                 onCheckedChange = { onFlagsChanged(flags.copy(oneHitKill = it)) },
+            )
+            CompactToggle(
+                title = stringResource(R.string.infinite_items),
+                description = stringResource(R.string.infinite_items_description),
+                checked = flags.infiniteItems,
+                onCheckedChange = { onFlagsChanged(flags.copy(infiniteItems = it)) },
             )
             SpeedControl(
                 title = stringResource(R.string.game_speed),
@@ -785,6 +798,29 @@ private fun ActorCard(actor: CheatActorEntry, onOperation: (CheatOperation) -> U
                     modifier = Modifier.weight(1f),
                 ) {
                     onOperation(CheatOperation.AddExperience(actor.id, 1_000))
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                MiniActionPill(
+                    label = stringResource(R.string.cheat_level_99),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    onOperation(CheatOperation.SetLevel(actor.id, 99))
+                }
+                MiniActionPill(
+                    label = stringResource(R.string.cheat_learn_all_skills),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    onOperation(CheatOperation.LearnAllSkills(actor.id))
+                }
+                MiniActionPill(
+                    label = stringResource(R.string.cheat_remove_from_party),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    onOperation(CheatOperation.ChangePartyMember(actor.id, add = false))
                 }
             }
         }
@@ -1244,6 +1280,7 @@ private fun WorldTab(
     }
     var paramIdText by remember { mutableStateOf("0") }
     var amountText by remember { mutableStateOf("10") }
+    var commonEventText by remember { mutableStateOf("1") }
 
     val mapId = mapIdText.toIntOrNull()?.takeIf { it in 1..9999 }
     val mapX = mapXText.toIntOrNull()?.takeIf { it in 0..9999 }
@@ -1251,6 +1288,7 @@ private fun WorldTab(
     val actorId = actorIdText.toIntOrNull()?.takeIf { it in 1..9999 }
     val paramId = paramIdText.toIntOrNull()?.takeIf { it in 0..7 }
     val amount = amountText.toIntOrNull()?.takeIf { it in -1_000_000_000..1_000_000_000 }
+    val commonEventId = commonEventText.toIntOrNull()?.takeIf { it in 1..9999 }
 
     var activeNumber by remember { mutableStateOf<Int?>(null) }
     var systemNumberKeyboard by remember { mutableStateOf(false) }
@@ -1276,6 +1314,7 @@ private fun WorldTab(
             5 -> amountText = next.filterIndexed { i, char ->
                 char.isDigit() || (char == '-' && i == 0)
             }.take(11)
+            6 -> commonEventText = next.filter(Char::isDigit).take(4)
         }
     }
 
@@ -1286,6 +1325,7 @@ private fun WorldTab(
         3 -> actorIdText
         4 -> paramIdText
         5 -> amountText
+        6 -> commonEventText
         else -> ""
     }
 
@@ -1314,6 +1354,70 @@ private fun WorldTab(
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        MiniActionPill(
+                            label = stringResource(R.string.cheat_open_save),
+                            highlighted = true,
+                            modifier = Modifier.weight(1f),
+                        ) { onOperation(CheatOperation.OpenScene(CheatScene.SAVE)) }
+                        MiniActionPill(
+                            label = stringResource(R.string.cheat_open_load),
+                            modifier = Modifier.weight(1f),
+                        ) { onOperation(CheatOperation.OpenScene(CheatScene.LOAD)) }
+                        MiniActionPill(
+                            label = stringResource(R.string.cheat_open_menu),
+                            modifier = Modifier.weight(1f),
+                        ) { onOperation(CheatOperation.OpenScene(CheatScene.MENU)) }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        NumberValueField(
+                            value = commonEventText,
+                            onValueChange = { editNumber(6, it) },
+                            placeholder = stringResource(R.string.cheat_common_event_id),
+                            selected = activeNumber == 6,
+                            systemKeyboard = systemNumberKeyboard && activeNumber == 6,
+                            onSelect = { selectNumber(6) },
+                            onToggleSystemKeyboard = {
+                                activeNumber = 6
+                                systemNumberKeyboard = !systemNumberKeyboard
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        MiniActionPill(
+                            label = stringResource(R.string.cheat_run_common_event),
+                            enabled = commonEventId != null,
+                        ) {
+                            commonEventId?.let {
+                                onOperation(CheatOperation.RunCommonEvent(it))
+                            }
+                        }
+                        MiniActionPill(
+                            label = stringResource(R.string.cheat_add_to_party),
+                            enabled = actorId != null,
+                        ) {
+                            actorId?.let {
+                                onOperation(CheatOperation.ChangePartyMember(it, add = true))
+                            }
+                        }
+                    }
+                }
+            }
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 shape = RoundedCornerShape(12.dp),

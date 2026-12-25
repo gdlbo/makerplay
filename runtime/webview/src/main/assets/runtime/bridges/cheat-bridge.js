@@ -12,6 +12,7 @@
     holdToSkipDialog: true,
     noEncounters: false,
     oneHitKill: false,
+    infiniteItems: false,
     pending: [],
     forcedMutationDepth: 0,
     savedPositions: [null, null, null],
@@ -39,6 +40,7 @@
         state.noClip ||
         state.noEncounters ||
         state.oneHitKill ||
+        state.infiniteItems ||
         state.holdToSkipDialog;
       if (state.pending.length === 0 && !flagsActive && (hooksReady || idleAttempts >= 200)) {
         clearInterval(flushTimer);
@@ -269,6 +271,24 @@
     }
     return battlerReady;
   };
+  const installPartyHooks = () => {
+    if (!globalThis.Game_Party || !Game_Party.prototype) return false;
+    const proto = Game_Party.prototype;
+    if (typeof proto.consumeItem !== "function") return false;
+    const original = proto.consumeItem;
+    if (proto.__makerplayCheatConsumeItem !== original) {
+      const wrapper = function (item) {
+        if (state.infiniteItems) return;
+        return original.call(this, item);
+      };
+      proto.consumeItem = wrapper;
+      Object.defineProperty(proto, "__makerplayCheatConsumeItem", {
+        value: wrapper,
+        writable: true,
+      });
+    }
+    return true;
+  };
   const installPlayerHooks = () => {
     if (!globalThis.Game_Player || !Game_Player.prototype) return false;
     const proto = Game_Player.prototype;
@@ -461,10 +481,12 @@
     const playerReady = installPlayerHooks();
     installGameSpeedHooks();
     installDialogHooks();
+    installPartyHooks();
     return battlerReady && playerReady;
   };
   const maintainPlayerFlags = () => {
-    if (state.noClip && globalThis.$gamePlayer && $gamePlayer._through !== true) {
+    if (!globalThis.$gamePlayer) return;
+    if (state.noClip && $gamePlayer._through !== true) {
       $gamePlayer._through = true;
     }
   };
@@ -839,6 +861,7 @@
       state.holdToSkipDialog = payload.holdToSkipDialog === true;
       state.noEncounters = payload.noEncounters === true;
       state.oneHitKill = payload.oneHitKill === true;
+      state.infiniteItems = payload.infiniteItems === true;
       if (globalThis.$gamePlayer) $gamePlayer._through = state.noClip;
       install();
       scheduleFlush();
@@ -1031,6 +1054,74 @@
     if (payload.op === "defeat") {
       if (!defeat(payload.target)) queue(payload);
       else sendCatalog();
+    }
+    if (payload.op === "level") {
+      const actor =
+        globalThis.$gameActors && typeof $gameActors.actor === "function" && boundedId(payload.actorId)
+          ? $gameActors.actor(payload.actorId)
+          : null;
+      if (!actor || typeof actor.changeLevel !== "function") {
+        queue(payload);
+        return;
+      }
+      if (Number.isInteger(payload.level) && payload.level >= 1 && payload.level <= 999) {
+        forceMutation(() => actor.changeLevel(payload.level, false));
+        sendCatalog();
+      }
+    }
+    if (payload.op === "learnAllSkills") {
+      const actor =
+        globalThis.$gameActors && typeof $gameActors.actor === "function" && boundedId(payload.actorId)
+          ? $gameActors.actor(payload.actorId)
+          : null;
+      if (!actor || typeof actor.learnSkill !== "function" || !Array.isArray(globalThis.$dataSkills)) {
+        queue(payload);
+        return;
+      }
+      $dataSkills.forEach(skill => {
+        if (skill && boundedId(skill.id)) actor.learnSkill(skill.id);
+      });
+      sendCatalog();
+    }
+    if (payload.op === "partyMember") {
+      if (
+        !globalThis.$gameParty ||
+        typeof $gameParty.addActor !== "function" ||
+        typeof $gameParty.removeActor !== "function" ||
+        !boundedId(payload.actorId)
+      ) {
+        queue(payload);
+        return;
+      }
+      if (payload.add === true) $gameParty.addActor(payload.actorId);
+      else $gameParty.removeActor(payload.actorId);
+      sendCatalog();
+    }
+    if (payload.op === "openScene") {
+      const scenes = {
+        save: globalThis.Scene_Save,
+        load: globalThis.Scene_Load,
+        menu: globalThis.Scene_Menu,
+      };
+      const scene = scenes[payload.scene];
+      if (!scene || !globalThis.SceneManager || typeof SceneManager.push !== "function") {
+        queue(payload);
+        return;
+      }
+      // Save-anywhere: Scene_Save itself does not check isSaveEnabled,
+      // only the menu entry does, so pushing it directly always works.
+      SceneManager.push(scene);
+    }
+    if (payload.op === "commonEvent") {
+      if (
+        !globalThis.$gameTemp ||
+        typeof $gameTemp.reserveCommonEvent !== "function" ||
+        !boundedId(payload.id)
+      ) {
+        queue(payload);
+        return;
+      }
+      $gameTemp.reserveCommonEvent(payload.id);
     }
     if (payload.op === "defeatEnemies" && !defeat("enemies")) queue(payload);
   };

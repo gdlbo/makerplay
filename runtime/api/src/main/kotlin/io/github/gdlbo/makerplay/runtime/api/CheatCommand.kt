@@ -15,6 +15,7 @@ data class CheatFlags(
     val holdToSkipDialog: Boolean = true,
     val noEncounters: Boolean = false,
     val oneHitKill: Boolean = false,
+    val infiniteItems: Boolean = false,
 ) {
     fun toSetFlags(): CheatOperation.SetFlags = CheatOperation.SetFlags(
         godMode = godMode,
@@ -26,6 +27,7 @@ data class CheatFlags(
         holdToSkipDialog = holdToSkipDialog,
         noEncounters = noEncounters,
         oneHitKill = oneHitKill,
+        infiniteItems = infiniteItems,
     )
 }
 
@@ -77,6 +79,8 @@ enum class CheatInventoryKind { ITEM, WEAPON, ARMOR }
 
 enum class CheatActorStat { HP, MP, TP, EXP }
 
+enum class CheatScene { SAVE, LOAD, MENU }
+
 sealed interface CheatOperation {
     data class SetFlags(
         val godMode: Boolean,
@@ -88,6 +92,7 @@ sealed interface CheatOperation {
         val holdToSkipDialog: Boolean = true,
         val noEncounters: Boolean = false,
         val oneHitKill: Boolean = false,
+        val infiniteItems: Boolean = false,
     ) : CheatOperation
 
     data class AddGold(val amount: Int) : CheatOperation
@@ -125,6 +130,16 @@ sealed interface CheatOperation {
     data class SetHpToOne(val target: RecoveryTarget) : CheatOperation
 
     data class Defeat(val target: RecoveryTarget) : CheatOperation
+
+    data class SetLevel(val actorId: Int, val level: Int) : CheatOperation
+
+    data class LearnAllSkills(val actorId: Int) : CheatOperation
+
+    data class ChangePartyMember(val actorId: Int, val add: Boolean) : CheatOperation
+
+    data class OpenScene(val scene: CheatScene) : CheatOperation
+
+    data class RunCommonEvent(val id: Int) : CheatOperation
 
     data object RefreshCatalog : CheatOperation
 }

@@ -5,6 +5,7 @@ import io.github.gdlbo.makerplay.runtime.api.CheatCommand
 import io.github.gdlbo.makerplay.runtime.api.CheatInventoryKind
 import io.github.gdlbo.makerplay.runtime.api.CheatOperation
 import io.github.gdlbo.makerplay.runtime.api.CheatResource
+import io.github.gdlbo.makerplay.runtime.api.CheatScene
 import io.github.gdlbo.makerplay.runtime.api.RecoveryTarget
 import io.github.gdlbo.makerplay.runtime.webview.internal.bridge.RuntimeCheatBridge
 import org.junit.Assert.assertEquals
@@ -200,6 +201,54 @@ class RuntimeCheatBridgeTest {
                 session,
                 CheatCommand(14, CheatOperation.RecallPosition(1))
             ).contains("\"op\":\"recallPosition\"")
+        )
+
+        val newFlags = RuntimeCheatBridge.script(
+            session,
+            CheatCommand(
+                15,
+                CheatOperation.SetFlags(
+                    godMode = false,
+                    infiniteHp = false,
+                    infiniteMp = false,
+                    noEncounters = true,
+                    oneHitKill = true,
+                    infiniteItems = true,
+                ),
+            ),
+        )
+        assertTrue(newFlags.contains("\"noEncounters\":true"))
+        assertTrue(newFlags.contains("\"oneHitKill\":true"))
+        assertTrue(newFlags.contains("\"infiniteItems\":true"))
+        assertTrue(
+            RuntimeCheatBridge.script(
+                session,
+                CheatCommand(16, CheatOperation.SetLevel(2, 5000)),
+            ).contains("\"op\":\"level\",\"actorId\":2,\"level\":999"),
+        )
+        assertTrue(
+            RuntimeCheatBridge.script(
+                session,
+                CheatCommand(17, CheatOperation.LearnAllSkills(2)),
+            ).contains("\"op\":\"learnAllSkills\""),
+        )
+        assertTrue(
+            RuntimeCheatBridge.script(
+                session,
+                CheatCommand(18, CheatOperation.ChangePartyMember(3, add = true)),
+            ).contains("\"op\":\"partyMember\",\"actorId\":3,\"add\":true"),
+        )
+        assertTrue(
+            RuntimeCheatBridge.script(
+                session,
+                CheatCommand(19, CheatOperation.OpenScene(CheatScene.SAVE)),
+            ).contains("\"op\":\"openScene\",\"scene\":\"save\""),
+        )
+        assertTrue(
+            RuntimeCheatBridge.script(
+                session,
+                CheatCommand(20, CheatOperation.RunCommonEvent(7)),
+            ).contains("\"op\":\"commonEvent\",\"id\":7"),
         )
     }
 

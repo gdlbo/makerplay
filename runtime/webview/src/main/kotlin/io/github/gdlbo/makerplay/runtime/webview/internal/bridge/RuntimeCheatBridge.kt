@@ -13,6 +13,7 @@ import io.github.gdlbo.makerplay.runtime.api.CheatCommand
 import io.github.gdlbo.makerplay.runtime.api.CheatInventoryKind
 import io.github.gdlbo.makerplay.runtime.api.CheatOperation
 import io.github.gdlbo.makerplay.runtime.api.CheatResource
+import io.github.gdlbo.makerplay.runtime.api.CheatScene
 import io.github.gdlbo.makerplay.runtime.api.RecoveryTarget
 import io.github.gdlbo.makerplay.runtime.webview.internal.assets.renderRuntimeScript
 import kotlinx.serialization.json.Json
@@ -95,6 +96,7 @@ internal object RuntimeCheatBridge {
                     append(",\"holdToSkipDialog\":${operation.holdToSkipDialog}")
                     append(",\"noEncounters\":${operation.noEncounters}")
                     append(",\"oneHitKill\":${operation.oneHitKill}")
+                    append(",\"infiniteItems\":${operation.infiniteItems}")
                 }
             }
 
@@ -172,6 +174,31 @@ internal object RuntimeCheatBridge {
 
             is CheatOperation.Defeat ->
                 "\"op\":\"defeat\",\"target\":\"${operation.target.payloadName()}\""
+
+            is CheatOperation.SetLevel ->
+                "\"op\":\"level\",\"actorId\":${
+                    operation.actorId.coerceIn(1, 9999)
+                },\"level\":${operation.level.coerceIn(1, 999)}"
+
+            is CheatOperation.LearnAllSkills ->
+                "\"op\":\"learnAllSkills\",\"actorId\":${operation.actorId.coerceIn(1, 9999)}"
+
+            is CheatOperation.ChangePartyMember ->
+                "\"op\":\"partyMember\",\"actorId\":${
+                    operation.actorId.coerceIn(1, 9999)
+                },\"add\":${operation.add}"
+
+            is CheatOperation.OpenScene ->
+                "\"op\":\"openScene\",\"scene\":\"${
+                    when (operation.scene) {
+                        CheatScene.SAVE -> "save"
+                        CheatScene.LOAD -> "load"
+                        CheatScene.MENU -> "menu"
+                    }
+                }\""
+
+            is CheatOperation.RunCommonEvent ->
+                "\"op\":\"commonEvent\",\"id\":${operation.id.coerceIn(1, 9999)}"
 
             CheatOperation.RefreshCatalog -> "\"op\":\"catalog\""
         }

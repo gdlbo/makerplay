@@ -236,4 +236,19 @@
     <string name="controller_delete_confirm">Удалить</string>
     <string name="controller_position_x">Положение по горизонтали</string>
     <string name="controller_position_y">Положение по вертикали</string>
+    <string name="infinite_items">Бесконечные предметы</string>
+    <string name="infinite_items_description">Использование предмета не расходует его</string>
+    <string name="cheat_level_99">Уровень 99</string>
+    <string name="cheat_learn_all_skills">Выучить все навыки</string>
+    <string name="cheat_remove_from_party">Убрать из партии</string>
+    <string name="cheat_add_to_party">Добавить в партию</string>
+    <string name="cheat_open_save">Сохраниться везде</string>
+    <string name="cheat_open_load">Загрузить игру</string>
+    <string name="cheat_open_menu">Открыть меню</string>
+    <string name="cheat_common_event_id">ID общего события</string>
+    <string name="cheat_run_common_event">Запустить</string>
+    <string name="controller_preset_left_handed">Для левой руки</string>
+    <string name="controller_preset_minimal">Минимальный</string>
+    <string name="controller_preset_rpg_classic">RPG-классика</string>
+    <string name="controller_preset_opacity">Прозрачность</string>
 </resources>

@@ -237,4 +237,19 @@
     <string name="controller_delete_confirm">Delete</string>
     <string name="controller_position_x">Horizontal position</string>
     <string name="controller_position_y">Vertical position</string>
+    <string name="infinite_items">Infinite items</string>
+    <string name="infinite_items_description">Using an item does not consume it</string>
+    <string name="cheat_level_99">Level 99</string>
+    <string name="cheat_learn_all_skills">Learn all skills</string>
+    <string name="cheat_remove_from_party">Remove from party</string>
+    <string name="cheat_add_to_party">Add actor to party</string>
+    <string name="cheat_open_save">Save anywhere</string>
+    <string name="cheat_open_load">Load game</string>
+    <string name="cheat_open_menu">Open menu</string>
+    <string name="cheat_common_event_id">Common event ID</string>
+    <string name="cheat_run_common_event">Run event</string>
+    <string name="controller_preset_left_handed">Left-handed</string>
+    <string name="controller_preset_minimal">Minimal</string>
+    <string name="controller_preset_rpg_classic">RPG classic</string>
+    <string name="controller_preset_opacity">Opacity</string>
 </resources>
