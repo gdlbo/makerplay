@@ -193,6 +193,7 @@ class GameDatTest {
         assertTrue(dat.v3)
         assertEquals("Sample Game", dat.title)
         assertEquals("SECRET", dat.encryptionKey)
+        assertTrue(dat.encryptionKeyBytes.contentEquals("SECRET".toByteArray(Charsets.UTF_8)))
         assertEquals(1280, dat.screenWidth)
         assertEquals(720, dat.screenHeight)
         assertEquals(60, dat.fps)

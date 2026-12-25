@@ -29,11 +29,16 @@ class WolfArchiveGameDataSource(
     }
 
     private val rootPath: String = gameRoot.canonicalPath
-    private val keysUsed = mutableSetOf<String>()
+    private val keysUsed = mutableListOf<ByteArray>()
 
-    private val resolvedKey: String by lazy {
-        val key = archiveKey.ifEmpty { looseGameDatKey() ?: archiveGameDatKey() ?: "" }
-        keysUsed.add(key)
+    private fun trackKey(key: ByteArray) {
+        if (keysUsed.none { it.contentEquals(key) }) keysUsed.add(key)
+    }
+
+    private val resolvedKey: ByteArray by lazy {
+        val key = archiveKey.toByteArray(Charsets.UTF_8).takeIf { it.isNotEmpty() }
+            ?: looseGameDatKey() ?: archiveGameDatKey() ?: ByteArray(0)
+        trackKey(key)
         key
     }
 
@@ -41,22 +46,22 @@ class WolfArchiveGameDataSource(
         WolfArchiveNative.listPaths(rootPath, resolvedKey)
     }
 
-    private fun looseGameDatKey(): String? {
+    private fun looseGameDatKey(): ByteArray? {
         for (candidate in listOf("Game.dat", "Data/BasicData/Game.dat", "BasicData/Game.dat")) {
             val file = plainFile(candidate) ?: continue
-            val key = runCatching { GameDat.parse(file.readBytes()).encryptionKey }
+            val key = runCatching { GameDat.parse(file.readBytes()).encryptionKeyBytes }
                 .getOrNull()
-            if (!key.isNullOrEmpty()) return key
+            if (key != null && key.isNotEmpty()) return key
         }
         return null
     }
 
-    private fun archiveGameDatKey(): String? {
-        keysUsed.add("")
+    private fun archiveGameDatKey(): ByteArray? {
+        trackKey(ByteArray(0))
         for (candidate in listOf("Data/BasicData/Game.dat", "Game.dat", "BasicData/Game.dat")) {
-            val bytes = WolfArchiveNative.read(rootPath, "", candidate) ?: continue
-            val key = runCatching { GameDat.parse(bytes).encryptionKey }.getOrNull()
-            if (!key.isNullOrEmpty()) return key
+            val bytes = WolfArchiveNative.read(rootPath, ByteArray(0), candidate) ?: continue
+            val key = runCatching { GameDat.parse(bytes).encryptionKeyBytes }.getOrNull()
+            if (key != null && key.isNotEmpty()) return key
         }
         return null
     }
@@ -83,9 +88,9 @@ class WolfArchiveGameDataSource(
             WolfArchiveNative.read(rootPath, resolvedKey, candidate)?.let { return it }
         }
         if (resolvedKey.isNotEmpty()) {
-            keysUsed.add("")
+            trackKey(ByteArray(0))
             for (candidate in candidates) {
-                WolfArchiveNative.read(rootPath, "", candidate)?.let { return it }
+                WolfArchiveNative.read(rootPath, ByteArray(0), candidate)?.let { return it }
             }
         }
         val summaries = WolfArchiveNative.summaries(rootPath, resolvedKey)
