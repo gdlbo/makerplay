@@ -9,6 +9,7 @@ import io.github.gdlbo.makerplay.vfs.VfsOpenResult
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.io.SequenceInputStream
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -32,6 +33,7 @@ class GameOriginResponder(
     private val overlayAsset: ((String) -> OverlayAsset)? = null,
     private val prefetchLookup: ((String) -> ByteArray?)? = null,
     private val overlayMetadata: ((String) -> OverlayAsset)? = null,
+    private val bitmapDownscaler: BitmapDownscaler? = null,
 ) {
     init {
         require(HOST.matches(host)) { "Invalid runtime origin host" }
@@ -80,6 +82,9 @@ class GameOriginResponder(
         if (path.endsWith(".js", ignoreCase = true)) return null
         val asset = fileSystem.resolve(path) ?: return null
         val bytes = prefetchLookup?.invoke(path) ?: return null
+        bitmapDownscaler?.downscaleIfNeeded(path, asset.entityTag, bytes)?.let { image ->
+            return downscaledResponse(method, image, asset.entityTag)
+        }
         android.util.Log.i(
             "MakerPlay",
             "native.io op=origin-cache-hit path=$path bytes=${bytes.size}",
@@ -151,6 +156,9 @@ class GameOriginResponder(
         requestedRange: ByteRange?,
         opened: VfsOpenResult.Found,
     ): OriginResponse {
+        if (requestedRange == null) {
+            downscaledFound(method, path, opened)?.let { return it }
+        }
         val rewrittenStream: InputStream?
         val rewrittenLength: Long?
         when {
@@ -190,6 +198,117 @@ class GameOriginResponder(
             headers,
             body,
         )
+    }
+
+
+    /**
+     * Oversized whole-image bitmaps are shrunk before they reach the
+     * renderer, where a texture above the GPU limit would fail or evict
+     * everything else. Returns null to serve the original asset; the
+     * stream is only consumed when a response is returned.
+     */
+    private fun downscaledFound(
+        method: String,
+        path: String,
+        opened: VfsOpenResult.Found,
+    ): OriginResponse? {
+        val downscaler = bitmapDownscaler ?: return null
+        if (!BitmapDownscalePolicy.isEligiblePath(path)) return null
+        downscaler.cached(path, opened.asset.entityTag)?.let { image ->
+            opened.stream.close()
+            return downscaledResponse(method, image, opened.asset.entityTag)
+        }
+        val prefix = readPrefix(opened.stream, IMAGE_PREFIX_BYTES)
+        val header = ImageHeaderParser.parse(prefix)
+        val target = header
+            ?.takeIf { !it.animated }
+            ?.let { BitmapDownscalePolicy.targetDimensions(it.dimensions) }
+        if (target == null) {
+            val chained = SequenceInputStream(ByteArrayInputStream(prefix), opened.stream)
+            return originalResponse(method, opened, chained, opened.contentLength)
+        }
+        val rest = opened.stream.use { it.readBytes() }
+        val bytes = prefix + rest
+        if (bytes.size <= BitmapDownscalePolicy.MAX_SOURCE_BYTES) {
+            downscaler.downscaleIfNeeded(path, opened.asset.entityTag, bytes)?.let { image ->
+                return downscaledResponse(method, image, opened.asset.entityTag)
+            }
+        }
+        return originalResponse(
+            method,
+            opened,
+            ByteArrayInputStream(bytes),
+            bytes.size.toLong(),
+        )
+    }
+
+    private fun originalResponse(
+        method: String,
+        opened: VfsOpenResult.Found,
+        stream: InputStream,
+        length: Long,
+    ): OriginResponse {
+        val body = if (method == "HEAD") {
+            stream.close()
+            EMPTY_BODY
+        } else {
+            stream
+        }
+        return OriginResponse(
+            200,
+            "OK",
+            opened.asset.mimeType,
+            linkedMapOf(
+                "Accept-Ranges" to "bytes",
+                "Content-Length" to length.toString(),
+                "ETag" to opened.asset.entityTag,
+            ),
+            body,
+        )
+    }
+
+    private fun downscaledResponse(
+        method: String,
+        image: DownscaledImage,
+        entityTag: String,
+    ): OriginResponse {
+        // The JS side reads the original size from these headers (HEAD) and
+        // restores the logical bitmap size, so pictures keep their scale.
+        val headers = linkedMapOf(
+            "Content-Length" to image.bytes.size.toString(),
+            "ETag" to downscaledEntityTag(entityTag),
+            "X-MakerPlay-Original-Width" to image.original.width.toString(),
+            "X-MakerPlay-Original-Height" to image.original.height.toString(),
+            "X-MakerPlay-Downscaled-Width" to image.downscaled.width.toString(),
+            "X-MakerPlay-Downscaled-Height" to image.downscaled.height.toString(),
+        )
+        return OriginResponse(
+            200,
+            "OK",
+            image.mimeType,
+            headers,
+            if (method == "HEAD") EMPTY_BODY else ByteArrayInputStream(image.bytes),
+        )
+    }
+
+    private fun downscaledEntityTag(entityTag: String): String {
+        val suffix = "-ds${BitmapDownscalePolicy.MAX_DIMENSION}"
+        return if (entityTag.endsWith("\"")) {
+            entityTag.dropLast(1) + suffix + "\""
+        } else {
+            entityTag + suffix
+        }
+    }
+
+    private fun readPrefix(stream: InputStream, maxBytes: Int): ByteArray {
+        val buffer = ByteArray(maxBytes)
+        var total = 0
+        while (total < maxBytes) {
+            val read = stream.read(buffer, total, maxBytes - total)
+            if (read < 0) break
+            total += read
+        }
+        return buffer.copyOf(total)
     }
 
     /**
@@ -400,5 +519,6 @@ class GameOriginResponder(
         )
         val MAP_OBJECT_JSON = Regex("map\\d+\\.json")
         val EMPTY_BODY = ByteArrayInputStream(ByteArray(0))
+        const val IMAGE_PREFIX_BYTES = 128 * 1024
     }
 }

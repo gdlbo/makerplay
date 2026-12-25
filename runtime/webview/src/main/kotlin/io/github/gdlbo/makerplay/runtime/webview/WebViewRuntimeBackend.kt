@@ -76,6 +76,7 @@ class WebViewRuntimeBackend(
         var writeBehindStore: WriteBehindGameSaveStore? = null
         var prefetch: NativeAssetPrefetch? = null
         var prefetchTrim: AutoCloseable? = null
+        var downscaleTrim: AutoCloseable? = null
         try {
             gameLogger.info(
                 "runtime.prepare",
@@ -193,6 +194,33 @@ class WebViewRuntimeBackend(
                 "runtime.native.prefetch",
                 mapOf("gameId" to request.gameId, "candidates" to prefetchPaths.size.toString()),
             )
+            val bitmapDownscaler = if (runtimeProfile.settings.modules.performanceOptimization) {
+                BitmapDownscaler(
+                    engine = AndroidBitmapDownscaleEngine(),
+                    cacheDirectory = filesRoot?.resolve(
+                        "downscale-cache/${gameStorageKey(request.gameId)}",
+                    ),
+                    onDownscaled = { path, image, fromCache ->
+                        gameLogger.info(
+                            "runtime.bitmap.downscale",
+                            mapOf(
+                                "gameId" to request.gameId,
+                                "resource" to path,
+                                "original" to "${image.original.width}x${image.original.height}",
+                                "downscaled" to
+                                    "${image.downscaled.width}x${image.downscaled.height}",
+                                "bytes" to image.bytes.size.toString(),
+                                "cache" to fromCache.toString(),
+                            ),
+                        )
+                    },
+                )
+            } else {
+                null
+            }
+            downscaleTrim = bitmapDownscaler?.let {
+                RuntimeMemoryCleaner.register(it::trimMemory)
+            }
             val responder = GameOriginResponder(
                 host = gameOrigin.removePrefix("https://"),
                 sessionId = sessionId,
@@ -211,6 +239,7 @@ class WebViewRuntimeBackend(
                 overlayAsset = nodeProtocol?.let { protocol -> protocol::overlayAsset },
                 overlayMetadata = nodeProtocol?.let { protocol -> protocol::overlayMetadata },
                 prefetchLookup = stagedPrefetch::get,
+                bitmapDownscaler = bitmapDownscaler,
             )
             val commonJs = nodeProtocol?.let {
                 CommonJsRuntimeConfiguration(
@@ -228,6 +257,7 @@ class WebViewRuntimeBackend(
                 logger = gameLogger,
                 prefetch = stagedPrefetch,
                 prefetchTrim = prefetchTrim,
+                downscaleTrim = downscaleTrim,
             )
             synchronized(sessions) {
                 check(sessions.size < MAX_ACTIVE_SESSIONS) { "Too many active runtime sessions" }
@@ -248,6 +278,7 @@ class WebViewRuntimeBackend(
             )
         } finally {
             if (!sessionRegistered) {
+                downscaleTrim?.close()
                 prefetchTrim?.close()
                 prefetch?.close()
                 // A write-behind store created for a session that never registered must not stay
@@ -356,6 +387,7 @@ class WebViewRuntimeBackend(
             removed to orphanedStore
         }
         storeToClose?.close()
+        session?.downscaleTrim?.close()
         session?.prefetchTrim?.close()
         session?.prefetch?.close()
         // Per-session file-protocol scratch output must not survive the close; the persistent
@@ -407,6 +439,7 @@ class WebViewRuntimeBackend(
         val logger: RuntimeLogger,
         val prefetch: NativeAssetPrefetch? = null,
         val prefetchTrim: AutoCloseable? = null,
+        val downscaleTrim: AutoCloseable? = null,
     )
 }
 
