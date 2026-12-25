@@ -1,16 +1,22 @@
 use std::fmt::Write as _;
 
-use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
+use jni::errors::ThrowRuntimeExAndDefault;
+use jni::objects::{JByteArray, JClass, JObject, JString};
+use jni::refs::Reference as _;
+use jni::strings::JNIString;
 use jni::sys::{jbyteArray, jobjectArray};
-use jni::JNIEnv;
+use jni::{jni_sig, jni_str, Env, EnvUnowned, JValue};
 
 use crate::async_pool::{decode_asset_async, read_file_async};
 use crate::codec::{decode_asset, list_files_recursive, read_file_fully, KEY_SIZE};
 
 const KEY_ERROR: &str = "RPG Maker encryption key must contain exactly 32 hexadecimal characters";
 
-fn throw_illegal_argument(env: &mut JNIEnv, message: &str) {
-    let _ = env.throw_new("java/lang/IllegalArgumentException", message);
+fn throw_illegal_argument(env: &mut Env, message: &str) {
+    let _ = env.throw_new(
+        jni_str!("java/lang/IllegalArgumentException"),
+        JNIString::new(message),
+    );
 }
 
 fn hex_nibble(byte: u8) -> Result<u8, &'static str> {
@@ -38,23 +44,23 @@ fn parse_hex_key(hex: &str) -> Result<[u8; KEY_SIZE], &'static str> {
     Ok(key)
 }
 
-fn invoke_callback_success(env: &mut JNIEnv, callback: &JObject, bytes: &[u8]) {
+fn invoke_callback_success(env: &mut Env, callback: &JObject, bytes: &[u8]) {
     if let Ok(array) = env.byte_array_from_slice(bytes) {
         let _ = env.call_method(
             callback,
-            "onSuccess",
-            "([B)V",
+            jni_str!("onSuccess"),
+            jni_sig!("([B)V"),
             &[JValue::Object(&array)],
         );
     }
 }
 
-fn invoke_callback_error(env: &mut JNIEnv, callback: &JObject, message: &str) {
+fn invoke_callback_error(env: &mut Env, callback: &JObject, message: &str) {
     if let Ok(jmsg) = env.new_string(message) {
         let _ = env.call_method(
             callback,
-            "onError",
-            "(Ljava/lang/String;)V",
+            jni_str!("onError"),
+            jni_sig!("(Ljava/lang/String;)V"),
             &[JValue::Object(&jmsg)],
         );
     }
@@ -62,207 +68,224 @@ fn invoke_callback_error(env: &mut JNIEnv, callback: &JObject, message: &str) {
 
 #[no_mangle]
 pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_webview_nativebridge_RpgmNative_nativeDecodeAsset<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     hex_key: JString<'local>,
     stored_bytes: JByteArray<'local>,
 ) -> jbyteArray {
-    let hex: String = match env.get_string(&hex_key) {
-        Ok(s) => s.into(),
-        Err(_) => {
-            throw_illegal_argument(&mut env, "Encrypted asset key is null");
-            return std::ptr::null_mut();
-        }
-    };
-    let key = match parse_hex_key(&hex) {
-        Ok(k) => k,
-        Err(msg) => {
-            throw_illegal_argument(&mut env, msg);
-            return std::ptr::null_mut();
-        }
-    };
-    // Single copy in, single copy out: the stored buffer is decoded in place and only
-    // the plaintext (header-offset) view is written into the new Java array.
-    let stored = match env.convert_byte_array(&stored_bytes) {
-        Ok(v) => v,
-        Err(_) => {
-            throw_illegal_argument(&mut env, "Encrypted asset is null");
-            return std::ptr::null_mut();
-        }
-    };
-    match decode_asset(&key, stored) {
-        Ok(plain) => match env.byte_array_from_slice(plain.as_slice()) {
-            Ok(arr) => arr.into_raw(),
-            Err(_) => std::ptr::null_mut(),
-        },
-        Err(err) => {
-            throw_illegal_argument(&mut env, err.message);
-            std::ptr::null_mut()
-        }
-    }
+    env.with_env(|env| -> jni::errors::Result<jbyteArray> {
+        let hex: String = match hex_key.try_to_string(env) {
+            Ok(s) => s,
+            Err(_) => {
+                throw_illegal_argument(env, "Encrypted asset key is null");
+                return Ok(std::ptr::null_mut());
+            }
+        };
+        let key = match parse_hex_key(&hex) {
+            Ok(k) => k,
+            Err(msg) => {
+                throw_illegal_argument(env, msg);
+                return Ok(std::ptr::null_mut());
+            }
+        };
+        // Single copy in, single copy out: the stored buffer is decoded in place and only
+        // the plaintext (header-offset) view is written into the new Java array.
+        let stored = match env.convert_byte_array(&stored_bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                throw_illegal_argument(env, "Encrypted asset is null");
+                return Ok(std::ptr::null_mut());
+            }
+        };
+        Ok(match decode_asset(&key, stored) {
+            Ok(plain) => match env.byte_array_from_slice(plain.as_slice()) {
+                Ok(arr) => arr.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            },
+            Err(err) => {
+                throw_illegal_argument(env, err.message);
+                std::ptr::null_mut()
+            }
+        })
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 #[no_mangle]
 pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_webview_nativebridge_RpgmNative_nativeReadFile<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     path: JString<'local>,
 ) -> jbyteArray {
-    let path: String = match env.get_string(&path) {
-        Ok(s) => s.into(),
-        Err(_) => {
-            throw_illegal_argument(&mut env, "Path is empty");
-            return std::ptr::null_mut();
-        }
-    };
-    match read_file_fully(&path) {
-        Ok(bytes) => match env.byte_array_from_slice(&bytes) {
-            Ok(arr) => arr.into_raw(),
-            Err(_) => std::ptr::null_mut(),
-        },
-        Err(err) => {
-            throw_illegal_argument(&mut env, err.message);
-            std::ptr::null_mut()
-        }
-    }
+    env.with_env(|env| -> jni::errors::Result<jbyteArray> {
+        let path: String = match path.try_to_string(env) {
+            Ok(s) => s,
+            Err(_) => {
+                throw_illegal_argument(env, "Path is empty");
+                return Ok(std::ptr::null_mut());
+            }
+        };
+        Ok(match read_file_fully(&path) {
+            Ok(bytes) => match env.byte_array_from_slice(&bytes) {
+                Ok(arr) => arr.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            },
+            Err(err) => {
+                throw_illegal_argument(env, err.message);
+                std::ptr::null_mut()
+            }
+        })
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 #[no_mangle]
 pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_webview_nativebridge_RpgmNative_nativeListFiles<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     root_path: JString<'local>,
 ) -> jobjectArray {
-    let root: String = match env.get_string(&root_path) {
-        Ok(s) => s.into(),
-        Err(_) => {
-            throw_illegal_argument(&mut env, "Path is empty");
-            return std::ptr::null_mut();
-        }
-    };
-    let entries = match list_files_recursive(&root) {
-        Ok(v) => v,
-        Err(err) => {
-            throw_illegal_argument(&mut env, err.message);
-            return std::ptr::null_mut();
-        }
-    };
-    let string_class = match env.find_class("java/lang/String") {
-        Ok(c) => c,
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let array = match env.new_object_array(entries.len() as i32, &string_class, JObject::null()) {
-        Ok(a) => a,
-        Err(_) => return std::ptr::null_mut(),
-    };
-    // One reusable row buffer: `format!` would allocate a fresh String per entry.
-    let mut row = String::with_capacity(96);
-    for (i, entry) in entries.iter().enumerate() {
-        row.clear();
-        row.push_str(&entry.relative_path);
-        let _ = write!(row, "\u{0001}{}\u{0001}{}", entry.size, entry.last_modified_millis);
-        let Ok(jstr) = env.new_string(&row) else {
-            return std::ptr::null_mut();
+    env.with_env(|env| -> jni::errors::Result<jobjectArray> {
+        let root: String = match root_path.try_to_string(env) {
+            Ok(s) => s,
+            Err(_) => {
+                throw_illegal_argument(env, "Path is empty");
+                return Ok(std::ptr::null_mut());
+            }
         };
-        if env
-            .set_object_array_element(&array, i as i32, &jstr)
-            .is_err()
-        {
-            return std::ptr::null_mut();
+        let entries = match list_files_recursive(&root) {
+            Ok(v) => v,
+            Err(err) => {
+                throw_illegal_argument(env, err.message);
+                return Ok(std::ptr::null_mut());
+            }
+        };
+        let string_class = match env.find_class(jni_str!("java/lang/String")) {
+            Ok(c) => c,
+            Err(_) => return Ok(std::ptr::null_mut()),
+        };
+        let array =
+            match env.new_object_array(entries.len() as i32, &string_class, JObject::null()) {
+                Ok(a) => a,
+                Err(_) => return Ok(std::ptr::null_mut()),
+            };
+        // One reusable row buffer: `format!` would allocate a fresh String per entry.
+        let mut row = String::with_capacity(96);
+        for (i, entry) in entries.iter().enumerate() {
+            row.clear();
+            row.push_str(&entry.relative_path);
+            let _ = write!(row, "\u{0001}{}\u{0001}{}", entry.size, entry.last_modified_millis);
+            let Ok(jstr) = env.new_string(&row) else {
+                return Ok(std::ptr::null_mut());
+            };
+            if array.set_element(env, i, &jstr).is_err() {
+                return Ok(std::ptr::null_mut());
+            }
         }
-    }
-    array.into_raw()
+        Ok(array.into_raw())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 #[no_mangle]
 pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_webview_nativebridge_RpgmNative_nativeReadFileAsync<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     path: JString<'local>,
     callback: JObject<'local>,
 ) {
-    if callback.is_null() {
-        throw_illegal_argument(&mut env, "callback is null");
-        return;
-    }
-    let path: String = match env.get_string(&path) {
-        Ok(s) => s.into(),
-        Err(_) => {
-            throw_illegal_argument(&mut env, "Path is empty");
-            return;
+    env.with_env(|env| -> jni::errors::Result<()> {
+        if callback.is_null() {
+            throw_illegal_argument(env, "callback is null");
+            return Ok(());
         }
-    };
-    let Ok(jvm) = env.get_java_vm() else {
-        throw_illegal_argument(&mut env, "Unable to get JavaVM");
-        return;
-    };
-    let Ok(global) = env.new_global_ref(&callback) else {
-        throw_illegal_argument(&mut env, "Unable to retain callback");
-        return;
-    };
-    read_file_async(path, move |result| {
-        // Pool workers are long-lived, so attach them as daemons: the thread stays
-        // attached across jobs instead of attaching/detaching on every callback.
-        let Ok(mut env) = jvm.attach_current_thread_as_daemon() else {
-            return;
+        let path: String = match path.try_to_string(env) {
+            Ok(s) => s,
+            Err(_) => {
+                throw_illegal_argument(env, "Path is empty");
+                return Ok(());
+            }
         };
-        match result {
-            Ok(bytes) => invoke_callback_success(&mut env, &global, &bytes),
-            Err(err) => invoke_callback_error(&mut env, &global, err.message),
-        }
-    });
+        let Ok(jvm) = env.get_java_vm() else {
+            throw_illegal_argument(env, "Unable to get JavaVM");
+            return Ok(());
+        };
+        let Ok(global) = env.new_global_ref(&callback) else {
+            throw_illegal_argument(env, "Unable to retain callback");
+            return Ok(());
+        };
+        read_file_async(path, move |result| {
+            // Pool workers are long-lived: a permanent attachment stays in place across
+            // jobs and is detached when the worker thread exits.
+            let _ = jvm.attach_current_thread(|env| -> jni::errors::Result<()> {
+                match result {
+                    Ok(bytes) => invoke_callback_success(env, &global, &bytes),
+                    Err(err) => invoke_callback_error(env, &global, err.message),
+                }
+                Ok(())
+            });
+        });
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 #[no_mangle]
 pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_webview_nativebridge_RpgmNative_nativeDecodeAssetAsync<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     hex_key: JString<'local>,
     stored_bytes: JByteArray<'local>,
     callback: JObject<'local>,
 ) {
-    if callback.is_null() {
-        throw_illegal_argument(&mut env, "callback is null");
-        return;
-    }
-    let hex: String = match env.get_string(&hex_key) {
-        Ok(s) => s.into(),
-        Err(_) => {
-            throw_illegal_argument(&mut env, "Encrypted asset key is null");
-            return;
+    env.with_env(|env| -> jni::errors::Result<()> {
+        if callback.is_null() {
+            throw_illegal_argument(env, "callback is null");
+            return Ok(());
         }
-    };
-    let key = match parse_hex_key(&hex) {
-        Ok(k) => k,
-        Err(msg) => {
-            throw_illegal_argument(&mut env, msg);
-            return;
-        }
-    };
-    let stored = match env.convert_byte_array(&stored_bytes) {
-        Ok(v) => v,
-        Err(_) => {
-            throw_illegal_argument(&mut env, "Encrypted asset is null");
-            return;
-        }
-    };
-    let Ok(jvm) = env.get_java_vm() else {
-        throw_illegal_argument(&mut env, "Unable to get JavaVM");
-        return;
-    };
-    let Ok(global) = env.new_global_ref(&callback) else {
-        throw_illegal_argument(&mut env, "Unable to retain callback");
-        return;
-    };
-    decode_asset_async(key, stored, move |result| {
-        let Ok(mut env) = jvm.attach_current_thread_as_daemon() else {
-            return;
+        let hex: String = match hex_key.try_to_string(env) {
+            Ok(s) => s,
+            Err(_) => {
+                throw_illegal_argument(env, "Encrypted asset key is null");
+                return Ok(());
+            }
         };
-        match result {
-            Ok(plain) => invoke_callback_success(&mut env, &global, plain.as_slice()),
-            Err(err) => invoke_callback_error(&mut env, &global, err.message),
-        }
-    });
+        let key = match parse_hex_key(&hex) {
+            Ok(k) => k,
+            Err(msg) => {
+                throw_illegal_argument(env, msg);
+                return Ok(());
+            }
+        };
+        let stored = match env.convert_byte_array(&stored_bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                throw_illegal_argument(env, "Encrypted asset is null");
+                return Ok(());
+            }
+        };
+        let Ok(jvm) = env.get_java_vm() else {
+            throw_illegal_argument(env, "Unable to get JavaVM");
+            return Ok(());
+        };
+        let Ok(global) = env.new_global_ref(&callback) else {
+            throw_illegal_argument(env, "Unable to retain callback");
+            return Ok(());
+        };
+        decode_asset_async(key, stored, move |result| {
+            // Pool workers are long-lived: a permanent attachment stays in place across
+            // jobs and is detached when the worker thread exits.
+            let _ = jvm.attach_current_thread(|env| -> jni::errors::Result<()> {
+                match result {
+                    Ok(plain) => invoke_callback_success(env, &global, plain.as_slice()),
+                    Err(err) => invoke_callback_error(env, &global, err.message),
+                }
+                Ok(())
+            });
+        });
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 #[cfg(test)]
