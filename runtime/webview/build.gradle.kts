@@ -79,6 +79,7 @@ tasks.named("preBuild").configure {
 
 dependencies {
     implementation(project(":core:codec"))
+    implementation(project(":core:compatpatch"))
     implementation(project(":core:diagnostics"))
     implementation(project(":core:input"))
     implementation(project(":core:vfs"))
