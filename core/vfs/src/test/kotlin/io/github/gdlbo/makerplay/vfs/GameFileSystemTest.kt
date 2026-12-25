@@ -453,6 +453,76 @@ class GameFileSystemTest {
     }
 
     @Test
+    fun repeatedOpensAndAbsoluteFileUseVerifiedDirectory() {
+        val first = write("img/characters/Hero.png", "hero")
+        write("img/characters/Villain.png", "villain")
+        write("index.html", "game")
+        val vfs = mount()
+
+        val hero = vfs.open("img/characters/Hero.png") as VfsOpenResult.Found
+        hero.stream.use { assertArrayEquals("hero".toByteArray(), it.readBytes()) }
+        val villain = vfs.open("img/characters/Villain.png") as VfsOpenResult.Found
+        villain.stream.use { assertArrayEquals("villain".toByteArray(), it.readBytes()) }
+        val index = vfs.open("index.html") as VfsOpenResult.Found
+        index.stream.use { assertArrayEquals("game".toByteArray(), it.readBytes()) }
+        assertEquals(first.canonicalFile, vfs.absoluteFile("img/characters/Hero.png"))
+    }
+
+    @Test
+    fun symlinkedDirectoryBeforeFirstOpenFailsClosed() {
+        write("img/Icon.png", "icon")
+        val elsewhere = write("elsewhere/Icon.png", "icon").parentFile
+        val vfs = mount()
+        File(root, "img").deleteRecursively()
+        try {
+            Files.createSymbolicLink(File(root, "img").toPath(), elsewhere.toPath())
+        } catch (error: Exception) {
+            assumeNoException(error)
+        }
+
+        assertEquals(VfsOpenResult.Missing, vfs.open("img/Icon.png"))
+        assertNull(vfs.absoluteFile("img/Icon.png"))
+    }
+
+    @Test
+    fun symlinkedFileInVerifiedDirectoryFailsClosed() {
+        write("img/Hero.png", "hero")
+        val indexed = write("img/Villain.png", "villain")
+        val replacement = write("replacement.png", "villain")
+        val vfs = mount()
+        // First open verifies and caches the img directory.
+        (vfs.open("img/Hero.png") as VfsOpenResult.Found).stream.close()
+        Files.delete(indexed.toPath())
+        try {
+            Files.createSymbolicLink(indexed.toPath(), replacement.toPath())
+        } catch (error: Exception) {
+            assumeNoException(error)
+        }
+
+        assertEquals(VfsOpenResult.Missing, vfs.open("img/Villain.png"))
+        assertNull(vfs.absoluteFile("img/Villain.png"))
+    }
+
+    @Test
+    fun changedSizeOrMtimeAfterIndexFailsClosed() {
+        val resized = write("data/Resized.json", "12345")
+        val retimed = write("data/Retimed.json", "12345")
+        write("data/Stable.json", "12345")
+        val vfs = mount()
+        // First open verifies and caches the data directory.
+        (vfs.open("data/Stable.json") as VfsOpenResult.Found).stream.close()
+
+        resized.writeText("123456789")
+        val retimedAt = Files.getLastModifiedTime(retimed.toPath()).toMillis() + 60_000
+        assertTrue(retimed.setLastModified(retimedAt))
+
+        assertEquals(VfsOpenResult.Missing, vfs.open("data/Resized.json"))
+        assertEquals(VfsOpenResult.Missing, vfs.open("data/Retimed.json"))
+        val stable = vfs.open("data/Stable.json") as VfsOpenResult.Found
+        stable.stream.use { assertArrayEquals("12345".toByteArray(), it.readBytes()) }
+    }
+
+    @Test
     fun fileReplacedBySymlinkFailsClosed() {
         val indexed = write("data/Actor.json", "original")
         val replacement = write("replacement.json", "replacement")

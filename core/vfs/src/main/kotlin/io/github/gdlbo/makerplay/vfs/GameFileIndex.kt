@@ -13,6 +13,7 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Collections
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -54,6 +55,15 @@ class GameFileIndex private constructor(
     private val byExtension: Map<String, List<IndexedGameFile>> =
         this.entries.groupBy { extensionOf(it.foldedPath) }
 
+    /**
+     * Parent directories already verified link-free and inside [root], by
+     * relative path. Bounded by the indexed directories; entries are fixed
+     * for the life of the index, so the cache is never invalidated. A
+     * directory swapped for a link after its first verification is not
+     * rechecked — the final file still is (see [file] / GameFileSystem.open).
+     */
+    private val verifiedDirectories = ConcurrentHashMap<String, File>()
+
     fun exact(path: GamePath): IndexedGameFile? = exact[path.value]
 
     fun folded(path: GamePath): IndexedGameFile? = folded[path.folded]
@@ -85,14 +95,40 @@ class GameFileIndex private constructor(
         return ordered
     }
 
+    /**
+     * On-disk file for [entry], or null when a path segment is a link or the
+     * parent directory is unavailable. The parent directory is verified once
+     * and cached; the final segment is link-checked on every call.
+     */
     fun file(entry: IndexedGameFile): File? {
-        var file = root
-        entry.path.value.split('/').forEach { segment ->
-            file = File(file, segment)
-            if (Files.isSymbolicLink(file.toPath())) return null
+        val file = fileForOpen(entry) ?: return null
+        return file.takeUnless { Files.isSymbolicLink(it.toPath()) }
+    }
+
+    /**
+     * [file] without the final-segment link check: GameFileSystem.open
+     * validates the final file with its single readAttributes instead of
+     * paying a second stat here.
+     */
+    internal fun fileForOpen(entry: IndexedGameFile): File? {
+        val value = entry.path.value
+        val separator = value.lastIndexOf('/')
+        if (separator < 0) return File(root, value)
+        val directory = verifiedDirectory(value.substring(0, separator)) ?: return null
+        return File(directory, value.substring(separator + 1))
+    }
+
+    private fun verifiedDirectory(relativePath: String): File? {
+        verifiedDirectories[relativePath]?.let { return it }
+        var directory = root
+        relativePath.split('/').forEach { segment ->
+            directory = File(directory, segment)
+            if (Files.isSymbolicLink(directory.toPath())) return null
         }
-        val canonicalFile = file.canonicalFile
-        return canonicalFile.takeIf { it.toPath().startsWith(root.toPath()) }
+        if (!Files.isDirectory(directory.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
+        val canonical = directory.canonicalFile
+        if (!canonical.toPath().startsWith(root.toPath())) return null
+        return verifiedDirectories.putIfAbsent(relativePath, canonical) ?: canonical
     }
 
     /**

@@ -8,6 +8,7 @@ import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.text.Normalizer
 
 enum class ResolutionKind {
@@ -109,12 +110,24 @@ class GameFileSystem(
         if (asset.codecId != null && codec == null) return VfsOpenResult.RequiresCodec(asset)
         val entry = index.exact(asset.storedPath) ?: index.folded(asset.storedPath)
         ?: return VfsOpenResult.Missing
-        val file = index.file(entry) ?: return VfsOpenResult.Missing
+        val file = index.fileForOpen(entry) ?: return VfsOpenResult.Missing
+        // One stat validates the final file: regular, not a link, and still
+        // the size/mtime the index recorded. FileAssetSource rechecks the
+        // size on the opened channel.
+        val attributes = try {
+            Files.readAttributes(
+                file.toPath(),
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+        } catch (_: Exception) {
+            return VfsOpenResult.Missing
+        }
         if (
-            !Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) ||
-            Files.isSymbolicLink(file.toPath()) ||
-            file.length() != entry.size ||
-            file.lastModified() != entry.lastModifiedMillis
+            !attributes.isRegularFile ||
+            attributes.isSymbolicLink ||
+            attributes.size() != entry.size ||
+            attributes.lastModifiedTime().toMillis() != entry.lastModifiedMillis
         ) {
             return VfsOpenResult.Missing
         }
