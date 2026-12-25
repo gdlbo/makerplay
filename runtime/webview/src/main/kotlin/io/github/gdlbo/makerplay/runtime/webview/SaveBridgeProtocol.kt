@@ -81,7 +81,6 @@ class SaveBridgeProtocol(
 
     private fun decodePayload(value: String): ByteArray {
         require(value.length <= MAX_BASE64_CHARS && value.length % 4 == 0) { "Invalid payload size" }
-        require(BASE64.matches(value)) { "Invalid Base64 payload" }
         return Base64.getDecoder().decode(value).also {
             require(it.size <= MAX_PAYLOAD_BYTES) { "Payload is too large" }
         }
@@ -103,13 +102,33 @@ class SaveBridgeProtocol(
         ok: Boolean,
         data: kotlinx.serialization.json.JsonElement? = null,
         error: String? = null,
-    ): String = buildJsonObject {
-        put("v", JsonPrimitive(VERSION))
-        put("id", JsonPrimitive(id))
-        put("ok", JsonPrimitive(ok))
-        data?.let { put("data", it) }
-        error?.let { put("error", JsonPrimitive(it)) }
-    }.toString()
+    ): String {
+        // id is validated to [A-Za-z0-9-], error codes are internal constants,
+        // and primitive data is Base64 or a boolean: none need JSON escaping.
+        // Building the object tree for a multi-megabyte Base64 string is the
+        // expensive path, so assemble it directly. Array data (save keys are
+        // arbitrary strings) keeps the escaping serializer.
+        if (data is kotlinx.serialization.json.JsonArray) {
+            return buildJsonObject {
+                put("v", JsonPrimitive(VERSION))
+                put("id", JsonPrimitive(id))
+                put("ok", JsonPrimitive(ok))
+                put("data", data)
+                error?.let { put("error", JsonPrimitive(it)) }
+            }.toString()
+        }
+        return buildString {
+            append("{\"v\":").append(VERSION)
+            append(",\"id\":\"").append(id).append('"')
+            append(",\"ok\":").append(ok)
+            if (data is JsonPrimitive) {
+                append(",\"data\":")
+                if (data.isString) append('"').append(data.content).append('"') else append(data.content)
+            }
+            if (error != null) append(",\"error\":\"").append(error).append('"')
+            append('}')
+        }
+    }
 
     private fun JsonObject.string(name: String): String =
         get(name)?.jsonPrimitive?.takeIf { it.isString }?.content
@@ -125,6 +144,5 @@ class SaveBridgeProtocol(
         private const val MAX_MESSAGE_CHARS = MAX_BASE64_CHARS + 1024
         private const val INVALID_ID = "invalid"
         private val ID = Regex("[A-Za-z0-9-]{1,64}")
-        private val BASE64 = Regex("(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?")
     }
 }

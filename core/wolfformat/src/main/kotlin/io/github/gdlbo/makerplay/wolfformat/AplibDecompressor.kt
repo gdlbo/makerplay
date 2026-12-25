@@ -20,7 +20,24 @@ object AplibDecompressor {
 
     private class Depacker(private val source: ByteArray, start: Int) {
         private var srcPos = start
-        private val dst = mutableListOf<Byte>()
+        private var dst = ByteArray(maxOf(64, source.size * 2))
+        private var dstSize = 0
+
+        private fun addByte(value: Byte) {
+            if (dstSize == dst.size) dst = dst.copyOf(dst.size * 2)
+            dst[dstSize++] = value
+        }
+
+        private fun addMatch(offset: Int, length: Int) {
+            if (dstSize + length > dst.size) {
+                var capacity = dst.size
+                while (dstSize + length > capacity) capacity *= 2
+                dst = dst.copyOf(capacity)
+            }
+            var from = dstSize - offset
+            repeat(length) { dst[dstSize++] = dst[from++] }
+        }
+
         private var tag = 0
         private var bitCount = 0
         private var r0 = -1
@@ -55,7 +72,7 @@ object AplibDecompressor {
             // First byte verbatim
             val first = readByte()
             if (first < 0) return ByteArray(0)
-            dst.add(first.toByte())
+            addByte(first.toByte())
 
             while (true) {
                 try {
@@ -65,7 +82,7 @@ object AplibDecompressor {
                                 // Short run of 4 bits offset
                                 var offs = 0
                                 repeat(4) { offs = (offs shl 1) + getBit() }
-                                if (offs != 0) dst.add(dst[dst.size - offs]) else dst.add(0)
+                                if (offs != 0) addMatch(offs, 1) else addByte(0)
                                 lwm = 0
                             } else {
                                 // Immediate byte-encoded match; offs==0 terminates
@@ -74,7 +91,7 @@ object AplibDecompressor {
                                 var offs = b
                                 val length = 2 + (offs and 1)
                                 offs = offs shr 1
-                                if (offs != 0) repeat(length) { dst.add(dst[dst.size - offs]) } else break
+                                if (offs != 0) addMatch(offs, length) else break
                                 r0 = offs
                                 lwm = 1
                             }
@@ -84,7 +101,7 @@ object AplibDecompressor {
                                 // Repeat last offset
                                 val offs = r0
                                 val length = getGamma()
-                                repeat(length) { dst.add(dst[dst.size - offs]) }
+                                addMatch(offs, length)
                             } else {
                                 var offs = if (lwm == 0) gamma - 3 else gamma - 2
                                 val low = readByte()
@@ -94,7 +111,7 @@ object AplibDecompressor {
                                 if (offs >= 32000) length++
                                 if (offs >= 1280) length++
                                 if (offs < 128) length += 2
-                                repeat(length) { dst.add(dst[dst.size - offs]) }
+                                addMatch(offs, length)
                                 r0 = offs
                             }
                             lwm = 1
@@ -103,7 +120,7 @@ object AplibDecompressor {
                         // Literal byte
                         val b = readByte()
                         if (b < 0) break
-                        dst.add(b.toByte())
+                        addByte(b.toByte())
                         lwm = 0
                     }
                 } catch (e: TruncatedStream) {
@@ -112,7 +129,7 @@ object AplibDecompressor {
                     break
                 }
             }
-            return dst.toByteArray()
+            return dst.copyOf(dstSize)
         }
     }
 

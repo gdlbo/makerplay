@@ -136,9 +136,6 @@ fn run_job(job: &Job, key: &[u8; KEY_SIZE]) -> Result<(bool, u64), DecodeError> 
             }
             total
         };
-        output.sync_all().map_err(|_| DecodeError {
-            message: "Unable to write output file",
-        })?;
         Ok(bytes)
     })();
     match written {

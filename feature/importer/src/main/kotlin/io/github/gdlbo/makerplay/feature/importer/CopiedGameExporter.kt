@@ -6,6 +6,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -51,7 +52,7 @@ object CopiedGameExporter {
     fun sanitizeFileName(title: String, gameId: String): String {
         val cleaned = title.trim()
             .replace(UNSAFE_FILE_CHARS, "_")
-            .replace(Regex("_+"), "_")
+            .replace(REPEATED_UNDERSCORES, "_")
             .trim('_')
             .take(MAX_TITLE_CHARS)
         val base = cleaned.ifBlank { gameId }.ifBlank { "game" }
@@ -87,6 +88,14 @@ object CopiedGameExporter {
                     return@forEach
                 }
                 if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return@forEach
+                // Game payloads are mostly already-compressed media and
+                // encrypted assets; deflating them at the default level
+                // burns CPU for no size win. Text-like files still shrink
+                // well at the fastest level.
+                zip.setLevel(
+                    if (isAlreadyCompressed(entryName)) Deflater.NO_COMPRESSION
+                    else Deflater.BEST_SPEED
+                )
                 zip.putNextEntry(ZipEntry(entryName))
                 FileInputStream(path.toFile()).use { input ->
                     while (true) {
@@ -100,6 +109,22 @@ object CopiedGameExporter {
         }
     }
 
+    private fun isAlreadyCompressed(entryName: String): Boolean {
+        val extension = entryName.substringAfterLast('.', "").lowercase()
+        return extension in ALREADY_COMPRESSED_EXTENSIONS ||
+            entryName.endsWith(".rpgmvp", ignoreCase = true) ||
+            entryName.endsWith(".rpgmvo", ignoreCase = true) ||
+            entryName.endsWith(".rpgmvm", ignoreCase = true) ||
+            entryName.endsWith(".png_", ignoreCase = true) ||
+            entryName.endsWith(".ogg_", ignoreCase = true) ||
+            entryName.endsWith(".m4a_", ignoreCase = true)
+    }
+
+    private val ALREADY_COMPRESSED_EXTENSIONS = setOf(
+        "png", "jpg", "jpeg", "webp", "gif", "ogg", "m4a", "mp3", "mp4", "webm",
+        "woff", "woff2", "zip", "7z", "wolf", "evb",
+    )
+    private val REPEATED_UNDERSCORES = Regex("_+")
     private const val DEFAULT_BUFFER_BYTES = 64 * 1024
     private const val MAX_TITLE_CHARS = 64
     private val UNSAFE_FILE_CHARS = Regex("""[^\p{L}\p{N}._\- ]+""")

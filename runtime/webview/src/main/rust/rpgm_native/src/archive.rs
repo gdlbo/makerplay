@@ -89,9 +89,6 @@ fn write_entry(
                 .write_all(&buffer[..read])
                 .map_err(|_| error("Unable to write output file"))?;
         }
-        output
-            .sync_all()
-            .map_err(|_| error("Unable to write output file"))?;
         Ok(total)
     })();
     match result {
@@ -123,7 +120,7 @@ fn extract_zip(
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
-        .clamp(1, 8);
+        .clamp(1, 4);
     let next_index = Arc::new(AtomicU64::new(0));
     let files = Arc::new(AtomicU64::new(0));
     let budget = Arc::new(AtomicU64::new(0));

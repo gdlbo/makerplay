@@ -52,6 +52,11 @@ tasks.register("cargoNdkRpgmNative") {
         process.inputStream.bufferedReader().lines().forEach { println(it) }
         val code = process.waitFor()
         require(code == 0) { "cargo-ndk failed with exit code $code" }
+        // sevenz-rust2 also builds a cdylib; cargo-ndk copies it next to
+        // librpgm_native.so, but nothing loads it.
+        jniLibsDir.walkTopDown()
+            .filter { it.isFile && it.name == "libsevenz_rust2.so" }
+            .forEach { it.delete() }
     }
 }
 
