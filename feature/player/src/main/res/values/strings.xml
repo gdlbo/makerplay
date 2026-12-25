@@ -18,6 +18,11 @@
     <string name="logs_copied">Logs copied</string>
     <string name="preparing_crash_report">Finishing the crash report…</string>
     <string name="exit_to_library">Back to library</string>
+    <string name="runtime_error_chip">Game error · %1$d</string>
+    <string name="view_error_log">View error log</string>
+    <string name="error_log_title">Game errors</string>
+    <string name="error_log_description">The game reported these errors and may have stopped loading. The log below is from this session</string>
+    <string name="error_repeated">Repeated %1$d times</string>
     <string name="preparing_runtime">Starting game…</string>
     <string name="controls">Controls</string>
     <string name="hide_controls">Hide controls</string>

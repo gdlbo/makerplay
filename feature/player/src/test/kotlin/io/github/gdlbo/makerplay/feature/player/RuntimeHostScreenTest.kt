@@ -8,6 +8,9 @@ import io.github.gdlbo.makerplay.feature.player.runtime.shouldFailRendererEvent
 import io.github.gdlbo.makerplay.feature.player.runtime.shouldHostRuntimeOverlayPopup
 import io.github.gdlbo.makerplay.feature.player.runtime.components.RuntimeFailureUi
 import io.github.gdlbo.makerplay.feature.player.runtime.components.buildRuntimeFailureReport
+import io.github.gdlbo.makerplay.feature.player.runtime.components.recordJavaScriptError
+import io.github.gdlbo.makerplay.feature.player.runtime.components.shouldShowRuntimeErrorChip
+import io.github.gdlbo.makerplay.feature.player.runtime.components.totalJavaScriptErrors
 import io.github.gdlbo.makerplay.runtime.api.RuntimeEvent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -153,5 +156,40 @@ class RuntimeHostScreenTest {
             """.trimIndent(),
             report,
         )
+    }
+
+    @Test
+    fun repeatedAntiCrashErrorsFoldIntoOneCountedEntry() {
+        val message = "[PI_AntiCrash] SceneManager.updateScene: Cannot read properties " +
+            "of undefined (reading 'height')\nTypeError: Cannot read properties of undefined"
+        var errors = recordJavaScriptError(emptyList(), message, "PI_AntiCrash_Speed.js", 115)
+        errors = recordJavaScriptError(
+            errors,
+            message.replace("height')", "height') (x1056)"),
+            "PI_AntiCrash_Speed.js",
+            115,
+        )
+        assertEquals(1, errors.size)
+        assertEquals(1056, errors.single().count)
+        assertEquals(1056, totalJavaScriptErrors(errors))
+        // Stuck on loading or already ready: the repeated TypeError shows.
+        assertTrue(shouldShowRuntimeErrorChip(errors, gameReady = false, dismissedSignature = null))
+        assertTrue(shouldShowRuntimeErrorChip(errors, gameReady = true, dismissedSignature = null))
+        assertFalse(
+            shouldShowRuntimeErrorChip(errors, gameReady = true, errors.single().signature),
+        )
+    }
+
+    @Test
+    fun singleBenignErrorOnlyGetsBadgeOnceGameIsReady() {
+        val errors = recordJavaScriptError(
+            emptyList(),
+            "The AudioContext encountered an error from the audio device",
+            "index.html",
+            0,
+        )
+        assertFalse(shouldShowRuntimeErrorChip(errors, gameReady = true, dismissedSignature = null))
+        assertTrue(shouldShowRuntimeErrorChip(errors, gameReady = false, dismissedSignature = null))
+        assertEquals(errors, recordJavaScriptError(errors, "  ", "index.html", 0))
     }
 }

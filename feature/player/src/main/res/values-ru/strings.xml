@@ -17,6 +17,11 @@
     <string name="logs_copied">Логи скопированы</string>
     <string name="preparing_crash_report">Завершение отчёта об ошибке…</string>
     <string name="exit_to_library">Вернуться в библиотеку</string>
+    <string name="runtime_error_chip">Ошибка игры · %1$d</string>
+    <string name="view_error_log">Посмотреть лог ошибок</string>
+    <string name="error_log_title">Ошибки игры</string>
+    <string name="error_log_description">Игра сообщила об этих ошибках и могла перестать загружаться. Ниже лог этой сессии</string>
+    <string name="error_repeated">Повторилась %1$d раз</string>
     <string name="preparing_runtime">Запуск игры…</string>
     <string name="controls">Управление</string>
     <string name="hide_controls">Скрыть управление</string>

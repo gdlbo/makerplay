@@ -1,5 +1,6 @@
 package io.github.gdlbo.makerplay.feature.player.runtime
 
+import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -66,11 +67,17 @@ import io.github.gdlbo.makerplay.feature.player.controller.ui.moveVirtualControl
 import io.github.gdlbo.makerplay.feature.player.controller.ui.overlayPageOffsetPx
 import io.github.gdlbo.makerplay.feature.player.runtime.components.CheatOverlay
 import io.github.gdlbo.makerplay.feature.player.runtime.components.PlayerToolbar
+import io.github.gdlbo.makerplay.feature.player.runtime.components.RuntimeErrorChip
+import io.github.gdlbo.makerplay.feature.player.runtime.components.RuntimeErrorLogDialog
 import io.github.gdlbo.makerplay.feature.player.runtime.components.RuntimeFailureScreen
 import io.github.gdlbo.makerplay.feature.player.runtime.components.RuntimeFailureUi
+import io.github.gdlbo.makerplay.feature.player.runtime.components.RuntimeJsErrorUi
 import io.github.gdlbo.makerplay.feature.player.runtime.components.RuntimeOverlayTheme
 import io.github.gdlbo.makerplay.feature.player.runtime.components.RuntimePreparing
 import io.github.gdlbo.makerplay.feature.player.runtime.components.buildRuntimeFailureReport
+import io.github.gdlbo.makerplay.feature.player.runtime.components.recordJavaScriptError
+import io.github.gdlbo.makerplay.feature.player.runtime.components.shouldShowRuntimeErrorChip
+import io.github.gdlbo.makerplay.feature.player.runtime.components.totalJavaScriptErrors
 import io.github.gdlbo.makerplay.input.GameAction
 import io.github.gdlbo.makerplay.input.LogicalInputSnapshot
 import io.github.gdlbo.makerplay.input.PhysicalInputNormalizer
@@ -83,16 +90,15 @@ import io.github.gdlbo.makerplay.runtime.api.LaunchRequest
 import io.github.gdlbo.makerplay.runtime.api.PreparedSession
 import io.github.gdlbo.makerplay.runtime.api.RuntimeEvent
 import io.github.gdlbo.makerplay.runtime.api.RuntimeMemoryCleaner
+import java.io.File
+import java.nio.file.Files
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.nio.file.Files
-import kotlin.math.roundToInt
-import android.view.KeyEvent as AndroidKeyEvent
 
 @Composable
 fun RuntimeHostScreen(
@@ -118,6 +124,12 @@ fun RuntimeHostScreen(
     var cheatCatalog by remember(request.gameId) { mutableStateOf(CheatCatalog()) }
     var cheatSequence by remember { mutableLongStateOf(0L) }
     var showCheats by remember(request.gameId) { mutableStateOf(false) }
+    var jsErrors by remember(request.gameId) { mutableStateOf<List<RuntimeJsErrorUi>>(emptyList()) }
+    var dismissedErrorSignature by remember(request.gameId) { mutableStateOf<String?>(null) }
+    var showErrorLog by remember(request.gameId) { mutableStateOf(false) }
+    var errorLogText by remember(request.gameId) { mutableStateOf<String?>(null) }
+    var errorLogLoading by remember(request.gameId) { mutableStateOf(false) }
+    var errorLogsCopied by remember(request.gameId) { mutableStateOf(false) }
     val cheatStateHolder = rememberSaveableStateHolder()
     var cheatsAvailable by remember(request.gameId) { mutableStateOf<Boolean?>(null) }
     var showControls by remember(request.gameId) { mutableStateOf(true) }
@@ -170,6 +182,8 @@ fun RuntimeHostScreen(
     val technicalDetailsLabel = stringResource(R.string.technical_details)
     val runtimeLogsLabel = stringResource(R.string.runtime_logs)
     val logsUnavailable = stringResource(R.string.logs_unavailable)
+    val errorLogTitle = stringResource(R.string.error_log_title)
+    val errorLogDescription = stringResource(R.string.error_log_description)
 
     RuntimeDisplayEffect(request.settings, enabled = session != null)
     RuntimeMediaVolumeEffect(enabled = session != null)
@@ -183,6 +197,7 @@ fun RuntimeHostScreen(
     fun handleBack() {
         when {
             failure != null -> onBack()
+            showErrorLog -> showErrorLog = false
             showCheats -> showCheats = false
             editControls -> {
                 editControls = false
@@ -217,7 +232,7 @@ fun RuntimeHostScreen(
                 capture(AndroidKeyEvent.KEYCODE_ESCAPE)
             }
 
-            failure != null || showCheats || editControls || !gameReady -> handleBack()
+            failure != null || showErrorLog || showCheats || editControls || !gameReady -> handleBack()
             else -> sendEscapeToGame()
         }
     }
@@ -238,6 +253,12 @@ fun RuntimeHostScreen(
         cheatCommand = null
         cheatCatalog = CheatCatalog()
         showCheats = false
+        jsErrors = emptyList()
+        dismissedErrorSignature = null
+        showErrorLog = false
+        errorLogText = null
+        errorLogLoading = false
+        errorLogsCopied = false
         cheatsAvailable = null
         showControls = true
         editControls = false
@@ -303,6 +324,65 @@ fun RuntimeHostScreen(
                 ),
             )
             logsCopied = true
+        }
+    }
+
+    suspend fun readLogTail(): String = withContext(Dispatchers.IO) {
+        runCatching {
+            val file = logFile?.takeIf { it.isFile && !Files.isSymbolicLink(it.toPath()) }
+                ?: return@runCatching ""
+            val maxBytes = 64 * 1024
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                val start = (raf.length() - maxBytes).coerceAtLeast(0)
+                raf.seek(start)
+                val bytes = ByteArray((raf.length() - start).toInt())
+                raf.readFully(bytes)
+                String(bytes, Charsets.UTF_8)
+                    .let { if (start > 0) it.substringAfter('\n', it) else it }
+            }
+        }.getOrDefault("")
+    }
+
+    fun openErrorLog() {
+        showErrorLog = true
+        errorLogsCopied = false
+        errorLogLoading = true
+        scope.launch {
+            errorLogText = readLogTail()
+            errorLogLoading = false
+        }
+    }
+
+    fun copyErrorLog() {
+        val errors = jsErrors
+        scope.launch {
+            val logs = errorLogText ?: readLogTail().also { errorLogText = it }
+            clipboard.setText(
+                AnnotatedString(
+                    buildRuntimeFailureReport(
+                        failure = RuntimeFailureUi(
+                            title = errorLogTitle,
+                            reason = errorLogDescription,
+                            technicalDetails = errors.asReversed().joinToString("\n\n") { error ->
+                                buildString {
+                                    if (error.count > 1) appendLine("(x${error.count})")
+                                    append(error.message)
+                                    val location = listOfNotNull(
+                                        error.source.takeIf { it.isNotBlank() },
+                                        error.line.takeIf { it > 0 }?.toString(),
+                                    ).joinToString(":")
+                                    if (location.isNotBlank()) appendLine().append(location)
+                                }
+                            },
+                        ),
+                        logs = logs,
+                        technicalDetailsLabel = technicalDetailsLabel,
+                        logsLabel = runtimeLogsLabel,
+                        logsUnavailable = logsUnavailable,
+                    ),
+                ),
+            )
+            errorLogsCopied = true
         }
     }
 
@@ -382,7 +462,7 @@ fun RuntimeHostScreen(
                             runtimeSurfacePositionOnScreen = offset
                         }
                     },
-                inputEnabled = gameReady && !showCheats && !editControls,
+                inputEnabled = gameReady && !showCheats && !editControls && !showErrorLog,
                 // Always forward keyboard/gamepad keys. When the on-screen
                 // pad is hidden, drop only pointer hits — not key state.
                 virtualInput = when {
@@ -420,11 +500,19 @@ fun RuntimeHostScreen(
 
                         is RuntimeEvent.JavaScriptError -> {
                             val failedSessionId = session?.sessionId ?: return@eventHandler
-                            if (
-                                event.sessionId != failedSessionId ||
-                                gameReady ||
-                                !isFatalJavaScriptBootError(event.message)
-                            ) {
+                            if (event.sessionId != failedSessionId) {
+                                return@eventHandler
+                            }
+                            // Caught errors (anti-crash plugins, broken
+                            // plugins) never reach the failure screen, but
+                            // they are often why the game sits on loading.
+                            jsErrors = recordJavaScriptError(
+                                jsErrors,
+                                event.message,
+                                event.source,
+                                event.line,
+                            )
+                            if (gameReady || !isFatalJavaScriptBootError(event.message)) {
                                 return@eventHandler
                             }
                             session = null
@@ -671,6 +759,8 @@ fun RuntimeHostScreen(
                             },
                             onRestart = { showRestartConfirm = true },
                             onBack = ::handleBack,
+                            errorCount = totalJavaScriptErrors(jsErrors),
+                            onOpenErrorLog = ::openErrorLog,
                             modifier = Modifier.align(Alignment.TopCenter),
                         )
                     }
@@ -707,6 +797,44 @@ fun RuntimeHostScreen(
             OverlayChrome(Modifier
                 .fillMaxSize()
                 .zIndex(1f))
+        }
+
+        if (
+            session != null &&
+            failure == null &&
+            !showErrorLog &&
+            shouldShowRuntimeErrorChip(jsErrors, gameReady, dismissedErrorSignature)
+        ) {
+            RuntimeOverlayTheme {
+                RuntimeErrorChip(
+                    error = jsErrors.last(),
+                    totalCount = totalJavaScriptErrors(jsErrors),
+                    onClick = ::openErrorLog,
+                    onDismiss = { dismissedErrorSignature = jsErrors.lastOrNull()?.signature },
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .safeDrawingPadding()
+                        .padding(start = 12.dp, top = 56.dp)
+                        .zIndex(4f),
+                )
+            }
+        }
+
+        if (showErrorLog && jsErrors.isNotEmpty()) {
+            RuntimeOverlayTheme {
+                RuntimeErrorLogDialog(
+                    errors = jsErrors,
+                    logText = errorLogText,
+                    logLoading = errorLogLoading,
+                    logsCopied = errorLogsCopied,
+                    onCopyLogs = ::copyErrorLog,
+                    onRestart = {
+                        showErrorLog = false
+                        showRestartConfirm = true
+                    },
+                    onDismiss = { showErrorLog = false },
+                )
+            }
         }
 
         // Cheats need a real dialog window so IME insets/focus work. Keeping them inside

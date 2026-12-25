@@ -22,6 +22,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -88,6 +89,8 @@ internal fun PlayerToolbar(
     onSwitchMode: () -> Unit,
     onRestart: () -> Unit = {},
     onBack: () -> Unit = {},
+    errorCount: Int = 0,
+    onOpenErrorLog: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -140,6 +143,19 @@ internal fun PlayerToolbar(
                             MaterialTheme.colorScheme.onSurfaceVariant
                         },
                     )
+                    if (errorCount > 0) {
+                        Icon(
+                            Icons.Default.ErrorOutline,
+                            contentDescription = stringResource(R.string.view_error_log),
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.error,
+                        )
+                        Text(
+                            errorCount.toString(),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                     Icon(
                         Icons.Default.KeyboardArrowDown,
                         contentDescription = null,
@@ -216,6 +232,15 @@ internal fun PlayerToolbar(
                         )
                     }
 
+
+                    if (errorCount > 0) {
+                        ToolbarIconButton(
+                            onClick = onOpenErrorLog,
+                            icon = Icons.Default.ErrorOutline,
+                            contentDescription = stringResource(R.string.view_error_log),
+                            tint = MaterialTheme.colorScheme.error,
+                        )
+                    }
 
                     // Collapse
                     ToolbarIconButton(
