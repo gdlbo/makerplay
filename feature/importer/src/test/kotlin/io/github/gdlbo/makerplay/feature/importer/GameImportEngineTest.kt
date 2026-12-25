@@ -3,9 +3,12 @@ package io.github.gdlbo.makerplay.feature.importer
 import io.github.gdlbo.makerplay.fixtures.RpgMakerFixtureGenerator
 import java.io.ByteArrayInputStream
 import java.io.FileOutputStream
+import java.io.FilterInputStream
+import java.io.IOException
 import java.nio.file.Files
 import java.util.Properties
 import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
 import io.github.gdlbo.makerplay.vfs.GameFileIndex
 import org.junit.After
@@ -248,6 +251,97 @@ class GameImportEngineTest {
         }
 
         assertEquals("The selected folder contains an unsafe file path.", error.userMessage)
+    }
+
+    @Test
+    fun copiesManyFilesWithBoundedParallelismAndMonotonicProgress() = runBlocking {
+        val payload = ByteArray(8 * 1024) { (it % 251).toByte() }
+        val imageCount = 64
+        val sourceFiles = RpgMakerFixtureGenerator.mz() +
+            (0 until imageCount).associate { "img/picture$it.png" to payload }
+        val openNow = AtomicInteger(0)
+        val maxOpen = AtomicInteger(0)
+        val source = ImportSource {
+            sourceFiles.map { (path, bytes) ->
+                ImportEntry(path, bytes.size.toLong()) {
+                    if (!path.startsWith("img/")) {
+                        ByteArrayInputStream(bytes)
+                    } else {
+                        val now = openNow.incrementAndGet()
+                        maxOpen.accumulateAndGet(now, ::maxOf)
+                        object : FilterInputStream(ByteArrayInputStream(bytes)) {
+                            private var slept = false
+
+                            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                                if (!slept) {
+                                    slept = true
+                                    Thread.sleep(5)
+                                }
+                                return super.read(buffer, offset, length)
+                            }
+
+                            override fun close() {
+                                openNow.decrementAndGet()
+                                super.close()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val progress = mutableListOf<ImportProgress>()
+
+        GameImportEngine().import(
+            source = source,
+            store = store,
+            importId = "parallel-fixture",
+            onProgress = progress::add,
+        )
+
+        assertTrue("expected parallel copy, max open was ${maxOpen.get()}", maxOpen.get() > 1)
+        assertTrue("copy pool must stay bounded, max open was ${maxOpen.get()}", maxOpen.get() <= 4)
+        for (index in 0 until imageCount) {
+            assertArrayEquals(
+                payload,
+                java.io.File(root, "parallel-fixture/img/picture$index.png").readBytes(),
+            )
+        }
+        val copying = progress.filter { it.phase == ImportPhase.COPYING }
+        assertTrue(copying.zipWithNext().all { (a, b) -> b.copiedBytes >= a.copiedBytes })
+        assertEquals(sourceFiles.size.toLong(), copying.last().copiedFiles)
+        assertEquals(
+            sourceFiles.values.sumOf { it.size.toLong() },
+            copying.last().copiedBytes,
+        )
+        val index = GameFileIndex.loadOrBuild(java.io.File(root, "parallel-fixture"))
+        assertEquals(
+            sourceFiles.keys.count { it.startsWith("img/") },
+            index.entries.count { it.path.value.startsWith("img/") },
+        )
+    }
+
+    @Test
+    fun failureDuringParallelCopyRemovesStaging() {
+        val sourceFiles = RpgMakerFixtureGenerator.mz() +
+            (0 until 32).associate { "img/picture$it.png" to ByteArray(1024) }
+        val source = ImportSource {
+            sourceFiles.map { (path, bytes) ->
+                ImportEntry(path, bytes.size.toLong()) {
+                    if (path == "img/picture7.png") throw IOException("source vanished")
+                    ByteArrayInputStream(bytes)
+                }
+            }
+        }
+
+        assertThrows(IOException::class.java) {
+            runBlocking {
+                GameImportEngine().import(source, store, "failing-fixture")
+            }
+        }
+
+        assertFalse(java.io.File(root, ".staging/failing-fixture").exists())
+        assertFalse(java.io.File(root, "failing-fixture").exists())
+        assertTrue(store.listGames().isEmpty())
     }
 
     @Test

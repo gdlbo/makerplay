@@ -3,15 +3,24 @@ package io.github.gdlbo.makerplay.feature.importer
 import io.github.gdlbo.makerplay.model.GameSummary
 import io.github.gdlbo.makerplay.model.defaultBackendId
 import io.github.gdlbo.makerplay.vfs.GameFileIndex
+import io.github.gdlbo.makerplay.vfs.GamePath
+import io.github.gdlbo.makerplay.vfs.IndexedGameFile
 import io.github.gdlbo.makerplay.wolfformat.WolfArchiveProbe
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class GameImportEngine(
     private val detector: GameDetector = GameDetector(),
@@ -164,71 +173,30 @@ class GameImportEngine(
         val totalBytes = selected.sumOf { it.size.coerceAtLeast(0L) }
         onProgress(ImportProgress(ImportPhase.COPYING, 0L, totalBytes, 0L, selected.size.toLong()))
         val staging = store.begin(importId)
-        var copiedBytes = 0L
-        var copiedFiles = 0L
-        val progressThrottle = ProgressThrottle()
         try {
-            selected.forEach { entry ->
-                coroutineContext.ensureActive()
-                val destination = resolveDestination(staging, entry.relativePath)
-                val parent = requireNotNull(destination.parentFile)
-                check(parent.isDirectory || parent.mkdirs()) { "Unable to create import directory" }
-                entry.open().use { input ->
-                    FileOutputStream(destination).use { output ->
-                        val buffer = ByteArray(COPY_BUFFER_BYTES)
-                        var fileBytes = 0L
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            output.write(buffer, 0, read)
-                            fileBytes += read
-                            copiedBytes += read
-                            if (fileBytes > MAX_FILE_BYTES) {
-                                throw ImportFailure("A game file exceeds the supported size.")
-                            }
-                            require(copiedBytes <= MAX_TOTAL_BYTES) { "Import exceeds the supported size" }
-                            if (progressThrottle.shouldReport()) {
-                                onProgress(
-                                    ImportProgress(
-                                        ImportPhase.COPYING,
-                                        copiedBytes,
-                                        totalBytes,
-                                        copiedFiles,
-                                        selected.size.toLong(),
-                                    ),
-                                )
-                            }
-                        }
-                        output.fd.sync()
-                    }
-                }
-                copiedFiles++
-                if (copiedFiles == selected.size.toLong() || progressThrottle.shouldReport()) {
-                    onProgress(
-                        ImportProgress(
-                            ImportPhase.COPYING,
-                            copiedBytes,
-                            totalBytes,
-                            copiedFiles,
-                            selected.size.toLong(),
-                        ),
-                    )
-                }
-            }
+            val copied = copyEntries(selected, staging, totalBytes, onProgress)
             onProgress(
                 ImportProgress(
                     ImportPhase.FINALIZING,
-                    copiedBytes,
+                    copied.sumOf { it.size },
                     totalBytes,
-                    copiedFiles,
+                    selected.size.toLong(),
                     selected.size.toLong(),
                 ),
             )
-            validateWolfArchives(staging)
-            val detected = detector.detect(staging.asImportSource().entries(), fallbackTitle)
+            validateWolfArchives(staging, selected.map { it.relativePath })
+            val detected = detector.detect(
+                copied.map { file ->
+                    ImportEntry(
+                        relativePath = file.path.value,
+                        size = file.size,
+                        open = { File(staging, file.path.value).inputStream() },
+                    )
+                },
+                fallbackTitle,
+            )
             val game = detected.toGameSummary(importId)
-            GameFileIndex.build(staging).write()
+            GameFileIndex.build(staging, copied).write()
             store.writeMetadata(staging, game, sourceLocation = sourceLocation)
             val installed = store.commit(staging, game.id)
             ImportResult(game, installed.name)
@@ -236,6 +204,98 @@ class GameImportEngine(
             store.abort(staging)
             throw error
         }
+    }
+
+    /**
+     * Copies [selected] into the fresh [staging] directory with a bounded
+     * worker pool. Workers pull entries from a shared index, so queued work
+     * stays O(1) regardless of file count, and the first failure cancels the
+     * rest. Returns index rows for the copied files in entry order.
+     */
+    private suspend fun copyEntries(
+        selected: List<ImportEntry>,
+        staging: File,
+        totalBytes: Long,
+        onProgress: suspend (ImportProgress) -> Unit,
+    ): List<IndexedGameFile> {
+        val stagingRoot = staging.canonicalFile
+        val destinations = selected.map { resolveDestination(stagingRoot, it.relativePath) }
+        // Create directories up front so workers never race on mkdirs.
+        destinations.mapNotNullTo(sortedSetOf(compareBy { it.path })) { it.parentFile }
+            .forEach { parent ->
+                check(parent.isDirectory || parent.mkdirs()) { "Unable to create import directory" }
+            }
+
+        val copied = arrayOfNulls<IndexedGameFile>(selected.size)
+        val nextIndex = AtomicInteger(0)
+        val copiedBytes = AtomicLong(0L)
+        val copiedFiles = AtomicLong(0L)
+        val progressMutex = Mutex()
+        val progressThrottle = ProgressThrottle()
+
+        suspend fun reportProgress(force: Boolean = false) {
+            if (!force && !progressThrottle.shouldReport()) return
+            // Progress callbacks are not required to be thread-safe.
+            progressMutex.withLock {
+                onProgress(
+                    ImportProgress(
+                        ImportPhase.COPYING,
+                        copiedBytes.get(),
+                        totalBytes,
+                        copiedFiles.get(),
+                        selected.size.toLong(),
+                    ),
+                )
+            }
+        }
+
+        val workers = minOf(COPY_WORKERS, selected.size).coerceAtLeast(1)
+        coroutineScope {
+            (0 until workers).map {
+                async(Dispatchers.IO) {
+                    val buffer = ByteArray(COPY_BUFFER_BYTES)
+                    while (true) {
+                        ensureActive()
+                        val index = nextIndex.getAndIncrement()
+                        if (index >= selected.size) break
+                        val entry = selected[index]
+                        val destination = destinations[index]
+                        var fileBytes = 0L
+                        entry.open().use { input ->
+                            FileOutputStream(destination).use { output ->
+                                while (true) {
+                                    ensureActive()
+                                    val read = input.read(buffer)
+                                    if (read < 0) break
+                                    output.write(buffer, 0, read)
+                                    fileBytes += read
+                                    if (fileBytes > MAX_FILE_BYTES) {
+                                        throw ImportFailure("A game file exceeds the supported size.")
+                                    }
+                                    if (copiedBytes.addAndGet(read.toLong()) > MAX_TOTAL_BYTES) {
+                                        throw ImportFailure("Import exceeds the supported size")
+                                    }
+                                    reportProgress()
+                                }
+                            }
+                        }
+                        // No per-file fsync: staging is discarded on failure and
+                        // the index/metadata sync at publish time.
+                        copied[index] = IndexedGameFile(
+                            path = GamePath.parse(entry.relativePath),
+                            size = fileBytes,
+                            lastModifiedMillis = destination.lastModified(),
+                        )
+                        if (copiedFiles.incrementAndGet() == selected.size.toLong()) {
+                            reportProgress(force = true)
+                        } else {
+                            reportProgress()
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+        return copied.map { requireNotNull(it) }
     }
 
     private suspend fun scanEntries(
@@ -301,10 +361,16 @@ class GameImportEngine(
      * Rust reader at launch, including custom keys from `Game.dat` and Pro
      * key archives beside the data archives.
      */
-    private fun validateWolfArchives(root: File) {
-        val archives = root.walkTopDown()
-            .filter { it.isFile && it.extension.equals("wolf", true) }
-            .toList()
+    private fun validateWolfArchives(root: File, knownRelativePaths: List<String>? = null) {
+        val archives = if (knownRelativePaths != null) {
+            knownRelativePaths
+                .map { File(root, it) }
+                .filter { it.extension.equals("wolf", true) }
+        } else {
+            root.walkTopDown()
+                .filter { it.isFile && it.extension.equals("wolf", true) }
+                .toList()
+        }
         val hasDataArchive = archives.any { !WolfArchiveProbe.isProKeyArchiveName(it.name) }
         for (file in archives) {
             val rejection = WolfArchiveProbe.probe(file, hasDataArchive) ?: continue
@@ -330,10 +396,11 @@ class GameImportEngine(
         '/' !in entry.relativePath &&
                 entry.relativePath.lowercase(Locale.ROOT) in GameFileIndex.RESERVED_FILE_NAMES
 
-    private fun resolveDestination(staging: File, relativePath: String): File {
-        val destination = File(staging, relativePath).canonicalFile
-        val rootPath = staging.canonicalFile.toPath()
-        if (!destination.toPath().startsWith(rootPath)) {
+    private fun resolveDestination(stagingRoot: File, relativePath: String): File {
+        // Paths are validated segment by segment and staging is a fresh
+        // directory only this import writes to, so a lexical check suffices.
+        val destination = File(stagingRoot, relativePath)
+        if (!destination.path.startsWith(stagingRoot.path + File.separator)) {
             throw ImportFailure("The selected folder contains an unsafe file path.")
         }
         return destination
@@ -350,21 +417,9 @@ class GameImportEngine(
         installedAtEpochMillis = now(),
     )
 
-    internal fun File.asImportSource(): ImportSource = ImportSource {
-        walkTopDown()
-            .filter(File::isFile)
-            .map { file ->
-                ImportEntry(
-                    relativePath = file.relativeTo(this).invariantSeparatorsPath,
-                    size = file.length(),
-                    open = file::inputStream,
-                )
-            }
-            .toList()
-    }
-
     private companion object {
         const val COPY_BUFFER_BYTES = 64 * 1024
+        const val COPY_WORKERS = 4
         const val CONTROLLER_LAYOUT_FILE = "gamepad.json"
         const val MAX_DEPTH = 64
         const val MAX_FILE_BYTES = 2L * 1024 * 1024 * 1024
@@ -377,12 +432,12 @@ class GameImportEngine(
 private class ProgressThrottle(
     private val intervalNanos: Long = 150L * 1_000_000L,
 ) {
-    private var lastReportNanos = System.nanoTime()
+    private val lastReportNanos = AtomicLong(System.nanoTime())
 
     fun shouldReport(): Boolean {
         val now = System.nanoTime()
-        if (now - lastReportNanos < intervalNanos) return false
-        lastReportNanos = now
-        return true
+        val last = lastReportNanos.get()
+        if (now - last < intervalNanos) return false
+        return lastReportNanos.compareAndSet(last, now)
     }
 }
