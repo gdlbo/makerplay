@@ -123,6 +123,48 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
 
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
+/// Encodes an RGBA8 image as an 8-bit RGBA PNG (ProFeature screenshot).
+pub fn encode_png(image: &Image) -> Vec<u8> {
+    use std::io::Write;
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc_input = kind.to_vec();
+        crc_input.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+    }
+    let row = image.width as usize * 4;
+    let mut raw = Vec::with_capacity((row + 1) * image.height as usize);
+    for y in 0..image.height as usize {
+        raw.push(0); // filter: none
+        raw.extend_from_slice(&image.rgba[y * row..(y + 1) * row]);
+    }
+    let mut encoder =
+        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    let _ = encoder.write_all(&raw);
+    let idat = encoder.finish().unwrap_or_default();
+    let mut png = SIGNATURE.to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&image.width.to_be_bytes());
+    ihdr.extend_from_slice(&image.height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &idat);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
 /// Decodes an image by sniffing its format.
 ///
 /// The deployment ships 634 PNGs and 16 JPEGs, and the JPEGs include the title

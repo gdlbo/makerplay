@@ -1,10 +1,12 @@
 //! Move-route playback shared by the hero, map events and party followers.
 //!
-//! Step codes follow the editor's character-action groups as observed in
-//! shipped game data: 0-7 move, 8-15 turn, 16-23 special moves, 24-27
-//! rotate/face, 28 variable, 29-31 speed and frequencies, 32-43 option
-//! toggles, 44 graphic, 45 opacity, 46 sound, 47 wait, 48-49 step size,
-//! 50-53 animation pattern, 54 approach a position and 60 warp to one.
+//! Step codes follow the editor's character-action groups: 0-7 move,
+//! 8-15 face (same order), 16 random, 17-18 toward/away from the hero,
+//! 19-20 forward/backward, 21 jump, 22-23 rotate, 24 random turn,
+//! 25 random face, 26-27 face toward/away, 28 variable, 29-31 speed
+//! and frequencies, 32-43 option toggles, 44 graphic, 45 opacity,
+//! 46 sound, 47 wait, 48-49 step size, 50-52/56-57 pattern columns,
+//! 53 approach an event, 54 approach a position and 60 warp to one.
 
 use crate::wolfformat::event_command::{MoveRoute, RouteStep};
 
@@ -33,6 +35,10 @@ pub enum Direction {
     Left,
     Right,
     Up,
+    DownLeft,
+    DownRight,
+    UpLeft,
+    UpRight,
 }
 
 impl Direction {
@@ -45,21 +51,75 @@ impl Direction {
         }
     }
 
+    /// Facing from a sheet cell: rows 0..=3 are the cardinal block, the
+    /// diagonal block repeats the row order down-left, down-right,
+    /// up-left, up-right (the sample's 6-column sheets).
+    pub fn from_sheet(row: u32, diagonal: bool) -> Self {
+        match (diagonal, row) {
+            (true, 0) => Self::DownLeft,
+            (true, 1) => Self::DownRight,
+            (true, 2) => Self::UpLeft,
+            (true, _) => Self::UpRight,
+            (false, row) => Self::from_row(row),
+        }
+    }
+
+    pub fn from_numpad(key: i32) -> Option<Self> {
+        Some(match key {
+            1 => Self::DownLeft,
+            2 => Self::Down,
+            3 => Self::DownRight,
+            4 => Self::Left,
+            6 => Self::Right,
+            7 => Self::UpLeft,
+            8 => Self::Up,
+            9 => Self::UpRight,
+            _ => return None,
+        })
+    }
+
+    pub fn from_delta(dx: i32, dy: i32) -> Option<Self> {
+        Some(match (dx.signum(), dy.signum()) {
+            (-1, 1) => Self::DownLeft,
+            (0, 1) => Self::Down,
+            (1, 1) => Self::DownRight,
+            (-1, 0) => Self::Left,
+            (1, 0) => Self::Right,
+            (-1, -1) => Self::UpLeft,
+            (0, -1) => Self::Up,
+            (1, -1) => Self::UpRight,
+            _ => return None,
+        })
+    }
+
+    /// Row within its sheet block: cardinal down/left/right/up, diagonal
+    /// down-left/down-right/up-left/up-right.
     pub fn row(self) -> u32 {
         match self {
-            Self::Down => 0,
-            Self::Left => 1,
-            Self::Right => 2,
-            Self::Up => 3,
+            Self::Down | Self::DownLeft => 0,
+            Self::Left | Self::DownRight => 1,
+            Self::Right | Self::UpLeft => 2,
+            Self::Up | Self::UpRight => 3,
         }
+    }
+
+    pub fn is_diagonal(self) -> bool {
+        matches!(
+            self,
+            Self::DownLeft | Self::DownRight | Self::UpLeft | Self::UpRight
+        )
     }
 
     pub fn numpad(self) -> i32 {
         match self {
+            Self::DownLeft => 1,
             Self::Down => 2,
+            Self::DownRight => 3,
             Self::Left => 4,
             Self::Right => 6,
+            Self::UpLeft => 7,
             Self::Up => 8,
+            Self::UpRight => 9,
         }
     }
 
@@ -69,6 +129,10 @@ impl Direction {
             Self::Left => (-1, 0),
             Self::Right => (1, 0),
             Self::Up => (0, -1),
+            Self::DownLeft => (-1, 1),
+            Self::DownRight => (1, 1),
+            Self::UpLeft => (-1, -1),
+            Self::UpRight => (1, -1),
         }
     }
 
@@ -78,6 +142,41 @@ impl Direction {
             Self::Up => Self::Down,
             Self::Left => Self::Right,
             Self::Right => Self::Left,
+            Self::DownLeft => Self::UpRight,
+            Self::UpRight => Self::DownLeft,
+            Self::DownRight => Self::UpLeft,
+            Self::UpLeft => Self::DownRight,
+        }
+    }
+
+    /// Horizontal and vertical parts of a diagonal, in that order.
+    fn components(self) -> Option<(Self, Self)> {
+        match self {
+            Self::DownLeft => Some((Self::Left, Self::Down)),
+            Self::DownRight => Some((Self::Right, Self::Down)),
+            Self::UpLeft => Some((Self::Left, Self::Up)),
+            Self::UpRight => Some((Self::Right, Self::Up)),
+            _ => None,
+        }
+    }
+
+    /// Facing a step toward `self` leaves a character facing `current`.
+    /// 8-direction sheets keep the diagonal; 4-direction sheets resolve
+    /// it to the vertical part, or the horizontal part when `current`
+    /// faces against it.
+    pub fn resolve_step_facing(self, current: Self, diagonal_sprites: bool) -> Self {
+        if diagonal_sprites {
+            return self;
+        }
+        match self.components() {
+            Some((horizontal, vertical)) => {
+                if current == horizontal.opposite() {
+                    horizontal
+                } else {
+                    vertical
+                }
+            }
+            None => self,
         }
     }
 
@@ -87,16 +186,15 @@ impl Direction {
             Self::Right => Self::Down,
             Self::Down => Self::Left,
             Self::Left => Self::Up,
+            Self::UpRight => Self::DownRight,
+            Self::DownRight => Self::DownLeft,
+            Self::DownLeft => Self::UpLeft,
+            Self::UpLeft => Self::UpRight,
         }
     }
 
     fn rotate_left(self) -> Self {
-        match self {
-            Self::Up => Self::Left,
-            Self::Left => Self::Down,
-            Self::Down => Self::Right,
-            Self::Right => Self::Up,
-        }
+        self.rotate_right().opposite()
     }
 }
 
@@ -145,7 +243,7 @@ impl ActorState {
             square_hitbox: false,
             half_tile_movement: false,
             move_speed_setting: speed,
-            move_frequency: 8,
+            move_frequency: 0,
             animation_frequency: 3,
             moving: false,
             walk_frames: 0,
@@ -162,15 +260,22 @@ impl ActorState {
     }
 
     /// Pattern column to draw, honouring idle/move animation switches.
-    pub fn draw_column(&self, chara_patterns: i32) -> u32 {
+    /// A diagonal facing on an 8-direction sheet draws from the block
+    /// right of the cardinal one, one pattern set over.
+    pub fn draw_column(&self, chara_patterns: i32, chara_directions: i32) -> u32 {
         let animated = (self.moving && self.move_animation)
             || (!self.moving && self.idle_animation);
-        if animated {
+        let column = if animated {
             walk_column(chara_patterns, self.walk_frames)
         } else {
             self.pattern_column
                 .unwrap_or(self.base_pattern_column)
                 .max(0) as u32
+        };
+        if self.facing.is_diagonal() && chara_directions == 8 {
+            column + if chara_patterns == 5 { 5 } else { 3 }
+        } else {
+            column
         }
     }
 }
@@ -187,20 +292,12 @@ pub fn walk_column(chara_patterns: i32, walk_frames: u64) -> u32 {
     }
 }
 
-/// Pause after an autonomous tile step, by move-frequency setting.
+/// Pause at rest before an autonomous step, by move-frequency setting
+/// (0..=6, 3 standard): the page moves once its idle count passes
+/// `20 * frequency^2` frames at 60 fps, so 0 moves every frame.
 pub fn pause_frames(frequency: i32, fps: i32) -> i32 {
-    let at60 = match frequency {
-        i32::MIN..=0 => 240,
-        1 => 180,
-        2 => 120,
-        3 => 90,
-        4 => 60,
-        5 => 30,
-        6 => 15,
-        7 => 5,
-        _ => 0,
-    };
-    at60 * fps.max(1) / 60
+    let frequency = frequency.max(0);
+    20 * frequency * frequency * fps.max(1) / 60
 }
 
 #[derive(Debug, Clone)]
@@ -317,17 +414,26 @@ pub trait RouteWorld {
     fn map_size(&self) -> (i32, i32);
     fn fps(&self) -> i32;
     fn chara_patterns(&self) -> i32;
+    /// Character directions in the chip image: 4 or 8.
+    fn chara_directions(&self) -> i32 { 4 }
     fn hero_tile(&self) -> (i32, i32);
     fn event_tile(&self, event_id: i32) -> Option<(i32, i32)>;
     fn walkable(&self, tile_x: i32, tile_y: i32, dir_x: i32, dir_y: i32) -> bool;
     fn occupied(&self, tile_x: i32, tile_y: i32, self_target: RouteTarget) -> bool;
+    /// Whether a solid 1x1-hitbox character holds the half row above its
+    /// feet at the destination half-tile position `(half_x, half_y)`:
+    /// its feet sit one half unit below the destination, within one
+    /// half unit sideways.
+    fn square_occupied(&self, _half_x: i32, _half_y: i32, _self_target: RouteTarget) -> bool {
+        false
+    }
     fn resolve_value(&mut self, raw: i32) -> i32;
     fn random_direction(&mut self) -> Direction;
 }
 
-fn turn(actor: &mut ActorState, direction: Direction) {
+fn turn(actor: &mut ActorState, direction: Direction, diagonal_sprites: bool) {
     if !actor.fixed_direction {
-        actor.facing = direction;
+        actor.facing = direction.resolve_step_facing(actor.facing, diagonal_sprites);
     }
 }
 
@@ -353,21 +459,16 @@ fn start_tile_step(
     tile_size: i32,
     dir_x: i32,
     dir_y: i32,
+    diagonal_sprites: bool,
 ) {
     if dir_x == 0 && dir_y == 0 {
         route.index += 1;
         return;
     }
     if !actor.fixed_direction {
-        actor.facing = if dir_y > 0 && dir_x == 0 {
-            Direction::Down
-        } else if dir_y < 0 && dir_x == 0 {
-            Direction::Up
-        } else if dir_x < 0 {
-            Direction::Left
-        } else {
-            Direction::Right
-        };
+        if let Some(direction) = Direction::from_delta(dir_x, dir_y) {
+            actor.facing = direction.resolve_step_facing(actor.facing, diagonal_sprites);
+        }
     }
     route.dir_x = dir_x;
     route.dir_y = dir_y;
@@ -429,6 +530,16 @@ fn try_move(
             world.walkable(dest_x, dest_y, dir_x, dir_y)
         };
         if !terrain_ok || world.occupied(dest_x, dest_y, self_target) {
+            return 0.0;
+        }
+        // A 1x1 hitbox also holds the half row above its feet, which a
+        // half-tile step can land on even though its tile is free.
+        let half = tile / 2.0;
+        if world.square_occupied(
+            (target_x / half).round() as i32,
+            (target_y / half).round() as i32,
+            self_target,
+        ) {
             return 0.0;
         }
     }
@@ -510,6 +621,7 @@ pub fn tick_actor(
     }
 
     let tile_size = world.tile_size();
+    let diagonal_sprites = world.chara_directions() == 8;
     let mut guard = 0;
     while route.index < route.steps.len() && guard < 256 {
         guard += 1;
@@ -520,24 +632,26 @@ pub fn tick_actor(
             if raw >= 1_000_000 { world.resolve_value(raw) } else { raw }
         };
         match step.step_type {
-            0 => start_tile_step(actor, &mut route, tile_size, 0, 1),
-            1 => start_tile_step(actor, &mut route, tile_size, -1, 0),
-            2 => start_tile_step(actor, &mut route, tile_size, 1, 0),
-            3 => start_tile_step(actor, &mut route, tile_size, 0, -1),
-            4 => start_tile_step(actor, &mut route, tile_size, -1, 1),
-            5 => start_tile_step(actor, &mut route, tile_size, 1, 1),
-            6 => start_tile_step(actor, &mut route, tile_size, -1, -1),
-            7 => start_tile_step(actor, &mut route, tile_size, 1, -1),
-            8 => { turn(actor, Direction::Down); route.index += 1; }
-            9 => { turn(actor, Direction::Left); route.index += 1; }
-            10 => { turn(actor, Direction::Right); route.index += 1; }
-            11 => { turn(actor, Direction::Up); route.index += 1; }
-            12 | 13 => { turn(actor, Direction::Down); route.index += 1; }
-            14 | 15 => { turn(actor, Direction::Up); route.index += 1; }
+            0 => start_tile_step(actor, &mut route, tile_size, 0, 1, diagonal_sprites),
+            1 => start_tile_step(actor, &mut route, tile_size, -1, 0, diagonal_sprites),
+            2 => start_tile_step(actor, &mut route, tile_size, 1, 0, diagonal_sprites),
+            3 => start_tile_step(actor, &mut route, tile_size, 0, -1, diagonal_sprites),
+            4 => start_tile_step(actor, &mut route, tile_size, -1, 1, diagonal_sprites),
+            5 => start_tile_step(actor, &mut route, tile_size, 1, 1, diagonal_sprites),
+            6 => start_tile_step(actor, &mut route, tile_size, -1, -1, diagonal_sprites),
+            7 => start_tile_step(actor, &mut route, tile_size, 1, -1, diagonal_sprites),
+            8 => { turn(actor, Direction::Down, diagonal_sprites); route.index += 1; }
+            9 => { turn(actor, Direction::Left, diagonal_sprites); route.index += 1; }
+            10 => { turn(actor, Direction::Right, diagonal_sprites); route.index += 1; }
+            11 => { turn(actor, Direction::Up, diagonal_sprites); route.index += 1; }
+            12 => { turn(actor, Direction::DownLeft, diagonal_sprites); route.index += 1; }
+            13 => { turn(actor, Direction::DownRight, diagonal_sprites); route.index += 1; }
+            14 => { turn(actor, Direction::UpLeft, diagonal_sprites); route.index += 1; }
+            15 => { turn(actor, Direction::UpRight, diagonal_sprites); route.index += 1; }
             16 => {
                 let direction = world.random_direction();
                 let (dx, dy) = direction.delta();
-                start_tile_step(actor, &mut route, tile_size, dx, dy);
+                start_tile_step(actor, &mut route, tile_size, dx, dy, diagonal_sprites);
             }
             17 => {
                 if actor.tile(tile_size) == world.hero_tile() {
@@ -545,33 +659,33 @@ pub fn tick_actor(
                 } else {
                     let direction = toward(actor, tile_size, world.hero_tile(), false);
                     let (dx, dy) = direction.delta();
-                    start_tile_step(actor, &mut route, tile_size, dx, dy);
+                    start_tile_step(actor, &mut route, tile_size, dx, dy, diagonal_sprites);
                 }
             }
             18 => {
                 let direction = toward(actor, tile_size, world.hero_tile(), true);
                 let (dx, dy) = direction.delta();
-                start_tile_step(actor, &mut route, tile_size, dx, dy);
+                start_tile_step(actor, &mut route, tile_size, dx, dy, diagonal_sprites);
             }
             19 => {
-                let event_id = arg(world, 0);
-                match world.event_tile(event_id) {
-                    Some(tile) if tile != actor.tile(tile_size) => {
-                        let direction = toward(actor, tile_size, tile, false);
-                        let (dx, dy) = direction.delta();
-                        start_tile_step(actor, &mut route, tile_size, dx, dy);
-                    }
-                    _ => route.index += 1,
-                }
+                let (dx, dy) = actor.facing.delta();
+                start_tile_step(actor, &mut route, tile_size, dx, dy, diagonal_sprites);
             }
-            20 | 54 => {
+            20 => {
+                // Backward keeps the current facing.
+                let facing = actor.facing;
+                let (dx, dy) = facing.opposite().delta();
+                start_tile_step(actor, &mut route, tile_size, dx, dy, diagonal_sprites);
+                actor.facing = facing;
+            }
+            54 => {
                 let target = (arg(world, 0), arg(world, 1));
                 if actor.tile(tile_size) == target {
                     route.index += 1;
                 } else {
                     let direction = toward(actor, tile_size, target, false);
                     let (dx, dy) = direction.delta();
-                    start_tile_step(actor, &mut route, tile_size, dx, dy);
+                    start_tile_step(actor, &mut route, tile_size, dx, dy, diagonal_sprites);
                 }
             }
             21 => {
@@ -584,24 +698,31 @@ pub fn tick_actor(
                 }
                 route.index += 1;
             }
-            22 => {
-                let (dx, dy) = actor.facing.delta();
-                start_tile_step(actor, &mut route, tile_size, dx, dy);
+            22 => { turn(actor, actor.facing.rotate_right(), diagonal_sprites); route.index += 1; }
+            23 => { turn(actor, actor.facing.rotate_left(), diagonal_sprites); route.index += 1; }
+            24 => {
+                // Random turn: 90 degrees either way.
+                let direction = if world.random_direction() == Direction::Right {
+                    actor.facing.rotate_right()
+                } else {
+                    actor.facing.rotate_left()
+                };
+                turn(actor, direction, diagonal_sprites);
+                route.index += 1;
             }
-            23 => {
-                let (dx, dy) = actor.facing.opposite().delta();
-                start_tile_step(actor, &mut route, tile_size, dx, dy);
+            25 => {
+                let direction = world.random_direction();
+                turn(actor, direction, diagonal_sprites);
+                route.index += 1;
             }
-            24 => { turn(actor, actor.facing.rotate_right()); route.index += 1; }
-            25 => { turn(actor, actor.facing.rotate_left()); route.index += 1; }
             26 => {
                 let direction = toward(actor, tile_size, world.hero_tile(), false);
-                turn(actor, direction);
+                turn(actor, direction, diagonal_sprites);
                 route.index += 1;
             }
             27 => {
                 let direction = toward(actor, tile_size, world.hero_tile(), true);
-                turn(actor, direction);
+                turn(actor, direction, diagonal_sprites);
                 route.index += 1;
             }
             28 => {
@@ -621,9 +742,13 @@ pub fn tick_actor(
                 route.index += 1;
             }
             30 => {
-                actor.move_frequency = arg(world, 0).clamp(0, 16);
-                route.pause_after_step_frames =
-                    pause_frames(actor.move_frequency, world.fps());
+                actor.move_frequency = arg(world, 0).clamp(0, 6);
+                // Frequency gates the page's autonomous movement; a
+                // forced route runs whatever it is set to.
+                if !route.command_route {
+                    route.pause_after_step_frames =
+                        pause_frames(actor.move_frequency, world.fps());
+                }
                 route.index += 1;
             }
             31 => {
@@ -679,13 +804,29 @@ pub fn tick_actor(
                 route.half_tile_movement = false;
                 route.index += 1;
             }
-            50 => { shift_pattern(actor, world.chara_patterns(), 1); route.index += 1; }
-            51 => { actor.pattern_column = None; route.index += 1; }
-            52 => { shift_pattern(actor, world.chara_patterns(), -1); route.index += 1; }
-            53 => {
+            // Patterns 1..=5 select sheet columns 0..=4 directly.
+            50 | 51 | 52 | 56 | 57 => {
+                let column = match step.step_type {
+                    50 => 0,
+                    51 => 1,
+                    52 => 2,
+                    56 => 3,
+                    _ => 4,
+                };
                 let patterns = world.chara_patterns().clamp(3, 5);
-                actor.pattern_column = Some(arg(world, 0).rem_euclid(patterns));
+                actor.pattern_column = Some(column.min(patterns - 1));
                 route.index += 1;
+            }
+            53 => {
+                let event_id = arg(world, 0);
+                match world.event_tile(event_id) {
+                    Some(tile) if tile != actor.tile(tile_size) => {
+                        let direction = toward(actor, tile_size, tile, false);
+                        let (dx, dy) = direction.delta();
+                        start_tile_step(actor, &mut route, tile_size, dx, dy, diagonal_sprites);
+                    }
+                    _ => route.index += 1,
+                }
             }
             60 => {
                 let (map_w, map_h) = world.map_size();
@@ -714,18 +855,19 @@ pub fn tick_actor(
     effects
 }
 
-fn shift_pattern(actor: &mut ActorState, chara_patterns: i32, delta: i32) {
-    let patterns = chara_patterns.clamp(3, 5);
-    let current = actor.pattern_column.unwrap_or(actor.base_pattern_column);
-    actor.pattern_column = Some((current + delta).rem_euclid(patterns));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     struct World {
         variables: std::collections::HashMap<i32, i32>,
+        square_feet: Option<(i32, i32)>,
+    }
+
+    impl World {
+        fn new() -> Self {
+            Self { variables: Default::default(), square_feet: None }
+        }
     }
 
     impl RouteWorld for World {
@@ -733,12 +875,19 @@ mod tests {
         fn map_size(&self) -> (i32, i32) { (10, 10) }
         fn fps(&self) -> i32 { 60 }
         fn chara_patterns(&self) -> i32 { 3 }
+        fn chara_directions(&self) -> i32 { 8 }
         fn hero_tile(&self) -> (i32, i32) { (5, 5) }
         fn event_tile(&self, _event_id: i32) -> Option<(i32, i32)> { Some((3, 1)) }
         fn walkable(&self, x: i32, y: i32, _dx: i32, _dy: i32) -> bool {
             (0..10).contains(&x) && (0..10).contains(&y)
         }
         fn occupied(&self, _x: i32, _y: i32, _self: RouteTarget) -> bool { false }
+        fn square_occupied(&self, half_x: i32, half_y: i32, _self: RouteTarget) -> bool {
+            // A 1x1 hitbox blocks the half-row just above its feet.
+            self.square_feet.is_some_and(|(feet_x, feet_y)| {
+                (feet_x - half_x).abs() <= 1 && feet_y == half_y + 1
+            })
+        }
         fn resolve_value(&mut self, raw: i32) -> i32 {
             self.variables.get(&raw).copied().unwrap_or(0)
         }
@@ -799,7 +948,7 @@ mod tests {
             Some(9),
             4,
         ));
-        let mut world = World { variables: Default::default() };
+        let mut world = World::new();
         let effects = tick_actor(&mut actor, RouteTarget::Hero, &mut world);
         assert_eq!(
             effects,
@@ -815,34 +964,83 @@ mod tests {
             ]
         );
         assert_eq!(actor.opacity, 128);
-        assert_eq!(actor.pattern_column, Some(0));
+        assert_eq!(actor.pattern_column, Some(2), "step 52 selects pattern column 2");
         assert!(!actor.move_animation);
         assert!(actor.fixed_direction && actor.slip_through && actor.above_hero);
         assert!(actor.route.is_none());
     }
 
     #[test]
-    fn wait_and_frequency_pause_gate_tile_steps() {
+    fn wait_gates_tile_steps_but_frequency_does_not_gate_a_forced_route() {
         let mut actor = ActorState::new(40.0, 40.0, 1, 8);
         actor.route = Some(RoutePlayback::command(
             &route(vec![(47, vec![2]), (30, vec![6]), (2, vec![]), (2, vec![])]),
             None,
             8,
         ));
-        let mut world = World { variables: Default::default() };
+        let mut world = World::new();
         tick_actor(&mut actor, RouteTarget::Hero, &mut world);
         tick_actor(&mut actor, RouteTarget::Hero, &mut world);
         assert_eq!(actor.pixel_x, 40.0);
-        for _ in 0..30 {
-            tick_actor(&mut actor, RouteTarget::Hero, &mut world);
-        }
-        assert_eq!(actor.pixel_x, 80.0);
-        assert!(actor.route.is_some(), "frequency pause gates the second step");
-        for _ in 0..30 {
+        for _ in 0..60 {
             tick_actor(&mut actor, RouteTarget::Hero, &mut world);
         }
         assert_eq!(actor.pixel_x, 120.0);
         assert!(actor.route.is_none());
+        assert_eq!(actor.move_frequency, 6);
+    }
+
+    #[test]
+    fn pause_frames_follow_the_squared_frequency_table() {
+        assert_eq!(pause_frames(0, 60), 0);
+        assert_eq!(pause_frames(1, 60), 20);
+        assert_eq!(pause_frames(3, 60), 180);
+        assert_eq!(pause_frames(6, 60), 720);
+        assert_eq!(pause_frames(3, 30), 90);
+    }
+
+    #[test]
+    fn diagonal_steps_and_turns_face_the_diagonal_block() {
+        let mut actor = ActorState::new(80.0, 80.0, 1, 8);
+        actor.route = Some(RoutePlayback::command(
+            &route(vec![(13, vec![])]),
+            None,
+            8,
+        ));
+        let mut world = World::new();
+        tick_actor(&mut actor, RouteTarget::Hero, &mut world);
+        assert_eq!(actor.facing, Direction::DownRight);
+        assert_eq!(actor.facing.row(), 1);
+        assert_eq!(actor.draw_column(3, 8), 4, "diagonal block, stand pattern");
+        assert_eq!(actor.draw_column(3, 4), 1, "no diagonal block on a 4-direction sheet");
+
+        let mut actor = ActorState::new(80.0, 80.0, 1, 8);
+        actor.route = Some(RoutePlayback::command(
+            &route(vec![(6, vec![])]),
+            None,
+            8,
+        ));
+        for _ in 0..60 {
+            tick_actor(&mut actor, RouteTarget::Hero, &mut world);
+        }
+        assert_eq!(actor.facing, Direction::UpLeft);
+        assert_eq!((actor.pixel_x, actor.pixel_y), (40.0, 40.0));
+    }
+
+    #[test]
+    fn diagonal_facing_resolves_to_a_cardinal_on_four_direction_sheets() {
+        assert_eq!(
+            Direction::DownRight.resolve_step_facing(Direction::Down, false),
+            Direction::Down
+        );
+        assert_eq!(
+            Direction::DownRight.resolve_step_facing(Direction::Left, false),
+            Direction::Right
+        );
+        assert_eq!(
+            Direction::DownRight.resolve_step_facing(Direction::Left, true),
+            Direction::DownRight
+        );
     }
 
     #[test]
@@ -853,7 +1051,7 @@ mod tests {
             None,
             8,
         ));
-        let mut world = World { variables: Default::default() };
+        let mut world = World::new();
         for _ in 0..40 {
             tick_actor(&mut actor, RouteTarget::MapEvent(1), &mut world);
         }
@@ -869,10 +1067,45 @@ mod tests {
             None,
             4,
         ));
-        let mut world = World {
-            variables: [(2_000_001, 77)].into_iter().collect(),
-        };
+        let mut world = World::new();
+        world.variables = [(2_000_001, 77)].into_iter().collect();
         tick_actor(&mut actor, RouteTarget::Hero, &mut world);
         assert_eq!(actor.opacity, 77);
+    }
+
+    #[test]
+    fn forward_backward_and_rotate_steps() {
+        let mut actor = ActorState::new(80.0, 80.0, 1, 8);
+        actor.facing = Direction::Right;
+        actor.route = Some(RoutePlayback::command(
+            &route(vec![(19, vec![]), (20, vec![]), (22, vec![]), (23, vec![])]),
+            None,
+            8,
+        ));
+        let mut world = World::new();
+        for _ in 0..80 {
+            tick_actor(&mut actor, RouteTarget::Hero, &mut world);
+        }
+        assert_eq!((actor.pixel_x, actor.pixel_y), (80.0, 80.0));
+        assert_eq!(actor.facing, Direction::Right);
+        assert!(actor.route.is_none());
+    }
+
+    #[test]
+    fn square_hitbox_blocks_a_half_tile_step() {
+        // Square occupant with feet at half (6, 7); the hero half-steps
+        // right along half-row 6 and must stop before its column.
+        let mut actor = ActorState::new(40.0, 120.0, 1, 8);
+        actor.route = Some(RoutePlayback::command(
+            &route(vec![(48, vec![]), (2, vec![]), (2, vec![]), (2, vec![])]),
+            None,
+            8,
+        ));
+        let mut world = World::new();
+        world.square_feet = Some((6, 7));
+        for _ in 0..200 {
+            tick_actor(&mut actor, RouteTarget::Hero, &mut world);
+        }
+        assert!(actor.pixel_x < 100.0, "blocked at {}", actor.pixel_x);
     }
 }

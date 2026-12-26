@@ -42,6 +42,13 @@ impl CommonRunners {
                         .variables
                         .get(&crate::interpreter::refs::self_var_key(slot))
                 })
+                .or_else(|| {
+                    main.common_self_store
+                        .get(&id)
+                        .and_then(|(numbers, _)| {
+                            numbers.get(&crate::interpreter::refs::self_var_key(slot))
+                        })
+                })
                 .copied()
                 .unwrap_or(0)
         } else {

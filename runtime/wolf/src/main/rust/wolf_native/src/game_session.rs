@@ -509,6 +509,8 @@ pub struct GameSession {
     hero_pixel: (i32, i32),
     hero_row: u32,
     hero_col: u32,
+    /// Hero facing in numpad notation (diagonals included).
+    hero_direction: i32,
     /// Pixel target of an in-progress tile step, if walking.
     hero_target: Option<(i32, i32)>,
     hero_walk_frames: u32,
@@ -619,6 +621,7 @@ impl GameSession {
             hero_pixel: (-1, -1),
             hero_row: 0,
             hero_col: 1,
+            hero_direction: 2,
             hero_target: None,
             hero_walk_frames: 0,
             hero_speed_setting: 4,
@@ -1339,6 +1342,9 @@ impl GameSession {
     }
     pub fn fps(&self) -> i32 { self.project.fps }
     pub fn chara_patterns(&self) -> i32 { self.project.chara_patterns }
+    pub fn chara_directions(&self) -> i32 { self.project.chara_directions }
+    pub fn move_directions(&self) -> i32 { self.project.move_directions }
+    pub fn hero_square_hitbox(&self) -> bool { self.project.hero_square_hitbox }
     pub fn hero_move_speed(&self) -> i32 { self.project.hero_move_speed }
     pub fn starting_hero_graphic(&self) -> &str { &self.project.starting_hero_graphic }
     pub fn set_hero_speed_setting(&mut self, setting: i32) {
@@ -1495,8 +1501,11 @@ impl GameSession {
     pub fn hero_opacity(&self) -> u8 { self.hero_opacity }
     pub fn hero_row_col(&self) -> (u32, u32) { (self.hero_row, self.hero_col) }
     pub fn set_hero_row(&mut self, row: u32) {
-        if self.hero_row != row {
-            self.hero_row = row;
+        // Rows 4..=7 in a save name the diagonal block's rows.
+        let facing = crate::move_route::Direction::from_sheet(row % 4, row >= 4);
+        self.hero_direction = facing.numpad();
+        if self.hero_row != facing.row() {
+            self.hero_row = facing.row();
             self.invalidate();
         }
     }
@@ -1742,6 +1751,14 @@ impl GameSession {
         (chips, self.entry_at(tile_x, tile_y).map(|(e, _)| e.raw))
     }
     pub fn hero_facing_row(&self) -> u32 { self.hero_row }
+    pub fn hero_direction(&self) -> i32 { self.hero_direction }
+    pub fn set_hero_direction(&mut self, direction: i32) {
+        if let Some(facing) = crate::move_route::Direction::from_numpad(direction) {
+            self.hero_direction = direction;
+            self.hero_row = facing.row();
+            self.invalidate();
+        }
+    }
     pub fn hero_is_moving(&self) -> bool { self.hero_target.is_some() }
 
     /// Passability entry deciding a cell, top layer first (Kotlin
@@ -1819,12 +1836,13 @@ impl GameSession {
     /// step started, or the refused destination when blocked (solid event,
     /// impassable chip, map edge) so callers can fire touch triggers.
     pub fn try_move_hero(&mut self, dx: i32, dy: i32) -> Result<(i32, i32), (i32, i32)> {
-        self.hero_row = match (dx, dy) {
-            (-1, _) => 1,
-            (1, _) => 2,
-            (0, -1) => 3,
-            _ => 0,
-        };
+        if let Some(step) = crate::move_route::Direction::from_delta(dx, dy) {
+            let current = crate::move_route::Direction::from_numpad(self.hero_direction)
+                .unwrap_or(crate::move_route::Direction::Down);
+            let facing = step.resolve_step_facing(current, self.project.chara_directions == 8);
+            self.hero_direction = facing.numpad();
+            self.hero_row = facing.row();
+        }
         if self.hero_target.is_some() {
             return Ok(self.hero);
         }
@@ -1832,7 +1850,17 @@ impl GameSession {
         let solid_event = self.events.iter().any(|e| {
             e.opacity > 0 && (e.tile_x, e.tile_y) == dest
         });
-        if solid_event || !self.walkable(dest.0, dest.1, dx, dy) {
+        // A diagonal step needs both cardinal detours open, as route
+        // movement does; it does not cut corners.
+        let terrain_ok = if dx != 0 && dy != 0 {
+            self.walkable(dest.0, dest.1, dx, 0)
+                && self.walkable(dest.0, dest.1, 0, dy)
+                && self.walkable(dest.0, self.hero.1, dx, 0)
+                && self.walkable(self.hero.0, dest.1, 0, dy)
+        } else {
+            self.walkable(dest.0, dest.1, dx, dy)
+        };
+        if solid_event || !terrain_ok {
             self.invalidate();
             return Err(dest);
         }
@@ -1866,16 +1894,25 @@ impl GameSession {
         self.hero_pixel = (px.round() as i32, py.round() as i32);
         self.hero_walk_frames = self.hero_walk_frames.wrapping_add(1);
         // Walk cycle: pattern columns cycle while moving, stand at rest.
+        // A diagonal facing draws from the sheet's diagonal block.
+        let block = if self.project.chara_directions == 8
+            && crate::move_route::Direction::from_numpad(self.hero_direction)
+                .is_some_and(|facing| facing.is_diagonal())
+        {
+            if self.project.chara_patterns == 5 { 5 } else { 3 }
+        } else {
+            0
+        };
         if self.project.chara_patterns == 5 {
             let cycle = [2u32, 1, 0, 1, 2, 3, 4, 3];
-            self.hero_col = cycle[((self.hero_walk_frames / 6) % 8) as usize];
+            self.hero_col = block + cycle[((self.hero_walk_frames / 6) % 8) as usize];
         } else {
             let cycle = [1u32, 0, 1, 2];
-            self.hero_col = cycle[((self.hero_walk_frames / 6) % 4) as usize];
+            self.hero_col = block + cycle[((self.hero_walk_frames / 6) % 4) as usize];
         }
         if (px.round() as i32, py.round() as i32) == target {
             self.hero_target = None;
-            self.hero_col = if self.project.chara_patterns == 5 { 2 } else { 1 };
+            self.hero_col = block + if self.project.chara_patterns == 5 { 2 } else { 1 };
         }
         self.invalidate();
     }

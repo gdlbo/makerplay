@@ -168,9 +168,13 @@ object WolfOfficialSave {
         val rawX: Int,
         val rawY: Int,
         val graphic: String,
-        /** Self-variable values stored on the record, in file order. */
+        /** Vector stored on the record, in file order. */
         val values: List<Int>,
         val texts: List<String>,
+        /** Facing as a numpad direction (2 down, 4 left, 6 right, 8 up). */
+        val direction: Int = 2,
+        val opacity: Int = 255,
+        val erased: Boolean = false,
     ) {
         val tileX: Int get() = rawX / 2
         val tileY: Int get() = rawY / 2
@@ -195,8 +199,20 @@ object WolfOfficialSave {
         val sceneStrings: List<String> = emptyList(),
         val normalVariables: Map<Int, Int> = emptyMap(),
         val stringVariables: Map<Int, String> = emptyMap(),
-        /** Part-3 integer rows after the first, unmapped (reserve/system banks). */
+        /** Part-3 integer rows after the first: reserve variable banks. */
         val extraIntRows: List<List<Int>> = emptyList(),
+        /** System variables by number, from the part-2 system block. */
+        val systemVariables: Map<Int, Int> = emptyMap(),
+        /** Screen tone in percent (100 neutral), when the block holds one. */
+        val screenTone: Triple<Int, Int, Int>? = null,
+        /** Random generator state at the head of part 3. */
+        val randomState: Int? = null,
+        /** Self variables of other maps' events: map, then event, then slot. */
+        val mapSelves: List<List<List<Int>>> = emptyList(),
+        /** Common-event self numbers by common-event index, slots 0 up. */
+        val commonSelfInts: List<List<Int>> = emptyList(),
+        /** Common-event self strings by common-event index, slots 5 up. */
+        val commonSelfStrings: List<List<String>> = emptyList(),
         val hero: CharacterRecord? = null,
         val partyCharacters: List<CharacterRecord> = emptyList(),
         val part4Values: List<Int> = emptyList(),
@@ -241,12 +257,16 @@ object WolfOfficialSave {
             }
         }
         val intRows = cursor.part3IntRows
-        // First part-3 integer row is the normal-variable bank; its width
-        // follows the game's variable count, not one game's 800.
-        val normal = intRows.firstOrNull()
-            ?.mapIndexedNotNull { index, value -> if (value != 0) index to value else null }
-            ?.toMap()
-            ?: emptyMap()
+        // Part-3 integer rows are variable banks: bank b holds variables
+        // 100000*b up, so reserve banks land past the normal bank.
+        val normal = HashMap<Int, Int>()
+        intRows.forEachIndexed { bank, row ->
+            row.forEachIndexed { index, value ->
+                if (value != 0 && index < 100_000) {
+                    normal[bank * 100_000 + index] = value
+                }
+            }
+        }
         return PartialSave(
             header = header,
             mapId = cursor.mapId,
@@ -258,6 +278,12 @@ object WolfOfficialSave {
                 .mapIndexedNotNull { index, text -> if (text.isNotEmpty()) index to text else null }
                 .toMap(),
             extraIntRows = intRows.drop(1),
+            systemVariables = cursor.systemVariables.toMap(),
+            screenTone = cursor.screenTone,
+            randomState = cursor.randomState,
+            mapSelves = cursor.mapSelves.toList(),
+            commonSelfInts = cursor.commonSelfInts.toList(),
+            commonSelfStrings = cursor.commonSelfStrings.toList(),
             hero = cursor.heroRecord,
             partyCharacters = cursor.partyRecords.toList(),
             part4Values = cursor.part4ValuesList,
@@ -354,8 +380,22 @@ object WolfOfficialSave {
         val pattern: Int,
         val opacity: Int,
         val isText: Boolean,
-        /** Raw words after opacity (zoom/angle/colour family, unmapped). */
+        /** Raw words after opacity, in file order. */
         val extraWords: List<Int> = emptyList(),
+        val zoomX: Int = 100,
+        val zoomY: Int = 100,
+        /** Rotation in tenths of a degree. */
+        val angleTenths: Int = 0,
+        /** Colour correction in percent, 100 neutral. */
+        val colourR: Int = 100,
+        val colourG: Int = 100,
+        val colourB: Int = 100,
+        /** 0 normal, 1 add, 2 subtract, 3 multiply. */
+        val blendMode: Int = 0,
+        /** Anchor code 0..6, as in the picture command. */
+        val anchor: Int = 0,
+        val shiftX: Int = 0,
+        val shiftY: Int = 0,
     )
 
     /** Non-empty part-5 pictures. Sister slot 1 starts with the sunset CG at (0, 0). */
@@ -578,6 +618,12 @@ object WolfOfficialSave {
         val part5Names = mutableListOf<String>()
         var collectPart5Pictures: Boolean = false
         val part5Pictures = mutableListOf<SavedPicture>()
+        val systemVariables = mutableMapOf<Int, Int>()
+        var screenTone: Triple<Int, Int, Int>? = null
+        var randomState: Int? = null
+        val mapSelves = mutableListOf<List<List<Int>>>()
+        val commonSelfInts = mutableListOf<List<Int>>()
+        val commonSelfStrings = mutableListOf<List<String>>()
         fun rewind(bytes: Int) { offset -= bytes }
         fun u8(): Int {
             require(offset < plain.size) { "Official Wolf save ended at $offset" }
@@ -632,9 +678,13 @@ object WolfOfficialSave {
             val rawX = s32()
             val rawY = s32()
             u32()
-            u8(); u32()
+            val erased = u8() != 0
+            u32()
             val graphic = mem(2)
-            repeat(4) { u16() }
+            val opacity = s16At(offset).coerceIn(0, 255); u16()
+            u16()
+            val direction = s16At(offset); u16()
+            u16()
             u8(); u8()
             part11(); part11()
             repeat(6) { u16() }
@@ -659,12 +709,40 @@ object WolfOfficialSave {
             }
             if (version >= 0x8B) u32()
             if (version >= 0x8C) u32()
-            val record = CharacterRecord(id, rawX, rawY, graphic, values, texts)
+            val record = CharacterRecord(
+                id, rawX, rawY, graphic, values, texts, direction, opacity, erased,
+            )
             if (collectCharacters) characters += record
             return record
         }
 
+        /**
+         * System variables and screen tone sit at fixed offsets in the
+         * part-2 head: window/font/message words, then the tone's current
+         * offsets as three i16 at byte 62 (percent = 100 + offset*100/255).
+         */
+        private fun captureSystemBlock(version: Int) {
+            if (version < 0x69 || offset + 162 > plain.size) return
+            val base = offset
+            val words = mapOf(
+                29 to 2, 0 to 26, 1 to 30, 2 to 34, 3 to 38, 4 to 42,
+                17 to 46, 18 to 50, 19 to 54, 7 to 58, 8 to 94,
+                15 to 133, 16 to 137, 9 to 149, 11 to 153, 10 to 157,
+            )
+            for ((number, at) in words) systemVariables[number] = s32At(base + at)
+            systemVariables[36] = s16At(base + 131)
+            systemVariables[5] = s16At(base + 141)
+            systemVariables[6] = s16At(base + 143)
+            systemVariables[14] = plain[base + 161].toInt()
+            val offsets = listOf(s16At(base + 62), s16At(base + 64), s16At(base + 66))
+            if (offsets.all { it in -255..255 }) {
+                val percent = offsets.map { 100 + Math.round(it * 100.0 / 255.0).toInt() }
+                screenTone = Triple(percent[0], percent[1], percent[2])
+            }
+        }
+
         fun part2(version: Int) {
+            captureSystemBlock(version)
             u8(); u8()
             repeat(19) { u32() }
             repeat(3) { u16() }
@@ -689,10 +767,16 @@ object WolfOfficialSave {
                 repeat(5) { u32() }
             }
             if (version >= 101) repeat(6) { u32() }
-            if (version >= 102) u16()
+            if (version >= 102) {
+                systemVariables[37] = s16At(offset)
+                u16()
+            }
             if (version >= 103) { mem(2); mem(2) }
             if (version >= 104) u32()
-            if (version >= 106) repeat(3) { u32() }
+            if (version >= 106) {
+                // Master volumes follow the play-frame counter.
+                for (number in 100..102) systemVariables[number] = s32()
+            }
             if (version >= 108) {
                 mem(2); repeat(3) { u32() }
                 mem(2); repeat(3) { u32() }
@@ -718,17 +802,20 @@ object WolfOfficialSave {
         }
 
         fun part3() {
-            u32()
+            randomState = s32()
             val groups = s32()
             if (groups < 0) return
             require(groups <= 100_000) { "Official Wolf save part3 groups are $groups" }
             repeat(groups) {
                 val inner = s32()
                 require(inner >= 0) { "Official Wolf save part3 inner is $inner" }
+                val events = mutableListOf<List<Int>>()
                 repeat(inner) {
                     val width = u8()
-                    repeat(width) { u32() }
+                    val values = List(width) { s32() }
+                    if (collectPart3) events += values
                 }
+                if (collectPart3) mapSelves += events
             }
             val count = u32()
             if (count > 0x270F) return
@@ -750,14 +837,16 @@ object WolfOfficialSave {
             require(rows <= 10_000) { "Official Wolf save part3 rows are $rows" }
             repeat(rows.toInt()) {
                 val width = u8()
-                repeat(width) { u32() }
+                val values = List(width) { s32() }
+                if (collectPart3) commonSelfInts += values
             }
             val named = u32()
             if (named > 10_000) return
             require(named > 0) { "Official Wolf save part3 names are empty" }
             repeat(named.toInt()) {
                 val width = u8()
-                if (width != 0) repeat(width) { mem(4) }
+                val texts = List(width) { mem(4) }
+                if (collectPart3) commonSelfStrings += texts
             }
         }
 
@@ -802,7 +891,11 @@ object WolfOfficialSave {
 
         fun part5Record(version: Int) {
             val slot = s32()
-            u8(); u8(); u16(); u8(); u8()
+            val erasing = u8() != 0
+            val erased = u8() != 0
+            val anchor = u16()
+            val isText = u8() != 0
+            u8()
             val picture = mem(2)
             if (collectPart5Names) part5Names += picture
             val x = s32()
@@ -849,11 +942,30 @@ object WolfOfficialSave {
             }
             // Append only once the whole record parsed: a truncated tail
             // record must not replace a good picture with half-read fields.
-            if (collectPart5Pictures && picture.isNotEmpty()) {
-                val isText = '/' !in picture && '.' !in picture
+            // Erased records stay in the file for delayed commands; a load
+            // does not bring them back.
+            if (collectPart5Pictures && picture.isNotEmpty() && !erased && !erasing) {
+                fun word(index: Int, fallback: Int) = extra.getOrNull(index) ?: fallback
+                // Colour words are start then target, stored on the
+                // (percent - 100) * 2.55 scale; the target is what shows.
+                fun colour(index: Int): Int {
+                    val stored = word(index, 0)
+                    return (stored / 2.55 + 100.5).toInt().coerceIn(0, 200)
+                }
                 part5Pictures += SavedPicture(
                     slot, picture, x, y, divisionWidth, divisionHeight,
                     pattern, opacity, isText, extra,
+                    zoomX = word(3, 100).coerceAtLeast(0),
+                    zoomY = word(4, 100).coerceAtLeast(0),
+                    angleTenths = word(5, 0),
+                    colourR = colour(9),
+                    colourG = colour(10),
+                    colourB = colour(11),
+                    blendMode = word(0, 0).takeIf { it in 0..3 } ?: 0,
+                    anchor = anchor.takeIf { it in 0..6 } ?: 0,
+                    // Shift target sits in the effect run the 0x69 gate adds.
+                    shiftX = if (version >= 0x69) word(16, 0) else 0,
+                    shiftY = if (version >= 0x69) word(17, 0) else 0,
                 )
             }
         }
@@ -908,6 +1020,18 @@ object WolfOfficialSave {
         fun s32(): Int {
             val value = u32()
             return if (value >= 0x8000_0000L) (value - 0x1_0000_0000L).toInt() else value.toInt()
+        }
+        fun s16At(at: Int): Int {
+            val value = (plain[at].toInt() and 0xFF) or
+                ((plain[at + 1].toInt() and 0xFF) shl 8)
+            return if (value >= 0x8000) value - 0x10000 else value
+        }
+        fun s32At(at: Int): Int {
+            val value = (plain[at].toLong() and 0xFF) or
+                ((plain[at + 1].toLong() and 0xFF) shl 8) or
+                ((plain[at + 2].toLong() and 0xFF) shl 16) or
+                ((plain[at + 3].toLong() and 0xFF) shl 24)
+            return value.toInt()
         }
     }
 

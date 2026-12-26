@@ -30,6 +30,10 @@ data class GameDat(
     val charaDirections: Int = 4,
     /** Character animation patterns: 3 or 5 (u8 settings index 7). */
     val charaPatterns: Int = 3,
+    /** Movement directions: 4 or 8 (u8 settings index 2). */
+    val moveDirections: Int = 4,
+    /** Hero 1x1 hitbox (u8 settings index 9 == 1). */
+    val heroSquareHitbox: Boolean = false,
 ) {
     /** Exact stored bytes of [encryptionKey], for archive key derivation. */
     var encryptionKeyBytes: ByteArray = ByteArray(0)
@@ -89,6 +93,8 @@ data class GameDat(
             // index 7 = character animation patterns (3 or 5).
             val charaDirections = if (u8SettingsByte(data, 1) == 8) 8 else 4
             val charaPatterns = if (u8SettingsByte(data, 7) == 5) 5 else 3
+            val moveDirections = if (u8SettingsByte(data, 2) == 8) 8 else 4
+            val heroSquareHitbox = u8SettingsByte(data, 9) == 1
 
             // Editor revisions differ by a few bytes between the u8 settings
             // block and the string table (Pro fields, extra counters), so scan
@@ -160,6 +166,8 @@ data class GameDat(
                 heroMoveSpeed = heroMoveSpeedByte,
                 charaDirections = charaDirections,
                 charaPatterns = charaPatterns,
+                moveDirections = moveDirections,
+                heroSquareHitbox = heroSquareHitbox,
             ).apply { this.encryptionKeyBytes = encryptionKeyBytes }
         }
 

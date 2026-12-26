@@ -110,7 +110,10 @@ Runtime (`runtime/wolf`):
   `<SCREENSHOT>`/`<MAP_SCREENSHOT>` captures and `<CUT=...>` crop
   prefixes render in both compositors, as do the picture effects
   (flash, colour correction, draw shift, shake, zoom, flicker, auto
-  zoom, pattern switch, clear-all) and character flash/flicker colour
+  zoom, pattern switch, relative position, reset effects) and
+  character flash/flicker colour. The Effect command's video controls
+  (speed percent, seek in milliseconds, volume percent) drive the
+  video overlay
 - Maps: all tile layers render (layer 1 star/triangle chips and layers
   above draw over sprites), autotiles animate, and passability is resolved
   across layers (upper layers, down-arrow deferral, counter and
@@ -121,7 +124,12 @@ Runtime (`runtime/wolf`):
   waits, speed, move/animation frequency, graphic, opacity, sound and
   variable changes, animation/direction/slip-through/frontmost toggles,
   half/full-tile steps, pattern changes and instant position warps.
-  Teleporting an event to another map parks it there until that map loads
+  8-direction games draw diagonal facing from the sheet's diagonal
+  block and accept diagonal hero input; move frequency (0-6) pauses
+  autonomous movement by 20*f^2 frames at 60 fps and does not gate
+  forced routes; the 1x1 (square) hitbox reaches one half-tile above
+  the feet in collision. Teleporting an event to another map parks it
+  there until that map loads
 - BGM/SE playback loose or inside `.wolf` archives, including the sound
   command's resource form (per-channel stop, and the volume and frequency
   stored in the system database), decoded in the runtime: Ogg/Vorbis,
@@ -195,9 +203,12 @@ Runtime (`runtime/wolf`):
   shipped official saves. Official `SaveDataNN.sav` files (including the
   `Data/Save/` and extensionless spellings some games ship) are loaded
   partially when no MakerPlay save exists: every section that parses is
-  applied — map and hero/party/event placement, chip overwrites, normal
-  and string variables, variable-database rows, shown pictures and the
-  saved BGM track — and a section that fails does not block the rest.
+  applied — map and hero/party/event placement (including facing,
+  opacity and party transparency), chip overwrites, normal, reserve,
+  system and common-event self variables, string variables,
+  variable-database rows, shown pictures (including zoom, angle,
+  colour, blend, anchor and shift), screen tone and the saved BGM
+  track — and a section that fails does not block the rest.
   Named save fields (`Save/System.sav` settings and unlock flags) read
   and write single numeric and string variables without touching the
   game's own files, and a shipped official file answers field reads
@@ -226,37 +237,41 @@ below even when its files parse.
   generations; a future generation would need its own decoding
 - Video pictures use platform codecs only: there is no bundled
   Theora/H.264/MPEG decoder. Picture blend modes/rotation do not apply
-  to the video overlay, only
-  one video picture plays at a time, and the Effect command's video
-  speed/seek/volume controls are not wired up (their command encoding is
-  not yet decoded)
+  to the video overlay, and only one video picture plays at a time
 - WOLF 1.x games are not recognised
-- Pro-specific event commands (opcode 1000) are mostly not implemented:
-  setting a `.wolfx` decryption key works, and encrypted pictures
-  decrypt with it; screenshot, file copy/delete/folder creation,
-  restart, force-interrupt, vibration and processing-stop wait are
-  reported as unsupported because their subcommand encodings are not
-  confirmed. Parsing Pro data does not mean every Pro feature works
+- Pro event command 1000 subcommands: PNG screenshot, folder creation,
+  file copy, file delete (outside `Data/`, as the editor requires),
+  full-stop wait, `.wolfx` key set/reset-all work; file paths are
+  confined to the game folder and the save folder. JPG screenshot,
+  restart and gamepad vibration work in the Android (Kotlin) host —
+  restart returns to the title without switching the basic-data
+  folder a `-basic` argument names, and vibration uses the device
+  vibrator — while the native loop reports those three by subcommand
+  name as unsupported. Unknown subcommands are reported with their
+  exact id. The force-interrupt marker is opcode 1002, not a 1000
+  subcommand, and is not implemented. No shipped game available here
+  uses opcode 1000, so this rests on the editor's own labels and
+  open-source players, not on real-game data. Parsing Pro data does
+  not mean every Pro feature works
 - Some move-route step codes are inferred from shipped game data and the
   editor's action groups rather than verified against the original
-  engine, so individual steps (notably pattern selection and the
-  approach/warp position forms) may differ in edge cases; unknown steps
-  are skipped, diagonal facing is drawn with the nearest cardinal row,
-  the square-hitbox toggle does not change the tile-based collision
-  model, and move-frequency pauses are approximated. A map event
+  engine, so individual steps (notably the square-hitbox toggle pair
+  and the auto-move/jump-to-position forms, which currently warp) may
+  differ in edge cases; unknown steps are skipped, and a blocked
+  diagonal step does not slide along the wall. Picture effect filter
+  types have no compositor model yet and leave the picture as drawn.
+  A map event
   selected through the variable form of 210/211 runs after the current
   event finishes rather than nested inside it, and a reserved (211)
   map-event call is queued the same way. The frozen StopNonPic base is
   captured on the first composed frame after the command, so one frame
   of movement can be included
-- Official save loading is partial, as described above: unmapped raw
-  fields (picture zoom/angle/colour, reserve/system variable banks,
-  event self variables, party flags, screen tone) are not restored, the
-  BGM track is the first recorded audio path that exists in the
-  deployment, and newer save
-  layouts beyond the decoded version range are attempted section by
-  section rather than guaranteed
-- Screen tone and transition timing/parameter layouts are inferred, not
-  verified against a real game: mask reveal order (dark first) and the
+- Official save loading is partial, as described above: map-event self
+  variables and the party following/synchronisation flags are not
+  restored, the BGM track is the first recorded audio path that exists
+  in the deployment, and newer save layouts beyond the decoded version
+  range are attempted section by section rather than guaranteed
+- Transition timing/parameter layouts are inferred, not verified
+  against a real game: mask reveal order (dark first) and the
   procedural patterns used when a transition entry has no loadable image
   may differ from the original

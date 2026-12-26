@@ -224,6 +224,8 @@ pub struct AppState {
     transition_masks: std::collections::HashMap<i32, Option<crate::screen_effect::MaskSource>>,
     /// Last presented frame, captured by transition prepare (161).
     last_frame: Option<Image>,
+    /// ProFeature screenshot paths waiting for the first composed frame.
+    pending_pro_screenshots: Vec<String>,
     event_opacities: std::collections::HashMap<i32,u8>,
     /// Live pixel position per map event id (290 shift / 130 move);
     /// absent means the event still sits on its authored tile.
@@ -304,16 +306,8 @@ pub struct AppState {
 fn direction_of(dx: f32, dy: f32, fallback: crate::move_route::Direction)
     -> crate::move_route::Direction
 {
-    use crate::move_route::Direction;
-    if dx == 0.0 && dy == 0.0 {
-        fallback
-    } else if dy != 0.0 && dx == 0.0 {
-        if dy > 0.0 { Direction::Down } else { Direction::Up }
-    } else if dx < 0.0 {
-        Direction::Left
-    } else {
-        Direction::Right
-    }
+    crate::move_route::Direction::from_delta(dx.signum() as i32, dy.signum() as i32)
+        .unwrap_or(fallback)
 }
 
 fn step_type_of(direction: crate::move_route::Direction) -> u8 {
@@ -323,6 +317,10 @@ fn step_type_of(direction: crate::move_route::Direction) -> u8 {
         Direction::Left => 1,
         Direction::Right => 2,
         Direction::Up => 3,
+        Direction::DownLeft => 4,
+        Direction::DownRight => 5,
+        Direction::UpLeft => 6,
+        Direction::UpRight => 7,
     }
 }
 
@@ -331,10 +329,15 @@ struct AppRouteWorld {
     map_size: (i32, i32),
     fps: i32,
     patterns: i32,
+    directions: i32,
     hero_tile: (i32, i32),
+    /// Hero half-tile position and 1x1 hitbox, for square occupancy.
+    hero_half: (i32, i32),
+    hero_square: bool,
     event_tiles: std::collections::HashMap<i32, (i32, i32)>,
     walkable_grid: Vec<[bool; 4]>,
-    solid_tiles: Vec<(i32, (i32, i32))>,
+    /// Solid events: id, tile, half-tile position, 1x1 hitbox.
+    solid_tiles: Vec<(i32, (i32, i32), (i32, i32), bool)>,
     variables: std::collections::HashMap<i32, i32>,
     strings: std::collections::HashMap<i32, String>,
     random_state: i32,
@@ -345,6 +348,7 @@ impl crate::move_route::RouteWorld for AppRouteWorld {
     fn map_size(&self) -> (i32, i32) { self.map_size }
     fn fps(&self) -> i32 { self.fps }
     fn chara_patterns(&self) -> i32 { self.patterns }
+    fn chara_directions(&self) -> i32 { self.directions }
     fn hero_tile(&self) -> (i32, i32) { self.hero_tile }
     fn event_tile(&self, event_id: i32) -> Option<(i32, i32)> {
         self.event_tiles.get(&event_id).copied()
@@ -373,8 +377,28 @@ impl crate::move_route::RouteWorld for AppRouteWorld {
         {
             return true;
         }
-        self.solid_tiles.iter().any(|(event_id, tile)| {
+        self.solid_tiles.iter().any(|(event_id, tile, _, _)| {
             *tile == (tile_x, tile_y)
+                && self_target != crate::move_route::RouteTarget::MapEvent(*event_id)
+        })
+    }
+    fn square_occupied(
+        &self,
+        half_x: i32,
+        half_y: i32,
+        self_target: crate::move_route::RouteTarget,
+    ) -> bool {
+        // A 1x1 hitbox holds the half row above its feet.
+        let covers = |at: (i32, i32)| (at.0 - half_x).abs() <= 1 && at.1 == half_y + 1;
+        if self_target != crate::move_route::RouteTarget::Hero
+            && self.hero_square
+            && covers(self.hero_half)
+        {
+            return true;
+        }
+        self.solid_tiles.iter().any(|(event_id, _, half, square)| {
+            *square
+                && covers(*half)
                 && self_target != crate::move_route::RouteTarget::MapEvent(*event_id)
         })
     }
@@ -427,6 +451,7 @@ impl AppState {
             screen_effects: crate::screen_effect::ScreenEffects::default(),
             transition_masks: std::collections::HashMap::new(),
             last_frame: None,
+            pending_pro_screenshots: Vec::new(),
             event_opacities: std::collections::HashMap::new(),
             event_positions: std::collections::HashMap::new(),
             event_directions: std::collections::HashMap::new(),
@@ -547,8 +572,10 @@ impl AppState {
             session.hero_move_speed(),
         );
         self.hero_actor.facing =
-            crate::move_route::Direction::from_row(session.hero_row_col().0);
+            crate::move_route::Direction::from_numpad(session.hero_direction())
+                .unwrap_or(crate::move_route::Direction::Down);
         self.hero_actor.opacity = i32::from(session.hero_opacity());
+        self.hero_actor.square_hitbox = session.hero_square_hitbox();
         for follower in &mut self.follower_actors {
             follower.pixel_x = px as f32;
             follower.pixel_y = py as f32;
@@ -731,6 +758,9 @@ impl AppState {
         self.screen_effects.apply_to_frame(&mut image);
         session.draw_message_overlay(&mut image);
         self.last_frame = Some(image.clone());
+        for rel in std::mem::take(&mut self.pending_pro_screenshots) {
+            self.write_pro_screenshot(&rel, &image);
+        }
         Some((image, version.wrapping_add(self.screen_effects.version)))
     }
 
@@ -926,10 +956,21 @@ impl AppState {
             return;
         }
         use crate::input::{KEY_CANCEL, KEY_DOWN, KEY_LEFT, KEY_OK, KEY_RIGHT, KEY_UP};
-        let dir = [(KEY_DOWN, 0, 1), (KEY_LEFT, -1, 0), (KEY_RIGHT, 1, 0), (KEY_UP, 0, -1)]
-            .into_iter()
-            .filter(|(key, _, _)| !self.movement_banned_keys.contains(key))
-            .find(|(key, _, _)| self.input.is_key_down(*key));
+        let held = |key: i32| {
+            !self.movement_banned_keys.contains(&key) && self.input.is_key_down(key)
+        };
+        let eight = self.session.as_ref().is_some_and(|session| session.move_directions() == 8);
+        let (mut dx, mut dy) = (0, 0);
+        if held(KEY_LEFT) { dx -= 1; }
+        if held(KEY_RIGHT) { dx += 1; }
+        if held(KEY_UP) { dy -= 1; }
+        if held(KEY_DOWN) { dy += 1; }
+        if !eight && dx != 0 && dy != 0 {
+            // 4-direction movement keeps the vertical axis, as the
+            // ordered cardinal input did.
+            dx = 0;
+        }
+        let dir = (dx != 0 || dy != 0).then_some((0, dx, dy));
         let confirm = self.input.is_key_down(KEY_OK) && !self.banned_keys.contains(&KEY_OK);
         let _ = KEY_CANCEL;
         let Some(session) = self.session.as_mut() else { return };
@@ -952,12 +993,9 @@ impl AppState {
             }
         } else if confirm {
             let (hx, hy) = session.hero_tile();
-            let (dx, dy) = match session.hero_facing_row() {
-                1 => (-1, 0),
-                2 => (1, 0),
-                3 => (0, -1),
-                _ => (0, 1),
-            };
+            let (dx, dy) = crate::move_route::Direction::from_numpad(session.hero_direction())
+                .unwrap_or(crate::move_route::Direction::Down)
+                .delta();
             // Action events fire in front, or under the hero for
             // counter/ground triggers.
             if !self.fire_trigger((hx + dx, hy + dy), &[0]) {
@@ -1082,7 +1120,15 @@ impl AppState {
             hero_facing_row: self
                 .session
                 .as_ref()
-                .map(|session| session.hero_facing_row() as i32)
+                .map(|session| {
+                    let facing = crate::move_route::Direction::from_numpad(
+                        session.hero_direction(),
+                    )
+                    .unwrap_or(crate::move_route::Direction::Down);
+                    // Diagonal facings save as row + 4; older saves hold
+                    // plain cardinal rows 0..=3.
+                    facing.row() as i32 + if facing.is_diagonal() { 4 } else { 0 }
+                })
                 .unwrap_or(0),
             random_state: self.interpreter.random_state,
             variables: self.interpreter.variables.clone(),
@@ -1130,6 +1176,9 @@ impl AppState {
         self.interpreter.variables = snapshot.variables;
         self.interpreter.strings = snapshot.strings;
         self.interpreter.random_state = snapshot.random_state;
+        // MakerPlay snapshots do not carry common-event selves yet; do
+        // not leak the previous session's.
+        self.interpreter.common_self_store.clear();
         if let Some(database) = self.interpreter.database_mut() {
             database.restore_rows(&snapshot.database_rows);
             database.xy_restore(&snapshot.xy_cells);
@@ -1293,6 +1342,40 @@ impl AppState {
         if let Some(database) = self.interpreter.database_mut() {
             database.apply_saved_user_rows(&parsed.user_rows);
         }
+        // System variables share the negative key bank with CSelf slots
+        // in this runtime's decoding.
+        for (number, value) in &parsed.system_variables {
+            self.interpreter
+                .variables
+                .insert(-1_000_000 - number, *value);
+        }
+        self.interpreter.common_self_store.clear();
+        for (id, values) in parsed.common_self_ints.iter().enumerate() {
+            let numbers = values
+                .iter()
+                .enumerate()
+                .map(|(slot, value)| (-1_000_000 - slot as i32, *value))
+                .collect::<std::collections::HashMap<_, _>>();
+            let texts = parsed
+                .common_self_strings
+                .get(id)
+                .map(|texts| {
+                    texts
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, text)| (-1_000_005 - slot as i32, text.clone()))
+                        .collect::<std::collections::HashMap<_, _>>()
+                })
+                .unwrap_or_default();
+            if !numbers.is_empty() || !texts.is_empty() {
+                self.interpreter
+                    .common_self_store
+                    .insert(id as i32, (numbers, texts));
+            }
+        }
+        if let Some(random_state) = parsed.random_state {
+            self.interpreter.random_state = random_state;
+        }
         self.banned_keys.clear();
         self.movement_banned_keys.clear();
         // Duplicate slots: the last record wins, as in the Kotlin runtime.
@@ -1309,12 +1392,18 @@ impl AppState {
                     picture.file_name.replace('\\', "/"),
                     picture.x,
                     picture.y,
-                    0,
+                    (picture.anchor << 12) | (picture.blend_mode << 8),
                 );
                 spec.opacity = picture.opacity.clamp(0, 255);
                 spec.columns = picture.division_width.max(1);
                 spec.rows = picture.division_height.max(1);
                 spec.pattern = picture.pattern.max(0);
+                spec.zoom_x = picture.zoom_x;
+                spec.zoom_y = picture.zoom_y;
+                spec.angle_tenths = picture.angle_tenths;
+                spec.colour = picture.colour;
+                spec.shift_x = picture.shift_x;
+                spec.shift_y = picture.shift_y;
                 spec
             })
             .collect();
@@ -1335,8 +1424,34 @@ impl AppState {
                 )
             })
             .collect();
-        self.event_opacities.clear();
-        self.event_directions.clear();
+        self.event_opacities = parsed
+            .map_characters
+            .iter()
+            .filter(|event| event.id >= 0)
+            .map(|event| {
+                (
+                    event.id,
+                    if event.erased {
+                        0
+                    } else {
+                        event.opacity.clamp(0, 255) as u8
+                    },
+                )
+            })
+            .collect();
+        self.event_directions = parsed
+            .map_characters
+            .iter()
+            .filter(|event| event.id >= 0)
+            .map(|event| (event.id, event.direction))
+            .collect();
+        self.hero_actor.facing = match hero.direction {
+            4 | 1 | 7 => crate::move_route::Direction::Left,
+            6 | 3 | 9 => crate::move_route::Direction::Right,
+            8 => crate::move_route::Direction::Up,
+            _ => crate::move_route::Direction::Down,
+        };
+        self.hero_actor.opacity = hero.opacity;
         if let Some(session) = self.session.as_mut() {
             session.set_hero_pixel_pos(hero.raw_x / 2 * tile, hero.raw_y / 2 * tile);
             if let Some(grid) = &parsed.grid {
@@ -1364,8 +1479,12 @@ impl AppState {
             session.set_message(None);
             session.set_choices(Vec::new(), 0);
         }
-        self.screen_effects
-            .restore_tone(crate::screen_effect::Tone::NEUTRAL);
+        self.screen_effects.restore_tone(
+            parsed
+                .screen_tone
+                .map(|(red, green, blue)| crate::screen_effect::Tone { red, green, blue })
+                .unwrap_or(crate::screen_effect::Tone::NEUTRAL),
+        );
         // The saved BGM replaces whatever was playing; no saved track
         // means silence, not the previous session's.
         // Party graphics drive the follower actors; without this the
@@ -1380,7 +1499,9 @@ impl AppState {
         if !graphics.is_empty() {
             self.hero_graphic_name = graphics.first().cloned().flatten();
             self.party_members = graphics;
-            self.party_transparent = false;
+            // Party transparency is the hero's opacity; followers draw
+            // with it.
+            self.party_transparent = hero.opacity == 0;
             self.party_following = true;
         }
         self.restore_actor_placement();
@@ -1590,7 +1711,8 @@ impl AppState {
             self.hero_actor.pixel_x = px as f32;
             self.hero_actor.pixel_y = py as f32;
             self.hero_actor.facing =
-                crate::move_route::Direction::from_row(session.hero_row_col().0);
+                crate::move_route::Direction::from_numpad(session.hero_direction())
+                    .unwrap_or(crate::move_route::Direction::Down);
             self.hero_actor.moving = session.hero_is_moving();
         }
         self.hero_actor.opacity = i32::from(session.hero_opacity());
@@ -1771,7 +1893,14 @@ impl AppState {
                 continue;
             }
             state.page_index = index;
-            state.cooldown = 0;
+            // The frequency timer starts at rest: the first autonomous
+            // step waits the same pause as later ones.
+            state.cooldown = page.as_ref().map_or(0, |(_, page)| {
+                crate::move_route::pause_frames(
+                    i32::from(page.route.move_frequency),
+                    self.session.as_ref().map_or(60, |session| session.fps()),
+                )
+            });
             state.custom_route_done = false;
             if state.actor.route.as_ref().is_some_and(|route| !route.command_route) {
                 state.actor.route = None;
@@ -1797,8 +1926,15 @@ impl AppState {
                 actor.move_frequency = i32::from(page.route.move_frequency);
                 actor.animation_frequency = i32::from(page.route.animation_frequency);
                 actor.opacity = i32::from(page.graphic_opacity);
-                actor.facing =
-                    crate::move_route::Direction::from_row(u32::from(page.graphic_row));
+                // The page byte is the initial facing in numpad notation.
+                actor.facing = crate::move_route::Direction::from_numpad(
+                    i32::from(page.graphic_row),
+                )
+                .unwrap_or(crate::move_route::Direction::Down)
+                .resolve_step_facing(
+                    crate::move_route::Direction::Down,
+                    self.session.as_ref().is_some_and(|session| session.chara_directions() == 8),
+                );
             }
             self.sync_event_legacy(event.event_id);
         }
@@ -1899,7 +2035,7 @@ impl AppState {
             self.start_autonomous_routes();
         }
 
-        let (tile_size, map_size, fps, patterns, walkable_grid, solid_tiles, event_tiles) = {
+        let (tile_size, map_size, fps, patterns, directions, walkable_grid, solid_tiles, event_tiles) = {
             let session = self.session.as_ref().unwrap();
             let tile_size = session.tile_size();
             let map_size = session.map_size();
@@ -1940,7 +2076,16 @@ impl AppState {
                         }
                 });
                 if solid {
-                    solid_tiles.push((event.event_id, tile));
+                    let half = (tile_size.max(1) as f32) / 2.0;
+                    solid_tiles.push((
+                        event.event_id,
+                        tile,
+                        (
+                            (state.actor.pixel_x / half).round() as i32,
+                            (state.actor.pixel_y / half).round() as i32,
+                        ),
+                        state.actor.square_hitbox,
+                    ));
                 }
             }
             (
@@ -1948,6 +2093,7 @@ impl AppState {
                 map_size,
                 session.fps(),
                 session.chara_patterns(),
+                session.chara_directions(),
                 walkable_grid,
                 solid_tiles,
                 event_tiles,
@@ -1958,7 +2104,16 @@ impl AppState {
             map_size,
             fps,
             patterns,
+            directions,
             hero_tile: self.hero_actor.tile(tile_size),
+            hero_half: {
+                let half = (tile_size.max(1) as f32) / 2.0;
+                (
+                    (self.hero_actor.pixel_x / half).round() as i32,
+                    (self.hero_actor.pixel_y / half).round() as i32,
+                )
+            },
+            hero_square: self.hero_actor.square_hitbox,
             event_tiles,
             walkable_grid,
             solid_tiles,
@@ -2108,8 +2263,13 @@ impl AppState {
                     let actor_tile = state.actor.tile(tile);
                     let dx = hero.0 - actor_tile.0;
                     let dy = hero.1 - actor_tile.1;
+                    let eight = self.session.as_ref()
+                        .is_some_and(|session| session.move_directions() == 8);
                     let direction = if dx.abs().max(dy.abs()) > 8 || (dx == 0 && dy == 0) {
                         random_direction
+                    } else if eight && dx != 0 && dy != 0 {
+                        crate::move_route::Direction::from_delta(dx, dy)
+                            .unwrap_or(random_direction)
                     } else if dx.abs() >= dy.abs() && dx != 0 {
                         if dx > 0 {
                             crate::move_route::Direction::Right
@@ -2222,7 +2382,8 @@ impl AppState {
 
     fn sync_hero_actor_to_session(&mut self) {
         let patterns = self.session.as_ref().map_or(3, |session| session.chara_patterns());
-        let column = self.hero_actor.draw_column(patterns);
+        let directions = self.session.as_ref().map_or(4, |session| session.chara_directions());
+        let column = self.hero_actor.draw_column(patterns, directions);
         let graphic = match &self.hero_actor.graphic_file {
             Some(file) => Some(file.clone()),
             None => self.hero_graphic_name.clone(),
@@ -2232,7 +2393,7 @@ impl AppState {
                 self.hero_actor.pixel_x.round() as i32,
                 self.hero_actor.pixel_y.round() as i32,
             );
-            session.set_hero_row(self.hero_actor.facing.row());
+            session.set_hero_direction(self.hero_actor.facing.numpad());
             session.set_hero_col(column);
             session.set_hero_opacity(self.hero_actor.opacity.clamp(0, 255) as u8);
             session.set_hero_speed_setting(self.hero_actor.move_speed_setting);
@@ -2436,6 +2597,7 @@ impl AppState {
         self.queue_route_requests(&mut host);
         self.apply_character_ops(&mut host);
         self.apply_party_commands(&mut host);
+        self.apply_pro_requests(&mut host);
         host.sound_commands.append(&mut self.pending_route_sounds);
         self.tick_pattern_effects(&mut host);
         // Audio failures (missing file, unsupported codec, no device) are
@@ -2543,11 +2705,14 @@ impl AppState {
                         let from = (*a).min(*b);
                         let to = (*a).max(*b);
                         if self.picture_specs.iter().any(|picture| (from..=to).contains(&picture.slot)) {
-                            // Types: 0 flash, 1 colour correction add,
-                            // 2 draw shift, 3 shake, 4 zoom about a centre,
-                            // 5/6 flicker, 7 auto zoom, 8/9/10 pattern
-                            // switch once/loop/round-trip, 11 clear all.
-                            let kind = (command.params.first().copied().unwrap_or(0) >> 4) & 15;
+                            // The effect type is a full byte above the
+                            // target nibble: 0 flash, 1 colour correction
+                            // add, 2 draw shift, 3 shake, 4 zoom about a
+                            // centre, 5/6 flicker, 7 auto zoom, 8/9/10
+                            // pattern switch once/loop/round-trip,
+                            // 11 relative position, 18/19/20 video
+                            // speed/seek/volume, 25 reset effects.
+                            let kind = (command.params.first().copied().unwrap_or(0) >> 4) & 0xFF;
                             let duration = command.params.get(1).copied().unwrap_or(0);
                             let value = |index: usize| command.params.get(index).copied().unwrap_or(0);
                             let slots: Vec<i32> = self.picture_specs.iter()
@@ -2648,6 +2813,18 @@ impl AppState {
                                     }
                                 }
                                 11 => {
+                                    for picture in &mut self.picture_specs {
+                                        if (from..=to).contains(&picture.slot) {
+                                            picture.shift_x += value(4);
+                                            picture.shift_y += value(5);
+                                        }
+                                    }
+                                    host.pictures_changed = true;
+                                }
+                                // Video speed/seek/volume: playback lives
+                                // in the Kotlin overlay, nothing to draw.
+                                18 | 19 | 20 => {}
+                                25 => {
                                     if let Some(session) = self.session.as_mut() {
                                         for slot in &slots {
                                             session.clear_picture_effects(*slot);
@@ -2662,11 +2839,10 @@ impl AppState {
                                     }
                                     host.pictures_changed = true;
                                 }
-                                _ => {
-                                    if host.error.is_none() {
-                                        host.error = Some(format!("unimplemented picture effect params={:?}", command.params));
-                                    }
-                                }
+                                // Filters and other types without a
+                                // compositor model yet: leave the
+                                // picture as drawn instead of quitting.
+                                _ => {}
                             }
                         } else { self.empty_picture_effects += 1; }
                     } else if host.error.is_none() { host.error = Some("picture effect is missing slot range".into()); }
@@ -2764,7 +2940,7 @@ impl AppState {
     fn fill_character_snapshot(&mut self, host: &mut crate::frame_host::LoopHost) {
         use crate::frame_host::{CharacterSnapshot, MapSnapshot};
         if self.session.is_none() { return; }
-        let (map_name, tile, width, height, screen, origin, patterns, hero_moving, map_events) = {
+        let (map_name, tile, width, height, screen, origin, patterns, directions, hero_moving, map_events) = {
             let session = self.session.as_ref().unwrap();
             (
                 session.map_name().to_string(),
@@ -2774,6 +2950,7 @@ impl AppState {
                 session.screen_size(),
                 session.screen_pos(0, 0),
                 session.chara_patterns(),
+                session.chara_directions(),
                 session.hero_is_moving(),
                 session.map_events().to_vec(),
             )
@@ -2842,7 +3019,7 @@ impl AppState {
                 run_condition: 0,
                 range_x: 0,
                 range_y: 0,
-                pattern: self.hero_actor.draw_column(patterns) as i32,
+                pattern: self.hero_actor.draw_column(patterns, directions) as i32,
             },
         );
         for (index, follower) in self.follower_actors.iter().enumerate() {
@@ -2858,7 +3035,7 @@ impl AppState {
                     run_condition: 0,
                     range_x: 0,
                     range_y: 0,
-                    pattern: follower.draw_column(patterns) as i32,
+                    pattern: follower.draw_column(patterns, directions) as i32,
                 },
             );
         }
@@ -2908,7 +3085,7 @@ impl AppState {
                     range_x,
                     range_y,
                     pattern: state.map_or(0, |state| {
-                        state.actor.draw_column(patterns) as i32
+                        state.actor.draw_column(patterns, directions) as i32
                     }),
                 },
             );
@@ -2921,6 +3098,51 @@ impl AppState {
             snapshot.screen = screen;
             snapshot.event_at = event_at;
             host.map_snapshot = Some(snapshot);
+        }
+    }
+
+    /// Applies ProFeature requests the frame host queued. Screenshots
+    /// write the last presented frame; restart and gamepad vibration
+    /// have no native-loop backend (the Kotlin host owns both), so
+    /// they report by name instead of pretending.
+    fn apply_pro_requests(&mut self, host: &mut crate::frame_host::LoopHost) {
+        for rel in std::mem::take(&mut host.pro_screenshots) {
+            match &self.last_frame {
+                Some(frame) => self.write_pro_screenshot(&rel, frame),
+                None => self.pending_pro_screenshots.push(rel),
+            }
+        }
+        if let Some(arguments) = host.pro_restart.take() {
+            self.record_unsupported(
+                host,
+                format!("ProFeature subcommand 6 (restart game) arguments {arguments:?}"),
+            );
+        }
+        for (power, time_ms) in std::mem::take(&mut host.pro_vibration) {
+            self.record_unsupported(
+                host,
+                format!(
+                    "ProFeature subcommand 9 (gamepad vibration) power {power} time {time_ms} ms"
+                ),
+            );
+        }
+    }
+
+    fn write_pro_screenshot(&self, rel: &str, frame: &Image) {
+        let deployment = self
+            .session
+            .as_ref()
+            .map(|session| session.deployment_root().to_path_buf());
+        let png = crate::png::encode_png(frame);
+        for target in crate::frame_host::pro_write_targets(
+            deployment.as_deref(),
+            self.save_root.as_deref(),
+            rel,
+        ) {
+            if let Some(parent) = target.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&target, &png);
         }
     }
 
@@ -3477,6 +3699,7 @@ impl AppState {
         self.sync_event_pages();
         let tile = self.session.as_ref().map(|session| session.tile_size()).unwrap_or(16);
         let patterns = self.session.as_ref().map_or(3, |session| session.chara_patterns());
+        let directions = self.session.as_ref().map_or(4, |session| session.chara_directions());
         let mut specs = Vec::new();
         let mut colour_offsets: Vec<[i32; 3]> = Vec::new();
         let mut follower_colours: Vec<[i32; 3]> = Vec::new();
@@ -3525,7 +3748,7 @@ impl AppState {
                     pixel_x.div_euclid(tile),
                     pixel_y.div_euclid(tile),
                     state.actor.facing.row(),
-                    state.actor.draw_column(patterns),
+                    state.actor.draw_column(patterns, directions),
                     opacity,
                     pixel_x,
                     pixel_y,
@@ -3577,9 +3800,9 @@ impl AppState {
                         pixel_y,
                         row: actor.facing.row(),
                         col: if self.party_synchro {
-                            self.hero_actor.draw_column(patterns)
+                            self.hero_actor.draw_column(patterns, directions)
                         } else {
-                            actor.draw_column(patterns)
+                            actor.draw_column(patterns, directions)
                         },
                         opacity,
                         above_hero: actor.above_hero,

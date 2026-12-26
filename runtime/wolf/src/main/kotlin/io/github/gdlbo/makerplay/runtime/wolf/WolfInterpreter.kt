@@ -33,6 +33,13 @@ class WolfInterpreter(
     randomSeed: Int = DEFAULT_RANDOM_SEED,
     private val commonEventDefinitions: List<CommonEventDat.CommonEvent> = emptyList(),
     parallelContext: Boolean = false,
+    /**
+     * Persistent common-event self variables by common-event id, as
+     * (numbers, strings) in decoded keys. Shared by the host across
+     * runners; a call loads its event's slots and writes them back.
+     */
+    val commonSelfStore: MutableMap<Int, Pair<MutableMap<Int, Int>, MutableMap<Int, String>>> =
+        HashMap(),
 ) {
     var parallelContext: Boolean = parallelContext
         private set
@@ -201,9 +208,16 @@ class WolfInterpreter(
         fun onPictureAt(x: Int, y: Int, firstSlot: Int, count: Int): Int = -1
 
         /**
-         * 1000 ProFeature; params[0] selects the function. Subcommand 7
-         * (set a `.wolfx` decryption key) is also recorded by the
-         * interpreter itself in [WolfInterpreter.wolfxKeys].
+         * 1000 ProFeature; params[0] selects the function: 0/4
+         * screenshot JPG/PNG (strings[0] save path), 1 create folder
+         * (strings[0]), 2 copy file (strings[0] -> strings[1]), 3
+         * delete file (strings[0], outside `Data/`), 6 restart
+         * (strings[0] launch arguments), 9 gamepad vibration
+         * (params[1] power 0-1000, params[2] time ms). String fields
+         * arrive expanded and the numeric fields resolved.
+         * Subcommands 5 (full-stop wait), 7/8 (set/reset `.wolfx`
+         * keys) are applied by the interpreter itself and also
+         * reported here.
          */
         fun onProFeature(command: EventCommand) {}
 
@@ -352,6 +366,7 @@ class WolfInterpreter(
     fun startCommonEvent(id: Int): Boolean {
         val body = commonEvents[id] ?: commonEventDefinitions.lastOrNull { it.id == id }?.commands
             ?: return false
+        loadCommonSelves(id)
         frames.clear()
         loops.clear()
         blocking = null
@@ -827,19 +842,7 @@ class WolfInterpreter(
             }
             498 -> loopEnd()
             499 -> Unit // branch end: natural flow
-            1000 -> {
-                // ProFeature: only subcommand 7 (set a `.wolfx`
-                // decryption key, strings[0] path/folder, strings[1]
-                // key) has a confirmed encoding; the rest go to the
-                // host, which reports what it cannot do.
-                if (command.params.firstOrNull() == 7) {
-                    wolfxKeys.set(
-                        command.strings.getOrNull(0) ?: "",
-                        command.strings.getOrNull(1) ?: "",
-                    )
-                }
-                host.onProFeature(command)
-            }
+            1000 -> proFeature(command)
             else -> host.onUnhandled(command)
         }
     }
@@ -1608,6 +1611,66 @@ class WolfInterpreter(
         }
     }
 
+    /**
+     * 1000 ProFeature. The editor dialog has two string fields and two
+     * numeric fields; subcommand ids and field meanings are the ones
+     * the editor labels (screenshot, folder, copy, delete, full-stop
+     * wait, restart, `.wolfx` key set/reset, gamepad vibration).
+     */
+    private fun proFeature(command: EventCommand) {
+        val sub = command.params.firstOrNull() ?: -1
+        when (sub) {
+            7 -> {
+                // The key is a literal; only the path may carry escapes.
+                wolfxKeys.set(
+                    expandText(command.strings.getOrNull(0) ?: ""),
+                    command.strings.getOrNull(1) ?: "",
+                )
+                host.onProFeature(command)
+            }
+            8 -> {
+                // Reset-all, not per-folder: the editor label says so.
+                wolfxKeys.clear()
+                host.onProFeature(command)
+            }
+            5 -> {
+                // Full-stop wait: params[1] is milliseconds. The frame
+                // loop keeps presenting the frozen frame, which is what
+                // a stopped screen looks like to the player.
+                val ms = operandValue(command.params.getOrNull(1) ?: 0)
+                    .coerceIn(0, 600_000)
+                val frames_ = ((ms.toLong() * fps.coerceAtLeast(1) + 999) / 1000)
+                    .toInt()
+                    .coerceAtMost(MAX_WAIT_FRAMES)
+                if (frames_ > 0) {
+                    val deadline = System.nanoTime() / 1_000_000L + ms
+                    blocking = Blocking.Wait(frames_, deadline)
+                }
+                host.onProFeature(command)
+            }
+            else -> {
+                // Host-applied subcommands get expanded string fields
+                // and resolved numeric fields, like picture shows do.
+                val params = command.params.copyOf()
+                if (sub == 9) {
+                    for (index in 1 until minOf(params.size, 3)) {
+                        params[index] = operandValue(params[index])
+                    }
+                }
+                host.onProFeature(
+                    command.copy(
+                        params = params,
+                        strings = command.strings.map { expandText(it) },
+                    ),
+                )
+                if (sub == 6) {
+                    // Restart ends the issuing event, like 174/175.
+                    stopRun()
+                }
+            }
+        }
+    }
+
     private sealed class CommonEventTarget {
         data class Common(val id: Int) : CommonEventTarget()
         data class MapEvent(val id: Int) : CommonEventTarget()
@@ -1657,8 +1720,9 @@ class WolfInterpreter(
         ) return
         val definition = commonEventDefinitions.lastOrNull { it.id == id }
         val call = decodeCommonEventCall(command, definition)
-        val selfVariables = HashMap(snapshotSelfVars())
-        val selfStrings = HashMap(snapshotSelfStrings())
+        val stored = commonSelfStore[id]
+        val selfVariables = HashMap(stored?.first ?: emptyMap())
+        val selfStrings = HashMap(stored?.second ?: emptyMap())
         call.numericArgs.forEachIndexed { index, value ->
             selfVariables[decodeVariableRef(1_600_000 + index)] = value
         }
@@ -1767,6 +1831,7 @@ class WolfInterpreter(
         val savedStrings = snapshotSelfStrings()
         clearSelfVars()
         clearSelfStrings()
+        if (id != null) loadCommonSelves(id)
         call.numericArgs.forEachIndexed { index, value ->
             variables[decodeVariableRef(1_600_000 + index)] = value
         }
@@ -1798,6 +1863,10 @@ class WolfInterpreter(
         val stringReturn = if (destination != null && frame.returnSelfIndex in 5..9) {
             strings[decodeStringRef(1_600_000 + frame.returnSelfIndex)].orEmpty()
         } else null
+        frame.commonEventId?.let { id ->
+            commonSelfStore[id] =
+                HashMap(snapshotSelfVars()) to HashMap(snapshotSelfStrings())
+        }
         frame.savedSelf?.let { saved ->
             clearSelfVars()
             variables.putAll(saved)
@@ -1816,6 +1885,14 @@ class WolfInterpreter(
         if (destination != null && stringReturn != null) {
             strings[decodeStringRef(destination)] = stringReturn
         }
+    }
+
+    private fun loadCommonSelves(id: Int) {
+        val stored = commonSelfStore[id] ?: return
+        clearSelfVars()
+        clearSelfStrings()
+        variables.putAll(stored.first)
+        strings.putAll(stored.second)
     }
 
     private fun snapshotSelfVars(): Map<Int, Int> {

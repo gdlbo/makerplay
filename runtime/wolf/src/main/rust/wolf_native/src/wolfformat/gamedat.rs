@@ -23,6 +23,10 @@ pub struct GameDat {
     pub chara_directions: i32,
     /// Character animation patterns: 3 or 5 (u8 settings index 7).
     pub chara_patterns: i32,
+    /// Movement directions: 4 or 8 (u8 settings index 2).
+    pub move_directions: i32,
+    /// Hero 1x1 hitbox (u8 settings index 9 == 1).
+    pub hero_square_hitbox: bool,
 }
 
 impl GameDat {
@@ -80,6 +84,8 @@ impl GameDat {
         // index 7 = character animation patterns (3 or 5).
         let chara_directions = if u8_settings.get(1) == Some(&8) { 8 } else { 4 };
         let chara_patterns = if u8_settings.get(7) == Some(&5) { 5 } else { 3 };
+        let move_directions = if u8_settings.get(2) == Some(&8) { 8 } else { 4 };
+        let hero_square_hitbox = u8_settings.get(9) == Some(&1);
 
         // Editor revisions differ by a few bytes before the string table, so scan
         // a small window for an offset whose length field validates.
@@ -146,6 +152,8 @@ impl GameDat {
             hero_move_speed,
             chara_directions,
             chara_patterns,
+            move_directions,
+            hero_square_hitbox,
         })
     }
 }

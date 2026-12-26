@@ -158,9 +158,15 @@ pub trait Host {
     fn on_scroll(&mut self, _command: &EventCommand) {}
     fn on_effect(&mut self, _command: &EventCommand) {}
     fn on_chip_change(&mut self, _command: &EventCommand) {}
-    /// 1000 ProFeature; params[0] selects the function. Subcommand 7
-    /// (set a `.wolfx` decryption key) is also recorded by the
-    /// interpreter itself in `wolfx_keys`.
+    /// 1000 ProFeature; params[0] selects the function: 0/4 screenshot
+    /// JPG/PNG (strings[0] save path), 1 create folder (strings[0]),
+    /// 2 copy file (strings[0] -> strings[1]), 3 delete file
+    /// (strings[0], outside `Data/`), 6 restart (strings[0] launch
+    /// arguments), 9 gamepad vibration (params[1] power 0-1000,
+    /// params[2] time ms). String fields arrive expanded and the
+    /// numeric fields resolved. Subcommands 5 (full-stop wait), 7/8
+    /// (set/reset `.wolfx` keys) are applied by the interpreter itself
+    /// and also reported here.
     fn on_pro_feature(&mut self, _command: &EventCommand) {}
     fn on_return_to_title(&mut self) {}
     fn on_end_game(&mut self) {}
@@ -307,6 +313,10 @@ pub struct Interpreter {
     pub wolfx_keys: crate::wolfformat::wolfx::WolfxKeys,
     reserved_common_events: std::collections::VecDeque<ReservedCommonEvent>,
     parallel_context: bool,
+    /// Persistent common-event self variables by common-event id, as
+    /// (numbers, strings) in decoded keys. A call loads its event's
+    /// slots and writes them back.
+    pub common_self_store: HashMap<i32, (HashMap<i32, i32>, HashMap<i32, String>)>,
 }
 
 impl Interpreter {
@@ -339,6 +349,7 @@ impl Interpreter {
             wolfx_keys: Default::default(),
             reserved_common_events: std::collections::VecDeque::new(),
             parallel_context: false,
+            common_self_store: HashMap::new(),
         }
     }
 
@@ -442,9 +453,11 @@ impl Interpreter {
         runner.strings.extend(std::mem::take(&mut self.strings));
         std::mem::swap(&mut self.database, &mut runner.database);
         std::mem::swap(&mut self.wolfx_keys, &mut runner.wolfx_keys);
+        std::mem::swap(&mut self.common_self_store, &mut runner.common_self_store);
         runner.tick(host, budget);
         std::mem::swap(&mut self.database, &mut runner.database);
         std::mem::swap(&mut self.wolfx_keys, &mut runner.wolfx_keys);
+        std::mem::swap(&mut self.common_self_store, &mut runner.common_self_store);
         let child_self = runner.snapshot_self_vars();
         let child_strings = runner.snapshot_self_strings();
         runner.clear_self_vars();
@@ -477,6 +490,7 @@ impl Interpreter {
     }
 
     pub fn start_common_event_commands(&mut self, id: i32, body: Vec<EventCommand>) {
+        self.load_common_selves(id);
         self.frames.clear();
         self.loops.clear();
         self.blocking = None;
@@ -980,18 +994,7 @@ impl Interpreter {
             }
             498 => self.loop_end(),
             499 => {}   // branch end: natural flow
-            1000 => {
-                // ProFeature: only subcommand 7 (set a `.wolfx`
-                // decryption key, strings[0] path/folder, strings[1]
-                // key) has a confirmed encoding; the rest go to the
-                // host, which reports what it cannot do.
-                if command.params.first() == Some(&7) {
-                    let path = command.strings.first().cloned().unwrap_or_default();
-                    let key = command.strings.get(1).cloned().unwrap_or_default();
-                    self.wolfx_keys.set(&path, &key);
-                }
-                host.on_pro_feature(command);
-            }
+            1000 => self.pro_feature(host, command),
             _ => host.on_unhandled(command),
         }
     }
@@ -1681,6 +1684,68 @@ impl Interpreter {
         }
     }
 
+    /// 1000 ProFeature. The editor dialog has two string fields and two
+    /// numeric fields; subcommand ids and field meanings are the ones
+    /// the editor labels (screenshot, folder, copy, delete, full-stop
+    /// wait, restart, `.wolfx` key set/reset, gamepad vibration).
+    fn pro_feature(&mut self, host: &mut dyn Host, command: &EventCommand) {
+        let sub = command.params.first().copied().unwrap_or(-1);
+        match sub {
+            7 => {
+                // The key is a literal; only the path may carry escapes.
+                let path = self.expand_text(
+                    host,
+                    command.strings.first().map(String::as_str).unwrap_or(""),
+                );
+                let key = command.strings.get(1).cloned().unwrap_or_default();
+                self.wolfx_keys.set(&path, &key);
+                host.on_pro_feature(command);
+            }
+            8 => {
+                // Reset-all, not per-folder: the editor label says so.
+                self.wolfx_keys.clear();
+                host.on_pro_feature(command);
+            }
+            5 => {
+                // Full-stop wait: params[1] is milliseconds. The frame
+                // loop keeps presenting the frozen frame, which is what
+                // a stopped screen looks like to the player.
+                let raw = command.params.get(1).copied().unwrap_or(0);
+                let ms = self.operand_value(raw).clamp(0, 600_000) as u64;
+                let fps = self.fps.max(1) as u64;
+                let frames = ((ms * fps).div_ceil(1000)).min(36_000) as i32;
+                if frames > 0 {
+                    self.blocking = Some(Blocking::Wait {
+                        remaining_ticks: frames,
+                        deadline_ms: now_ms() + ms,
+                    });
+                }
+                host.on_pro_feature(command);
+            }
+            _ => {
+                // Host-applied subcommands get expanded string fields
+                // and resolved numeric fields, like picture shows do.
+                let mut normalized = command.clone();
+                normalized.strings = command
+                    .strings
+                    .iter()
+                    .map(|text| self.expand_text(host, text))
+                    .collect();
+                if sub == 9 {
+                    for index in 1..normalized.params.len().min(3) {
+                        let raw = normalized.params[index];
+                        normalized.params[index] = self.operand_value(raw);
+                    }
+                }
+                host.on_pro_feature(&normalized);
+                if sub == 6 {
+                    // Restart ends the issuing event, like 174/175.
+                    self.stop_run();
+                }
+            }
+        }
+    }
+
     fn teleport(&mut self, host: &mut dyn Host, command: &EventCommand) {
         // WOLF location-move command: {target, x, y, mapId, flags}. Target
         // -1 is the protagonist (the sample title transfers with
@@ -1781,8 +1846,9 @@ impl Interpreter {
             .find(|event| event.id == id)
             .cloned();
         let call = self.decode_common_event_call(command, definition.as_ref());
-        let mut self_variables = self.snapshot_self_vars();
-        let mut self_strings = self.snapshot_self_strings();
+        let stored = self.common_self_store.get(&id);
+        let mut self_variables = stored.map(|(numbers, _)| numbers.clone()).unwrap_or_default();
+        let mut self_strings = stored.map(|(_, texts)| texts.clone()).unwrap_or_default();
         for (i, value) in call.numeric_args.iter().enumerate() {
             self_variables.insert(decode_variable_ref(1_600_000 + i as i32), *value);
         }
@@ -1920,6 +1986,9 @@ impl Interpreter {
         let saved_strings = self.snapshot_self_strings();
         self.clear_self_vars();
         self.clear_self_strings();
+        if let Some(id) = id {
+            self.load_common_selves(id);
+        }
         for (i, value) in call.numeric_args.iter().enumerate() {
             self.variables
                 .insert(decode_variable_ref(1_600_000 + i as i32), *value);
@@ -1959,6 +2028,12 @@ impl Interpreter {
                 ReturnValue::Number(destination, 0)
             }
         });
+        if let Some(id) = frame.common_event_id {
+            self.common_self_store.insert(
+                id,
+                (self.snapshot_self_vars(), self.snapshot_self_strings()),
+            );
+        }
         if let Some(saved) = frame.saved_self {
             self.clear_self_vars();
             self.variables.extend(saved);
@@ -1984,6 +2059,16 @@ impl Interpreter {
             }
             None => {}
         }
+    }
+
+    fn load_common_selves(&mut self, id: i32) {
+        let Some((numbers, texts)) = self.common_self_store.get(&id).cloned() else {
+            return;
+        };
+        self.clear_self_vars();
+        self.clear_self_strings();
+        self.variables.extend(numbers);
+        self.strings.extend(texts);
     }
 
     fn snapshot_self_vars(&self) -> HashMap<i32, i32> {

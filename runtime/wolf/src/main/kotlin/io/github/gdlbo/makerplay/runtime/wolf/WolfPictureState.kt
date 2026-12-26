@@ -199,6 +199,16 @@ class WolfPictureState {
             divisionHeight = picture.divisionHeight.coerceAtLeast(1),
             pattern = picture.pattern.coerceAtLeast(0),
             isText = picture.isText,
+            anchor = picture.anchor,
+            zoom = picture.zoomX,
+            zoomY = picture.zoomY,
+            angleTenths = picture.angleTenths,
+            blendMode = picture.blendMode,
+            colourR = picture.colourR,
+            colourG = picture.colourG,
+            colourB = picture.colourB,
+            shiftX = picture.shiftX,
+            shiftY = picture.shiftY,
         )
         revision++
     }
@@ -224,14 +234,16 @@ class WolfPictureState {
      */
     fun applyEffect(command: EventCommand): Boolean {
         // 290: [options, duration, slotFrom, slotTo, a, b, c]
-        // options low nibble = target (0 picture); bits 4-7 = effect type:
-        // 0 flash, 1 colour correction add, 2 draw shift, 3 shake,
+        // options low nibble = target (0 picture); bits 4-11 = effect
+        // type: 0 flash, 1 colour correction add, 2 draw shift, 3 shake,
         // 4 zoom about a centre, 5/6 flicker, 7 auto zoom,
-        // 8/9/10 pattern switch once/loop/round-trip, 11 clear all.
+        // 8/9/10 pattern switch once/loop/round-trip, 11 relative
+        // position, 18/19/20 video speed/seek/volume (handled by the
+        // video overlay, not picture state), 25 reset effects.
         val options = command.params.getOrNull(0) ?: return false
         val target = options and 0x0F
         if (target != 0) return false
-        val effectType = (options ushr 4) and 0x0F
+        val effectType = (options ushr 4) and 0xFF
         val a = command.params.getOrNull(2) ?: return false
         val b = command.params.getOrNull(3) ?: a
         val from = minOf(a, b)
@@ -326,6 +338,10 @@ class WolfPictureState {
                     }
                 }
                 11 -> existing.copy(
+                    shiftX = existing.shiftX + p4,
+                    shiftY = existing.shiftY + p5,
+                )
+                25 -> existing.copy(
                     shiftX = 0, shiftY = 0,
                     shakeFrames = 0,
                     autoZoomDx = 0, autoZoomDy = 0, autoZoomDuration = 0,

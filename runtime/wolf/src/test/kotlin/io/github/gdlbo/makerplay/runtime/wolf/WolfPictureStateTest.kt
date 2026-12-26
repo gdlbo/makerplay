@@ -234,4 +234,34 @@ class WolfPictureStateTest {
         override fun list(path: String) = emptyList<String>()
         override fun close() = Unit
     }
+
+    @Test
+    fun effectTypeIsAFullByteAboveTheTarget() {
+        val state = WolfPictureState()
+        assertTrue(state.apply(cmd(0x0F, 3, "window.png")))
+        fun effect(type: Int, a: Int, b: Int) = EventCommand(
+            paramCount = 7,
+            commandType = 290,
+            params = intArrayOf(type shl 4, 0, 3, 3, a, b, 0),
+            branchDepth = 0,
+            strings = emptyList(),
+            route = null,
+        )
+        // Type 18 (video speed) must not decode as type 2 (draw shift).
+        state.applyEffect(effect(18, 150, 40))
+        var picture = state.all().single()
+        assertEquals(0, picture.shiftX)
+        assertEquals(0, picture.shiftY)
+        // Type 11 shifts relative to the current shift.
+        state.applyEffect(effect(2, 10, 5))
+        state.applyEffect(effect(11, 3, -2))
+        picture = state.all().single()
+        assertEquals(13, picture.shiftX)
+        assertEquals(3, picture.shiftY)
+        // Type 25 resets effects.
+        state.applyEffect(effect(25, 0, 0))
+        picture = state.all().single()
+        assertEquals(0, picture.shiftX)
+        assertEquals(0, picture.shiftY)
+    }
 }

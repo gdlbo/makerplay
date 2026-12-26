@@ -104,7 +104,7 @@ class WolfGameEngineTest {
         options: Int = 0,
         behavior: Int = 0,
         speed: Int = 8,
-        frequency: Int = 8,
+        frequency: Int = 0,
     ) = MoveRoute(
         animationFrequency = 0, moveSpeed = speed, moveFrequency = frequency,
         moveRouteMode = mode, behaviorOptionsRaw = behavior,
@@ -739,14 +739,14 @@ class WolfGameEngineTest {
         assertEquals(listOf(3), sounds)
         assertEquals(2, variables[2_000_005])
         assertEquals(64, engine.characterField(-2, 18))
-        assertEquals(0, engine.heroPatternColumn)
+        assertEquals(2, engine.heroPatternColumn)
         assertFalse(engine.heroMoveAnimation)
         assertTrue(engine.heroAboveHero)
         assertTrue(engine.routesIdle())
     }
 
     @Test
-    fun routeWaitAndFrequencyPauseGateTileSteps() {
+    fun routeWaitGatesTileStepsButForcedRouteIgnoresFrequency() {
         val engine = followerEngine()
         engine.queueHeroRoute(
             steps = listOf(
@@ -761,10 +761,9 @@ class WolfGameEngineTest {
         )
         repeat(2) { engine.advanceRouteAndEffects() }
         assertEquals(40.0, engine.playerPixelX, 0.001)
-        repeat(30) { engine.advanceRouteAndEffects() }
-        assertEquals(80.0, engine.playerPixelX, 0.001)
-        assertFalse(engine.routesIdle())
-        repeat(40) { engine.advanceRouteAndEffects() }
+        // Frequency gates autonomous movement only: both forced steps
+        // run back to back despite frequency 6.
+        repeat(60) { engine.advanceRouteAndEffects() }
         assertEquals(120.0, engine.playerPixelX, 0.001)
         assertTrue(engine.routesIdle())
     }
@@ -852,7 +851,7 @@ class WolfGameEngineTest {
         assertEquals(120.0, engine.eventStates().single().pixelY, 0.001)
 
         engine.queueHeroRoute(
-            steps = listOf(routeStep(10), routeStep(22)),
+            steps = listOf(routeStep(10), routeStep(19)),
             waitUntilDone = true,
             skipImpossible = true,
             moveSpeedSetting = 8,
@@ -886,5 +885,138 @@ class WolfGameEngineTest {
         val state = engine.eventStates().single()
         assertEquals(120.0, state.pixelX, 0.001)
         assertEquals(80.0, state.pixelY, 0.001)
+    }
+
+    @Test
+    fun diagonalFacingUsesDiagonalBlockOnEightDirectionSheets() {
+        val project = project().copy(charaDirections = 8, moveDirections = 8)
+        val npc = event(3, 3, 3, listOf(page(0, graphicFile = "npc.png")))
+        val engine = WolfGameEngine(
+            project,
+            map(width = 10, height = 10, layer0 = flatMapLayer(10, 10) { 0 }, events = listOf(npc)),
+            initialX = 1,
+            initialY = 1,
+        )
+        // Step 13 faces down-right; the diagonal block rows run
+        // down-left, down-right, up-left, up-right.
+        assertTrue(engine.queueEventRoute(3, listOf(routeStep(13)), skipImpossible = true))
+        engine.advanceRouteAndEffects()
+        val facing = engine.eventStates().single().facing
+        assertEquals(WolfGameEngine.Direction.DOWN_RIGHT, facing)
+        assertEquals(1, facing.sheetRow)
+        assertEquals(
+            4,
+            WolfSceneLoader.charaColumn(facing, 1, directions = 8, patterns = 3),
+        )
+        assertEquals(
+            1,
+            WolfSceneLoader.charaColumn(facing, 1, directions = 4, patterns = 3),
+        )
+    }
+
+    @Test
+    fun diagonalFacingResolvesToCardinalOnFourDirectionSheets() {
+        val npc = event(3, 3, 3, listOf(page(0, graphicFile = "npc.png")))
+        val engine = WolfGameEngine(
+            project(),
+            map(width = 10, height = 10, layer0 = flatMapLayer(10, 10) { 0 }, events = listOf(npc)),
+            initialX = 1,
+            initialY = 1,
+        )
+        // Face left, then step down-right: facing left is against the
+        // horizontal component, so the sprite keeps the horizontal row.
+        assertTrue(
+            engine.queueEventRoute(
+                3,
+                listOf(routeStep(9), routeStep(5)),
+                skipImpossible = true,
+                moveSpeedSetting = 8,
+            ),
+        )
+        repeat(30) { engine.advanceRouteAndEffects() }
+        val state = engine.eventStates().single()
+        assertEquals(WolfGameEngine.Direction.RIGHT, state.facing)
+        assertEquals(160.0, state.pixelX, 0.001)
+        assertEquals(160.0, state.pixelY, 0.001)
+    }
+
+    @Test
+    fun pageFacingByteIsNumpad() {
+        val npc = event(
+            3, 3, 3,
+            listOf(page(0, graphicFile = "npc.png").copy(graphicRow = 8)),
+        )
+        val engine = WolfGameEngine(
+            project(),
+            map(width = 10, height = 10, layer0 = flatMapLayer(10, 10) { 0 }, events = listOf(npc)),
+            initialX = 1,
+            initialY = 1,
+        )
+        engine.advanceRouteAndEffects()
+        assertEquals(
+            WolfGameEngine.Direction.UP,
+            engine.eventStates().single().facing,
+        )
+    }
+
+    @Test
+    fun autonomousPauseFollowsSquaredFrequency() {
+        // Frequency 1 pauses 20 frames between autonomous steps.
+        val npc = event(
+            3, 5, 5,
+            listOf(
+                page(
+                    0,
+                    graphicFile = "npc.png",
+                    route = npcRoute(mode = 2, frequency = 1),
+                ),
+            ),
+        )
+        val engine = WolfGameEngine(
+            project(),
+            map(width = 12, height = 12, layer0 = flatMapLayer(12, 12) { 0 }, events = listOf(npc)),
+            initialX = 1,
+            initialY = 1,
+        )
+        // The first step also waits the pause after the page shows.
+        repeat(10) { engine.advanceRouteAndEffects() }
+        var state = engine.eventStates().single()
+        assertEquals(200.0, state.pixelX, 0.001)
+        assertEquals(200.0, state.pixelY, 0.001)
+        repeat(80) { engine.advanceRouteAndEffects() }
+        state = engine.eventStates().single()
+        assertTrue(state.pixelX != 200.0 || state.pixelY != 200.0)
+    }
+
+    @Test
+    fun squareHitboxBlocksHalfTileStepAboveFeet() {
+        // Square (1x1) event at (3,3); hero half-steps right along its
+        // row, into the half-row the 1x1 hitbox reaches into and must stop before its column.
+        val behavior = 1 shl 5
+        val npc = event(
+            3, 3, 3,
+            listOf(
+                page(
+                    0,
+                    graphicFile = "npc.png",
+                    route = npcRoute(mode = 0, behavior = behavior),
+                ),
+            ),
+        )
+        val engine = WolfGameEngine(
+            project().copy(heroSquareHitbox = false),
+            map(width = 10, height = 10, layer0 = flatMapLayer(10, 10) { 0 }, events = listOf(npc)),
+            initialX = 1,
+            initialY = 3,
+        )
+        engine.queueHeroRoute(
+            steps = listOf(routeStep(48), routeStep(2), routeStep(2), routeStep(2), routeStep(2)),
+            waitUntilDone = true,
+            skipImpossible = true,
+            moveSpeedSetting = 8,
+        )
+        repeat(200) { engine.advanceRouteAndEffects() }
+        // Blocked entering the half column left of the event's feet.
+        assertTrue(engine.playerPixelX < 100.0)
     }
 }

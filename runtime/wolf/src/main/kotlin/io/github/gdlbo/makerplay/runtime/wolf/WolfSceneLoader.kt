@@ -110,14 +110,37 @@ object WolfSceneLoader {
      * in each block.
      */
     internal fun charaColumns(directions: Int, patterns: Int, fileName: String = ""): Int {
+        val blocks = if (directions == 8) 2 else 1
+        return (charaPatterns(patterns) + charaStopColumns(fileName)) * blocks
+    }
+
+    private fun charaStopColumns(fileName: String): Int {
         val stem = fileName.substringAfterLast('/').substringBeforeLast('.')
-        val stopColumns = when {
+        return when {
             stem.endsWith("TX", ignoreCase = true) -> 3
             stem.endsWith("T", ignoreCase = true) -> 1
             else -> 0
         }
-        val blocks = if (directions == 8) 2 else 1
-        return (charaPatterns(patterns) + stopColumns) * blocks
+    }
+
+    /**
+     * Sheet column for [facing] and a pattern column inside its block.
+     * Diagonal facings sit in the second block of an 8-direction sheet,
+     * whose rows run down-left, down-right, up-left, up-right.
+     */
+    internal fun charaColumn(
+        facing: WolfGameEngine.Direction,
+        patternColumn: Int,
+        directions: Int,
+        patterns: Int,
+        fileName: String = "",
+    ): Int {
+        val block = if (directions == 8 && facing.isDiagonal) {
+            charaPatterns(patterns) + charaStopColumns(fileName)
+        } else {
+            0
+        }
+        return block + patternColumn
     }
 
     /** Normalized animation-pattern count: 5 stays 5, anything else is 3. */
@@ -414,12 +437,13 @@ object WolfSceneLoader {
                 event = event, page = page,
                 pixelX = event.x.toDouble() * tileSize,
                 pixelY = event.y.toDouble() * tileSize,
-                facing = when (page.graphicRow) {
-                    1 -> WolfGameEngine.Direction.LEFT
-                    2 -> WolfGameEngine.Direction.RIGHT
-                    3 -> WolfGameEngine.Direction.UP
-                    else -> WolfGameEngine.Direction.DOWN
-                },
+                // The page byte is the initial facing in numpad notation.
+                facing = (WolfGameEngine.Direction.fromNumpad(page.graphicRow)
+                    ?: WolfGameEngine.Direction.DOWN)
+                    .resolveStepFacing(
+                        WolfGameEngine.Direction.DOWN,
+                        project.charaDirections == 8,
+                    ),
                 opacity = page.graphicOpacity,
                 moving = false, walkFrames = 0L,
             )
@@ -440,12 +464,7 @@ object WolfSceneLoader {
                 val rel = graphicFile.removePrefix("/")
                 val direct = "Data/$rel"
                 val chipPath = if (source.has(direct)) direct else "Data/CharaChip/$rel"
-                val row = when (state.facing) {
-                    WolfGameEngine.Direction.DOWN -> 0
-                    WolfGameEngine.Direction.LEFT -> 1
-                    WolfGameEngine.Direction.RIGHT -> 2
-                    WolfGameEngine.Direction.UP -> 3
-                }
+                val row = state.facing.sheetRow
                 val col = when {
                     state.moving && state.moveAnimation ->
                         charaWalkColumn(project.charaPatterns, state.walkFrames)
@@ -462,7 +481,10 @@ object WolfSceneLoader {
                         anchorY = evY + tileSize,
                         tileSize = tileSize,
                         row = row,
-                        col = col,
+                        col = charaColumn(
+                            state.facing, col, project.charaDirections,
+                            project.charaPatterns, chipPath,
+                        ),
                         opacity = state.opacity,
                         colourOffset = state.colourOffset,
                         displayType = 0,
@@ -521,12 +543,7 @@ object WolfSceneLoader {
                 val rel = follower.graphic.removePrefix("/")
                 val direct = "Data/$rel"
                 val chipPath = if (source.has(direct)) direct else "Data/CharaChip/$rel"
-                val row = when (follower.facing) {
-                    WolfGameEngine.Direction.DOWN -> 0
-                    WolfGameEngine.Direction.LEFT -> 1
-                    WolfGameEngine.Direction.RIGHT -> 2
-                    WolfGameEngine.Direction.UP -> 3
-                }
+                val row = follower.facing.sheetRow
                 val col = when {
                     follower.moving && follower.moveAnimation ->
                         charaWalkColumn(project.charaPatterns, follower.walkFrames)
@@ -546,7 +563,10 @@ object WolfSceneLoader {
                         anchorY = fy + tileSize,
                         tileSize = tileSize,
                         row = row,
-                        col = col,
+                        col = charaColumn(
+                            follower.facing, col, project.charaDirections,
+                            project.charaPatterns, chipPath,
+                        ),
                         opacity = follower.opacity,
                         colourOffset = follower.colourOffset,
                         displayType = 0,
@@ -563,12 +583,7 @@ object WolfSceneLoader {
             val heroFile = heroGraphic?.takeIf { it.isNotBlank() } ?: startingHeroGraphic(project)
             val px = heroPx - camX
             val py = heroPy - camY
-            val dirRow = when (heroFacing) {
-                WolfGameEngine.Direction.DOWN -> 0
-                WolfGameEngine.Direction.LEFT -> 1
-                WolfGameEngine.Direction.RIGHT -> 2
-                WolfGameEngine.Direction.UP -> 3
-            }
+            val dirRow = heroFacing.sheetRow
             val walkCycle = when {
                 heroMoving && heroMoveAnimation ->
                     charaWalkColumn(project.charaPatterns, heroWalkFrames)
@@ -595,7 +610,10 @@ object WolfSceneLoader {
                         anchorY = py + tileSize,
                         tileSize = tileSize,
                         row = dirRow,
-                        col = walkCycle,
+                        col = charaColumn(
+                            heroFacing, walkCycle, project.charaDirections,
+                            project.charaPatterns, heroFile ?: "",
+                        ),
                         opacity = heroOpacity,
                         colourOffset = heroColourOffset,
                         displayType = 0,

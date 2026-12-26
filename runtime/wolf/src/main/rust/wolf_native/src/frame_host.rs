@@ -158,9 +158,16 @@ pub struct LoopHost {
     pub save_requests: Vec<SaveRequest>,
     /// 240/241/242 chip commands for the app to apply after the step.
     pub chip_commands: Vec<EventCommand>,
-    /// 1000 ProFeature commands for the app; subcommand 7 is applied
-    /// by the interpreter, the rest are reported unsupported here.
+    /// 1000 ProFeature commands seen this frame, for diagnostics.
+    /// File subcommands are applied here; the rest queue below.
     pub pro_commands: Vec<EventCommand>,
+    /// ProFeature 4 screenshot save paths for the app, which owns the
+    /// presented frame.
+    pub pro_screenshots: Vec<String>,
+    /// ProFeature 6 restart launch arguments, when issued.
+    pub pro_restart: Option<String>,
+    /// ProFeature 9 vibration requests: (power 0-1000, time ms).
+    pub pro_vibration: Vec<(i32, i32)>,
     /// Capture revision for <SCREENSHOT>/<MAP_SCREENSHOT> shows; the app
     /// seeds and reads it back so a re-show recaptures but a per-frame
     /// picture sync does not.
@@ -195,6 +202,52 @@ pub fn save_data_slot(name: &str) -> Option<i32> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// A ProFeature path as a safe deployment-relative path, or `None`
+/// when it escapes the game folder (absolute, drive, `..`, empty).
+pub fn pro_safe_rel(name: &str) -> Option<String> {
+    let rel = name.trim().replace('\\', "/");
+    let rel = rel.trim_start_matches('/');
+    if rel.is_empty() || rel.contains(':') || rel.contains('\0') {
+        return None;
+    }
+    if rel
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return None;
+    }
+    Some(rel.to_string())
+}
+
+/// Writable mirrors of a safe ProFeature path; see `pro_create_folder`.
+pub fn pro_write_targets(
+    deployment_root: Option<&std::path::Path>,
+    save_root: Option<&std::path::Path>,
+    rel: &str,
+) -> Vec<std::path::PathBuf> {
+    let mut targets = Vec::new();
+    if let Some(root) = deployment_root {
+        targets.push(root.join(rel));
+    }
+    if let Some(root) = save_root {
+        // The save root stands in for `Data/Save`, so both prefixes go.
+        let stripped = if rel.len() >= 5 && rel[..5].eq_ignore_ascii_case("Data/") {
+            &rel[5..]
+        } else {
+            rel
+        };
+        let stripped = if stripped.len() >= 5 && stripped[..5].eq_ignore_ascii_case("Save/") {
+            &stripped[5..]
+        } else {
+            stripped
+        };
+        if !stripped.is_empty() {
+            targets.push(root.join(stripped));
+        }
+    }
+    targets
 }
 
 impl LoopHost {
@@ -235,6 +288,92 @@ impl LoopHost {
             }
         }
         None
+    }
+
+    /// Writable mirrors of a ProFeature path: the deployment folder
+    /// (where the game reads `Data/...` back) and the save root (where
+    /// writes survive a read-only deployment), like `<<DEL_FILE>>`.
+    fn pro_write_targets(&self, rel: &str) -> Vec<std::path::PathBuf> {
+        pro_write_targets(self.deployment_root.as_deref(), self.save_root.as_deref(), rel)
+    }
+
+    fn pro_create_folder(&mut self, name: &str) {
+        let Some(rel) = pro_safe_rel(name) else {
+            self.unsupported(&format!(
+                "ProFeature subcommand 1 (create folder) path {name:?}"
+            ));
+            return;
+        };
+        let mut done = false;
+        for target in self.pro_write_targets(&rel) {
+            done |= std::fs::create_dir_all(&target).is_ok();
+        }
+        if !done {
+            self.unsupported(&format!(
+                "ProFeature subcommand 1 (create folder) path {name:?}"
+            ));
+        }
+    }
+
+    fn pro_copy_file(&mut self, from: &str, to: &str) {
+        let (Some(source_rel), Some(dest_rel)) = (pro_safe_rel(from), pro_safe_rel(to))
+        else {
+            self.unsupported(&format!(
+                "ProFeature subcommand 2 (copy file) {from:?} -> {to:?}"
+            ));
+            return;
+        };
+        let bytes = self
+            .deployment_root
+            .as_ref()
+            .and_then(|root| crate::deployment_files::read_file(root, &source_rel))
+            .or_else(|| {
+                self.pro_write_targets(&source_rel)
+                    .iter()
+                    .find_map(|path| std::fs::read(path).ok())
+            });
+        let Some(bytes) = bytes else {
+            self.unsupported(&format!(
+                "ProFeature subcommand 2 (copy file) missing source {from:?}"
+            ));
+            return;
+        };
+        let mut done = false;
+        for target in self.pro_write_targets(&dest_rel) {
+            if let Some(parent) = target.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            done |= std::fs::write(&target, &bytes).is_ok();
+        }
+        if !done {
+            self.unsupported(&format!(
+                "ProFeature subcommand 2 (copy file) {from:?} -> {to:?}"
+            ));
+        }
+    }
+
+    fn pro_delete_file(&mut self, name: &str) {
+        let Some(rel) = pro_safe_rel(name) else {
+            self.unsupported(&format!(
+                "ProFeature subcommand 3 (delete file) path {name:?}"
+            ));
+            return;
+        };
+        // The editor forbids deleting inside `Data/`; saves live outside.
+        if rel.len() >= 5 && rel[..5].eq_ignore_ascii_case("Data/") {
+            self.unsupported(&format!(
+                "ProFeature subcommand 3 (delete file) path {name:?}"
+            ));
+            return;
+        }
+        for target in self.pro_write_targets(&rel) {
+            let _ = std::fs::remove_file(target);
+        }
+        if let Some(slot) = save_data_slot(name) {
+            if let Some(root) = &self.save_root {
+                let _ = std::fs::remove_file(crate::save_snapshot::slot_path(root, slot));
+            }
+        }
     }
 
     fn unsupported(&mut self, operation: &str) {
@@ -279,7 +418,7 @@ impl LoopHost {
     /// toggles. Shift/opacity update the snapshot immediately.
     fn character_effect(&mut self, command: &EventCommand) {
         let p = &command.params;
-        let kind = (p.first().copied().unwrap_or(0) >> 4) & 15;
+        let kind = (p.first().copied().unwrap_or(0) >> 4) & 0xFF;
         let duration = p.get(1).copied().unwrap_or(0);
         let target = p.get(2).copied().unwrap_or(0);
         let value = |index: usize| p.get(index).copied().unwrap_or(0);
@@ -442,13 +581,35 @@ impl Host for LoopHost {
         self.unsupported(&format!("command {}", command.command_type));
     }
     fn on_pro_feature(&mut self, command: &EventCommand) {
-        if command.params.first() != Some(&7) {
-            self.unsupported(&format!(
-                "ProFeature subcommand {:?}",
-                command.params.first()
-            ));
-        }
         self.pro_commands.push(command.clone());
+        let sub = command.params.first().copied().unwrap_or(-1);
+        let first = command.strings.first().map(String::as_str).unwrap_or("");
+        match sub {
+            // Applied by the interpreter: wait, `.wolfx` key set/reset.
+            5 | 7 | 8 => {}
+            0 => self.unsupported("ProFeature subcommand 0 (screenshot JPG)"),
+            4 => match pro_safe_rel(first) {
+                Some(rel) => self.pro_screenshots.push(rel),
+                None => self.unsupported(&format!(
+                    "ProFeature subcommand 4 (screenshot PNG) path {first:?}"
+                )),
+            },
+            1 => self.pro_create_folder(first),
+            2 => {
+                let second = command.strings.get(1).map(String::as_str).unwrap_or("");
+                self.pro_copy_file(first, second);
+            }
+            3 => self.pro_delete_file(first),
+            6 => self.pro_restart = Some(first.to_string()),
+            9 => {
+                let power = command.params.get(1).copied().unwrap_or(0).clamp(0, 1000);
+                let time_ms = command.params.get(2).copied().unwrap_or(0).clamp(0, 60_000);
+                if power > 0 && time_ms > 0 {
+                    self.pro_vibration.push((power, time_ms));
+                }
+            }
+            _ => self.unsupported(&format!("ProFeature subcommand {sub}")),
+        }
     }
     fn on_sound(&mut self, command: &EventCommand) {
         self.sound_commands.push(command.clone());
@@ -863,7 +1024,7 @@ impl Host for LoopHost {
             self.character_effect(command);
         } else if command.params.first().is_some_and(|options| options & 15 == 2) {
             // Map shake (type 1): values are power/interval/count.
-            let kind = (command.params[0] >> 4) & 15;
+            let kind = (command.params[0] >> 4) & 0xFF;
             if kind == 1 {
                 let power = command.params.get(4).copied().unwrap_or(0).abs();
                 let duration = command.params.get(1).copied().unwrap_or(0);
@@ -1143,9 +1304,11 @@ mod tests {
         app.step_native(&[]);
         assert_eq!(app.empty_picture_effects, 1);
         assert!(app.runtime_error.is_none());
+        // An effect type without a compositor model (15 here) leaves
+        // the picture drawn instead of quitting.
         app.interpreter.start(vec![effect()]);
         app.step_native(&[]);
-        assert!(app.runtime_error.as_ref().unwrap().contains("unimplemented picture effect"));
+        assert!(app.runtime_error.is_none());
         assert_eq!(app.empty_picture_effects, 1);
     }
 
@@ -1316,8 +1479,16 @@ use crate::wolfformat::event_command::EventCommand;
         state.interpreter.start(vec![effect(vec![64, 0, 9, 9, 0, 0, 200])]);
         let host = state.step_native(&[]);
         assert_eq!((host.pictures[0].x, host.pictures[0].zoom_x), (200, 200));
-        // Clear all (type 11) drops the shift.
-        state.interpreter.start(vec![effect(vec![176, 0, 9, 9, 0, 0, 0])]);
+        // Relative position (type 11) adds to the shift.
+        state.interpreter.start(vec![effect(vec![176, 0, 9, 9, 2, 1, 0])]);
+        let host = state.step_native(&[]);
+        assert_eq!(host.pictures[0].shift_x, 7);
+        // Video speed (type 18) is not a draw shift; playback is Kotlin's.
+        state.interpreter.start(vec![effect(vec![288, 0, 9, 9, 150, 40, 0])]);
+        let host = state.step_native(&[]);
+        assert!(host.error.is_none(), "{:?}", host.error);
+        // Reset effects (type 25) drops the shift.
+        state.interpreter.start(vec![effect(vec![400, 0, 9, 9, 0, 0, 0])]);
         let host = state.step_native(&[]);
         assert_eq!(host.pictures[0].shift_x, 0);
         // Screenshot shows get fresh capture revisions.
@@ -1326,6 +1497,59 @@ use crate::wolfformat::event_command::EventCommand;
         let host = state.step_native(&[]);
         assert!(host.pictures.iter().any(|p| p.name.starts_with("@screenshot:")));
         assert!(host.pictures.iter().any(|p| p.name.starts_with("@map-screenshot:")));
+    }
+
+    #[test]
+    fn pro_feature_file_operations_stay_inside_the_game_folder() {
+        fn pro(sub: i32, strings: Vec<&str>) -> EventCommand {
+            EventCommand {
+                command_type: 1000,
+                param_count: 1,
+                params: vec![sub],
+                branch_depth: 0,
+                strings: strings.into_iter().map(str::to_string).collect(),
+                route: None,
+            }
+        }
+        let base = std::env::temp_dir().join(format!("wolf-pro-{}", std::process::id()));
+        let deployment = base.join("game");
+        let save = base.join("saves");
+        std::fs::create_dir_all(deployment.join("Data")).unwrap();
+        std::fs::write(deployment.join("Data/sample.txt"), b"sample").unwrap();
+        let mut host = LoopHost {
+            collect_unsupported: true,
+            deployment_root: Some(deployment.clone()),
+            save_root: Some(save.clone()),
+            ..LoopHost::default()
+        };
+        host.on_pro_feature(&pro(1, vec!["Data/NewFolder"]));
+        assert!(deployment.join("Data/NewFolder").is_dir());
+        host.on_pro_feature(&pro(2, vec!["Data/sample.txt", "Save/copy.txt"]));
+        assert_eq!(
+            std::fs::read(deployment.join("Save/copy.txt")).unwrap(),
+            b"sample"
+        );
+        assert_eq!(std::fs::read(save.join("copy.txt")).unwrap(), b"sample");
+        // Delete outside Data/ works; inside Data/ and escaping paths refuse.
+        host.on_pro_feature(&pro(3, vec!["Save/copy.txt"]));
+        assert!(!deployment.join("Save/copy.txt").exists());
+        host.on_pro_feature(&pro(3, vec!["Data/sample.txt"]));
+        assert!(deployment.join("Data/sample.txt").exists());
+        host.on_pro_feature(&pro(2, vec!["Data/sample.txt", "../escape.txt"]));
+        assert!(!base.join("escape.txt").exists());
+        host.on_pro_feature(&pro(4, vec!["Data/ScreenShot.png"]));
+        assert_eq!(host.pro_screenshots, vec!["Data/ScreenShot.png".to_string()]);
+        host.on_pro_feature(&pro(0, vec!["Data/ScreenShot.jpg"]));
+        host.on_pro_feature(&pro(42, vec![]));
+        assert!(host
+            .unsupported_ops
+            .iter()
+            .any(|op| op.contains("subcommand 0 (screenshot JPG)")));
+        assert!(host
+            .unsupported_ops
+            .iter()
+            .any(|op| op.contains("subcommand 42")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

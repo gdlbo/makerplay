@@ -28,6 +28,10 @@ pub struct CharacterRecord {
     pub graphic: String,
     pub values: Vec<i32>,
     pub texts: Vec<String>,
+    /// Facing as a numpad direction (2 down, 4 left, 6 right, 8 up).
+    pub direction: i32,
+    pub opacity: i32,
+    pub erased: bool,
 }
 
 impl CharacterRecord {
@@ -58,6 +62,18 @@ pub struct SavedPicture {
     pub opacity: i32,
     pub is_text: bool,
     pub extra_words: Vec<i32>,
+    pub zoom_x: i32,
+    pub zoom_y: i32,
+    /// Rotation in tenths of a degree.
+    pub angle_tenths: i32,
+    /// Colour correction in percent, 100 neutral.
+    pub colour: (i32, i32, i32),
+    /// 0 normal, 1 add, 2 subtract, 3 multiply.
+    pub blend_mode: i32,
+    /// Anchor code 0..6, as in the picture command.
+    pub anchor: i32,
+    pub shift_x: i32,
+    pub shift_y: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +93,18 @@ pub struct PartialSave {
     pub normal_variables: HashMap<i32, i32>,
     pub string_variables: HashMap<i32, String>,
     pub extra_int_rows: Vec<Vec<i32>>,
+    /// System variables by number, from the part-2 system block.
+    pub system_variables: HashMap<i32, i32>,
+    /// Screen tone in percent (100 neutral), when the block holds one.
+    pub screen_tone: Option<(i32, i32, i32)>,
+    /// Random generator state at the head of part 3.
+    pub random_state: Option<i32>,
+    /// Self variables of other maps' events: map, then event, then slot.
+    pub map_selves: Vec<Vec<Vec<i32>>>,
+    /// Common-event self numbers by common-event index, slots 0 up.
+    pub common_self_ints: Vec<Vec<i32>>,
+    /// Common-event self strings by common-event index, slots 5 up.
+    pub common_self_strings: Vec<Vec<String>>,
     pub hero: Option<CharacterRecord>,
     pub party_characters: Vec<CharacterRecord>,
     pub part4_values: Vec<i32>,
@@ -315,17 +343,24 @@ pub fn parse_partial(plain: &[u8]) -> Result<PartialSave, String> {
     parsed.map_id = cursor.map_id;
     parsed.grid = cursor.grid.take();
     parsed.map_characters = std::mem::take(&mut cursor.characters);
-    // The first part-3 integer row is the normal-variable bank; its width
-    // follows the game's variable count, so do not gate on one game's 800.
-    if let Some(row) = cursor.part3_int_rows.first() {
-        parsed.normal_variables = row
-            .iter()
-            .enumerate()
-            .filter(|(_, value)| **value != 0)
-            .map(|(index, value)| (index as i32, *value))
-            .collect();
+    // Part-3 integer rows are variable banks: bank b holds variables
+    // 100000*b up, so reserve banks land past the normal bank.
+    for (bank, row) in cursor.part3_int_rows.iter().enumerate() {
+        for (index, value) in row.iter().enumerate() {
+            if *value != 0 && index < 100_000 {
+                parsed
+                    .normal_variables
+                    .insert(bank as i32 * 100_000 + index as i32, *value);
+            }
+        }
     }
     parsed.extra_int_rows = cursor.part3_int_rows.iter().skip(1).cloned().collect();
+    parsed.system_variables = std::mem::take(&mut cursor.system_variables);
+    parsed.screen_tone = cursor.screen_tone;
+    parsed.random_state = cursor.random_state;
+    parsed.map_selves = std::mem::take(&mut cursor.map_selves);
+    parsed.common_self_ints = std::mem::take(&mut cursor.common_self_ints);
+    parsed.common_self_strings = std::mem::take(&mut cursor.common_self_strings);
     parsed.string_variables = cursor
         .part3_texts
         .iter()
@@ -371,6 +406,12 @@ struct Cursor<'a> {
     part4_values: Vec<i32>,
     part5_pictures: Vec<SavedPicture>,
     user_rows: Vec<Vec<SavedDatabaseRow>>,
+    system_variables: HashMap<i32, i32>,
+    screen_tone: Option<(i32, i32, i32)>,
+    random_state: Option<i32>,
+    map_selves: Vec<Vec<Vec<i32>>>,
+    common_self_ints: Vec<Vec<i32>>,
+    common_self_strings: Vec<Vec<String>>,
 }
 
 impl<'a> Cursor<'a> {
@@ -389,6 +430,12 @@ impl<'a> Cursor<'a> {
             part4_values: Vec::new(),
             part5_pictures: Vec::new(),
             user_rows: Vec::new(),
+            system_variables: HashMap::new(),
+            screen_tone: None,
+            random_state: None,
+            map_selves: Vec::new(),
+            common_self_ints: Vec::new(),
+            common_self_strings: Vec::new(),
         }
     }
 
@@ -423,6 +470,25 @@ impl<'a> Cursor<'a> {
 
     fn s32(&mut self) -> Result<i32, String> {
         Ok(self.u32()? as i32)
+    }
+
+    fn s16_at(&self, at: usize) -> i32 {
+        // Callers advance with a checked read right after peeking, so a
+        // truncated tail reports through that read instead of panicking.
+        if at + 2 > self.plain.len() {
+            return 0;
+        }
+        i32::from(i16::from_le_bytes([
+            self.plain[at],
+            self.plain[at + 1],
+        ]))
+    }
+
+    fn s32_at(&self, at: usize) -> i32 {
+        if at + 4 > self.plain.len() {
+            return 0;
+        }
+        i32::from_le_bytes(self.plain[at..at + 4].try_into().unwrap())
     }
 
     fn mem(&mut self, width: usize) -> Result<String, String> {
@@ -538,12 +604,15 @@ impl<'a> Cursor<'a> {
         let raw_x = self.s32()?;
         let raw_y = self.s32()?;
         self.u32()?;
-        self.u8()?;
+        let erased = self.u8()? != 0;
         self.u32()?;
         let graphic = self.mem(2)?;
-        for _ in 0..4 {
-            self.u16()?;
-        }
+        let opacity = self.s16_at(self.offset).clamp(0, 255);
+        self.u16()?;
+        self.u16()?;
+        let direction = self.s16_at(self.offset);
+        self.u16()?;
+        self.u16()?;
         self.u8()?;
         self.u8()?;
         self.part11()?;
@@ -602,10 +671,58 @@ impl<'a> Cursor<'a> {
             graphic,
             values,
             texts,
+            direction,
+            opacity,
+            erased,
         })
     }
 
+    /// System variables and screen tone sit at fixed offsets in the
+    /// part-2 head: window/font/message words, then the tone's current
+    /// offsets as three i16 at byte 62 (percent = 100 + offset*100/255).
+    fn capture_system_block(&mut self, version: i32) {
+        if version < 0x69 || self.offset + 162 > self.plain.len() {
+            return;
+        }
+        let base = self.offset;
+        for (number, at) in [
+            (29, 2),
+            (0, 26),
+            (1, 30),
+            (2, 34),
+            (3, 38),
+            (4, 42),
+            (17, 46),
+            (18, 50),
+            (19, 54),
+            (7, 58),
+            (8, 94),
+            (15, 133),
+            (16, 137),
+            (9, 149),
+            (11, 153),
+            (10, 157),
+        ] {
+            self.system_variables.insert(number, self.s32_at(base + at));
+        }
+        self.system_variables.insert(36, self.s16_at(base + 131));
+        self.system_variables.insert(5, self.s16_at(base + 141));
+        self.system_variables.insert(6, self.s16_at(base + 143));
+        self.system_variables
+            .insert(14, i32::from(self.plain[base + 161] as i8));
+        let offsets = [
+            self.s16_at(base + 62),
+            self.s16_at(base + 64),
+            self.s16_at(base + 66),
+        ];
+        if offsets.iter().all(|offset| (-255..=255).contains(offset)) {
+            let percent = |offset: i32| 100 + (f64::from(offset) * 100.0 / 255.0).round() as i32;
+            self.screen_tone = Some((percent(offsets[0]), percent(offsets[1]), percent(offsets[2])));
+        }
+    }
+
     fn part2(&mut self, version: i32) -> Result<(), String> {
+        self.capture_system_block(version);
         self.u8()?;
         self.u8()?;
         self.skip_words(19)?;
@@ -654,6 +771,8 @@ impl<'a> Cursor<'a> {
             self.skip_words(6)?;
         }
         if version >= 102 {
+            let spacing = self.s16_at(self.offset);
+            self.system_variables.insert(37, spacing);
             self.u16()?;
         }
         if version >= 103 {
@@ -664,7 +783,11 @@ impl<'a> Cursor<'a> {
             self.u32()?;
         }
         if version >= 106 {
-            self.skip_words(3)?;
+            // Master volumes follow the play-frame counter.
+            for number in 100..=102 {
+                let value = self.s32()?;
+                self.system_variables.insert(number, value);
+            }
         }
         if version >= 108 {
             self.mem(2)?;
@@ -726,7 +849,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn part3(&mut self) -> Result<(), String> {
-        self.u32()?;
+        self.random_state = Some(self.s32()?);
         let groups = self.s32()?;
         if groups < 0 {
             return Ok(());
@@ -739,10 +862,16 @@ impl<'a> Cursor<'a> {
             if inner < 0 {
                 return Err(format!("official save part3 inner is {inner}"));
             }
+            let mut events = Vec::new();
             for _ in 0..inner {
                 let width = self.u8()?;
-                self.skip_words(width as usize)?;
+                let mut values = Vec::new();
+                for _ in 0..width {
+                    values.push(self.s32()?);
+                }
+                events.push(values);
             }
+            self.map_selves.push(events);
         }
         let count = self.u32()?;
         if count > 0x270F {
@@ -776,7 +905,11 @@ impl<'a> Cursor<'a> {
         }
         for _ in 0..rows {
             let width = self.u8()?;
-            self.skip_words(width as usize)?;
+            let mut values = Vec::new();
+            for _ in 0..width {
+                values.push(self.s32()?);
+            }
+            self.common_self_ints.push(values);
         }
         let named = self.u32()?;
         if named > 10_000 {
@@ -787,9 +920,11 @@ impl<'a> Cursor<'a> {
         }
         for _ in 0..named {
             let width = self.u8()?;
+            let mut texts = Vec::new();
             for _ in 0..width {
-                self.mem(4)?;
+                texts.push(self.mem(4)?);
             }
+            self.common_self_strings.push(texts);
         }
         Ok(())
     }
@@ -847,10 +982,10 @@ impl<'a> Cursor<'a> {
 
     fn part5_record(&mut self, version: i32) -> Result<(), String> {
         let slot = self.s32()?;
-        self.u8()?;
-        self.u8()?;
-        self.u16()?;
-        self.u8()?;
+        let erasing = self.u8()? != 0;
+        let erased = self.u8()? != 0;
+        let anchor = self.u16()?;
+        let is_text = self.u8()? != 0;
         self.u8()?;
         let picture = self.mem(2)?;
         let x = self.s32()?;
@@ -911,8 +1046,15 @@ impl<'a> Cursor<'a> {
                 words(self, 7)?;
             }
         }
-        if !picture.is_empty() {
-            let is_text = !picture.contains('/') && !picture.contains('.');
+        // Erased records stay in the file for delayed commands; a load
+        // does not bring them back.
+        if !picture.is_empty() && !erased && !erasing {
+            let word = |index: usize, fallback: i32| extra.get(index).copied().unwrap_or(fallback);
+            // Colour words are start then target, stored on the
+            // (percent - 100) * 2.55 scale; the target is what shows.
+            let colour = |index: usize| {
+                ((f64::from(word(index, 0)) / 2.55) + 100.5) as i32
+            };
             self.part5_pictures.push(SavedPicture {
                 slot,
                 file_name: picture,
@@ -923,6 +1065,23 @@ impl<'a> Cursor<'a> {
                 pattern,
                 opacity,
                 is_text,
+                zoom_x: word(3, 100).max(0),
+                zoom_y: word(4, 100).max(0),
+                angle_tenths: word(5, 0),
+                colour: (
+                    colour(9).clamp(0, 200),
+                    colour(10).clamp(0, 200),
+                    colour(11).clamp(0, 200),
+                ),
+                blend_mode: if (0..=3).contains(&word(0, 0)) {
+                    word(0, 0)
+                } else {
+                    0
+                },
+                anchor: if (0..=6).contains(&anchor) { anchor } else { 0 },
+                // Shift target sits in the effect run the 0x69 gate adds.
+                shift_x: if version >= 0x69 { word(16, 0) } else { 0 },
+                shift_y: if version >= 0x69 { word(17, 0) } else { 0 },
                 extra_words: extra,
             });
         }
@@ -1045,9 +1204,10 @@ mod tests {
             self.u8(0);
             self.u32(0);
             self.mem2(graphic);
-            for _ in 0..4 {
-                self.u16(0);
-            }
+            self.u16(200);
+            self.u16(0);
+            self.u16(6);
+            self.u16(0);
             self.u8(0);
             self.u8(0);
             for _ in 0..2 {
@@ -1086,8 +1246,15 @@ mod tests {
         fn part2(&mut self) {
             self.u8(0);
             self.u8(0);
-            for _ in 0..19 {
-                self.u32(0);
+            // Play time, system variable 0, tone offsets (-255, 0, 128).
+            for index in 0..19 {
+                self.u32(match index {
+                    0 => 3661,
+                    6 => 11,
+                    15 => -255,
+                    16 => 128,
+                    _ => 0,
+                });
             }
             for _ in 0..3 {
                 self.u16(0);
@@ -1096,7 +1263,8 @@ mod tests {
             for _ in 0..3 {
                 self.u16(0);
             }
-            for _ in 0..9 {
+            self.u32(18);
+            for _ in 0..8 {
                 self.u32(0);
             }
             self.u8(0);
@@ -1126,13 +1294,13 @@ mod tests {
             for _ in 0..6 {
                 self.u32(0);
             }
-            self.u16(0);
+            self.u16(3);
             self.mem2("");
             self.mem2("");
             self.u32(0);
-            for _ in 0..3 {
-                self.u32(0);
-            }
+            self.u32(80);
+            self.u32(70);
+            self.u32(60);
             self.mem2("Data/BGS/rain.ogg");
             for _ in 0..3 {
                 self.u32(0);
@@ -1194,8 +1362,12 @@ mod tests {
             }
             self.u32(0);
             self.part2();
-            self.u32(0);
-            self.u32(0);
+            self.u32(424242);
+            self.u32(1);
+            self.u32(1);
+            self.u8(2);
+            self.u32(5);
+            self.u32(6);
             self.u32(2);
             self.u32(self.normal_width);
             for i in 0..self.normal_width {
@@ -1209,8 +1381,14 @@ mod tests {
             self.mem4("Heroine");
             self.mem4("");
             self.mem4("town");
-            self.u32(0);
-            self.u32(1);
+            self.u32(2);
+            self.u8(2);
+            self.u32(7);
+            self.u32(8);
+            self.u8(0);
+            self.u32(2);
+            self.u8(1);
+            self.mem4("self string");
             self.u8(0);
             self.record(-2, 10, 12, "Data/CharaChip/hero.png");
             self.u32(1);
@@ -1226,7 +1404,7 @@ mod tests {
             self.u32(90);
             self.u8(0);
             self.u8(0);
-            self.u16(0);
+            self.u16(1);
             self.u8(0);
             self.u8(0);
             self.mem2("Data/Picture/stand.png");
@@ -1236,11 +1414,16 @@ mod tests {
             self.u32(1);
             self.u32(1);
             self.u32(200);
-            for i in 0..12 {
-                self.u32(i);
+            // Blend, frames, duration, zoom, angle, colour start/target.
+            for value in [1, -1, 0, 150, 80, 450, 0, 0, 0, 255, -255, 128] {
+                self.u32(value);
             }
-            for _ in 0..18 {
-                self.u32(0);
+            for index in 0..18 {
+                self.u32(match index {
+                    4 => 12,
+                    5 => -4,
+                    _ => 0,
+                });
             }
             self.u8(0);
             self.u8(0);
@@ -1297,6 +1480,25 @@ mod tests {
         assert!(parsed.complete, "{:?}", parsed.errors);
         assert_eq!(parsed.map_id, Some(3));
         assert_eq!(parsed.normal_variables.get(&4), Some(&42));
+        assert_eq!(parsed.normal_variables.get(&100_000), Some(&1));
+        assert_eq!(parsed.normal_variables.get(&100_001), Some(&2));
+        assert_eq!(parsed.normal_variables.get(&100_002), Some(&3));
+        assert_eq!(parsed.system_variables.get(&0), Some(&11));
+        assert_eq!(parsed.system_variables.get(&8), Some(&18));
+        assert_eq!(parsed.system_variables.get(&29), Some(&3661));
+        assert_eq!(parsed.system_variables.get(&37), Some(&3));
+        assert_eq!(parsed.system_variables.get(&100), Some(&80));
+        assert_eq!(parsed.system_variables.get(&102), Some(&60));
+        assert_eq!(parsed.screen_tone, Some((0, 100, 150)));
+        assert_eq!(parsed.random_state, Some(424242));
+        assert_eq!(parsed.map_selves, vec![vec![vec![5, 6]]]);
+        assert_eq!(parsed.common_self_ints, vec![vec![7, 8], vec![]]);
+        assert_eq!(
+            parsed.common_self_strings,
+            vec![vec!["self string".to_string()], vec![]]
+        );
+        assert_eq!(parsed.map_characters[0].direction, 6);
+        assert_eq!(parsed.map_characters[0].opacity, 200);
         assert_eq!(
             parsed.string_variables.get(&0).map(String::as_str),
             Some("Heroine")
@@ -1304,6 +1506,14 @@ mod tests {
         assert_eq!(parsed.hero.as_ref().unwrap().tile_x(), 5);
         assert_eq!(parsed.party_characters.len(), 1);
         assert_eq!(parsed.pictures[0].slot, 90);
+        assert_eq!(parsed.pictures[0].zoom_x, 150);
+        assert_eq!(parsed.pictures[0].zoom_y, 80);
+        assert_eq!(parsed.pictures[0].angle_tenths, 450);
+        assert_eq!(parsed.pictures[0].colour, (200, 0, 150));
+        assert_eq!(parsed.pictures[0].blend_mode, 1);
+        assert_eq!(parsed.pictures[0].anchor, 1);
+        assert_eq!(parsed.pictures[0].shift_x, 12);
+        assert_eq!(parsed.pictures[0].shift_y, -4);
         assert_eq!(parsed.user_rows[0][0].numbers, vec![99]);
         assert_eq!(
             parsed.audio_paths(),

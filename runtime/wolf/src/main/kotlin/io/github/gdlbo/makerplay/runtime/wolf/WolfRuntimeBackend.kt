@@ -103,6 +103,9 @@ class WolfRuntimeBackend(
     private val sessions = ConcurrentHashMap<String, WolfNativeSession>()
     private val frameJni = WolfNativeJni()
 
+    /** Application context for ProFeature gamepad vibration. */
+    private val appContext = AtomicReference<android.content.Context?>(null)
+
     /** Per-session opcode census of commands that fell through to onUnhandled. */
     private val unhandled = ConcurrentHashMap<Int, Int>()
     private val gameLoopScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -218,6 +221,7 @@ class WolfRuntimeBackend(
     ) {
         // Stable across recompositions so effects keyed on it do not churn.
         val nativeBridge = remember { bridge.get() }
+        appContext.set(LocalContext.current.applicationContext)
 
         // Static boot pipeline (milestone 4): compose the initial map frame,
         // hand it to the native renderer, then present via GLSurfaceView.
@@ -556,6 +560,7 @@ class WolfRuntimeBackend(
         height: Int,
         mapZoom: WolfSceneLoader.MapZoom = WolfSceneLoader.MapZoom.IDENTITY,
         charaPatterns: Int = 3,
+        charaDirections: Int = 4,
     ): WolfSceneLoader.StaticFrame? {
         val jni = nativeBridge as? WolfNativeJni ?: return null
         if (!jni.isAvailable) return null
@@ -654,19 +659,18 @@ class WolfRuntimeBackend(
                 val page = state.page
                 val graphicFile = state.graphicFile ?: page.graphicFile
                 if (graphicFile.isNotBlank()) {
-                    val row = when (state.facing) {
-                        WolfGameEngine.Direction.DOWN -> 0
-                        WolfGameEngine.Direction.LEFT -> 1
-                        WolfGameEngine.Direction.RIGHT -> 2
-                        WolfGameEngine.Direction.UP -> 3
-                    }
-                    val col = when {
-                        state.moving && state.moveAnimation ->
-                            WolfSceneLoader.charaWalkColumn(charaPatterns, state.walkFrames)
-                        !state.moving && state.idleAnimation ->
-                            WolfSceneLoader.charaWalkColumn(charaPatterns, state.walkFrames)
-                        else -> state.patternColumn ?: page.graphicCol
-                    }
+                    val row = state.facing.sheetRow
+                    val col = WolfSceneLoader.charaColumn(
+                        state.facing,
+                        when {
+                            state.moving && state.moveAnimation ->
+                                WolfSceneLoader.charaWalkColumn(charaPatterns, state.walkFrames)
+                            !state.moving && state.idleAnimation ->
+                                WolfSceneLoader.charaWalkColumn(charaPatterns, state.walkFrames)
+                            else -> state.patternColumn ?: page.graphicCol
+                        },
+                        charaDirections, charaPatterns, graphicFile,
+                    )
                     // ev=<file>|<tileX>|<tileY>|<row>|<col>|<opacity>|<pixelX>|<pixelY>|<above>|<r,g,b>
                     append("ev=").append(graphicFile).append('|')
                         .append(state.event.x).append('|')
@@ -683,20 +687,19 @@ class WolfRuntimeBackend(
                 }
             }
             followers.forEach { follower ->
-                val row = when (follower.facing) {
-                    WolfGameEngine.Direction.DOWN -> 0
-                    WolfGameEngine.Direction.LEFT -> 1
-                    WolfGameEngine.Direction.RIGHT -> 2
-                    WolfGameEngine.Direction.UP -> 3
-                }
-                val col = when {
-                    follower.moving && follower.moveAnimation ->
-                        WolfSceneLoader.charaWalkColumn(charaPatterns, follower.walkFrames)
-                    !follower.moving && follower.idleAnimation ->
-                        WolfSceneLoader.charaWalkColumn(charaPatterns, follower.walkFrames)
-                    else -> follower.patternColumn ?:
-                        WolfSceneLoader.charaStandColumn(charaPatterns)
-                }
+                val row = follower.facing.sheetRow
+                val col = WolfSceneLoader.charaColumn(
+                    follower.facing,
+                    when {
+                        follower.moving && follower.moveAnimation ->
+                            WolfSceneLoader.charaWalkColumn(charaPatterns, follower.walkFrames)
+                        !follower.moving && follower.idleAnimation ->
+                            WolfSceneLoader.charaWalkColumn(charaPatterns, follower.walkFrames)
+                        else -> follower.patternColumn ?:
+                            WolfSceneLoader.charaStandColumn(charaPatterns)
+                    },
+                    charaDirections, charaPatterns, follower.graphic,
+                )
                 // fol=<file>|<pixelX>|<pixelY>|<row>|<col>|<opacity>|<above>|<r,g,b>
                 append("fol=").append(follower.graphic).append('|')
                     .append(follower.pixelX.toInt()).append('|')
@@ -821,6 +824,8 @@ class WolfRuntimeBackend(
                 machineVariables[-1_000_116] = project.screenWidth
                 machineVariables[-1_000_117] = project.screenHeight
                 val machineStrings = HashMap<Int, String>()
+                val machineCommonSelves =
+                    HashMap<Int, Pair<MutableMap<Int, Int>, MutableMap<Int, String>>>()
                 /** Run-condition test for auto/parallel common events. */
                 fun commonEventConditionMet(
                     ce: io.github.gdlbo.makerplay.wolfformat.CommonEventDat.CommonEvent,
@@ -836,6 +841,7 @@ class WolfRuntimeBackend(
                         parallelCommonInterpreters[ce.id]?.variables?.get(key)
                             ?: interpreter?.takeIf { it.currentCommonEventId() == ce.id }
                                 ?.variables?.get(key)
+                            ?: machineCommonSelves[ce.id]?.first?.get(key)
                             ?: 0
                     } else {
                         interpreter?.variables?.get(key)
@@ -1677,6 +1683,198 @@ class WolfRuntimeBackend(
                         return deleted
                     }
 
+                    /**
+                     * 1000 ProFeature host side. File paths stay inside
+                     * the game folder / MakerPlaySaves, like DEL_FILE;
+                     * 5/7/8 are applied by the interpreter itself.
+                     */
+                    override fun onProFeature(command: EventCommand) {
+                        val sub = command.params.firstOrNull() ?: -1
+                        val first = command.strings.getOrNull(0) ?: ""
+                        when (sub) {
+                            5, 7, 8 -> Unit
+                            0, 4 -> proScreenshot(first, jpeg = sub == 0)
+                            1 -> {
+                                val rel = proSafeRel(first)
+                                if (rel == null ||
+                                    proWriteTargets(rel).none { it.mkdirs() || it.isDirectory }
+                                ) {
+                                    proUnsupported(sub, "create folder", first)
+                                }
+                            }
+                            2 -> {
+                                val second = command.strings.getOrNull(1) ?: ""
+                                val from = proSafeRel(first)
+                                val to = proSafeRel(second)
+                                val bytes = from?.let { rel ->
+                                    runCatching { source.read(rel) }.getOrNull()
+                                        ?: proWriteTargets(rel)
+                                            .firstNotNullOfOrNull { file ->
+                                                runCatching {
+                                                    file.takeIf { it.isFile }?.readBytes()
+                                                }.getOrNull()
+                                            }
+                                }
+                                val done = bytes != null && to != null &&
+                                    proWriteTargets(to).any { file ->
+                                        runCatching {
+                                            file.parentFile?.mkdirs()
+                                            file.writeBytes(bytes)
+                                            true
+                                        }.getOrDefault(false)
+                                    }
+                                if (!done) proUnsupported(sub, "copy file", "$first -> $second")
+                            }
+                            3 -> {
+                                val rel = proSafeRel(first)
+                                // The editor forbids deleting inside Data/.
+                                if (rel == null || rel.startsWith("Data/", ignoreCase = true)) {
+                                    proUnsupported(sub, "delete file", first)
+                                } else {
+                                    proWriteTargets(rel).forEach { it.delete() }
+                                }
+                            }
+                            6 -> {
+                                // Arguments may switch the basic-data
+                                // folder (-basic); that switch is not
+                                // supported, the restart itself is.
+                                android.util.Log.i(
+                                    "WolfRuntime",
+                                    "pro-restart arguments=$first",
+                                )
+                                onReturnToTitle()
+                            }
+                            9 -> proVibrate(
+                                power = (command.params.getOrNull(1) ?: 0)
+                                    .coerceIn(0, 1000),
+                                timeMs = (command.params.getOrNull(2) ?: 0)
+                                    .coerceIn(0, 60_000),
+                            )
+                            else -> proUnsupported(sub, "unknown", first)
+                        }
+                    }
+
+                    private fun proUnsupported(sub: Int, name: String, detail: String) {
+                        android.util.Log.w(
+                            "WolfRuntime",
+                            "ProFeature subcommand $sub ($name) unsupported: $detail",
+                        )
+                    }
+
+                    /** Safe deployment-relative path, or null when it escapes. */
+                    private fun proSafeRel(name: String): String? {
+                        val rel = name.trim().replace("\\", "/").trimStart('/')
+                        if (rel.isEmpty() || ':' in rel || '\u0000' in rel) return null
+                        if (rel.split('/').any {
+                                it.isEmpty() || it == "." || it == ".."
+                            }
+                        ) {
+                            return null
+                        }
+                        return rel
+                    }
+
+                    /**
+                     * Writable mirrors of a ProFeature path: the game
+                     * folder (where the game reads `Data/...` back) and
+                     * MakerPlaySaves (where writes survive a read-only
+                     * game folder), like DEL_FILE.
+                     */
+                    private fun proWriteTargets(rel: String): List<File> {
+                        val stripped = rel
+                            .removePrefix("Data/").removePrefix("data/")
+                            .removePrefix("Save/").removePrefix("save/")
+                        return listOf(
+                            LooseGamePaths.resolve(stored.gameRoot, rel)
+                                ?: File(stored.gameRoot, rel),
+                            File(File(stored.gameRoot, "MakerPlaySaves"), stripped),
+                        )
+                    }
+
+                    private fun proScreenshot(name: String, jpeg: Boolean) {
+                        val rel = proSafeRel(name)
+                        val frame = lastPresentedFrame
+                        if (rel == null || frame == null) {
+                            proUnsupported(
+                                if (jpeg) 0 else 4,
+                                if (jpeg) "screenshot JPG" else "screenshot PNG",
+                                name,
+                            )
+                            return
+                        }
+                        runCatching {
+                            val bitmap = android.graphics.Bitmap.createBitmap(
+                                frame.width,
+                                frame.height,
+                                android.graphics.Bitmap.Config.ARGB_8888,
+                            )
+                            bitmap.setPixels(
+                                WolfSceneLoader.argbFromRgba(frame.rgba),
+                                0,
+                                frame.width,
+                                0,
+                                0,
+                                frame.width,
+                                frame.height,
+                            )
+                            val bytes = java.io.ByteArrayOutputStream().use { out ->
+                                bitmap.compress(
+                                    if (jpeg) {
+                                        android.graphics.Bitmap.CompressFormat.JPEG
+                                    } else {
+                                        android.graphics.Bitmap.CompressFormat.PNG
+                                    },
+                                    90,
+                                    out,
+                                )
+                                out.toByteArray()
+                            }
+                            bitmap.recycle()
+                            proWriteTargets(rel).forEach { file ->
+                                runCatching {
+                                    file.parentFile?.mkdirs()
+                                    file.writeBytes(bytes)
+                                }
+                            }
+                        }.onFailure {
+                            proUnsupported(
+                                if (jpeg) 0 else 4,
+                                if (jpeg) "screenshot JPG" else "screenshot PNG",
+                                "$name: $it",
+                            )
+                        }
+                    }
+
+                    private fun proVibrate(power: Int, timeMs: Int) {
+                        if (power <= 0 || timeMs <= 0) return
+                        val context = appContext.get() ?: return
+                        runCatching {
+                            val vibrator = if (
+                                android.os.Build.VERSION.SDK_INT >=
+                                android.os.Build.VERSION_CODES.S
+                            ) {
+                                val manager = context.getSystemService(
+                                    android.os.VibratorManager::class.java,
+                                )
+                                manager?.defaultVibrator
+                            } else {
+                                @Suppress("DEPRECATION")
+                                context.getSystemService(
+                                    android.content.Context.VIBRATOR_SERVICE,
+                                ) as? android.os.Vibrator
+                            }
+                            // No gamepad rumble backend; the device
+                            // vibrator is the closest equivalent.
+                            val amplitude = (power * 255 / 1000).coerceIn(1, 255)
+                            vibrator?.vibrate(
+                                android.os.VibrationEffect.createOneShot(
+                                    timeMs.toLong(),
+                                    amplitude,
+                                ),
+                            )
+                        }
+                    }
+
                     override fun onReadSaveNumber(name: String, field: Int): Int =
                         WolfNamedSaveFields.readOrNull(stored.gameRoot, name, field)
                             ?: officialSaveField(name)?.normalVariables
@@ -1764,6 +1962,9 @@ class WolfRuntimeBackend(
                             android.util.Log.i("WolfRuntime", "load slot=$slot path=${state.mapPath}")
                             machineVariables.clear(); machineVariables.putAll(state.variables)
                             machineStrings.clear(); machineStrings.putAll(state.strings)
+                            // MakerPlay snapshots do not carry common-event
+                            // selves yet; do not leak the previous session's.
+                            machineCommonSelves.clear()
                             // Loading replaces the whole session: the event
                             // that issued the load does not resume.
                             stopAllRunners()
@@ -1882,6 +2083,28 @@ class WolfRuntimeBackend(
                                     )
                                 }
                             }
+                            // System variables share the negative key bank
+                            // with CSelf slots in this runtime's decoding.
+                            for ((number, value) in parsed.systemVariables) {
+                                machineVariables[-1_000_000 - number] = value
+                                interpreter?.variables?.put(-1_000_000 - number, value)
+                            }
+                            machineCommonSelves.clear()
+                            parsed.commonSelfInts.forEachIndexed { id, values ->
+                                val numbers = HashMap<Int, Int>()
+                                values.forEachIndexed { slot, value ->
+                                    numbers[-1_000_000 - slot] = value
+                                }
+                                val texts = HashMap<Int, String>()
+                                parsed.commonSelfStrings.getOrNull(id)
+                                    ?.forEachIndexed { slot, text ->
+                                        texts[-1_000_005 - slot] = text
+                                    }
+                                if (numbers.isNotEmpty() || texts.isNotEmpty()) {
+                                    machineCommonSelves[id] = numbers to texts
+                                }
+                            }
+                            parsed.randomState?.let { machineRandomState = it }
                             stopAllRunners()
                             saveLoadUi = null
                             map = parsedMap
@@ -1890,7 +2113,12 @@ class WolfRuntimeBackend(
                             inputState.clear()
                             mapZoom.reset()
                             screenEffects.restoreTone(
-                                WolfScreenEffectState.Tone.NEUTRAL, null,
+                                parsed.screenTone?.let { tone ->
+                                    WolfScreenEffectState.Tone(
+                                        tone.first, tone.second, tone.third,
+                                    )
+                                } ?: WolfScreenEffectState.Tone.NEUTRAL,
+                                null,
                             )
                             WolfSceneLoader.clearCache()
                             composeGeneration++
@@ -1912,10 +2140,22 @@ class WolfRuntimeBackend(
                                 }
                             }
                             val tile = project.tileSize.toDouble()
+                            fun facingName(direction: Int): String = when (direction) {
+                                4, 1, 7 -> "LEFT"
+                                6, 3, 9 -> "RIGHT"
+                                8 -> "UP"
+                                else -> "DOWN"
+                            }
+                            engine.setFacing(
+                                WolfGameEngine.Direction.valueOf(
+                                    facingName(hero.direction),
+                                ),
+                            )
                             engine.restorePlacement(
                                 WolfGameEngine.PlacementSnapshot(
                                     heroPixelX = hero.rawX / 2.0 * tile,
                                     heroPixelY = hero.rawY / 2.0 * tile,
+                                    heroOpacity = hero.opacity,
                                     events = parsed.mapCharacters
                                         .filter { it.id >= 0 }
                                         .map { event ->
@@ -1923,13 +2163,14 @@ class WolfRuntimeBackend(
                                                 eventId = event.id,
                                                 pixelX = event.rawX / 2.0 * tile,
                                                 pixelY = event.rawY / 2.0 * tile,
-                                                facing = "",
-                                                opacity = 255,
+                                                facing = facingName(event.direction),
+                                                opacity = event.opacity,
                                                 slipThrough = false,
                                                 aboveHero = false,
                                                 fixedDirection = false,
                                                 cooldown = 0,
                                                 customRouteDone = false,
+                                                departed = event.erased,
                                             )
                                         },
                                 ),
@@ -1946,7 +2187,9 @@ class WolfRuntimeBackend(
                             } else {
                                 party.restore(
                                     graphics.map { it as String? },
-                                    transparent = false,
+                                    // Party transparency is the hero's
+                                    // opacity; followers draw with it.
+                                    transparent = hero.opacity == 0,
                                     following = true,
                                     synchro = false,
                                 )
@@ -2200,15 +2443,36 @@ class WolfRuntimeBackend(
                         val from = command.params.getOrNull(2) ?: return
                         val to = command.params.getOrNull(3) ?: from
                         if (current.slot !in minOf(from, to)..maxOf(from, to)) return
-                        val picture = pictures.all()
-                            .firstOrNull { it.slot == current.slot } ?: return
-                        ui.video = current.copy(
-                            x = picture.x,
-                            y = picture.y,
-                            zoom = picture.zoom,
-                            opacity = picture.opacity,
-                            anchor = picture.anchor,
-                        )
+                        val options = command.params.getOrNull(0) ?: 0
+                        val effectType = (options ushr 4) and 0xFF
+                        val value = command.params.getOrNull(4) ?: 0
+                        // Video controls: 18 speed percent (<=0 pauses),
+                        // 19 seek to milliseconds, 20 volume percent.
+                        when (effectType) {
+                            18 -> ui.video = current.copy(
+                                speedPercent = value,
+                                controlRevision = current.controlRevision + 1,
+                            )
+                            19 -> ui.video = current.copy(
+                                seekMs = value.toLong().coerceAtLeast(0L),
+                                controlRevision = current.controlRevision + 1,
+                            )
+                            20 -> ui.video = current.copy(
+                                volumePercent = value,
+                                controlRevision = current.controlRevision + 1,
+                            )
+                            else -> {
+                                val picture = pictures.all()
+                                    .firstOrNull { it.slot == current.slot } ?: return
+                                ui.video = current.copy(
+                                    x = picture.x,
+                                    y = picture.y,
+                                    zoom = picture.zoom,
+                                    opacity = picture.opacity,
+                                    anchor = picture.anchor,
+                                )
+                            }
+                        }
                     }
 
                     override fun onScreenEffect(command: EventCommand) {
@@ -2349,6 +2613,7 @@ class WolfRuntimeBackend(
                         machineVariables[-1_000_116] = project.screenWidth
                         machineVariables[-1_000_117] = project.screenHeight
                         machineStrings.clear()
+                        machineCommonSelves.clear()
                         party.reset(project.startingHeroGraphic)
                         inputState.clear()
                         pictures.clear()
@@ -2420,7 +2685,8 @@ class WolfRuntimeBackend(
                     override fun onEffect(command: EventCommand) {
                         val options = command.params.getOrNull(0) ?: return
                         val targetKind = options and 0x0F
-                        val effectType = (options ushr 4) and 0x0F
+                        // Effect type is a full byte above the target nibble.
+                        val effectType = (options ushr 4) and 0xFF
                         when {
                             // Map zoom: [2, frames, 0, 0, centerX, centerY,
                             // zoomPercent]. Scales the map/entity layers
@@ -2745,6 +3011,7 @@ class WolfRuntimeBackend(
                         randomSeed = machineRandomState,
                         commonEventDefinitions = commonEventsList,
                         parallelContext = parallel,
+                        commonSelfStore = machineCommonSelves,
                     )
 
                 while (isActive) {
@@ -3380,26 +3647,26 @@ class WolfRuntimeBackend(
                                     hero = composeHero ?: engine.position(),
                                     heroPixelX = composeHeroPx,
                                     heroPixelY = composeHeroPy,
-                                    heroRow = when (composeFacing) {
-                                        WolfGameEngine.Direction.DOWN -> 0
-                                        WolfGameEngine.Direction.LEFT -> 1
-                                        WolfGameEngine.Direction.RIGHT -> 2
-                                        WolfGameEngine.Direction.UP -> 3
-                                    },
-                                    heroCol = when {
-                                        composeHeroMoving && composeHeroMoveAnimation ->
-                                            WolfSceneLoader.charaWalkColumn(
-                                                project.charaPatterns, composeHeroWalk,
-                                            )
-                                        !composeHeroMoving && composeHeroIdleAnimation ->
-                                            WolfSceneLoader.charaWalkColumn(
-                                                project.charaPatterns, composeHeroWalk,
-                                            )
-                                        else -> composeHeroPattern ?:
-                                            WolfSceneLoader.charaStandColumn(
-                                                project.charaPatterns,
-                                            )
-                                    },
+                                    heroRow = composeFacing.sheetRow,
+                                    heroCol = WolfSceneLoader.charaColumn(
+                                        composeFacing,
+                                        when {
+                                            composeHeroMoving && composeHeroMoveAnimation ->
+                                                WolfSceneLoader.charaWalkColumn(
+                                                    project.charaPatterns, composeHeroWalk,
+                                                )
+                                            !composeHeroMoving && composeHeroIdleAnimation ->
+                                                WolfSceneLoader.charaWalkColumn(
+                                                    project.charaPatterns, composeHeroWalk,
+                                                )
+                                            else -> composeHeroPattern ?:
+                                                WolfSceneLoader.charaStandColumn(
+                                                    project.charaPatterns,
+                                                )
+                                        },
+                                        project.charaDirections, project.charaPatterns,
+                                        composePartyGraphic ?: project.startingHeroGraphic ?: "",
+                                    ),
                                     heroOpacity = composeHeroOpacity,
                                     heroColourOffset = engine.heroColourOffset(),
                                     heroAboveHero = composeHeroAboveHero,
@@ -3420,6 +3687,7 @@ class WolfRuntimeBackend(
                                     height = project.screenHeight,
                                     mapZoom = composeMapZoom,
                                     charaPatterns = project.charaPatterns,
+                                    charaDirections = project.charaDirections,
                                 )
                                 if (rustFrame != null) {
                                     // Publish where Rust actually drew each picture, so

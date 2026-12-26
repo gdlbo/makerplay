@@ -84,6 +84,74 @@ fn pro_feature_subcommand_7_registers_a_wolfx_key() {
 }
 
 #[test]
+fn pro_feature_subcommand_8_resets_all_wolfx_keys() {
+    let mut interpreter = Interpreter::new(60);
+    interpreter.start(vec![
+        cmd(1000, vec![7], vec!["Data/Picture/", "sample-key"], 0),
+        cmd(1000, vec![8], Vec::new(), 0),
+    ]);
+    interpreter.tick_default(&mut RecordingHost::new());
+    assert!(interpreter.wolfx_keys.is_empty());
+}
+
+#[test]
+fn pro_feature_subcommand_5_waits_milliseconds() {
+    let mut interpreter = Interpreter::new(60);
+    interpreter.variables.insert(3, 250);
+    interpreter.start(vec![
+        cmd(1000, vec![5, 2_000_003], Vec::new(), 0),
+        p(121, &[7, 1, 0, 0x100]),
+    ]);
+    let mut host = RecordingHost::new();
+    interpreter.tick_default(&mut host);
+    // 250 ms at 60 fps blocks for 15 ticks; the next command waits.
+    assert!(matches!(interpreter.blocking(), Some(Blocking::Wait { .. })));
+    assert!(!interpreter.variables.contains_key(&7));
+    for _ in 0..20 {
+        interpreter.tick_default(&mut host);
+    }
+    assert_eq!(interpreter.variables.get(&7), Some(&1));
+}
+
+#[test]
+fn pro_feature_restart_expands_arguments_and_stops_the_event() {
+    struct ProHost(Vec<EventCommand>);
+    impl Host for ProHost {
+        fn on_pro_feature(&mut self, command: &EventCommand) {
+            self.0.push(command.clone());
+        }
+    }
+    let mut interpreter = Interpreter::new(60);
+    interpreter.variables.insert(0, 7);
+    interpreter.start(vec![
+        cmd(1000, vec![6], vec![r#"-basic "R\v[0]""#], 0),
+        p(121, &[7, 1, 0, 0x100]),
+    ]);
+    let mut host = ProHost(Vec::new());
+    interpreter.tick_default(&mut host);
+    assert_eq!(host.0.len(), 1);
+    assert_eq!(host.0[0].strings, vec![r#"-basic "R7""#.to_string()]);
+    assert!(interpreter.is_finished());
+    assert!(!interpreter.variables.contains_key(&7));
+}
+
+#[test]
+fn pro_feature_vibration_resolves_numeric_fields() {
+    struct ProHost(Vec<EventCommand>);
+    impl Host for ProHost {
+        fn on_pro_feature(&mut self, command: &EventCommand) {
+            self.0.push(command.clone());
+        }
+    }
+    let mut interpreter = Interpreter::new(60);
+    interpreter.variables.insert(1, 500);
+    interpreter.start(vec![cmd(1000, vec![9, 2_000_001, 120], Vec::new(), 0)]);
+    let mut host = ProHost(Vec::new());
+    interpreter.tick_default(&mut host);
+    assert_eq!(host.0[0].params, vec![9, 500, 120]);
+}
+
+#[test]
 fn common_runner_shares_globals_and_preserves_each_stacks_self_bank() {
     let mut main = Interpreter::new(60);
     main.variables.insert(7, 10);
@@ -1052,6 +1120,70 @@ fn name_call_expands_the_name_and_later_duplicates_win() {
 }
 
 #[test]
+fn common_event_self_variables_persist_across_calls() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    let mut event = definition(
+        12,
+        "stored",
+        vec![
+            p(121, &[2_000_020, 1_600_003, 0, 0]),
+            p(121, &[2_000_021, 1_600_000, 0, 0]),
+            p(121, &[1_600_003, 99, 0, 0]),
+            cmd(122, vec![1_600_006], vec!["stored"], 0),
+        ],
+    );
+    event.number_arg_count = 1;
+    i.set_common_event_definitions(vec![event]);
+    i.common_self_store.insert(
+        12,
+        (
+            HashMap::from([
+                (super::refs::self_var_key(0), 5),
+                (super::refs::self_var_key(3), 41),
+            ]),
+            HashMap::from([(super::refs::self_var_key(6), "seed".to_string())]),
+        ),
+    );
+    i.variables.insert(super::refs::self_var_key(3), 123);
+    i.start(vec![p(210, &[500_012, 1, 7])]);
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&20), Some(&41));
+    assert_eq!(i.variables.get(&21), Some(&7));
+    assert_eq!(
+        i.variables.get(&super::refs::self_var_key(3)),
+        Some(&123)
+    );
+    let stored = i.common_self_store.get(&12).unwrap();
+    assert_eq!(
+        stored.0.get(&super::refs::self_var_key(0)),
+        Some(&7)
+    );
+    assert_eq!(
+        stored.0.get(&super::refs::self_var_key(3)),
+        Some(&99)
+    );
+    assert_eq!(
+        stored
+            .1
+            .get(&super::refs::self_var_key(6))
+            .map(String::as_str),
+        Some("stored")
+    );
+
+    i.start(vec![p(210, &[500_012, 1, 8])]);
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&20), Some(&99));
+    assert_eq!(i.variables.get(&21), Some(&8));
+
+    i.start(vec![p(211, &[500_012, 1, 9])]);
+    run(&mut i, &mut host);
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&20), Some(&99));
+    assert_eq!(i.variables.get(&21), Some(&9));
+}
+
+#[test]
 fn reserved_common_events_run_in_order_after_the_root_event() {
     let mut host = RecordingHost::new();
     let mut i = interpreter();
@@ -1078,7 +1210,7 @@ fn reserved_common_events_run_in_order_after_the_root_event() {
 }
 
 #[test]
-fn reserved_common_event_keeps_its_arguments_and_self_snapshot() {
+fn reserved_common_event_keeps_its_arguments_and_stored_selves() {
     let mut host = RecordingHost::new();
     let mut i = interpreter();
     i.set_common_event_definitions(vec![definition(
@@ -1089,7 +1221,14 @@ fn reserved_common_event_keeps_its_arguments_and_self_snapshot() {
             p(121, &[2_000_002, 1_600_003, 0, 0]),
         ],
     )]);
-    i.variables.insert(super::refs::self_var_key(3), 33);
+    i.common_self_store.insert(
+        1,
+        (
+            HashMap::from([(super::refs::self_var_key(3), 33)]),
+            HashMap::new(),
+        ),
+    );
+    i.variables.insert(super::refs::self_var_key(3), 44);
     i.start(vec![
         p(211, &[500_001, 1, 42]),
         p(121, &[1_600_003, 99, 0, 0]),
