@@ -244,7 +244,7 @@ object WolfSceneLoader {
                 )
                 val canvas = Canvas(bitmap)
                 drawPictures(
-                    canvas, source, frozenBase.width, frozenBase.height,
+                    canvas, bitmap, source, frozenBase.width, frozenBase.height,
                     pictures.filter { it.slot >= 0 }, onPictureBounds,
                 )
                 drawMessageOverlay(
@@ -692,7 +692,7 @@ object WolfSceneLoader {
             paint.isFilterBitmap = true
         }
 
-        drawPictures(canvas, source, width, height, pictures, onPictureBounds)
+        drawPictures(canvas, bitmap, source, width, height, pictures, onPictureBounds)
 
         drawMessageOverlay(canvas, width, height, messageText, choiceOptions, selectedChoice)
 
@@ -704,6 +704,7 @@ object WolfSceneLoader {
 
     private fun drawPictures(
         canvas: Canvas,
+        bitmap: Bitmap,
         source: GameDataSource,
         width: Int,
         height: Int,
