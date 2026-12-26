@@ -1166,7 +1166,8 @@ impl Interpreter {
                         || (3_000_000..=3_000_999).contains(*p)
                 })
                 .filter_map(|r| self.strings.get(&decode_string_ref(*r)))
-                .find(|s| !s.trim().is_empty())
+                .filter(|s| !s.trim().is_empty())
+                .last()
                 .cloned()
                 .unwrap_or_default();
             if !path.trim().is_empty() {
