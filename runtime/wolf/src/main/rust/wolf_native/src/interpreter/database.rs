@@ -392,26 +392,189 @@ impl Database {
         self.bank(kind).map(|b| b.types.len()).unwrap_or(0)
     }
 
+    /// Reads a packed database operand: 1000000000 + type*1000000 +
+    /// entry*100 + field is the user DB, 1100000000 + ... the changeable
+    /// DB, 1300000000 + ... the system DB.
+    pub fn read_ref(&self, raw: i32) -> Option<i32> {
+        let (kind, rest) = decode_ref(raw)?;
+        let type_state = self.bank(kind)?.type_at((rest / 1_000_000) as usize)?;
+        Some(type_state.read_number(
+            ((rest / 100) % 10_000) as usize,
+            (rest % 100) as usize,
+        ))
+    }
+
+    /// Writes a packed database operand (see `read_ref`).
+    pub fn write_ref(&mut self, raw: i32, value: i32) -> bool {
+        let Some((kind, rest)) = decode_ref(raw) else {
+            return false;
+        };
+        let Some(type_state) = self
+            .bank_mut(kind)
+            .and_then(|bank| bank.type_at_mut((rest / 1_000_000) as usize))
+        else {
+            return false;
+        };
+        type_state.write_number(
+            ((rest / 100) % 10_000) as usize,
+            (rest % 100) as usize,
+            value,
+            0,
+        );
+        true
+    }
+
+    /// Applies variable-database rows from an official save. The bank is
+    /// matched by type count, falling back to the changeable bank; a row
+    /// only lands when its number/string widths match the entry's pools.
+    pub fn apply_saved_user_rows(
+        &mut self,
+        rows: &[Vec<crate::official_save::SavedDatabaseRow>],
+    ) -> usize {
+        let kinds = [Kind::Changeable, Kind::System, Kind::User];
+        let kind = kinds
+            .into_iter()
+            .find(|kind| {
+                self.bank(*kind)
+                    .is_some_and(|bank| bank.types.len() == rows.len())
+            })
+            .or_else(|| {
+                kinds
+                    .into_iter()
+                    .find(|kind| *kind == Kind::Changeable && self.bank(*kind).is_some())
+            });
+        let Some(bank) = kind.and_then(|kind| self.bank_mut(kind)) else {
+            return 0;
+        };
+        let mut applied = 0;
+        for (type_index, type_rows) in rows.iter().enumerate() {
+            let Some(type_state) = bank.types.get_mut(type_index) else {
+                continue;
+            };
+            for (entry_index, row) in type_rows.iter().enumerate() {
+                let Some(entry) = type_state.entries.get_mut(entry_index) else {
+                    continue;
+                };
+                let mut wrote = false;
+                if entry.numbers.len() == row.numbers.len() {
+                    entry.numbers.clone_from(&row.numbers);
+                    wrote = true;
+                }
+                if entry.strings.len() == row.strings.len() {
+                    entry.strings.clone_from(&row.strings);
+                    wrote = true;
+                }
+                if wrote {
+                    applied += 1;
+                }
+            }
+        }
+        applied
+    }
+
+    /// Every bank's rows as (kind index, types, entries), for snapshots.
+    pub fn snapshot_rows(&self) -> Vec<(usize, Vec<Vec<EntryState>>)> {
+        [Kind::Changeable, Kind::System, Kind::User]
+            .into_iter()
+            .filter_map(|kind| {
+                self.bank(kind).map(|bank| {
+                    (
+                        kind.index(),
+                        bank.types
+                            .iter()
+                            .map(|type_state| type_state.entries.clone())
+                            .collect(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    pub fn restore_rows(&mut self, snapshot: &[(usize, Vec<Vec<EntryState>>)]) {
+        for (kind_index, types) in snapshot {
+            let kind = match kind_index {
+                0 => Kind::Changeable,
+                1 => Kind::System,
+                _ => Kind::User,
+            };
+            let Some(bank) = self.bank_mut(kind) else {
+                continue;
+            };
+            for (type_index, entries) in types.iter().enumerate() {
+                let Some(type_state) = bank.types.get_mut(type_index) else {
+                    continue;
+                };
+                for (entry_index, saved) in entries.iter().enumerate() {
+                    let Some(entry) = type_state.entries.get_mut(entry_index) else {
+                        continue;
+                    };
+                    if entry.numbers.len() == saved.numbers.len() {
+                        entry.numbers.clone_from(&saved.numbers);
+                    }
+                    if entry.strings.len() == saved.strings.len() {
+                        entry.strings.clone_from(&saved.strings);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Non-zero XY-array cells as (array, x, y, value).
+    pub fn xy_snapshot(&self) -> Vec<(i32, i32, i32, i32)> {
+        let mut cells = Vec::new();
+        for (array, store) in &self.xy_arrays {
+            for (x, row) in &store.rows {
+                for (y, value) in row {
+                    if *value != 0 {
+                        cells.push((*array, *x, *y, *value));
+                    }
+                }
+            }
+        }
+        cells.sort();
+        cells
+    }
+
+    pub fn xy_restore(&mut self, cells: &[(i32, i32, i32, i32)]) {
+        self.xy_arrays.clear();
+        for (array, x, y, value) in cells {
+            self.xy_arrays
+                .entry(*array)
+                .or_default()
+                .write(*x, *y, *value, 0);
+        }
+    }
+
     /// Loads all three banks from a deployment's `BasicData` directory.
     ///
     /// A missing `.dat` leaves that bank absent rather than failing: the game
     /// still runs, and a database command against the absent bank is a no-op
     /// exactly as it is in the original when the file is unreadable.
     pub fn load(data_dir: &std::path::Path) -> Self {
-        let basic = data_dir.join("BasicData");
+        let basic = crate::deployment_files::resolve_dir(data_dir, "BasicData")
+            .unwrap_or_else(|| data_dir.join("BasicData"));
         let changeable = load_bank(&basic, "CDataBase");
         let system = load_bank(&basic, "SysDatabase");
         let user = load_bank(&basic, "DataBase");
         Self::new(changeable, system, user)
     }
 
-    /// Strict deployment load for gameplay startup: missing/corrupt banks are errors.
+    /// Strict deployment load for gameplay startup: corrupt banks are
+    /// errors, but a missing bank is an empty one — older deployments
+    /// (Misao) ship no user database file at all.
     pub fn load_checked(data_dir: &std::path::Path) -> Result<Self, String> {
-        let basic = data_dir.join("BasicData");
+        let basic = crate::deployment_files::resolve_dir(data_dir, "BasicData")
+            .unwrap_or_else(|| data_dir.join("BasicData"));
+        let bank = |stem: &str| -> Result<Bank, String> {
+            if crate::deployment_files::resolve_path(&basic, &format!("{stem}.dat")).is_none() {
+                return Ok(Bank::new(Vec::new()));
+            }
+            load_bank_checked(&basic, stem)
+        };
         Ok(Self::new(
-            Some(load_bank_checked(&basic, "CDataBase")?),
-            Some(load_bank_checked(&basic, "SysDatabase")?),
-            Some(load_bank_checked(&basic, "DataBase")?),
+            Some(bank("CDataBase")?),
+            Some(bank("SysDatabase")?),
+            Some(bank("DataBase")?),
         ))
     }
 
@@ -706,6 +869,16 @@ impl Database {
 
 // --- helpers ---------------------------------------------------------------
 
+/// Packed database operand bands: user, changeable, system.
+fn decode_ref(raw: i32) -> Option<(Kind, i32)> {
+    match raw {
+        1_000_000_000..1_100_000_000 => Some((Kind::User, raw - 1_000_000_000)),
+        1_100_000_000..1_200_000_000 => Some((Kind::Changeable, raw - 1_100_000_000)),
+        1_300_000_000..1_400_000_000 => Some((Kind::System, raw - 1_300_000_000)),
+        _ => None,
+    }
+}
+
 fn load_bank(basic: &std::path::Path, stem: &str) -> Option<Bank> {
     load_bank_impl(basic, stem, false).ok()
 }
@@ -715,12 +888,16 @@ fn load_bank_checked(basic: &std::path::Path, stem: &str) -> Result<Bank, String
 }
 
 fn load_bank_impl(basic: &std::path::Path, stem: &str, strict: bool) -> Result<Bank, String> {
-    let dat_path = basic.join(format!("{stem}.dat"));
+    let dat_name = format!("{stem}.dat");
+    let dat_path = crate::deployment_files::resolve_path(basic, &dat_name)
+        .unwrap_or_else(|| basic.join(&dat_name));
     let dat_bytes = std::fs::read(&dat_path).map_err(|e| format!("{}: {e}", dat_path.display()))?;
     let dat = DataBaseDat::parse(&dat_bytes).map_err(|e| format!("{}: {e}", dat_path.display()))?;
-    let project_path = basic.join(format!("{stem}.project"));
+    let project_name = format!("{stem}.project");
+    let project_path = crate::deployment_files::resolve_path(basic, &project_name)
+        .unwrap_or_else(|| basic.join(&project_name));
     let project = match std::fs::read(&project_path) {
-        Ok(bytes) => match DataBaseProject::parse(&bytes, dat.v3) {
+        Ok(bytes) => match DataBaseProject::parse_with_seed(&bytes, dat.v3, dat.project_seed) {
             Ok(project) => Some(project),
             Err(e) if strict => return Err(format!("{}: {e}", project_path.display())),
             Err(_) => None,
@@ -1397,6 +1574,26 @@ mod tests {
             100,
             "the original data must survive a failed import"
         );
+    }
+
+    #[test]
+    fn packed_database_operands_read_and_write() {
+        // Changeable DB, type 3, entry 0, field 0: the Nasu fruit
+        // fall-speed operand form.
+        let mut db = Database::new(
+            Some(Bank::new(vec![
+                sample_type(),
+                sample_type(),
+                sample_type(),
+                sample_type(),
+            ])),
+            None,
+            None,
+        );
+        assert_eq!(db.read_ref(1_103_000_000), Some(100));
+        assert!(db.write_ref(1_103_000_000, 7));
+        assert_eq!(db.read_ref(1_103_000_000), Some(7));
+        assert_eq!(db.read_ref(1_203_000_000), None);
     }
 
     #[test]

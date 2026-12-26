@@ -30,10 +30,12 @@ object WolfContainer {
     private val TAG_COMMON_EVENT: ByteArray = byteArrayOf(TAG_FM, 'C'.code.toByte(), 0x00)
 
     /** Minor-revision footer bytes used by Game.dat and database-family files. */
+    /** Editor 2.10 (e.g. Misao) closes databases with 0xC1. */
+    const val FOOTER_V210: Int = 0xC1
     const val FOOTER_V2: Int = 0xC2
     const val FOOTER_V30: Int = 0xC3
     const val FOOTER_V33: Int = 0xC4
-    val DATABASE_FOOTERS: Set<Int> = setOf(FOOTER_V2, FOOTER_V30, FOOTER_V33)
+    val DATABASE_FOOTERS: Set<Int> = setOf(FOOTER_V210, FOOTER_V2, FOOTER_V30, FOOTER_V33)
 
     /** TileSetData.dat closes with its own constant. */
     const val FOOTER_TILESET: Int = 0xCF
@@ -44,7 +46,23 @@ object WolfContainer {
     /** Broad acceptance set for the generic archive reader. */
     val KNOWN_FOOTERS: Set<Int> = DATABASE_FOOTERS + COMMON_EVENT_FOOTERS + setOf(FOOTER_TILESET)
 
-    fun isWolfDat(data: ByteArray): Boolean {
+    // Some Pro deployments prepend this notice to the script databases;
+    // the real `.dat` follows it after a NUL byte.
+    private val NOTICE_PREFIX: ByteArray =
+        "Extracting data from encrypted files violates the guidelines.".toByteArray(Charsets.US_ASCII) + 0.toByte()
+
+    /** Drops the Pro notice prefix when present. */
+    fun stripNoticePrefix(data: ByteArray): ByteArray =
+        if (data.size > NOTICE_PREFIX.size &&
+            data.copyOfRange(0, NOTICE_PREFIX.size).contentEquals(NOTICE_PREFIX)
+        ) {
+            data.copyOfRange(NOTICE_PREFIX.size, data.size)
+        } else {
+            data
+        }
+
+    fun isWolfDat(rawData: ByteArray): Boolean {
+        val data = stripNoticePrefix(rawData)
         if (data.size < CORE_MAGIC.size) return false
         for (i in CORE_MAGIC.indices) {
             if (data[i] != CORE_MAGIC[i]) return false
@@ -53,7 +71,8 @@ object WolfContainer {
     }
 
     /** Returns true when [data] starts like a WOLF dat of any known version. */
-    fun detectVersionHeader(data: ByteArray): Int? {
+    fun detectVersionHeader(rawData: ByteArray): Int? {
+        val data = stripNoticePrefix(rawData)
         if (!isWolfDat(data)) return null
         // Standard dat: version at offset 6. Game.dat: version at offset 9.
         val standard = data[CORE_MAGIC.size].toInt() and 0xFF

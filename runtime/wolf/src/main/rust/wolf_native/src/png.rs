@@ -232,11 +232,14 @@ pub fn decode(data: &[u8]) -> Result<Image> {
                 let depth = body[8];
                 let colour = body[9];
                 let interlace = body[12];
-                // Measured: this deployment ships 320x8360 chip sheets
-                // (39_higashi.png, 62_ghost_house.png), so the ceiling must clear
-                // that or nine maps cannot be composed at all.
-                const MAX_EDGE: u32 = 16384;
-                if w == 0 || h == 0 || w > MAX_EDGE || h > MAX_EDGE {
+                // Chip sheets are tall strips: 320x8360 in one deployment,
+                // 384x19200 in another. Bound the pixel count instead of
+                // either edge so a strip clears but a bomb does not.
+                const MAX_EDGE: u32 = 65536;
+                const MAX_PIXELS: u64 = 64 * 1024 * 1024;
+                if w == 0 || h == 0 || w > MAX_EDGE || h > MAX_EDGE
+                    || u64::from(w) * u64::from(h) > MAX_PIXELS
+                {
                     return err(format!("implausible PNG size {w}x{h}"));
                 }
                 if interlace != 0 {

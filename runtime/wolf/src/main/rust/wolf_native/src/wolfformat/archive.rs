@@ -1202,6 +1202,16 @@ fn write_entry(
     Ok(true)
 }
 
+/// True when `deployment` ends with `/` + `wanted`, ASCII-case-insensitively.
+/// Compares bytes, not a `str` slice: with a Japanese entry name the byte
+/// offset `len - wanted.len() - 1` can land inside a multi-byte character,
+/// and slicing there panics.
+fn deployment_suffix_matches(deployment: &str, wanted: &str) -> bool {
+    deployment.len() > wanted.len()
+        && deployment.as_bytes()[deployment.len() - wanted.len() - 1..]
+            .eq_ignore_ascii_case(format!("/{wanted}").as_bytes())
+}
+
 /// All `.wolf` archives of one deployment, opened in parallel.
 pub struct DeploymentArchives {
     /// (deployment-relative archive path, archive) sorted by path.
@@ -1363,11 +1373,7 @@ impl DeploymentArchives {
                 if deployment.eq_ignore_ascii_case(wanted) {
                     return archive.read_entry(index);
                 }
-                if deployment.len() > wanted.len()
-                    && deployment[deployment.len() - wanted.len() - 1..]
-                        .eq_ignore_ascii_case(&format!("/{wanted}"))
-                    && suffix_match.is_none()
-                {
+                if deployment_suffix_matches(&deployment, wanted) && suffix_match.is_none() {
                     suffix_match = Some((archive, index));
                 }
             }
@@ -1804,6 +1810,28 @@ mod tests {
         // Second extraction keeps existing files.
         assert_eq!(deployment.extract_to(&destination, false).unwrap(), 0);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn suffix_match_is_char_boundary_safe_for_japanese_names() {
+        let deployment = "Data/MapData/(ビジョン)トイレ.mps";
+        assert!(deployment_suffix_matches(
+            deployment,
+            "MapData/(ビジョン)トイレ.mps"
+        ));
+        assert!(deployment_suffix_matches(deployment, "(ビジョン)トイレ.mps"));
+        // The byte before this candidate suffix falls inside ト; the old
+        // str-slicing check panicked here instead of answering false.
+        assert!(!deployment_suffix_matches(deployment, "イレ.mps"));
+        assert!(!deployment_suffix_matches(deployment, "トイレ.mps"));
+        assert!(deployment_suffix_matches(
+            "Data/BasicData/Game.dat",
+            "basicdata/game.dat"
+        ));
+        assert!(!deployment_suffix_matches(
+            "Data/BasicData/Game.dat",
+            "Data/BasicData/Game.dat"
+        ));
     }
 
     #[test]

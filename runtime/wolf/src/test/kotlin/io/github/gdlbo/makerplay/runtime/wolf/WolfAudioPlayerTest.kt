@@ -23,6 +23,37 @@ class WolfAudioPlayerTest {
     }
 
     @Test
+    fun `exact decodable file wins over siblings`() {
+        val ranked = WolfAudioFiles.rank(
+            listOf("theme.mp3", "Theme.OGG", "theme.wav", "other.ogg"),
+            "theme.ogg",
+        )
+        assertEquals(listOf("Theme.OGG", "theme.mp3", "theme.wav"), ranked)
+    }
+
+    @Test
+    fun `wma loses to decodable siblings but stays as last resort`() {
+        val ranked = WolfAudioFiles.rank(
+            listOf("theme.wma", "theme.mp3", "theme.opus"),
+            "theme.wma",
+        )
+        assertEquals(listOf("theme.opus", "theme.mp3", "theme.wma"), ranked)
+        assertEquals(
+            listOf("theme.wma"),
+            WolfAudioFiles.rank(listOf("theme.wma"), "theme.wma"),
+        )
+    }
+
+    @Test
+    fun `missing named file falls back by format rank`() {
+        val ranked = WolfAudioFiles.rank(
+            listOf("hit.wav", "hit.flac", "hit.aiff"),
+            "hit.ogg",
+        )
+        assertEquals(listOf("hit.wav", "hit.flac", "hit.aiff"), ranked)
+    }
+
+    @Test
     fun `fade interpolates linearly and clamps at both ends`() {
         assertEquals(0f, WolfAudioMath.fadeVolume(0f, 1f, 0L, 1000L), 0f)
         assertEquals(0.5f, WolfAudioMath.fadeVolume(0f, 1f, 500L, 1000L), 0.001f)

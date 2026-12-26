@@ -27,6 +27,115 @@ class WolfDatabase private constructor(
     /** XY array store (bank nibble 3). */
     private val xyArrays = HashMap<Int, XyArray>()
 
+    /** Pristine copy taken at load; saves store only the diff against it. */
+    private val pristine: Array<Bank?> = banks.map { bank ->
+        bank?.let {
+            Bank(it.kind, it.types.map { type ->
+                TypeState(
+                    type.name, type.fieldNames, type.entryNames.toMutableList(),
+                    type.positions,
+                    type.entries.map { e -> EntryState(e.numbers.copyOf(), e.strings.toMutableList()) }
+                        .toMutableList(),
+                )
+            }, it.types.withIndex().associate { (i, t) -> t.name to i })
+        }
+    }.toTypedArray()
+
+    /** One changed cell: bank/type/entry/pool slot plus the new value. */
+    data class CellChange(
+        val bank: Int, val type: Int, val entry: Int, val slot: Int,
+        val number: Int, val text: String?,
+    )
+
+    /** A type whose row count or entry names changed (CSV import, growth). */
+    data class TypeShape(
+        val bank: Int, val type: Int, val entryCount: Int, val entryNames: List<String>,
+    )
+
+    data class Snapshot(
+        val cells: List<CellChange> = emptyList(),
+        val shapes: List<TypeShape> = emptyList(),
+        /** XY arrays: array index to (x, y, value) cells. */
+        val xyArrays: Map<Int, List<Triple<Int, Int, Int>>> = emptyMap(),
+    )
+
+    /** Diff of every bank against the pristine load, plus the XY arrays. */
+    fun snapshot(): Snapshot {
+        val cells = ArrayList<CellChange>()
+        val shapes = ArrayList<TypeShape>()
+        for (kind in Kind.entries) {
+            val bank = banks[kind.ordinal] ?: continue
+            val base = pristine[kind.ordinal]
+            for ((typeIndex, type) in bank.types.withIndex()) {
+                val baseType = base?.types?.getOrNull(typeIndex)
+                if (baseType == null || baseType.entries.size != type.entries.size ||
+                    baseType.entryNames != type.entryNames
+                ) {
+                    shapes += TypeShape(kind.ordinal, typeIndex, type.entries.size, type.entryNames.toList())
+                }
+                for ((entryIndex, entry) in type.entries.withIndex()) {
+                    val baseEntry = baseType?.entries?.getOrNull(entryIndex)
+                    for ((slot, value) in entry.numbers.withIndex()) {
+                        if (baseEntry?.numbers?.getOrNull(slot) != value) {
+                            cells += CellChange(kind.ordinal, typeIndex, entryIndex, slot, value, null)
+                        }
+                    }
+                    for ((slot, value) in entry.strings.withIndex()) {
+                        if (baseEntry?.strings?.getOrNull(slot) != value) {
+                            cells += CellChange(kind.ordinal, typeIndex, entryIndex, slot, 0, value)
+                        }
+                    }
+                }
+            }
+        }
+        return Snapshot(cells, shapes, xyArrays.mapValues { it.value.cells() })
+    }
+
+    /** Resets every bank to the pristine load, then applies [snapshot]. */
+    fun restoreSnapshot(snapshot: Snapshot) {
+        for (kind in Kind.entries) {
+            val bank = banks[kind.ordinal] ?: continue
+            val base = pristine[kind.ordinal] ?: continue
+            for ((typeIndex, type) in bank.types.withIndex()) {
+                val baseType = base.types.getOrNull(typeIndex) ?: continue
+                type.entries.clear()
+                type.entries.addAll(baseType.entries.map {
+                    EntryState(it.numbers.copyOf(), it.strings.toMutableList())
+                })
+                type.replaceEntryNames(baseType.entryNames)
+            }
+        }
+        for (shape in snapshot.shapes) {
+            val type = banks.getOrNull(shape.bank)?.types?.getOrNull(shape.type) ?: continue
+            while (type.entries.size < shape.entryCount) {
+                val sample = type.entries.firstOrNull()
+                type.entries.add(
+                    EntryState(
+                        IntArray(sample?.numbers?.size ?: 0),
+                        MutableList(sample?.strings?.size ?: 0) { "" },
+                    ),
+                )
+            }
+            while (type.entries.size > shape.entryCount && type.entries.isNotEmpty()) {
+                type.entries.removeAt(type.entries.lastIndex)
+            }
+            type.replaceEntryNames(shape.entryNames)
+        }
+        for (cell in snapshot.cells) {
+            val entry = banks.getOrNull(cell.bank)?.types?.getOrNull(cell.type)
+                ?.entries?.getOrNull(cell.entry) ?: continue
+            if (cell.text != null) {
+                if (cell.slot in entry.strings.indices) entry.strings[cell.slot] = cell.text
+            } else if (cell.slot in entry.numbers.indices) {
+                entry.numbers[cell.slot] = cell.number
+            }
+        }
+        xyArrays.clear()
+        for ((index, cells) in snapshot.xyArrays) {
+            xyArrays[index] = XyArray().also { it.restoreCells(cells) }
+        }
+    }
+
     enum class Kind { CHANGEABLE, SYSTEM, USER }
 
     /**
@@ -59,6 +168,14 @@ class WolfDatabase private constructor(
         }
 
         fun clear() = rows.clear()
+
+        fun cells(): List<Triple<Int, Int, Int>> =
+            rows.entries.flatMap { (x, row) -> row.entries.map { (y, v) -> Triple(x, y, v) } }
+
+        fun restoreCells(cells: List<Triple<Int, Int, Int>>) {
+            rows.clear()
+            for ((x, y, v) in cells) rows.getOrPut(x) { HashMap() }[y] = v
+        }
     }
 
     class Bank(
@@ -83,6 +200,13 @@ class WolfDatabase private constructor(
             entryNames.withIndex().associate { (i, n) -> n to i }.toMutableMap()
 
         fun fieldIndex(name: String): Int? = fieldsByName[name]
+
+        fun replaceEntryNames(names: List<String>) {
+            entryNames.clear()
+            entryNames.addAll(names)
+            entriesByName.clear()
+            names.withIndex().forEach { (i, n) -> if (n.isNotEmpty()) entriesByName[n] = i }
+        }
         fun entryIndex(name: String): Int? = entriesByName[name]
 
         fun isStringField(field: Int): Boolean {
@@ -189,6 +313,31 @@ class WolfDatabase private constructor(
     )
 
     fun bank(kind: Kind): Bank? = banks[kind.ordinal]
+
+    /**
+     * Packed database operand: 1000000000 + type*1000000 + entry*100 +
+     * field is the user DB, 1100000000 + ... the changeable DB,
+     * 1300000000 + ... the system DB.
+     */
+    fun readRef(raw: Int): Int? {
+        val (kind, rest) = decodeRef(raw) ?: return null
+        val type = bank(kind)?.typeAt(rest / 1_000_000) ?: return null
+        return type.readNumber((rest / 100) % 10_000, rest % 100)
+    }
+
+    fun writeRef(raw: Int, value: Int): Boolean {
+        val (kind, rest) = decodeRef(raw) ?: return false
+        val type = bank(kind)?.typeAt(rest / 1_000_000) ?: return false
+        type.writeNumber((rest / 100) % 10_000, rest % 100, value, 0)
+        return true
+    }
+
+    private fun decodeRef(raw: Int): Pair<Kind, Int>? = when (raw) {
+        in 1_000_000_000 until 1_100_000_000 -> Kind.USER to raw - 1_000_000_000
+        in 1_100_000_000 until 1_200_000_000 -> Kind.CHANGEABLE to raw - 1_100_000_000
+        in 1_300_000_000 until 1_400_000_000 -> Kind.SYSTEM to raw - 1_300_000_000
+        else -> null
+    }
 
     /** Copies saved `CDataBase` numbers and strings onto the bank with the same type count. */
     fun applySavedUserRows(rows: List<List<WolfOfficialSave.SavedDatabaseRow>>): Int {
@@ -646,7 +795,9 @@ class WolfDatabase private constructor(
             val projectPath = projectCandidates.firstOrNull { source.has(it) }
             val dat = runCatching { DataBaseDat.parse(source.read(datPath)) }.getOrNull() ?: return null
             val project = projectPath?.let {
-                runCatching { DataBaseProject.parse(source.read(it), v3 = dat.v3) }.getOrNull()
+                runCatching {
+                    DataBaseProject.parseWithSeed(source.read(it), dat.v3, dat.projectSeed)
+                }.getOrNull()
             }
             val types = ArrayList<TypeState>(dat.types.size)
             for (i in dat.types.indices) {

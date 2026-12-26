@@ -26,10 +26,174 @@ pub enum StepOutcome {
 }
 
 /// Everything the loop owns.
+/// 290 picture pattern switch: cycle `pattern` between start/end,
+/// one step every `duration` frames; round-trip reverses at the ends.
+struct PatternEffect {
+    start: i32,
+    end: i32,
+    current: i32,
+    timer: i32,
+    duration: i32,
+    round_trip: bool,
+    direction: i32,
+    /// Type 8: run once, then restore the picture's own pattern.
+    once: bool,
+    restore: i32,
+}
+
+struct EventActorState {
+    actor: crate::move_route::ActorState,
+    page_index: Option<usize>,
+    cooldown: i32,
+    custom_route_done: bool,
+    departed: bool,
+}
+
 #[derive(Default)]
 struct EventSelfBank {
     numbers: std::collections::HashMap<i32, i32>,
     strings: std::collections::HashMap<i32, String>,
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveAction {
+    Save,
+    Load,
+}
+
+#[derive(Debug, Clone)]
+struct SaveSlotInfo {
+    slot: i32,
+    occupied: bool,
+    official: bool,
+    label: String,
+}
+
+enum SaveSelectionResult {
+    Pending,
+    Cancelled,
+    Confirmed(SaveAction, i32),
+}
+
+/// Host save/load selection (220), mirroring the Kotlin `WolfSaveLoadUi`:
+/// Save/Load first, then a paged slot list.
+struct SaveSelection {
+    slots: Vec<SaveSlotInfo>,
+    action: Option<SaveAction>,
+    action_cursor: usize,
+    cursor: usize,
+}
+
+impl SaveSelection {
+    const PAGE_SIZE: usize = 10;
+
+    fn new(slots: Vec<SaveSlotInfo>) -> Self {
+        Self {
+            slots,
+            action: None,
+            action_cursor: 0,
+            cursor: 0,
+        }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        match self.action {
+            None => ["Save", "Load"]
+                .iter()
+                .enumerate()
+                .map(|(index, label)| {
+                    let marker = if index == self.action_cursor { ">" } else { " " };
+                    format!("{marker} {label}")
+                })
+                .collect(),
+            Some(_) => {
+                let start = self.cursor / Self::PAGE_SIZE * Self::PAGE_SIZE;
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(Self::PAGE_SIZE)
+                    .map(|(index, info)| {
+                        let marker = if index == self.cursor { ">" } else { " " };
+                        if info.occupied {
+                            let suffix = if info.official { " [official]" } else { "" };
+                            format!("{marker} {}: {}{suffix}", info.slot, info.label)
+                        } else {
+                            format!("{marker} {}: empty", info.slot)
+                        }
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    fn on_key(&mut self, key: i32) -> SaveSelectionResult {
+        // WOLF key ids: 2 down, 4 left, 6 right, 8 up, 10 confirm,
+        // 11 cancel, 20 pointer.
+        match self.action {
+            None => match key {
+                8 | 2 | 4 | 6 => {
+                    self.action_cursor = 1 - self.action_cursor;
+                    SaveSelectionResult::Pending
+                }
+                10 | 20 => {
+                    let action = if self.action_cursor == 0 {
+                        SaveAction::Save
+                    } else {
+                        SaveAction::Load
+                    };
+                    self.action = Some(action);
+                    self.cursor = if action == SaveAction::Load {
+                        self.slots
+                            .iter()
+                            .position(|info| info.occupied)
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    SaveSelectionResult::Pending
+                }
+                11 => SaveSelectionResult::Cancelled,
+                _ => SaveSelectionResult::Pending,
+            },
+            Some(action) => {
+                let count = self.slots.len();
+                match key {
+                    8 if count > 0 => {
+                        self.cursor = (self.cursor + count - 1) % count;
+                        SaveSelectionResult::Pending
+                    }
+                    2 if count > 0 => {
+                        self.cursor = (self.cursor + 1) % count;
+                        SaveSelectionResult::Pending
+                    }
+                    4 if count > 0 => {
+                        self.cursor = self.cursor.saturating_sub(Self::PAGE_SIZE);
+                        SaveSelectionResult::Pending
+                    }
+                    6 if count > 0 => {
+                        self.cursor =
+                            (self.cursor + Self::PAGE_SIZE).min(count - 1);
+                        SaveSelectionResult::Pending
+                    }
+                    10 | 20 => {
+                        let info = &self.slots[self.cursor];
+                        if action == SaveAction::Load && !info.occupied {
+                            SaveSelectionResult::Pending
+                        } else {
+                            SaveSelectionResult::Confirmed(action, info.slot)
+                        }
+                    }
+                    11 => {
+                        self.action = None;
+                        SaveSelectionResult::Pending
+                    }
+                    _ => SaveSelectionResult::Pending,
+                }
+            }
+        }
+    }
 }
 
 pub struct AppState {
@@ -48,32 +212,202 @@ pub struct AppState {
     /// Last fatal runtime failure. The driver must surface it before shutting down.
     pub runtime_error: Option<String>,
     /// Original-engine route requests whose current-event target does not exist.
-    #[cfg(not(test))]
+    #[cfg(all(not(test), not(feature = "headless")))]
     audio_mixer: Option<crate::audio_output::AudioMixer>,
     pub map_transform: crate::map_transform::MapTransform,
     pub map_shake: crate::map_shake::MapShake,
     /// Screen tone/transition state (151/160-162); survives map changes
     /// so fade-out, teleport, fade-in keeps its tone.
     pub screen_effects: crate::screen_effect::ScreenEffects,
+    /// Resolved transition masks by id, misses included: parallel events
+    /// re-select the same transition every frame in some games.
+    transition_masks: std::collections::HashMap<i32, Option<crate::screen_effect::MaskSource>>,
     /// Last presented frame, captured by transition prepare (161).
     last_frame: Option<Image>,
     event_opacities: std::collections::HashMap<i32,u8>,
-    native_event_specs: Vec<(String,i32,i32,u32,u32,i32)>,
+    /// Live pixel position per map event id (290 shift / 130 move);
+    /// absent means the event still sits on its authored tile.
+    event_positions: std::collections::HashMap<i32, (i32, i32)>,
+    event_directions: std::collections::HashMap<i32, i32>,
+    /// 290 toggles by (target, kind): flicker/auto-flash/animation.
+    character_toggles: std::collections::HashMap<(i32, i32), i32>,
+    /// Remaining shake frames by target, with the shake offset.
+    character_shakes: std::collections::HashMap<i32, (i32, i32, i32)>,
+    /// Remaining flash frames by target, with total frames and RGB.
+    character_flashes: std::collections::HashMap<i32, (i32, i32, [i32; 3])>,
+    /// Flicker/auto-flash by (target, kind): (rgb, duration frames).
+    character_flickers: std::collections::HashMap<(i32, i32), ([i32; 3], i32)>,
+    capture_revision: u64,
+    /// Cached 124 position-query grids for the current map.
+    map_snapshot_cache: Option<(String, crate::frame_host::MapSnapshot)>,
+    /// Picture pattern-switch effects by slot.
+    picture_pattern_effects: std::collections::HashMap<i32, PatternEffect>,
+    /// Last 270 leader graphic applied to the hero, if any.
+    hero_graphic_name: Option<String>,
+    party_hero_visible: bool,
+    saved_party_graphic: Option<Option<String>>,
+    saved_party_visible: bool,
+    native_event_specs: Vec<(String,i32,i32,u32,u32,i32,i32,i32,bool)>,
+    native_follower_specs: Vec<(String, crate::game_session::FollowerSprite)>,
+    hero_actor: crate::move_route::ActorState,
+    follower_actors: Vec<crate::move_route::ActorState>,
+    follower_detached: [bool; 5],
+    hero_trail: std::collections::VecDeque<(f32, f32, f32)>,
+    event_actors: std::collections::HashMap<i32, EventActorState>,
+    parked_events: std::collections::HashMap<
+        String,
+        std::collections::HashMap<i32, (i32, i32, crate::move_route::ActorState)>,
+    >,
+    party_members: Vec<Option<String>>,
+    party_transparent: bool,
+    party_following: bool,
+    party_synchro: bool,
+    saved_party_members: Option<Vec<Option<String>>>,
+    saved_party_transparent: bool,
+    saved_party_following: bool,
+    applied_hero_graphic: Option<String>,
+    pending_route_sounds: Vec<crate::wolfformat::event_command::EventCommand>,
+    route_random_state: i32,
     pub save_root: Option<std::path::PathBuf>,
     pub empty_auto_inputs: u64,
     pub empty_picture_effects: u64,
     pub no_target_routes: u64,
     pub hero_route_speed: u16,
+    /// 126 input bans, persisted across frames (key polling / movement).
+    banned_keys: Vec<i32>,
+    movement_banned_keys: Vec<i32>,
+    /// Queued answer for the next 122 user-input form.
+    pub text_input: Option<String>,
     common_runners: crate::common_runners::CommonRunners,
+    map_runners: crate::map_runners::MapRunners,
     gameplay_ready: bool,
     event_self_banks: std::collections::HashMap<(String, i32), EventSelfBank>,
     active_map_event: Option<(String, i32)>,
     map_context: String,
     pub event_scheduler: crate::event_scheduler::EventScheduler,
     selected_choice: i32,
+    last_refused_touch: Option<(i32, i32)>,
     ui_press_edges: u64,
     picture_specs: Vec<crate::picture::PictureSpec>,
     pub session: Option<GameSession>,
+    /// See `LoopHost::collect_unsupported`.
+    pub collect_unsupported: bool,
+    pub unsupported_ops: Vec<String>,
+    save_selection: Option<SaveSelection>,
+    reserved_common_events: std::collections::VecDeque<crate::interpreter::ReservedCommonEvent>,
+    pending_map_event_calls: std::collections::VecDeque<i32>,
+    stop_non_picture: bool,
+    move_during_event: bool,
+}
+
+
+fn direction_of(dx: f32, dy: f32, fallback: crate::move_route::Direction)
+    -> crate::move_route::Direction
+{
+    use crate::move_route::Direction;
+    if dx == 0.0 && dy == 0.0 {
+        fallback
+    } else if dy != 0.0 && dx == 0.0 {
+        if dy > 0.0 { Direction::Down } else { Direction::Up }
+    } else if dx < 0.0 {
+        Direction::Left
+    } else {
+        Direction::Right
+    }
+}
+
+fn step_type_of(direction: crate::move_route::Direction) -> u8 {
+    use crate::move_route::Direction;
+    match direction {
+        Direction::Down => 0,
+        Direction::Left => 1,
+        Direction::Right => 2,
+        Direction::Up => 3,
+    }
+}
+
+struct AppRouteWorld {
+    tile_size: i32,
+    map_size: (i32, i32),
+    fps: i32,
+    patterns: i32,
+    hero_tile: (i32, i32),
+    event_tiles: std::collections::HashMap<i32, (i32, i32)>,
+    walkable_grid: Vec<[bool; 4]>,
+    solid_tiles: Vec<(i32, (i32, i32))>,
+    variables: std::collections::HashMap<i32, i32>,
+    strings: std::collections::HashMap<i32, String>,
+    random_state: i32,
+}
+
+impl crate::move_route::RouteWorld for AppRouteWorld {
+    fn tile_size(&self) -> i32 { self.tile_size }
+    fn map_size(&self) -> (i32, i32) { self.map_size }
+    fn fps(&self) -> i32 { self.fps }
+    fn chara_patterns(&self) -> i32 { self.patterns }
+    fn hero_tile(&self) -> (i32, i32) { self.hero_tile }
+    fn event_tile(&self, event_id: i32) -> Option<(i32, i32)> {
+        self.event_tiles.get(&event_id).copied()
+    }
+    fn walkable(&self, tile_x: i32, tile_y: i32, dir_x: i32, dir_y: i32) -> bool {
+        if tile_x < 0 || tile_y < 0 || tile_x >= self.map_size.0 || tile_y >= self.map_size.1 {
+            return false;
+        }
+        let index = (tile_y * self.map_size.0 + tile_x) as usize;
+        let direction = match (dir_x, dir_y) {
+            (0, 1) => 0,
+            (-1, 0) => 1,
+            (1, 0) => 2,
+            _ => 3,
+        };
+        self.walkable_grid.get(index).map_or(true, |cell| cell[direction])
+    }
+    fn occupied(
+        &self,
+        tile_x: i32,
+        tile_y: i32,
+        self_target: crate::move_route::RouteTarget,
+    ) -> bool {
+        if self_target != crate::move_route::RouteTarget::Hero
+            && (tile_x, tile_y) == self.hero_tile
+        {
+            return true;
+        }
+        self.solid_tiles.iter().any(|(event_id, tile)| {
+            *tile == (tile_x, tile_y)
+                && self_target != crate::move_route::RouteTarget::MapEvent(*event_id)
+        })
+    }
+    fn resolve_value(&mut self, raw: i32) -> i32 {
+        use crate::interpreter::refs::{decode_string_ref, decode_variable_ref};
+        if (8_000_000..=8_999_999).contains(&raw) {
+            self.random_state = self.random_state
+                .wrapping_mul(1_103_515_245)
+                .wrapping_add(12_345);
+            let roll = ((self.random_state as u32) >> 1) & 0x7FFF_FFFF;
+            return (roll % (raw - 8_000_000 + 1) as u32) as i32;
+        }
+        if (3_000_000..=3_999_999).contains(&raw) {
+            let text = self.strings.get(&decode_string_ref(raw))
+                .map(String::as_str).unwrap_or("");
+            let prefix: String = text.trim_start().chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '+' || *c == '-')
+                .collect();
+            return prefix.parse().unwrap_or(0);
+        }
+        self.variables.get(&decode_variable_ref(raw)).copied().unwrap_or(0)
+    }
+    fn random_direction(&mut self) -> crate::move_route::Direction {
+        self.random_state = self.random_state
+            .wrapping_mul(1_103_515_245)
+            .wrapping_add(12_345);
+        match ((self.random_state as u32 >> 16) % 4) as usize {
+            0 => crate::move_route::Direction::Down,
+            1 => crate::move_route::Direction::Left,
+            2 => crate::move_route::Direction::Right,
+            _ => crate::move_route::Direction::Up,
+        }
+    }
 }
 
 impl AppState {
@@ -86,59 +420,151 @@ impl AppState {
             events_applied: 0,
             frames: 0,
             runtime_error: None,
-            #[cfg(not(test))]
+            #[cfg(all(not(test), not(feature = "headless")))]
             audio_mixer: None,
             map_transform: crate::map_transform::MapTransform::default(),
             map_shake: crate::map_shake::MapShake::default(),
             screen_effects: crate::screen_effect::ScreenEffects::default(),
+            transition_masks: std::collections::HashMap::new(),
             last_frame: None,
             event_opacities: std::collections::HashMap::new(),
+            event_positions: std::collections::HashMap::new(),
+            event_directions: std::collections::HashMap::new(),
+            character_toggles: std::collections::HashMap::new(),
+            character_shakes: std::collections::HashMap::new(),
+            character_flashes: std::collections::HashMap::new(),
+            character_flickers: std::collections::HashMap::new(),
+            capture_revision: 0,
+            map_snapshot_cache: None,
+            picture_pattern_effects: std::collections::HashMap::new(),
+            hero_graphic_name: None,
+            party_hero_visible: true,
+            saved_party_graphic: None,
+            saved_party_visible: true,
             native_event_specs: Vec::new(),
+            native_follower_specs: Vec::new(),
+            hero_actor: crate::move_route::ActorState::new(0.0, 0.0, 1, 4),
+            follower_actors: (0..5)
+                .map(|_| crate::move_route::ActorState::new(0.0, 0.0, 1, 4))
+                .collect(),
+            follower_detached: [false; 5],
+            hero_trail: std::collections::VecDeque::new(),
+            event_actors: std::collections::HashMap::new(),
+            parked_events: std::collections::HashMap::new(),
+            party_members: vec![None],
+            party_transparent: false,
+            party_following: true,
+            party_synchro: false,
+            saved_party_members: None,
+            saved_party_transparent: false,
+            saved_party_following: true,
+            applied_hero_graphic: None,
+            pending_route_sounds: Vec::new(),
+            route_random_state: 123_456_789,
             save_root: None,
             empty_auto_inputs: 0,
             empty_picture_effects: 0,
             no_target_routes: 0,
             hero_route_speed: 4,
+            banned_keys: Vec::new(),
+            movement_banned_keys: Vec::new(),
+            text_input: None,
             common_runners: crate::common_runners::CommonRunners::default(),
+            map_runners: crate::map_runners::MapRunners::default(),
             gameplay_ready: false,
             event_self_banks: std::collections::HashMap::new(),
             active_map_event: None,
             map_context: String::new(),
             event_scheduler: crate::event_scheduler::EventScheduler::default(),
             selected_choice: 0,
+            last_refused_touch: None,
             ui_press_edges: 0,
             picture_specs: Vec::new(),
             session: None,
+            collect_unsupported: false,
+            unsupported_ops: Vec::new(),
+            save_selection: None,
+            reserved_common_events: std::collections::VecDeque::new(),
+            pending_map_event_calls: std::collections::VecDeque::new(),
+            stop_non_picture: false,
+            move_during_event: true,
         }
     }
 
-    #[cfg(not(test))]
+    #[cfg(all(not(test), not(feature = "headless")))]
     pub fn disable_audio(&mut self) {
         self.audio_mixer = None;
     }
 
-    #[cfg(not(test))]
+    #[cfg(all(not(test), not(feature = "headless")))]
     pub fn enable_audio(&mut self) {
         self.audio_mixer = Some(crate::audio_output::AudioMixer::default());
     }
 
     fn play_sound(&mut self, command: &crate::wolfformat::event_command::EventCommand) -> Result<(), String> {
-        let database = self.interpreter.database().ok_or("sound requires loaded database")?;
-        let request = crate::sound_command::resolve_resource(command, database)?;
-        #[cfg(not(test))]
+        // Filename and stop forms need no database; entry forms and
+        // variable-valued words read the interpreter's banks.
+        let variables = &self.interpreter.variables;
+        let strings = &self.interpreter.strings;
+        let request = crate::sound_command::resolve(
+            command,
+            self.interpreter.database(),
+            &|raw| {
+                variables
+                    .get(&crate::interpreter::refs::decode_variable_ref(raw))
+                    .copied()
+                    .unwrap_or(0)
+            },
+            &|name| crate::interpreter::text::interpolate(name, variables, strings),
+        )?;
+        #[cfg(all(not(test), not(feature = "headless")))]
         {
             let root = self.session.as_ref().ok_or("sound requires deployment session")?.deployment_root();
             let mixer = self.audio_mixer.as_mut().ok_or("native audio output is not enabled")?;
             mixer.play(root, &request)
         }
-        #[cfg(test)]
-        Err(format!("native audio output unavailable in test host: {request:?}"))
+        #[cfg(all(test, not(feature = "headless")))]
+        {
+            Err(format!("native audio output unavailable in test host: {request:?}"))
+        }
+        #[cfg(feature = "headless")]
+        {
+            // Headless runs resolve and validate the sound request, then drop
+            // it: there is no audio device, and silence must not fail a run.
+            let _ = &request;
+            Ok(())
+        }
     }
 
     /// Attaches a renderer session so the loop draws the game.
     pub fn with_session(mut self, session: GameSession) -> Self {
-        self.set_map_context(session.map_name());
+        let map_name = session.map_name().to_string();
+        let (px, py) = session.hero_pixel_pos();
+        self.hero_actor = crate::move_route::ActorState::new(
+            px as f32,
+            py as f32,
+            crate::move_route::stand_column(session.chara_patterns()),
+            session.hero_move_speed(),
+        );
+        self.hero_actor.facing =
+            crate::move_route::Direction::from_row(session.hero_row_col().0);
+        self.hero_actor.opacity = i32::from(session.hero_opacity());
+        for follower in &mut self.follower_actors {
+            follower.pixel_x = px as f32;
+            follower.pixel_y = py as f32;
+            follower.base_pattern_column =
+                crate::move_route::stand_column(session.chara_patterns());
+            follower.move_speed_setting = session.hero_move_speed();
+        }
+        let starting = session.starting_hero_graphic().trim().to_string();
+        if !starting.is_empty() {
+            self.party_members = vec![Some(starting.clone())];
+            self.hero_graphic_name = Some(starting.clone());
+            self.applied_hero_graphic = Some(starting);
+        }
         self.session = Some(session);
+        self.set_map_context(&map_name);
+        self.reset_follower_trail();
         self
     }
 
@@ -188,8 +614,28 @@ impl AppState {
             if self.interpreter.is_finished() { self.store_event_self_bank(); }
             self.map_context = map.into();
             self.event_opacities.clear();
+            self.event_positions.clear();
+            self.event_directions.clear();
+            self.event_actors.clear();
+            self.hero_actor.route = None;
+            self.hero_actor.slip_through = false;
+            self.hero_actor.above_hero = false;
+            self.hero_actor.fixed_direction = false;
+            self.hero_actor.moving = false;
+            self.character_toggles.clear();
+            self.character_shakes.clear();
+            self.character_flashes.clear();
+            self.character_flickers.retain(|(target, _), _| *target < 0);
+            self.hero_trail.clear();
+            self.map_snapshot_cache = None;
             self.native_event_specs.clear();
+            self.native_follower_specs.clear();
+            self.pending_map_event_calls.clear();
             self.event_scheduler.reset();
+            self.sync_hero_actor_from_session();
+            self.reset_follower_trail();
+            self.ensure_event_actors();
+            self.apply_parked_events();
         }
     }
 
@@ -202,6 +648,74 @@ impl AppState {
         Ok(())
     }
 
+    pub fn stop_non_picture(&self) -> bool {
+        self.stop_non_picture
+    }
+
+    pub fn move_during_event(&self) -> bool {
+        self.move_during_event
+    }
+
+    /// Loading replaces the whole session: queued common-event and
+    /// map-event calls from the previous run must not fire, and the
+    /// StopNonPic / move-during-event state starts from its defaults.
+    fn reset_event_queues(&mut self) {
+        self.reserved_common_events.clear();
+        self.pending_map_event_calls.clear();
+        self.stop_non_picture = false;
+        self.move_during_event = true;
+        if let Some(session) = self.session.as_mut() {
+            session.set_stop_non_picture(false);
+        }
+    }
+
+    fn start_reserved_or_auto_common_event(&mut self) -> Result<bool, String> {
+        if !self.interpreter.is_finished() {
+            return Ok(false);
+        }
+        if let Some(reserved) = self.reserved_common_events.pop_front() {
+            self.store_event_self_bank();
+            self.active_map_event = None;
+            return Ok(self.interpreter.start_reserved_common_event(reserved));
+        }
+        if let Some(event) = self.common_runners.next_auto(&self.interpreter)? {
+            self.store_event_self_bank();
+            self.active_map_event = None;
+            return Ok(self.interpreter.start_common_event(event.id));
+        }
+        Ok(false)
+    }
+
+    fn start_pending_map_event_call(&mut self) -> Result<bool, String> {
+        if !self.interpreter.is_finished() {
+            return Ok(false);
+        }
+        let Some(event_id) = self.pending_map_event_calls.pop_front() else {
+            return Ok(false);
+        };
+        let commands = {
+            let Some(session) = self.session.as_ref() else {
+                return Ok(false);
+            };
+            let Some(event) = session
+                .map_events()
+                .iter()
+                .find(|event| event.event_id == event_id)
+            else {
+                return Ok(false);
+            };
+            let page = event.active_page(&mut |raw| self.event_variable_value(event_id, raw))?;
+            let Some((_, page)) = page else {
+                return Ok(false);
+            };
+            page.commands.clone()
+        };
+        self.store_event_self_bank();
+        self.install_event_self_bank(event_id);
+        self.interpreter.start(commands);
+        Ok(true)
+    }
+
     /// Composes the frame to present at this viewport size.
     ///
     /// Returns `None` when no session is loaded, in which case the presenter draws
@@ -209,10 +723,13 @@ impl AppState {
     /// current.
     pub fn render(&mut self, width: i32, height: i32) -> Option<(Image, u64)> {
         let session = self.session.as_mut()?;
-        let (mut image, version) = session.compose(width, height);
-        // Tone/transition post-process on the composed clone; the session
+        let (mut image, version) = session.compose_scene(width, height);
+        // Tone/transition post-process on the scene clone; the session
         // cache stays untoned so the next frame starts from the scene.
+        // The message/choice overlay draws after, so a dark tone or a
+        // transition wipe does not dim dialogue.
         self.screen_effects.apply_to_frame(&mut image);
+        session.draw_message_overlay(&mut image);
         self.last_frame = Some(image.clone());
         Some((image, version.wrapping_add(self.screen_effects.version)))
     }
@@ -246,8 +763,12 @@ impl AppState {
                 let wolf_key = wolf_key_for_scancode(*scancode);
                 if *down {
                     self.input.key_down(wolf_key);
+                    self.input
+                        .keyboard_down(crate::input::keyboard_code_for_scancode(*scancode));
                 } else {
                     self.input.key_up(wolf_key);
+                    self.input
+                        .keyboard_up(crate::input::keyboard_code_for_scancode(*scancode));
                 }
             }
             AppEvent::Motion { x, y } => self.input.pointer_motion(*x, *y),
@@ -277,6 +798,52 @@ impl AppState {
         }
     }
 
+    fn map_name_for_id(&self, map_id: i32) -> Option<String> {
+        if map_id < 0 {
+            return None;
+        }
+        let named = self.interpreter.database()
+            .and_then(|db| db.bank(crate::interpreter::database::Kind::System))
+            .and_then(|bank| bank.type_at(0))
+            .and_then(|type0| {
+                if type0.is_string_field(0)
+                    && (map_id as usize) < type0.entries.len()
+                {
+                    let file = type0.read_string(map_id as usize, 0).replace('\\', "/");
+                    let stem = file.rsplit('/').next().unwrap_or(&file);
+                    let stem = stem.strip_suffix(".mps").unwrap_or(stem);
+                    (!stem.trim().is_empty()).then(|| stem.trim().to_string())
+                } else {
+                    None
+                }
+            });
+        named.or_else(|| Some(format!("Map{map_id:03}")))
+    }
+
+    /// Map id -> file stem. Ids index system database type 0, whose first
+    /// field is the real file (`MapData/SampleMapA.mps`); numbered
+    /// `MapNNN.mps` names are only the fallback. `map_id < 0` stays.
+    fn apply_teleport(&mut self, map_id: i32, tx: i32, ty: i32) -> Result<(), String> {
+        let named = self.map_name_for_id(map_id);
+        let Some(session) = self.session.as_mut() else { return Ok(()) };
+        if map_id < 0 {
+            session.set_hero(tx, ty);
+        } else {
+            match named {
+                Some(name) => session.teleport_to(&name, tx, ty)?,
+                None => session.teleport(map_id, tx, ty)?,
+            }
+        }
+        self.hero_actor.route = None;
+        self.hero_actor.moving = false;
+        self.sync_hero_actor_from_session();
+        self.reset_follower_trail();
+        if let Some(map) = self.session.as_ref().map(|session| session.map_name().to_string()) {
+            self.set_map_context(&map);
+        }
+        Ok(())
+    }
+
     /// Applies a batch of events, then runs one frame of the interpreter.
     pub fn step(&mut self, events: &[AppEvent], host: &mut dyn crate::interpreter::Host) {
         for event in events {
@@ -287,18 +854,1383 @@ impl AppState {
         }
         self.input.tick();
         self.interpreter.tick_default(host);
-        if let Some(session) = self.session.as_mut() {
-            // A teleport takes effect immediately, as in the original engine.
-            if let Some((map_id, tx, ty)) = self.interpreter.take_teleport() {
-                if let Err(error) = session.teleport(map_id, tx, ty) {
-                    self.runtime_error = Some(error);
-                    self.quit_requested = true;
-                    return;
-                }
+        // A teleport takes effect immediately, as in the original engine.
+        if let Some((map_id, tx, ty)) = self.interpreter.take_teleport() {
+            if let Err(error) = self.apply_teleport(map_id, tx, ty) {
+                self.runtime_error = Some(error);
+                self.quit_requested = true;
+                return;
             }
+        }
+        if let Some(session) = self.session.as_mut() {
             session.tick();
         }
         self.frames += 1;
+    }
+
+    /// Resolves a 160 mask id through system database type 11: the entry
+    /// name plus its registered image file when one loads. `None` for a
+    /// fade/reuse id or an unresolvable entry, which the screen effects
+    /// turn into a crossfade or a procedural pattern.
+    fn resolve_transition_mask(
+        &mut self,
+        params: &[i32],
+    ) -> Option<crate::screen_effect::MaskSource> {
+        let mask_id = *params.first()?;
+        if mask_id < 0 {
+            return None;
+        }
+        if let Some(cached) = self.transition_masks.get(&mask_id) {
+            return cached.clone();
+        }
+        let resolved = self.load_transition_mask(mask_id);
+        self.transition_masks.insert(mask_id, resolved.clone());
+        resolved
+    }
+
+    fn load_transition_mask(
+        &self,
+        mask_id: i32,
+    ) -> Option<crate::screen_effect::MaskSource> {
+        use crate::interpreter::database::Kind;
+        let database = self.interpreter.database()?;
+        let bank = database.bank(Kind::System)?;
+        let entry_type = bank.type_at(crate::screen_effect::TRANSITION_TYPE_INDEX)?;
+        let entry = usize::try_from(mask_id).ok()?;
+        if entry_type.entries.get(entry).is_none() {
+            return None;
+        }
+        let entry_name = entry_type.entry_names.get(entry).cloned().unwrap_or_default();
+        let file = if entry_type.is_string_field(0) {
+            entry_type.read_string(entry, 0).replace('\\', "/")
+        } else {
+            String::new()
+        };
+        let image = if file.trim().is_empty() {
+            None
+        } else {
+            self.session.as_ref().and_then(|session| {
+                load_mask_image(session.deployment_root(), file.trim())
+            })
+        };
+        Some(crate::screen_effect::MaskSource { image, entry_name })
+    }
+
+    /// Free movement and event triggers while no foreground script runs:
+    /// held directions step the hero tile by tile, confirm fires the
+    /// action event in front, entering/refusing a cell fires touch events.
+    fn control_hero(&mut self) {
+        if !self.gameplay_ready || !self.interpreter.is_finished()
+            || self.hero_actor.route.is_some()
+        {
+            return;
+        }
+        use crate::input::{KEY_CANCEL, KEY_DOWN, KEY_LEFT, KEY_OK, KEY_RIGHT, KEY_UP};
+        let dir = [(KEY_DOWN, 0, 1), (KEY_LEFT, -1, 0), (KEY_RIGHT, 1, 0), (KEY_UP, 0, -1)]
+            .into_iter()
+            .filter(|(key, _, _)| !self.movement_banned_keys.contains(key))
+            .find(|(key, _, _)| self.input.is_key_down(*key));
+        let confirm = self.input.is_key_down(KEY_OK) && !self.banned_keys.contains(&KEY_OK);
+        let _ = KEY_CANCEL;
+        let Some(session) = self.session.as_mut() else { return };
+        if session.hero_is_moving() {
+            return;
+        }
+        if let Some((_, dx, dy)) = dir {
+            match session.try_move_hero(dx, dy) {
+                Ok(dest) => {
+                    self.last_refused_touch = None;
+                    self.fire_trigger(dest, &[3, 4]);
+                }
+                Err(dest) => {
+                    if self.last_refused_touch != Some(dest) {
+                        self.last_refused_touch = Some(dest);
+                        self.fire_trigger(dest, &[3]);
+                    }
+                    self.fire_trigger(dest, &[4]);
+                }
+            }
+        } else if confirm {
+            let (hx, hy) = session.hero_tile();
+            let (dx, dy) = match session.hero_facing_row() {
+                1 => (-1, 0),
+                2 => (1, 0),
+                3 => (0, -1),
+                _ => (0, 1),
+            };
+            // Action events fire in front, or under the hero for
+            // counter/ground triggers.
+            if !self.fire_trigger((hx + dx, hy + dy), &[0]) {
+                self.fire_trigger((hx, hy), &[0]);
+            }
+            self.input.consume_key();
+        }
+    }
+
+    /// Starts the first event at `tile` whose active page trigger is in
+    /// `triggers` (0 action, 3 player touch, 4 event touch), honouring
+    /// page range extension. Returns whether one fired.
+    fn fire_trigger(&mut self, tile: (i32, i32), triggers: &[i32]) -> bool {
+        if !self.interpreter.is_finished() {
+            return false;
+        }
+        let Some(session) = &self.session else { return false };
+        let variables = self.interpreter.variables.clone();
+        let banks = &self.event_self_banks;
+        let map = self.map_context.clone();
+        let actors = &self.event_actors;
+        let tile_size = session.tile_size();
+        let found = session.map_events().iter().find_map(|event| {
+            if actors.get(&event.event_id).is_some_and(|state| state.departed) {
+                return None;
+            }
+            let page = event.active_page(&mut |raw| {
+                use crate::interpreter::refs::{decode_variable_ref, is_self_var_key};
+                let key = decode_variable_ref(raw);
+                if is_self_var_key(key) {
+                    banks.get(&(map.clone(), event.event_id))
+                        .and_then(|bank| bank.numbers.get(&key)).copied().unwrap_or(0)
+                } else {
+                    variables.get(&key).copied().unwrap_or(0)
+                }
+            }).ok().flatten()?;
+            let (_, page) = page;
+            if !triggers.contains(&page.trigger_condition) {
+                return None;
+            }
+            let (event_x, event_y) = actors
+                .get(&event.event_id)
+                .map(|state| state.actor.tile(tile_size))
+                .unwrap_or((event.x, event.y));
+            let in_range = (tile.0 - event_x).abs() <= i32::from(page.range_extension_x)
+                && (tile.1 - event_y).abs() <= i32::from(page.range_extension_y);
+            in_range.then(|| (event.event_id, page.commands.clone()))
+        });
+        match found {
+            Some((event_id, commands)) => {
+                self.store_event_self_bank();
+                self.install_event_self_bank(event_id);
+                self.interpreter.start(commands);
+                true
+            }
+            None => false,
+        }
+    }
+
+    // --- save / load ----------------------------------------------------
+
+    fn capture_snapshot(&self) -> crate::save_snapshot::Snapshot {
+        use crate::interpreter::refs::{is_self_string_key, is_self_var_key};
+        let mut self_numbers: Vec<((String, i32), std::collections::HashMap<i32, i32>)> =
+            self.event_self_banks
+                .iter()
+                .map(|(key, bank)| (key.clone(), bank.numbers.clone()))
+                .collect();
+        let mut self_strings: Vec<((String, i32), std::collections::HashMap<i32, String>)> =
+            self.event_self_banks
+                .iter()
+                .map(|(key, bank)| (key.clone(), bank.strings.clone()))
+                .collect();
+        if let Some(context) = &self.active_map_event {
+            self_numbers.retain(|(key, _)| key != context);
+            self_strings.retain(|(key, _)| key != context);
+            self_numbers.push((
+                context.clone(),
+                self.interpreter
+                    .variables
+                    .iter()
+                    .filter(|(key, _)| is_self_var_key(**key))
+                    .map(|(key, value)| (*key, *value))
+                    .collect(),
+            ));
+            self_strings.push((
+                context.clone(),
+                self.interpreter
+                    .strings
+                    .iter()
+                    .filter(|(key, _)| is_self_string_key(**key))
+                    .map(|(key, value)| (*key, value.clone()))
+                    .collect(),
+            ));
+        }
+        let (chip_settings, chipset_override, overwritten_cells) = self
+            .session
+            .as_ref()
+            .map(|session| session.chip_state())
+            .unwrap_or_default();
+        let (database_rows, xy_cells) = self
+            .interpreter
+            .database()
+            .map(|database| (database.snapshot_rows(), database.xy_snapshot()))
+            .unwrap_or_default();
+        crate::save_snapshot::Snapshot {
+            map_name: self
+                .session
+                .as_ref()
+                .map(|session| session.map_name().to_string())
+                .unwrap_or_else(|| self.map_context.clone()),
+            hero_tile: self
+                .session
+                .as_ref()
+                .map(|session| session.hero_tile())
+                .unwrap_or((0, 0)),
+            hero_pixel: self
+                .session
+                .as_ref()
+                .map(|session| session.hero_pixel_pos())
+                .unwrap_or((0, 0)),
+            hero_facing_row: self
+                .session
+                .as_ref()
+                .map(|session| session.hero_facing_row() as i32)
+                .unwrap_or(0),
+            random_state: self.interpreter.random_state,
+            variables: self.interpreter.variables.clone(),
+            strings: self.interpreter.strings.clone(),
+            banned_keys: self.banned_keys.clone(),
+            movement_banned_keys: self.movement_banned_keys.clone(),
+            hero_graphic: self.hero_graphic_name.clone(),
+            party_hero_visible: self.party_hero_visible,
+            pictures: self.picture_specs.clone(),
+            event_positions: self.event_positions.clone(),
+            event_opacities: self.event_opacities.clone(),
+            event_directions: self.event_directions.clone(),
+            chip_settings,
+            chipset_override,
+            overwritten_cells,
+            database_rows,
+            xy_cells,
+            tone: (
+                self.screen_effects.tone.red,
+                self.screen_effects.tone.green,
+                self.screen_effects.tone.blue,
+            ),
+            event_self_numbers: self_numbers,
+            event_self_strings: self_strings,
+        }
+    }
+
+    fn apply_snapshot(
+        &mut self,
+        snapshot: crate::save_snapshot::Snapshot,
+    ) -> Result<(), String> {
+        if let Some(session) = self.session.as_mut() {
+            session.teleport_to(
+                &snapshot.map_name,
+                snapshot.hero_tile.0,
+                snapshot.hero_tile.1,
+            )?;
+            session.set_hero_pixel_pos(snapshot.hero_pixel.0, snapshot.hero_pixel.1);
+            session.set_hero_row(snapshot.hero_facing_row.max(0) as u32);
+        }
+        self.set_map_context(&snapshot.map_name);
+        self.interpreter.stop_run();
+        self.reset_event_queues();
+        self.active_map_event = None;
+        self.interpreter.variables = snapshot.variables;
+        self.interpreter.strings = snapshot.strings;
+        self.interpreter.random_state = snapshot.random_state;
+        if let Some(database) = self.interpreter.database_mut() {
+            database.restore_rows(&snapshot.database_rows);
+            database.xy_restore(&snapshot.xy_cells);
+        }
+        self.banned_keys = snapshot.banned_keys;
+        self.movement_banned_keys = snapshot.movement_banned_keys;
+        self.picture_specs = snapshot.pictures;
+        self.picture_pattern_effects.clear();
+        self.event_positions = snapshot.event_positions;
+        self.event_opacities = snapshot.event_opacities;
+        self.event_directions = snapshot.event_directions;
+        self.event_self_banks.clear();
+        for (key, numbers) in snapshot.event_self_numbers {
+            self.event_self_banks
+                .entry(key)
+                .or_default()
+                .numbers = numbers;
+        }
+        for (key, strings) in snapshot.event_self_strings {
+            self.event_self_banks
+                .entry(key)
+                .or_default()
+                .strings = strings;
+        }
+        self.hero_graphic_name = snapshot.hero_graphic.clone();
+        self.party_hero_visible = snapshot.party_hero_visible;
+        if let Some(session) = self.session.as_mut() {
+            if let Some(graphic) = &snapshot.hero_graphic {
+                let _ = session.set_hero_graphic(graphic);
+            }
+            session.set_hero_visible(snapshot.party_hero_visible);
+            session.restore_chip_state(
+                snapshot.chip_settings,
+                snapshot.chipset_override,
+                snapshot.overwritten_cells,
+            )?;
+            session.set_message(None);
+            session.set_choices(Vec::new(), 0);
+        }
+        self.screen_effects.restore_tone(crate::screen_effect::Tone {
+            red: snapshot.tone.0,
+            green: snapshot.tone.1,
+            blue: snapshot.tone.2,
+        });
+        self.restore_actor_placement();
+        self.save_selection = None;
+        Ok(())
+    }
+
+    /// Save loading replaces hero/event placement in the session and the
+    /// legacy maps; route actors must follow or the next route tick would
+    /// drag sprites back to their pre-load positions and routes.
+    fn restore_actor_placement(&mut self) {
+        self.hero_actor.route = None;
+        self.hero_actor.moving = false;
+        self.sync_hero_actor_from_session();
+        self.reset_follower_trail();
+        self.follower_detached = [false; 5];
+        for follower in &mut self.follower_actors {
+            follower.route = None;
+            follower.moving = false;
+        }
+        self.event_actors.clear();
+        self.ensure_event_actors();
+        let positions: Vec<(i32, (i32, i32))> =
+            self.event_positions.iter().map(|(id, pos)| (*id, *pos)).collect();
+        for (event_id, (pixel_x, pixel_y)) in positions {
+            if let Some(state) = self.event_actors.get_mut(&event_id) {
+                state.actor.pixel_x = pixel_x as f32;
+                state.actor.pixel_y = pixel_y as f32;
+            }
+        }
+        let opacities: Vec<(i32, u8)> =
+            self.event_opacities.iter().map(|(id, value)| (*id, *value)).collect();
+        for (event_id, opacity) in opacities {
+            if let Some(state) = self.event_actors.get_mut(&event_id) {
+                state.actor.opacity = i32::from(opacity);
+            }
+        }
+        let directions: Vec<(i32, i32)> =
+            self.event_directions.iter().map(|(id, value)| (*id, *value)).collect();
+        for (event_id, direction) in directions {
+            if let Some(state) = self.event_actors.get_mut(&event_id) {
+                state.actor.facing = match direction {
+                    4 => crate::move_route::Direction::Left,
+                    6 => crate::move_route::Direction::Right,
+                    8 => crate::move_route::Direction::Up,
+                    _ => crate::move_route::Direction::Down,
+                };
+            }
+        }
+        self.native_event_specs.clear();
+        self.native_follower_specs.clear();
+    }
+
+    fn save_slot(&mut self, slot: i32) -> Result<(), String> {
+        let root = self
+            .save_root
+            .clone()
+            .ok_or("native save directory is not configured")?;
+        let snapshot = self.capture_snapshot();
+        crate::save_snapshot::write_slot(&root, slot, &snapshot)
+    }
+
+    /// MakerPlay snapshot first, shipped official save as the fallback.
+    fn load_slot(&mut self, slot: i32) -> Result<bool, String> {
+        if let Some(root) = self.save_root.clone() {
+            if let Some(snapshot) = crate::save_snapshot::read_slot(&root, slot)? {
+                self.apply_snapshot(snapshot)?;
+                return Ok(true);
+            }
+        }
+        self.load_official_slot(slot)
+    }
+
+    fn load_official_slot(&mut self, slot: i32) -> Result<bool, String> {
+        let Some(root) = self
+            .session
+            .as_ref()
+            .map(|session| session.deployment_root().to_path_buf())
+        else {
+            return Ok(false);
+        };
+        let mut parsed = None;
+        for candidate in crate::official_save::slot_candidates(slot) {
+            if let Some(bytes) = crate::deployment_files::read_file(&root, &candidate) {
+                parsed = crate::official_save::parse_partial(
+                    &crate::official_save::decrypt(&bytes),
+                )
+                .ok();
+                break;
+            }
+        }
+        let Some(parsed) = parsed else {
+            return Ok(false);
+        };
+        let (Some(hero), Some(map_id)) = (parsed.hero.clone(), parsed.map_id) else {
+            return Ok(false);
+        };
+        if !parsed.errors.is_empty() {
+            eprintln!("wolf official save slot {slot} partial: {:?}", parsed.errors);
+        }
+        self.apply_teleport(map_id, hero.tile_x(), hero.tile_y())?;
+        let map_name = self
+            .session
+            .as_ref()
+            .map(|session| session.map_name().to_string())
+            .unwrap_or_default();
+        self.set_map_context(&map_name);
+        self.interpreter.stop_run();
+        self.reset_event_queues();
+        self.active_map_event = None;
+        self.interpreter.variables.retain(|key, _| *key < 0);
+        self.interpreter
+            .variables
+            .extend(parsed.normal_variables.iter().map(|(k, v)| (*k, *v)));
+        self.interpreter.strings.retain(|key, _| *key < 0);
+        self.interpreter
+            .strings
+            .extend(parsed.string_variables.iter().map(|(k, v)| (*k, v.clone())));
+        if let Some(database) = self.interpreter.database_mut() {
+            database.apply_saved_user_rows(&parsed.user_rows);
+        }
+        self.banned_keys.clear();
+        self.movement_banned_keys.clear();
+        self.picture_specs = parsed
+            .pictures
+            .iter()
+            .map(|picture| {
+                let mut spec = crate::picture::PictureSpec::new(
+                    picture.slot,
+                    picture.file_name.replace('\\', "/"),
+                    picture.x,
+                    picture.y,
+                    0,
+                );
+                spec.opacity = picture.opacity.clamp(0, 255);
+                spec.columns = picture.division_width.max(1);
+                spec.rows = picture.division_height.max(1);
+                spec.pattern = picture.pattern.max(0);
+                spec
+            })
+            .collect();
+        self.picture_pattern_effects.clear();
+        let tile = self
+            .session
+            .as_ref()
+            .map(|session| session.tile_size())
+            .unwrap_or(16);
+        self.event_positions = parsed
+            .map_characters
+            .iter()
+            .filter(|event| event.id >= 0)
+            .map(|event| {
+                (
+                    event.id,
+                    (event.raw_x / 2 * tile, event.raw_y / 2 * tile),
+                )
+            })
+            .collect();
+        self.event_opacities.clear();
+        self.event_directions.clear();
+        if let Some(session) = self.session.as_mut() {
+            session.set_hero_pixel_pos(hero.raw_x / 2 * tile, hero.raw_y / 2 * tile);
+            if let Some(grid) = &parsed.grid {
+                let (width, height) = session.map_size();
+                if let Some(cells) = crate::official_save::chip_overwrites(
+                    grid,
+                    &session.map_layers(),
+                    width,
+                    height,
+                ) {
+                    let _ = session.restore_chip_state(
+                        std::collections::HashMap::new(),
+                        None,
+                        cells,
+                    );
+                }
+            }
+            let graphic = hero.graphic.replace('\\', "/");
+            if graphic.contains('.') {
+                let _ = session.set_hero_graphic(&graphic);
+                self.hero_graphic_name = Some(graphic);
+            }
+            self.party_hero_visible = true;
+            session.set_hero_visible(true);
+            session.set_message(None);
+            session.set_choices(Vec::new(), 0);
+        }
+        self.screen_effects
+            .restore_tone(crate::screen_effect::Tone::NEUTRAL);
+        // The saved BGM replaces whatever was playing; no saved track
+        // means silence, not the previous session's.
+        // Party graphics drive the follower actors; without this the
+        // pre-load party would keep following after an official load.
+        let graphics: Vec<Option<String>> = std::iter::once(&hero)
+            .chain(parsed.party_characters.iter())
+            .map(|record| record.graphic.replace('\\', "/").trim().to_string())
+            .filter(|graphic| graphic.contains('.') && graphic.chars().all(|c| c >= ' '))
+            .take(6)
+            .map(Some)
+            .collect();
+        if !graphics.is_empty() {
+            self.hero_graphic_name = graphics.first().cloned().flatten();
+            self.party_members = graphics;
+            self.party_transparent = false;
+            self.party_following = true;
+        }
+        self.restore_actor_placement();
+        let bgm = parsed.audio_paths().into_iter().next();
+        self.play_saved_bgm(bgm.as_deref());
+        self.save_selection = None;
+        Ok(true)
+    }
+
+    fn play_saved_bgm(&mut self, path: Option<&str>) {
+        let command = crate::wolfformat::event_command::EventCommand {
+            param_count: 2,
+            command_type: 140,
+            params: vec![2 << 24, 0, 0, 0, 100, 100, 0],
+            branch_depth: 0,
+            strings: vec![path.unwrap_or_default().to_string()],
+            route: None,
+        };
+        if let Err(error) = self.play_sound(&command) {
+            eprintln!("wolf audio: {error}");
+        }
+    }
+
+    fn slot_info(&self, slot: i32) -> SaveSlotInfo {
+        if let Some(root) = &self.save_root {
+            if let Ok(Some(snapshot)) = crate::save_snapshot::read_slot(root, slot) {
+                return SaveSlotInfo {
+                    slot,
+                    occupied: true,
+                    official: false,
+                    label: format!(
+                        "{} ({},{})",
+                        snapshot.map_name, snapshot.hero_tile.0, snapshot.hero_tile.1
+                    ),
+                };
+            }
+        }
+        if let Some(root) = self
+            .session
+            .as_ref()
+            .map(|session| session.deployment_root().to_path_buf())
+        {
+            for candidate in crate::official_save::slot_candidates(slot) {
+                if let Some(bytes) =
+                    crate::deployment_files::read_file(&root, &candidate)
+                {
+                    let label = crate::official_save::parse_partial(
+                        &crate::official_save::decrypt(&bytes),
+                    )
+                    .ok()
+                    .and_then(|parsed| {
+                        parsed.hero.map(|hero| {
+                            format!(
+                                "official ({},{})",
+                                hero.tile_x(),
+                                hero.tile_y()
+                            )
+                        })
+                    })
+                    .unwrap_or_else(|| "official save".to_string());
+                    return SaveSlotInfo {
+                        slot,
+                        occupied: true,
+                        official: true,
+                        label,
+                    };
+                }
+            }
+        }
+        SaveSlotInfo {
+            slot,
+            occupied: false,
+            official: false,
+            label: String::new(),
+        }
+    }
+
+    fn open_save_selection(&mut self) {
+        let slots = (1..=20).map(|slot| self.slot_info(slot)).collect();
+        self.save_selection = Some(SaveSelection::new(slots));
+    }
+
+    /// One key for the open selection; true when it consumed the frame.
+    fn step_save_selection(&mut self, key: i32, new_press: bool) -> bool {
+        let Some(selection) = self.save_selection.as_mut() else {
+            return false;
+        };
+        if new_press {
+            match selection.on_key(key) {
+                SaveSelectionResult::Pending => {}
+                SaveSelectionResult::Cancelled => {
+                    self.save_selection = None;
+                    if let Some(session) = self.session.as_mut() {
+                        session.set_message(None);
+                    }
+                    return true;
+                }
+                SaveSelectionResult::Confirmed(action, slot) => {
+                    self.save_selection = None;
+                    let result = match action {
+                        SaveAction::Save => self.save_slot(slot).map(|()| true),
+                        SaveAction::Load => self.load_slot(slot),
+                    };
+                    match result {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            eprintln!("wolf save selection: slot {slot} is empty");
+                        }
+                        Err(error) => {
+                            self.runtime_error = Some(error);
+                            self.quit_requested = true;
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        if let Some(selection) = &self.save_selection {
+            let lines = selection.lines().join("\n");
+            if let Some(session) = self.session.as_mut() {
+                session.set_message(Some(lines));
+                session.set_choices(Vec::new(), 0);
+            }
+        }
+        true
+    }
+
+    /// Applies queued save/load requests; true when the session was
+    /// replaced, so parallel runners of the old map must not tick.
+    fn apply_save_requests(
+        &mut self,
+        host: &mut crate::frame_host::LoopHost,
+    ) -> bool {
+        let mut replaced = false;
+        for request in std::mem::take(&mut host.save_requests) {
+            let result = match request {
+                crate::frame_host::SaveRequest::Save(slot) => {
+                    self.save_slot(slot).map(|()| false)
+                }
+                crate::frame_host::SaveRequest::Load(slot) => {
+                    self.load_slot(slot)
+                }
+                crate::frame_host::SaveRequest::Selection => {
+                    self.open_save_selection();
+                    Ok(false)
+                }
+                crate::frame_host::SaveRequest::SaveFile(name) => {
+                    // Named files that name a numbered slot share its
+                    // snapshot; other names keep their own.
+                    if let Some(slot) = crate::frame_host::save_data_slot(&name) {
+                        self.save_slot(slot).map(|()| false)
+                    } else {
+                        match self.save_root.clone() {
+                            Some(root) => {
+                                let snapshot = self.capture_snapshot();
+                                crate::save_snapshot::write_named(
+                                    &root, &name, &snapshot,
+                                )
+                                .map(|()| false)
+                            }
+                            None => Err(
+                                "native save directory is not configured".into()
+                            ),
+                        }
+                    }
+                }
+            };
+            match result {
+                Ok(true) => {
+                    replaced = true;
+                    host.pictures_changed = true;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    if host.collect_unsupported {
+                        let note = format!("save/load: {error}");
+                        if !host.unsupported_ops.contains(&note) {
+                            host.unsupported_ops.push(note);
+                        }
+                    } else if host.error.is_none() {
+                        host.error = Some(error);
+                    }
+                }
+            }
+        }
+        replaced
+    }
+
+
+    fn sync_hero_actor_from_session(&mut self) {
+        let Some(session) = self.session.as_ref() else { return };
+        let (px, py) = session.hero_pixel_pos();
+        if self.hero_actor.route.is_none() {
+            self.hero_actor.pixel_x = px as f32;
+            self.hero_actor.pixel_y = py as f32;
+            self.hero_actor.facing =
+                crate::move_route::Direction::from_row(session.hero_row_col().0);
+            self.hero_actor.moving = session.hero_is_moving();
+        }
+        self.hero_actor.opacity = i32::from(session.hero_opacity());
+    }
+
+    fn reset_follower_trail(&mut self) {
+        self.hero_trail.clear();
+        self.hero_trail.push_back((
+            self.hero_actor.pixel_x,
+            self.hero_actor.pixel_y,
+            0.0,
+        ));
+        for (index, follower) in self.follower_actors.iter_mut().enumerate() {
+            follower.pixel_x = self.hero_actor.pixel_x;
+            follower.pixel_y = self.hero_actor.pixel_y;
+            follower.facing = self.hero_actor.facing;
+            follower.route = None;
+            follower.moving = false;
+            self.follower_detached[index] = false;
+        }
+    }
+
+    fn trail_point_at(&self, distance: f32) -> (f32, f32, crate::move_route::Direction) {
+        let Some(first) = self.hero_trail.front().copied() else {
+            return (
+                self.hero_actor.pixel_x,
+                self.hero_actor.pixel_y,
+                self.hero_actor.facing,
+            );
+        };
+        if distance <= first.2 || self.hero_trail.len() == 1 {
+            let facing = self.hero_trail.get(1).map_or(self.hero_actor.facing, |next| {
+                direction_of(next.0 - first.0, next.1 - first.1, self.hero_actor.facing)
+            });
+            return (first.0, first.1, facing);
+        }
+        let mut previous = first;
+        for point in self.hero_trail.iter().copied() {
+            if point.2 >= distance {
+                let segment = point.2 - previous.2;
+                let fraction = if segment > 0.001 {
+                    (distance - previous.2) / segment
+                } else {
+                    0.0
+                };
+                return (
+                    previous.0 + (point.0 - previous.0) * fraction,
+                    previous.1 + (point.1 - previous.1) * fraction,
+                    direction_of(
+                        point.0 - previous.0,
+                        point.1 - previous.1,
+                        self.hero_actor.facing,
+                    ),
+                );
+            }
+            previous = point;
+        }
+        let last = self.hero_trail.back().copied().unwrap_or(first);
+        (last.0, last.1, self.hero_actor.facing)
+    }
+
+    fn sample_follower_trail(&mut self) {
+        self.sync_hero_actor_from_session();
+        if self.hero_trail.is_empty() {
+            self.reset_follower_trail();
+            return;
+        }
+        let last = *self.hero_trail.back().unwrap();
+        let dx = self.hero_actor.pixel_x - last.0;
+        let dy = self.hero_actor.pixel_y - last.1;
+        let step = (dx * dx + dy * dy).sqrt();
+        let tile = self.session.as_ref().map_or(40, |session| session.tile_size()) as f32;
+        if step > tile * 1.5 {
+            self.reset_follower_trail();
+            return;
+        }
+        if step > 0.001 {
+            self.hero_trail.push_back((
+                self.hero_actor.pixel_x,
+                self.hero_actor.pixel_y,
+                last.2 + step,
+            ));
+            let keep_from = self.hero_trail.back().unwrap().2 - 6.0 * tile;
+            while self.hero_trail.len() > 2 && self.hero_trail[1].2 <= keep_from {
+                self.hero_trail.pop_front();
+            }
+        }
+        let hero_moved = step > 0.001;
+        let total = self.hero_trail.back().unwrap().2;
+        for index in 0..self.follower_actors.len() {
+            let target = total - (index as f32 + 1.0) * tile;
+            let (pixel_x, pixel_y, facing) = self.trail_point_at(target);
+            let follower = &mut self.follower_actors[index];
+            if follower.route.is_some() {
+                continue;
+            }
+            if self.follower_detached[index] {
+                if hero_moved {
+                    let dx = pixel_x - follower.pixel_x;
+                    let dy = pixel_y - follower.pixel_y;
+                    let distance = (dx * dx + dy * dy).sqrt();
+                    let speed = crate::move_route::speed_px(
+                        self.hero_actor.move_speed_setting
+                            .max(follower.move_speed_setting),
+                    );
+                    if distance <= speed {
+                        follower.pixel_x = pixel_x;
+                        follower.pixel_y = pixel_y;
+                        follower.facing = facing;
+                        follower.moving = distance > 0.001;
+                        self.follower_detached[index] = false;
+                    } else {
+                        follower.pixel_x += dx / distance * speed;
+                        follower.pixel_y += dy / distance * speed;
+                        follower.facing = direction_of(dx, dy, follower.facing);
+                        follower.moving = true;
+                    }
+                    if follower.moving {
+                        follower.walk_frames = follower.walk_frames
+                            .wrapping_add(follower.animation_frequency.max(0) as u64);
+                    }
+                } else {
+                    follower.moving = false;
+                }
+                continue;
+            }
+            let moved = (pixel_x - follower.pixel_x).abs() > 0.001
+                || (pixel_y - follower.pixel_y).abs() > 0.001;
+            follower.pixel_x = pixel_x;
+            follower.pixel_y = pixel_y;
+            follower.facing = facing;
+            follower.moving = moved;
+            if moved {
+                follower.walk_frames = follower.walk_frames
+                    .wrapping_add(follower.animation_frequency.max(0) as u64);
+            }
+        }
+    }
+
+    fn ensure_event_actors(&mut self) {
+        let Some(session) = self.session.as_ref() else { return };
+        let tile = session.tile_size();
+        let patterns = session.chara_patterns();
+        let speed = session.hero_move_speed();
+        let events: Vec<_> = session.map_events().iter()
+            .map(|event| (event.event_id, event.x, event.y)).collect();
+        for (event_id, x, y) in events {
+            self.event_actors.entry(event_id).or_insert_with(|| EventActorState {
+                actor: crate::move_route::ActorState::new(
+                    (x * tile) as f32,
+                    (y * tile) as f32,
+                    crate::move_route::stand_column(patterns),
+                    speed,
+                ),
+                page_index: None,
+                cooldown: 0,
+                custom_route_done: false,
+                departed: false,
+            });
+        }
+    }
+
+    fn sync_event_pages(&mut self) {
+        self.ensure_event_actors();
+        let Some(session) = self.session.as_ref() else { return };
+        let events = session.map_events().to_vec();
+        for event in events {
+            let page = event
+                .active_page(&mut |raw| self.event_variable_value(event.event_id, raw))
+                .ok()
+                .flatten()
+                .map(|(index, page)| (index, page.clone()));
+            let Some(state) = self.event_actors.get_mut(&event.event_id) else {
+                continue;
+            };
+            let index = page.as_ref().map(|(index, _)| *index);
+            if state.page_index == index {
+                continue;
+            }
+            state.page_index = index;
+            state.cooldown = 0;
+            state.custom_route_done = false;
+            if state.actor.route.as_ref().is_some_and(|route| !route.command_route) {
+                state.actor.route = None;
+            }
+            state.actor.moving = false;
+            if let Some((_, page)) = page {
+                let options = page.route.behavior_options_raw;
+                let actor = &mut state.actor;
+                actor.idle_animation = options & 0b000_0001 != 0;
+                actor.move_animation = options & 0b000_0010 != 0;
+                actor.fixed_direction = options & 0b000_0100 != 0;
+                actor.slip_through = options & 0b000_1000 != 0;
+                actor.above_hero = options & 0b001_0000 != 0;
+                actor.square_hitbox = options & 0b010_0000 != 0;
+                actor.half_tile_movement = options & 0b100_0000 != 0;
+                actor.graphic_entry = None;
+                actor.graphic_file = None;
+                actor.pattern_column = None;
+                actor.base_pattern_column = i32::from(page.graphic_col);
+                if page.route.move_speed > 0 {
+                    actor.move_speed_setting = i32::from(page.route.move_speed);
+                }
+                actor.move_frequency = i32::from(page.route.move_frequency);
+                actor.animation_frequency = i32::from(page.route.animation_frequency);
+                actor.opacity = i32::from(page.graphic_opacity);
+                actor.facing =
+                    crate::move_route::Direction::from_row(u32::from(page.graphic_row));
+            }
+            self.sync_event_legacy(event.event_id);
+        }
+    }
+
+    fn sync_event_legacy(&mut self, event_id: i32) {
+        if let Some(state) = self.event_actors.get(&event_id) {
+            self.event_positions.insert(
+                event_id,
+                (state.actor.pixel_x.round() as i32, state.actor.pixel_y.round() as i32),
+            );
+            self.event_directions.insert(event_id, state.actor.facing.numpad());
+            self.event_opacities
+                .insert(event_id, state.actor.opacity.clamp(0, 255) as u8);
+        }
+    }
+
+    fn apply_parked_events(&mut self) {
+        self.ensure_event_actors();
+        let mut keys = vec![self.map_context.clone()];
+        let map_id = self.current_map_id(&self.map_context.clone());
+        if map_id >= 0 {
+            keys.push(format!("map:{map_id}"));
+        }
+        let tile = self.session.as_ref().map_or(40, |session| session.tile_size());
+        for key in keys {
+            let Some(parked) = self.parked_events.get(&key).cloned() else {
+                continue;
+            };
+            for (event_id, (tile_x, tile_y, saved)) in parked {
+                if let Some(state) = self.event_actors.get_mut(&event_id) {
+                    let route = state.actor.route.take();
+                    state.actor = saved;
+                    state.actor.pixel_x = (tile_x * tile) as f32;
+                    state.actor.pixel_y = (tile_y * tile) as f32;
+                    state.actor.route = route;
+                    state.actor.moving = false;
+                    state.departed = false;
+                    self.sync_event_legacy(event_id);
+                }
+            }
+        }
+    }
+
+    fn routes_idle(&self) -> bool {
+        self.hero_actor.route.as_ref().is_none_or(|route| !route.command_route)
+            && self.follower_actors.iter()
+                .all(|actor| actor.route.as_ref().is_none_or(|route| !route.command_route))
+            && self.event_actors.values()
+                .all(|state| state.actor.route.as_ref().is_none_or(|route| !route.command_route))
+    }
+
+    fn queue_route_requests(&mut self, host: &mut crate::frame_host::LoopHost) {
+        self.ensure_event_actors();
+        for (target, route, calling_event) in std::mem::take(&mut host.route_requests) {
+            let actor = match target {
+                crate::move_route::RouteTarget::Hero => Some(&mut self.hero_actor),
+                crate::move_route::RouteTarget::Follower(index) => {
+                    self.follower_detached[index as usize] = true;
+                    self.follower_actors.get_mut(index as usize)
+                }
+                crate::move_route::RouteTarget::MapEvent(event_id) => {
+                    match self.event_actors.get_mut(&event_id) {
+                        Some(state) if !state.departed => Some(&mut state.actor),
+                        _ => None,
+                    }
+                }
+                crate::move_route::RouteTarget::NoTarget => None,
+            };
+            match actor {
+                Some(actor) => {
+                    let mut playback = crate::move_route::RoutePlayback::command(
+                        &route,
+                        calling_event,
+                        actor.move_speed_setting,
+                    );
+                    playback.half_tile_movement = actor.half_tile_movement;
+                    playback.calling_map = Some(self.map_context.clone());
+                    actor.route = Some(playback);
+                }
+                None => self.record_unsupported(
+                    host,
+                    format!("move route target {target:?} not on map"),
+                ),
+            }
+        }
+    }
+
+    fn tick_routes(&mut self) {
+        if self.session.is_none() || !self.gameplay_ready {
+            return;
+        }
+        self.sync_hero_actor_from_session();
+        self.sync_event_pages();
+        // 231 forbids autonomous map-event movement while an event is
+        // being processed; command routes (201) still run.
+        if self.move_during_event {
+            self.start_autonomous_routes();
+        }
+
+        let (tile_size, map_size, fps, patterns, walkable_grid, solid_tiles, event_tiles) = {
+            let session = self.session.as_ref().unwrap();
+            let tile_size = session.tile_size();
+            let map_size = session.map_size();
+            let mut walkable_grid = Vec::with_capacity(
+                (map_size.0.max(0) * map_size.1.max(0)) as usize,
+            );
+            for y in 0..map_size.1 {
+                for x in 0..map_size.0 {
+                    walkable_grid.push([
+                        session.walkable(x, y, 0, 1),
+                        session.walkable(x, y, -1, 0),
+                        session.walkable(x, y, 1, 0),
+                        session.walkable(x, y, 0, -1),
+                    ]);
+                }
+            }
+            let mut solid_tiles = Vec::new();
+            let mut event_tiles = std::collections::HashMap::new();
+            for event in session.map_events() {
+                let Some(state) = self.event_actors.get(&event.event_id) else {
+                    continue;
+                };
+                if state.departed {
+                    continue;
+                }
+                let tile = state.actor.tile(tile_size);
+                event_tiles.insert(event.event_id, tile);
+                let page = state.page_index
+                    .and_then(|index| event.pages.get(index));
+                let solid = page.is_some_and(|page| {
+                    !state.actor.slip_through
+                        && !state.actor.above_hero
+                        && state.actor.opacity > 0
+                        && match &state.actor.graphic_file {
+                            Some(file) => !file.trim().is_empty(),
+                            None => !page.graphic_file.trim().is_empty()
+                                || page.graphic_chip_id > 0,
+                        }
+                });
+                if solid {
+                    solid_tiles.push((event.event_id, tile));
+                }
+            }
+            (
+                tile_size,
+                map_size,
+                session.fps(),
+                session.chara_patterns(),
+                walkable_grid,
+                solid_tiles,
+                event_tiles,
+            )
+        };
+        let mut world = AppRouteWorld {
+            tile_size,
+            map_size,
+            fps,
+            patterns,
+            hero_tile: self.hero_actor.tile(tile_size),
+            event_tiles,
+            walkable_grid,
+            solid_tiles,
+            variables: self.interpreter.variables.clone(),
+            strings: self.interpreter.strings.clone(),
+            random_state: self.route_random_state,
+        };
+        let hero_before = (self.hero_actor.pixel_x, self.hero_actor.pixel_y);
+        let mut effects = crate::move_route::tick_actor(
+            &mut self.hero_actor,
+            crate::move_route::RouteTarget::Hero,
+            &mut world,
+        );
+        let hero_jump = ((self.hero_actor.pixel_x - hero_before.0).powi(2)
+            + (self.hero_actor.pixel_y - hero_before.1).powi(2))
+        .sqrt()
+            > tile_size as f32 * 1.5;
+        for index in 0..self.follower_actors.len() {
+            effects.extend(crate::move_route::tick_actor(
+                &mut self.follower_actors[index],
+                crate::move_route::RouteTarget::Follower(index as u8),
+                &mut world,
+            ));
+        }
+        let event_ids: Vec<i32> = self.event_actors.keys().copied().collect();
+        for event_id in event_ids {
+            let Some(state) = self.event_actors.get_mut(&event_id) else {
+                continue;
+            };
+            if state.departed {
+                continue;
+            }
+            let before = state.actor.route.as_ref().map(|route| {
+                (route.command_route, route.repeat)
+            });
+            if !self.move_during_event
+                && before.is_some_and(|(command_route, _)| !command_route)
+            {
+                state.actor.moving = false;
+                self.sync_event_legacy(event_id);
+                continue;
+            }
+            effects.extend(crate::move_route::tick_actor(
+                &mut state.actor,
+                crate::move_route::RouteTarget::MapEvent(event_id),
+                &mut world,
+            ));
+            if let Some((command_route, repeat)) = before {
+                if !command_route && state.actor.route.is_none() {
+                    if let Some(page) = self.session.as_ref()
+                        .and_then(|session| session.map_events().iter()
+                            .find(|event| event.event_id == event_id))
+                        .and_then(|event| state.page_index
+                            .and_then(|index| event.pages.get(index)))
+                    {
+                        state.cooldown = crate::move_route::pause_frames(
+                            i32::from(page.route.move_frequency),
+                            fps,
+                        );
+                        if !repeat && page.route.move_route_mode == 1 {
+                            state.custom_route_done = true;
+                        }
+                    }
+                }
+            }
+            self.sync_event_legacy(event_id);
+        }
+        self.route_random_state = world.random_state;
+        for actor in std::iter::once(&mut self.hero_actor)
+            .chain(self.follower_actors.iter_mut())
+            .chain(self.event_actors.values_mut().map(|state| &mut state.actor))
+        {
+            if actor.idle_animation && !actor.moving {
+                actor.walk_frames = actor.walk_frames
+                    .wrapping_add(actor.animation_frequency.max(0) as u64);
+            }
+        }
+        self.apply_route_effects(effects);
+        self.sync_hero_actor_to_session();
+        if hero_jump {
+            self.reset_follower_trail();
+        }
+        let _ = self.refresh_native_events_inner(false);
+    }
+
+    fn start_autonomous_routes(&mut self) {
+        let Some(session) = self.session.as_ref() else { return };
+        let fps = session.fps();
+        let events = session.map_events().to_vec();
+        for event in events {
+            let page = {
+                let Some(state) = self.event_actors.get(&event.event_id) else {
+                    continue;
+                };
+                if state.departed || state.actor.route.is_some() {
+                    continue;
+                }
+                let Some(page) = state.page_index
+                    .and_then(|index| event.pages.get(index).cloned())
+                else {
+                    continue;
+                };
+                if page.route.move_route_mode == 0 {
+                    continue;
+                }
+                page
+            };
+            if self.event_actors.get(&event.event_id)
+                .is_some_and(|state| state.cooldown > 0)
+            {
+                if let Some(state) = self.event_actors.get_mut(&event.event_id) {
+                    state.cooldown -= 1;
+                }
+                continue;
+            }
+            let random_direction = self.next_route_random_direction();
+            let hero_tile = self.hero_actor.tile(
+                self.session.as_ref().map_or(40, |session| session.tile_size()),
+            );
+            let Some(state) = self.event_actors.get_mut(&event.event_id) else {
+                continue;
+            };
+            match page.route.move_route_mode {
+                1 => {
+                    if !state.custom_route_done && !page.route.steps.is_empty() {
+                        let pause = crate::move_route::pause_frames(
+                            i32::from(page.route.move_frequency),
+                            fps,
+                        );
+                        let mut playback =
+                            crate::move_route::RoutePlayback::page(&page.route, pause);
+                        playback.half_tile_movement = state.actor.half_tile_movement;
+                        state.actor.route = Some(playback);
+                    }
+                }
+                2 => {
+                    let direction = random_direction;
+                    state.actor.route = Some(crate::move_route::RoutePlayback::single_step(
+                        step_type_of(direction),
+                        i32::from(page.route.move_speed),
+                        state.actor.half_tile_movement,
+                    ));
+                }
+                3 => {
+                    let tile = self.session.as_ref().map_or(40, |s| s.tile_size());
+                    let hero = hero_tile;
+                    let actor_tile = state.actor.tile(tile);
+                    let dx = hero.0 - actor_tile.0;
+                    let dy = hero.1 - actor_tile.1;
+                    let direction = if dx.abs().max(dy.abs()) > 8 || (dx == 0 && dy == 0) {
+                        random_direction
+                    } else if dx.abs() >= dy.abs() && dx != 0 {
+                        if dx > 0 {
+                            crate::move_route::Direction::Right
+                        } else {
+                            crate::move_route::Direction::Left
+                        }
+                    } else if dy > 0 {
+                        crate::move_route::Direction::Down
+                    } else {
+                        crate::move_route::Direction::Up
+                    };
+                    state.actor.route = Some(crate::move_route::RoutePlayback::single_step(
+                        step_type_of(direction),
+                        i32::from(page.route.move_speed),
+                        state.actor.half_tile_movement,
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn next_route_random_direction(&mut self) -> crate::move_route::Direction {
+        self.route_random_state = self.route_random_state
+            .wrapping_mul(1_103_515_245)
+            .wrapping_add(12_345);
+        match ((self.route_random_state as u32 >> 16) % 4) as usize {
+            0 => crate::move_route::Direction::Down,
+            1 => crate::move_route::Direction::Left,
+            2 => crate::move_route::Direction::Right,
+            _ => crate::move_route::Direction::Up,
+        }
+    }
+
+    fn apply_route_effects(&mut self, effects: Vec<crate::move_route::RouteEffect>) {
+        use crate::move_route::RouteEffect;
+        for effect in effects {
+            match effect {
+                RouteEffect::Graphic { target, entry } => {
+                    let file = self.interpreter.database()
+                        .and_then(|db| db.bank(crate::interpreter::database::Kind::System))
+                        .and_then(|bank| bank.type_at(8))
+                        .and_then(|entry_type| {
+                            if entry_type.is_string_field(0)
+                                && entry >= 0
+                                && (entry as usize) < entry_type.entries.len()
+                            {
+                                Some(entry_type.read_string(entry as usize, 0)
+                                    .replace('\\', "/"))
+                            } else {
+                                None
+                            }
+                        });
+                    let actor = match target {
+                        crate::move_route::RouteTarget::Hero => Some(&mut self.hero_actor),
+                        crate::move_route::RouteTarget::Follower(index) => {
+                            self.follower_actors.get_mut(index as usize)
+                        }
+                        crate::move_route::RouteTarget::MapEvent(event_id) => {
+                            self.event_actors.get_mut(&event_id).map(|state| &mut state.actor)
+                        }
+                        crate::move_route::RouteTarget::NoTarget => None,
+                    };
+                    if let Some(actor) = actor {
+                        actor.graphic_file = file;
+                    }
+                }
+                RouteEffect::Sound { entry } => {
+                    self.pending_route_sounds.push(
+                        crate::wolfformat::event_command::EventCommand {
+                            param_count: 2,
+                            command_type: 140,
+                            params: vec![(2 << 4) | (entry << 8)],
+                            branch_depth: 0,
+                            strings: Vec::new(),
+                            route: None,
+                        },
+                    );
+                }
+                RouteEffect::Variable {
+                    raw_destination,
+                    value,
+                    calling_event,
+                    calling_map,
+                } => {
+                    use crate::interpreter::refs::{decode_variable_ref, is_self_var_key};
+                    let key = decode_variable_ref(raw_destination);
+                    if is_self_var_key(key) {
+                        if let Some(event_id) = calling_event {
+                            let map = calling_map.unwrap_or_else(|| self.map_context.clone());
+                            if self.active_map_event.as_ref().is_some_and(|context| {
+                                context.0 == map && context.1 == event_id
+                            }) {
+                                self.interpreter.variables.insert(key, value);
+                            } else {
+                                self.event_self_banks
+                                    .entry((map, event_id))
+                                    .or_default()
+                                    .numbers
+                                    .insert(key, value);
+                            }
+                        }
+                    } else {
+                        self.interpreter.variables.insert(key, value);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_hero_actor_to_session(&mut self) {
+        let patterns = self.session.as_ref().map_or(3, |session| session.chara_patterns());
+        let column = self.hero_actor.draw_column(patterns);
+        let graphic = match &self.hero_actor.graphic_file {
+            Some(file) => Some(file.clone()),
+            None => self.hero_graphic_name.clone(),
+        };
+        if let Some(session) = self.session.as_mut() {
+            session.set_hero_pixel_pos(
+                self.hero_actor.pixel_x.round() as i32,
+                self.hero_actor.pixel_y.round() as i32,
+            );
+            session.set_hero_row(self.hero_actor.facing.row());
+            session.set_hero_col(column);
+            session.set_hero_opacity(self.hero_actor.opacity.clamp(0, 255) as u8);
+            session.set_hero_speed_setting(self.hero_actor.move_speed_setting);
+            session.set_hero_above_hero(self.hero_actor.above_hero);
+            if graphic != self.applied_hero_graphic {
+                if let Some(file) = graphic.as_ref().filter(|file| !file.trim().is_empty()) {
+                    if session.set_hero_graphic(file).is_ok() {
+                        self.applied_hero_graphic = graphic.clone();
+                    }
+                } else {
+                    session.clear_hero_graphic();
+                    self.applied_hero_graphic = graphic.clone();
+                }
+            }
+        }
+        self.hero_route_speed = self.hero_actor.move_speed_setting.max(0) as u16;
     }
 
     pub fn step_native(&mut self, events: &[AppEvent]) -> crate::frame_host::LoopHost {
@@ -306,9 +2238,32 @@ impl AppState {
         if self.quit_requested { return crate::frame_host::LoopHost::default(); }
         for event in events { self.apply_event(event); }
         if self.gameplay_ready && self.interpreter.is_finished() {
+            match self.start_reserved_or_auto_common_event() {
+                Ok(true) => {}
+                Ok(false) => match self.start_pending_map_event_call() {
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.runtime_error = Some(error);
+                        self.quit_requested = true;
+                    }
+                },
+                Err(error) => {
+                    self.runtime_error = Some(error);
+                    self.quit_requested = true;
+                }
+            }
+        }
+        if self.gameplay_ready && self.interpreter.is_finished() {
             self.store_event_self_bank();
             if let Some(session) = &self.session {
-                let map_events = session.map_events();
+                let map_events: Vec<_> = session.map_events().iter()
+                    .filter(|event| {
+                        !self.event_actors.get(&event.event_id)
+                            .is_some_and(|state| state.departed)
+                    })
+                    .cloned()
+                    .collect();
+                let map_events = &map_events;
                 let variables = self.interpreter.variables.clone();
                 let banks = &self.event_self_banks;
                 let map = &self.map_context;
@@ -330,6 +2285,19 @@ impl AppState {
                 }
             }
         }
+        if self.save_selection.is_some() {
+            let new_press = self.input.press_edges() != self.ui_press_edges;
+            self.ui_press_edges = self.input.press_edges();
+            let key = if new_press { self.input.poll_key() } else { 0 };
+            self.step_save_selection(key, new_press);
+            if new_press {
+                self.input.consume_key();
+            }
+            self.frames += 1;
+            return crate::frame_host::LoopHost::default();
+        }
+        self.tick_routes();
+        self.control_hero();
         let active = !self.interpreter.is_finished();
         let new_press = self.input.press_edges() != self.ui_press_edges;
         self.ui_press_edges = self.input.press_edges();
@@ -365,20 +2333,93 @@ impl AppState {
             }
         }
         let mut host = crate::frame_host::LoopHost::from_input(&self.input);
+        host.banned_keys = self.banned_keys.clone();
+        host.movement_banned_keys = self.movement_banned_keys.clone();
+        host.text_input = self.text_input.clone();
+        host.collect_unsupported = self.collect_unsupported;
+        host.capture_revision = self.capture_revision;
         host.save_root=self.save_root.clone();
         host.current_map_event = self.active_map_event.as_ref().map(|context| context.1);
         if let Some(session) = &self.session {
             host.bounds = session.picture_bounds();
             host.deployment_root = Some(session.deployment_root().to_path_buf());
         }
+        host.picture_query_specs = self.picture_specs.clone();
+        host.move_finished = self.routes_idle();
+        self.fill_character_snapshot(&mut host);
         self.step(&[], &mut host);
         host.current_map_event = None;
-        if self.gameplay_ready && !self.quit_requested && host.error.is_none() {
+        let session_replaced = self.apply_save_requests(&mut host);
+        self.apply_chip_commands(&mut host);
+        if !session_replaced && self.save_selection.is_none()
+            && self.gameplay_ready && !self.quit_requested && host.error.is_none() {
             if let Err(error) = self.common_runners.tick(&mut self.interpreter, &mut host, 256) {
                 self.runtime_error = Some(error);
                 self.quit_requested = true;
             }
         }
+        self.apply_chip_commands(&mut host);
+        if !session_replaced && self.save_selection.is_none()
+            && self.gameplay_ready && !self.quit_requested && host.error.is_none() {
+            // Parallel map events drive presentation (map zoom, parallax
+            // pictures); without them maps render unframed.
+            let map = self.map_context.clone();
+            let events: Vec<crate::wolfformat::map::MapEvent> = self.session.as_ref()
+                .map(|session| {
+                    session.map_events().iter()
+                        .filter(|event| {
+                            !self.event_actors.get(&event.event_id)
+                                .is_some_and(|state| state.departed)
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            match self.map_runners.tick(&mut self.interpreter, &mut host, &map, &events, 256) {
+                Ok(Some((map_id, tx, ty))) => {
+                    if let Err(error) = self.apply_teleport(map_id, tx, ty) {
+                        self.runtime_error = Some(error);
+                        self.quit_requested = true;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.runtime_error = Some(error);
+                    self.quit_requested = true;
+                }
+            }
+            host.current_map_event = None;
+        }
+        self.reserved_common_events
+            .extend(self.common_runners.take_reserved());
+        self.reserved_common_events
+            .extend(self.map_runners.take_reserved());
+        if let Some(stopped) = host.stop_non_picture.take() {
+            self.stop_non_picture = stopped;
+            if let Some(session) = self.session.as_mut() {
+                session.set_stop_non_picture(stopped);
+            }
+        }
+        if let Some(enabled) = host.move_during_event.take() {
+            self.move_during_event = enabled;
+        }
+        self.pending_map_event_calls
+            .extend(host.map_event_calls.drain(..).map(|(id, _)| id));
+        self.apply_chip_commands(&mut host);
+        self.apply_save_requests(&mut host);
+        if let Some(session) = &mut self.session {
+            session.set_wolfx_state(
+                self.interpreter.wolfx_keys.clone(),
+                self.interpreter.strings.clone(),
+                self.interpreter.variables.clone(),
+            );
+        }
+        self.capture_revision = host.capture_revision;
+        self.queue_route_requests(&mut host);
+        self.apply_character_ops(&mut host);
+        self.apply_party_commands(&mut host);
+        host.sound_commands.append(&mut self.pending_route_sounds);
+        self.tick_pattern_effects(&mut host);
         // Audio failures (missing file, unsupported codec, no device) are
         // logged and skipped: a silent track must never end the game.
         for command in &host.sound_commands {
@@ -386,7 +2427,7 @@ impl AppState {
                 eprintln!("wolf audio: {error}");
             }
         }
-        #[cfg(not(test))]
+        #[cfg(all(not(test), not(feature = "headless")))]
         if let Some(mixer) = self.audio_mixer.as_mut() {
             mixer.tick();
         }
@@ -406,20 +2447,29 @@ impl AppState {
             session.set_shake(&self.map_shake);
         }
         for command in &host.screen_effect_commands {
-            self.screen_effects
-                .apply(command.command_type, &command.params, self.last_frame.as_ref());
+            let mask = if command.command_type == 160 {
+                self.resolve_transition_mask(&command.params)
+            } else {
+                None
+            };
+            self.screen_effects.apply(
+                command.command_type,
+                &command.params,
+                self.last_frame.as_ref(),
+                mask,
+            );
         }
         if self.screen_effects.is_animating() {
             self.screen_effects.tick();
         }
         self.no_target_routes = self.no_target_routes.saturating_add(host.no_target_routes);
-        if let Some(opacity) = host.hero_route_opacity {
-            if let Some(session) = self.session.as_mut() { session.set_hero_opacity(opacity); }
-        }
-        if let Some(speed) = host.hero_route_speed { self.hero_route_speed = speed; }
+        self.hero_route_speed = self.hero_actor.move_speed_setting.max(0) as u16;
         if self.interpreter.is_finished() { self.store_event_self_bank(); }
         if let Some(map) = self.session.as_ref().map(|session| session.map_name().to_string()) {
             self.set_map_context(&map);
+        }
+        if let Some(session) = self.session.as_ref() {
+            self.stop_non_picture = session.stop_non_picture();
         }
         if active {
             if let Some(session) = self.session.as_mut() {
@@ -436,8 +2486,11 @@ impl AppState {
         if !matches!(self.interpreter.blocking(), Some(crate::interpreter::Blocking::Choices(_))) {
             self.selected_choice = 0;
         }
+        self.banned_keys = host.banned_keys.clone();
+        self.movement_banned_keys = host.movement_banned_keys.clone();
+        self.text_input = host.text_input.clone();
         if host.key_consumed { self.input.consume_key(); }
-        host.pictures_changed = !host.pictures.is_empty();
+        host.pictures_changed = host.pictures_changed || !host.pictures.is_empty();
         for operation in host.picture_ops.drain(..) {
             match operation {
                 crate::frame_host::PictureOp::Erase(from,to) => {
@@ -447,6 +2500,7 @@ impl AppState {
                         }
                     }
                     self.picture_specs.retain(|picture| !(from..=to).contains(&picture.slot));
+                    self.picture_pattern_effects.retain(|slot, _| !(from..=to).contains(slot));
                     host.pictures_changed=true;
                 }
                 crate::frame_host::PictureOp::ResetEffects(from,to) => {
@@ -471,16 +2525,131 @@ impl AppState {
                         let from = (*a).min(*b);
                         let to = (*a).max(*b);
                         if self.picture_specs.iter().any(|picture| (from..=to).contains(&picture.slot)) {
-                            let kind=command.params.first().copied().unwrap_or(-1);
-                            if matches!(kind,80|96) && command.params.len()==7 {
-                                if let Some(session)=self.session.as_mut() {
-                                    for picture in &self.picture_specs {
-                                        if (from..=to).contains(&picture.slot) {
-                                            session.start_colour_pulse(picture.slot,[command.params[4],command.params[5],command.params[6]],command.params[1],kind==96);
+                            // Types: 0 flash, 1 colour correction add,
+                            // 2 draw shift, 3 shake, 4 zoom about a centre,
+                            // 5/6 flicker, 7 auto zoom, 8/9/10 pattern
+                            // switch once/loop/round-trip, 11 clear all.
+                            let kind = (command.params.first().copied().unwrap_or(0) >> 4) & 15;
+                            let duration = command.params.get(1).copied().unwrap_or(0);
+                            let value = |index: usize| command.params.get(index).copied().unwrap_or(0);
+                            let slots: Vec<i32> = self.picture_specs.iter()
+                                .map(|picture| picture.slot)
+                                .filter(|slot| (from..=to).contains(slot))
+                                .collect();
+                            match kind {
+                                0 => {
+                                    if let Some(session) = self.session.as_mut() {
+                                        for slot in &slots {
+                                            session.start_picture_flash(*slot, [value(4), value(5), value(6)], duration);
                                         }
                                     }
-                                } else if host.error.is_none() {host.error=Some("picture effect requires render session".into());}
-                            } else if host.error.is_none() { host.error = Some(format!("unimplemented picture effect params={:?}", command.params)); }
+                                }
+                                1 => {
+                                    for picture in &mut self.picture_specs {
+                                        if (from..=to).contains(&picture.slot) {
+                                            picture.colour = (
+                                                (picture.colour.0 + value(4)).clamp(0, 200),
+                                                (picture.colour.1 + value(5)).clamp(0, 200),
+                                                (picture.colour.2 + value(6)).clamp(0, 200),
+                                            );
+                                        }
+                                    }
+                                    host.pictures_changed = true;
+                                }
+                                2 => {
+                                    for picture in &mut self.picture_specs {
+                                        if (from..=to).contains(&picture.slot) {
+                                            picture.shift_x = value(4);
+                                            picture.shift_y = value(5);
+                                        }
+                                    }
+                                    host.pictures_changed = true;
+                                }
+                                3 => {
+                                    if let Some(session) = self.session.as_mut() {
+                                        for slot in &slots {
+                                            session.start_picture_shake(*slot, duration, value(4), value(5));
+                                        }
+                                    }
+                                }
+                                4 => {
+                                    let (cx, cy, rate) = if command.params.len() >= 7 {
+                                        (value(4), value(5), value(6))
+                                    } else {
+                                        (0, 0, value(4))
+                                    };
+                                    if rate > 0 {
+                                        for picture in &mut self.picture_specs {
+                                            if (from..=to).contains(&picture.slot) {
+                                                let old = picture.zoom_x.max(1);
+                                                picture.x = cx + (picture.x - cx) * rate / old;
+                                                picture.y = cy + (picture.y - cy) * rate / old;
+                                                picture.zoom_x = rate;
+                                                picture.zoom_y = rate;
+                                            }
+                                        }
+                                        host.pictures_changed = true;
+                                    }
+                                }
+                                5 | 6 if command.params.len() == 7 => {
+                                    if let Some(session) = self.session.as_mut() {
+                                        for slot in &slots {
+                                            session.start_colour_pulse(*slot, [value(4), value(5), value(6)], duration, kind == 6);
+                                        }
+                                    } else if host.error.is_none() {
+                                        host.error = Some("picture effect requires render session".into());
+                                    }
+                                }
+                                7 => {
+                                    if let Some(session) = self.session.as_mut() {
+                                        for slot in &slots {
+                                            session.start_picture_auto_zoom(*slot, value(4), value(5), duration);
+                                        }
+                                    }
+                                }
+                                8 | 9 | 10 if command.params.len() >= 7 => {
+                                    for picture in &self.picture_specs {
+                                        if (from..=to).contains(&picture.slot) {
+                                            let start = (value(4) - 1).max(0);
+                                            let end = (value(5) - 1).max(start);
+                                            let frames = duration.max(1);
+                                            let same = self.picture_pattern_effects.get(&picture.slot)
+                                                .is_some_and(|e| e.start == start && e.end == end
+                                                    && e.duration == frames
+                                                    && e.round_trip == (kind == 10)
+                                                    && e.once == (kind == 8));
+                                            if !same {
+                                                self.picture_pattern_effects.insert(picture.slot, PatternEffect {
+                                                    start, end, current: start, timer: 0,
+                                                    duration: frames, round_trip: kind == 10,
+                                                    direction: 1, once: kind == 8,
+                                                    restore: picture.pattern,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                11 => {
+                                    if let Some(session) = self.session.as_mut() {
+                                        for slot in &slots {
+                                            session.clear_picture_effects(*slot);
+                                        }
+                                    }
+                                    self.picture_pattern_effects.retain(|slot, _| !(from..=to).contains(slot));
+                                    for picture in &mut self.picture_specs {
+                                        if (from..=to).contains(&picture.slot) {
+                                            picture.shift_x = 0;
+                                            picture.shift_y = 0;
+                                        }
+                                    }
+                                    host.pictures_changed = true;
+                                }
+                                _ => {
+                                    if host.error.is_none() {
+                                        host.error = Some(format!("unimplemented picture effect params={:?}", command.params));
+                                    }
+                                }
+                            }
                         } else { self.empty_picture_effects += 1; }
                     } else if host.error.is_none() { host.error = Some("picture effect is missing slot range".into()); }
                 }
@@ -491,19 +2660,25 @@ impl AppState {
             host.pictures = self.picture_specs.clone();
         }
         if self.gameplay_ready {
-            for (id,opacity) in &host.event_route_opacities {
-                if self.session.as_ref().is_some_and(|session|session.map_events().iter().any(|event|event.event_id==*id)) {
-                    self.event_opacities.insert(*id,*opacity);
-                } else if host.error.is_none() {host.error=Some(format!("map event route target {id} not found"));}
+            if let Some(map) = self.session.as_ref()
+                .map(|session| session.map_name().to_string())
+            {
+                self.set_map_context(&map);
             }
+            self.sample_follower_trail();
             if let Err(error)=self.refresh_native_events() {if host.error.is_none() {host.error=Some(error);}}
         }
-        for operation in &host.scroll_locks {
-            let result=self.session.as_mut().ok_or("camera lock requires render session".to_string())
-                .and_then(|session|session.set_camera_lock(*operation));
+        for scroll in &host.scroll_commands {
+            let result=self.session.as_mut().ok_or("scroll requires render session".to_string())
+                .and_then(|session|session.apply_scroll(scroll.op, scroll.x, scroll.y, scroll.pixel_units));
             if let Err(error)=result {if host.error.is_none() {host.error=Some(error);}}
         }
         self.empty_auto_inputs+=host.empty_auto_inputs;
+        for operation in &host.unsupported_ops {
+            if !self.unsupported_ops.contains(operation) {
+                self.unsupported_ops.push(operation.clone());
+            }
+        }
         if let Some(error) = &host.error {
             self.runtime_error = Some(error.clone());
             self.quit_requested = true;
@@ -511,37 +2686,955 @@ impl AppState {
         host
     }
 
-    fn refresh_native_events(&mut self)->Result<(),String> {
-        let Some(session)=self.session.as_mut() else {return Err("native events require render session".into());};
-        let mut specs=Vec::new();
-        for event in session.map_events() {
-            let page=event.active_page(&mut |raw| {
-                use crate::interpreter::refs::{decode_variable_ref,is_self_var_key};
-                let key=decode_variable_ref(raw);
-                if is_self_var_key(key) {
-                    if self.active_map_event.as_ref().is_some_and(|context|context.0==self.map_context && context.1==event.event_id) {self.interpreter.variables.get(&key).copied().unwrap_or(0)}
-                    else {self.event_self_banks.get(&(self.map_context.clone(),event.event_id)).and_then(|bank|bank.numbers.get(&key)).copied().unwrap_or(0)}
-                } else {self.interpreter.variables.get(&key).copied().unwrap_or(0)}
-            })?;
-            if let Some((_,page))=page {
-                if !page.graphic_file.is_empty() {
-                    specs.push((page.graphic_file.clone(),event.x,event.y,u32::from(page.graphic_row),u32::from(page.graphic_col),
-                        i32::from(self.event_opacities.get(&event.event_id).copied().unwrap_or(page.graphic_opacity))));
+    fn event_variable_value(&self, event_id: i32, raw: i32) -> i32 {
+        use crate::interpreter::refs::{decode_variable_ref, is_self_var_key};
+        let key = decode_variable_ref(raw);
+        if is_self_var_key(key) {
+            if self.active_map_event.as_ref().is_some_and(|context| {
+                context.0 == self.map_context && context.1 == event_id
+            }) {
+                self.interpreter.variables.get(&key).copied().unwrap_or(0)
+            } else {
+                self.event_self_banks
+                    .get(&(self.map_context.clone(), event_id))
+                    .and_then(|bank| bank.numbers.get(&key))
+                    .copied()
+                    .unwrap_or(0)
+            }
+        } else {
+            self.interpreter.variables.get(&key).copied().unwrap_or(0)
+        }
+    }
+
+    fn current_map_id(&self, map_name: &str) -> i32 {
+        // System database type 0 maps ids to map files; numbered file
+        // names are the fallback when no database entry matches.
+        if let Some(type0) = self
+            .interpreter
+            .database()
+            .and_then(|db| db.bank(crate::interpreter::database::Kind::System))
+            .and_then(|bank| bank.type_at(0))
+        {
+            if type0.is_string_field(0) {
+                for id in 0..type0.entries.len() {
+                    let file = type0.read_string(id, 0).replace('\\', "/");
+                    let stem = file.rsplit('/').next().unwrap_or(&file);
+                    let stem = stem.strip_suffix(".mps").unwrap_or(stem).trim();
+                    if stem.eq_ignore_ascii_case(map_name) {
+                        return id as i32;
+                    }
                 }
             }
         }
-        if self.native_event_specs!=specs {
-            session.set_events(&specs)?;
-            self.native_event_specs=specs;
+        let digits: String = map_name
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if digits.is_empty() {
+            -1
+        } else {
+            digits.parse().unwrap_or(-1)
+        }
+    }
+
+    /// Fills the host snapshots 124 queries and 290 effects read:
+    /// hero/event pixel positions, active pages and the tile grids.
+    fn fill_character_snapshot(&mut self, host: &mut crate::frame_host::LoopHost) {
+        use crate::frame_host::{CharacterSnapshot, MapSnapshot};
+        if self.session.is_none() { return; }
+        let (map_name, tile, width, height, screen, origin, patterns, hero_moving, map_events) = {
+            let session = self.session.as_ref().unwrap();
+            (
+                session.map_name().to_string(),
+                session.tile_size(),
+                session.map_size().0,
+                session.map_size().1,
+                session.screen_size(),
+                session.screen_pos(0, 0),
+                session.chara_patterns(),
+                session.hero_is_moving(),
+                session.map_events().to_vec(),
+            )
+        };
+        host.map_id = self.current_map_id(&map_name);
+
+        let cache_hit = self
+            .map_snapshot_cache
+            .as_ref()
+            .is_some_and(|(name, _)| name == &map_name);
+        if !cache_hit {
+            let session = self.session.as_ref().unwrap();
+            let cells = (width.max(0) * height.max(0)) as usize;
+            let mut layer_tags = vec![Vec::with_capacity(cells); 3];
+            let mut layer_chips = vec![Vec::with_capacity(cells); 3];
+            let mut upper_tags = Vec::with_capacity(cells);
+            let mut upper_chips = Vec::with_capacity(cells);
+            let mut passable = Vec::with_capacity(cells);
+            for y in 0..height {
+                for x in 0..width {
+                    for layer in 0..3 {
+                        layer_tags[layer].push(session.tile_tag_at(layer, x, y));
+                        let raw = session.chip_at(layer, x, y);
+                        let clear = raw <= 0
+                            || (100_000..200_000).contains(&raw);
+                        layer_chips[layer].push(if clear {
+                            0
+                        } else {
+                            crate::game_session::chip_number(raw)
+                        });
+                    }
+                    upper_tags.push(session.uppermost_tile_tag(x, y));
+                    upper_chips.push(session.uppermost_chip(x, y));
+                    passable.push(session.tile_passable(x, y));
+                }
+            }
+            self.map_snapshot_cache = Some((
+                map_name.clone(),
+                MapSnapshot {
+                    tile_size: tile,
+                    width,
+                    height,
+                    camera: (-origin.0, -origin.1),
+                    screen,
+                    layer_tags: std::sync::Arc::new(layer_tags),
+                    upper_tags: std::sync::Arc::new(upper_tags),
+                    layer_chips: std::sync::Arc::new(layer_chips),
+                    upper_chips: std::sync::Arc::new(upper_chips),
+                    passable: std::sync::Arc::new(passable),
+                    event_at: std::collections::HashMap::new(),
+                },
+            ));
+        }
+
+        self.sync_hero_actor_from_session();
+        self.sync_event_pages();
+        host.characters.insert(
+            -2,
+            CharacterSnapshot {
+                pixel_x: self.hero_actor.pixel_x.round() as i32,
+                pixel_y: self.hero_actor.pixel_y.round() as i32,
+                direction: self.hero_actor.facing.numpad(),
+                opacity: self.hero_actor.opacity.clamp(0, 255),
+                moving: self.hero_actor.moving || hero_moving,
+                active_page: 0,
+                run_condition: 0,
+                range_x: 0,
+                range_y: 0,
+                pattern: self.hero_actor.draw_column(patterns) as i32,
+            },
+        );
+        for (index, follower) in self.follower_actors.iter().enumerate() {
+            host.characters.insert(
+                -3 - index as i32,
+                CharacterSnapshot {
+                    pixel_x: follower.pixel_x.round() as i32,
+                    pixel_y: follower.pixel_y.round() as i32,
+                    direction: follower.facing.numpad(),
+                    opacity: follower.opacity.clamp(0, 255),
+                    moving: follower.moving,
+                    active_page: 0,
+                    run_condition: 0,
+                    range_x: 0,
+                    range_y: 0,
+                    pattern: follower.draw_column(patterns) as i32,
+                },
+            );
+        }
+
+        let mut events: Vec<_> = map_events.iter().collect();
+        events.sort_by_key(|event| event.event_id);
+        let mut event_at = std::collections::HashMap::new();
+        for event in events {
+            let state = self.event_actors.get(&event.event_id);
+            if state.is_some_and(|state| state.departed) {
+                continue;
+            }
+            let (pixel_x, pixel_y) = state
+                .map(|state| {
+                    (
+                        state.actor.pixel_x.round() as i32,
+                        state.actor.pixel_y.round() as i32,
+                    )
+                })
+                .unwrap_or((event.x * tile, event.y * tile));
+            event_at
+                .entry((pixel_x.div_euclid(tile), pixel_y.div_euclid(tile)))
+                .or_insert(event.event_id);
+            let page = event
+                .active_page(&mut |raw| self.event_variable_value(event.event_id, raw))
+                .ok()
+                .flatten();
+            let (active_page, run_condition, range_x, range_y) = match page {
+                Some((index, page)) => (
+                    index as i32 + 1,
+                    page.trigger_condition,
+                    i32::from(page.range_extension_x),
+                    i32::from(page.range_extension_y),
+                ),
+                None => (0, 0, 0, 0),
+            };
+            host.characters.insert(
+                event.event_id,
+                CharacterSnapshot {
+                    pixel_x,
+                    pixel_y,
+                    direction: state.map_or(2, |state| state.actor.facing.numpad()),
+                    opacity: state.map_or(255, |state| state.actor.opacity.clamp(0, 255)),
+                    moving: state.is_some_and(|state| state.actor.moving),
+                    active_page,
+                    run_condition,
+                    range_x,
+                    range_y,
+                    pattern: state.map_or(0, |state| {
+                        state.actor.draw_column(patterns) as i32
+                    }),
+                },
+            );
+        }
+
+        if let Some((_, snapshot)) = &self.map_snapshot_cache {
+            let mut snapshot = snapshot.clone();
+            snapshot.tile_size = tile;
+            snapshot.camera = (-origin.0, -origin.1);
+            snapshot.screen = screen;
+            snapshot.event_at = event_at;
+            host.map_snapshot = Some(snapshot);
+        }
+    }
+
+    fn record_unsupported(&self, host: &mut crate::frame_host::LoopHost, operation: String) {
+        if host.collect_unsupported {
+            if !host.unsupported_ops.contains(&operation) {
+                host.unsupported_ops.push(operation);
+            }
+        } else if host.error.is_none() {
+            host.error = Some(format!("native host does not implement {operation}"));
+        }
+    }
+
+    /// Applies queued 240/241/242 chip commands to the session. A
+    /// tileset switch (241) changes tile tags/passability, so the
+    /// cached 124 grids are dropped and rebuilt next frame.
+    fn apply_chip_commands(&mut self, host: &mut crate::frame_host::LoopHost) {
+        for command in std::mem::take(&mut host.chip_commands) {
+            let params: Vec<i32> = command
+                .params
+                .iter()
+                .map(|raw| {
+                    if *raw >= 1_000_000 {
+                        let key = crate::interpreter::refs::decode_variable_ref(*raw);
+                        self.interpreter.variables.get(&key).copied().unwrap_or(0)
+                    } else {
+                        *raw
+                    }
+                })
+                .collect();
+            if let Some(session) = self.session.as_mut() {
+                if let Err(error) = session.apply_chip_change(command.command_type, &params) {
+                    self.record_unsupported(host, error);
+                }
+            }
+            self.map_snapshot_cache = None;
+        }
+    }
+
+    /// Applies the frame's 290 character effects and 130 event moves.
+    fn apply_character_ops(&mut self, host: &mut crate::frame_host::LoopHost) {
+        use crate::frame_host::CharacterOp;
+        self.ensure_event_actors();
+        for operation in std::mem::take(&mut host.character_ops) {
+            match operation {
+                CharacterOp::Shift { target: -2, dx, dy } => {
+                    if let Some(session) = self.session.as_mut() {
+                        // Hero shifts respect tile passability, so a
+                        // scripted gravity velocity rests on the ground
+                        // instead of sinking through it. Event shifts
+                        // below stay unclamped: scripts move them freely.
+                        let tile = session.tile_size().max(1);
+                        let (mut px, mut py) = session.hero_pixel_pos();
+                        if dx != 0 {
+                            let dest_tile = (px + dx).div_euclid(tile);
+                            if dest_tile == px.div_euclid(tile)
+                                || session.walkable(dest_tile, py.div_euclid(tile), dx.signum(), 0)
+                            {
+                                px += dx;
+                            }
+                        }
+                        if dy != 0 {
+                            let dest_tile = (py + dy).div_euclid(tile);
+                            if dest_tile == py.div_euclid(tile)
+                                || session.walkable(px.div_euclid(tile), dest_tile, 0, dy.signum())
+                            {
+                                py += dy;
+                            }
+                        }
+                        session.set_hero_pixel_pos(px, py);
+                        if dx < 0 {
+                            session.set_hero_row(1);
+                        } else if dx > 0 {
+                            session.set_hero_row(2);
+                        }
+                    }
+                    self.sync_hero_actor_from_session();
+                }
+                CharacterOp::Shift { target, dx, dy } if (-7..=-3).contains(&target) => {
+                    let index = (-target - 3) as usize;
+                    if let Some(follower) = self.follower_actors.get_mut(index) {
+                        follower.pixel_x += dx as f32;
+                        follower.pixel_y += dy as f32;
+                        follower.moving = dx != 0 || dy != 0;
+                        if dx < 0 {
+                            follower.facing = crate::move_route::Direction::Left;
+                        } else if dx > 0 {
+                            follower.facing = crate::move_route::Direction::Right;
+                        } else if dy < 0 {
+                            follower.facing = crate::move_route::Direction::Up;
+                        } else if dy > 0 {
+                            follower.facing = crate::move_route::Direction::Down;
+                        }
+                        self.follower_detached[index] = true;
+                    }
+                }
+                CharacterOp::Shift { target, .. } if target < 0 => {
+                    // Followers sit on the hero trail; a pixel shift has
+                    // no independent position to move.
+                }
+                CharacterOp::Shift { target, dx, dy } => {
+                    match self.event_actors.get_mut(&target) {
+                        Some(state) if !state.departed => {
+                            state.actor.pixel_x += dx as f32;
+                            state.actor.pixel_y += dy as f32;
+                            state.actor.moving = dx != 0 || dy != 0;
+                            if dx < 0 {
+                                state.actor.facing = crate::move_route::Direction::Left;
+                            } else if dx > 0 {
+                                state.actor.facing = crate::move_route::Direction::Right;
+                            } else if dy < 0 {
+                                state.actor.facing = crate::move_route::Direction::Up;
+                            } else if dy > 0 {
+                                state.actor.facing = crate::move_route::Direction::Down;
+                            }
+                            self.sync_event_legacy(target);
+                        }
+                        _ => self.record_unsupported(
+                            host,
+                            format!("character shift target {target} not on map"),
+                        ),
+                    }
+                }
+                CharacterOp::Opacity { target: -2, value } => {
+                    self.hero_actor.opacity = value.clamp(0, 255);
+                    if let Some(session) = self.session.as_mut() {
+                        session.set_hero_opacity(value.clamp(0, 255) as u8);
+                    }
+                }
+                CharacterOp::Opacity { target, value } if (-7..=-3).contains(&target) => {
+                    if let Some(follower) =
+                        self.follower_actors.get_mut((-target - 3) as usize)
+                    {
+                        follower.opacity = value.clamp(0, 255);
+                    }
+                }
+                CharacterOp::Opacity { target, value } => {
+                    match self.event_actors.get_mut(&target) {
+                        Some(state) if !state.departed => {
+                            state.actor.opacity = value.clamp(0, 255);
+                            self.sync_event_legacy(target);
+                        }
+                        _ => self.record_unsupported(
+                            host,
+                            format!("character opacity target {target} not on map"),
+                        ),
+                    }
+                }
+                CharacterOp::Shake { target, duration, dx, dy } => {
+                    let frames = if duration > 0 { duration } else { 10 };
+                    self.character_shakes.insert(target, (frames, dx, dy));
+                }
+                CharacterOp::Toggle { target, kind, value, rgb, duration } => {
+                    self.character_toggles.insert((target, kind), value);
+                    if kind == 2 || kind == 3 {
+                        if rgb == [0; 3] || duration <= 0 {
+                            self.character_flickers.remove(&(target, kind));
+                        } else {
+                            self.character_flickers.insert((target, kind), (rgb, duration));
+                        }
+                    }
+                }
+                CharacterOp::Flash { target, duration, rgb } => {
+                    let frames = if duration > 0 { duration } else { 6 };
+                    self.character_flashes.insert(target, (frames, frames, rgb));
+                }
+                CharacterOp::Teleport { target: -2, pixel_x, pixel_y } => {
+                    if let Some(session) = self.session.as_mut() {
+                        session.set_hero_pixel_pos(pixel_x, pixel_y);
+                    }
+                    self.hero_actor.pixel_x = pixel_x as f32;
+                    self.hero_actor.pixel_y = pixel_y as f32;
+                    self.hero_actor.route = None;
+                    self.hero_actor.moving = false;
+                    self.reset_follower_trail();
+                }
+                CharacterOp::Teleport { target, pixel_x, pixel_y }
+                    if (-7..=-3).contains(&target) =>
+                {
+                    let index = (-target - 3) as usize;
+                    if let Some(follower) = self.follower_actors.get_mut(index) {
+                        follower.pixel_x = pixel_x as f32;
+                        follower.pixel_y = pixel_y as f32;
+                        follower.route = None;
+                        follower.moving = false;
+                        self.follower_detached[index] = true;
+                    }
+                }
+                CharacterOp::Teleport { target, pixel_x, pixel_y } => {
+                    let tile = self.session.as_ref().map_or(40, |session| session.tile_size());
+                    match self.event_actors.get_mut(&target) {
+                        Some(state) => {
+                            state.actor.pixel_x = pixel_x as f32;
+                            state.actor.pixel_y = pixel_y as f32;
+                            state.actor.route = None;
+                            state.actor.moving = false;
+                            state.departed = false;
+                            let saved = state.actor.clone();
+                            self.parked_events
+                                .entry(self.map_context.clone())
+                                .or_default()
+                                .insert(
+                                    target,
+                                    (
+                                        pixel_x.div_euclid(tile),
+                                        pixel_y.div_euclid(tile),
+                                        saved,
+                                    ),
+                                );
+                            self.sync_event_legacy(target);
+                        }
+                        None => self.record_unsupported(
+                            host,
+                            format!("event teleport target {target} not on map"),
+                        ),
+                    }
+                }
+                CharacterOp::CrossMapTeleport {
+                    target,
+                    map_id,
+                    tile_x,
+                    tile_y,
+                } => {
+                    let key = self
+                        .map_name_for_id(map_id)
+                        .unwrap_or_else(|| format!("map:{map_id}"));
+                    if key == self.map_context
+                        || map_id == self.current_map_id(&self.map_context.clone())
+                    {
+                        let tile = self.session.as_ref()
+                            .map_or(40, |session| session.tile_size());
+                        if let Some(state) = self.event_actors.get_mut(&target) {
+                            state.actor.pixel_x = (tile_x * tile) as f32;
+                            state.actor.pixel_y = (tile_y * tile) as f32;
+                            state.actor.route = None;
+                            state.actor.moving = false;
+                            state.departed = false;
+                            self.sync_event_legacy(target);
+                        }
+                        continue;
+                    }
+                    match self.event_actors.get_mut(&target) {
+                        Some(state) => {
+                            let mut saved = state.actor.clone();
+                            saved.route = None;
+                            saved.moving = false;
+                            self.parked_events
+                                .entry(key)
+                                .or_default()
+                                .insert(target, (tile_x, tile_y, saved));
+                            state.actor.route = None;
+                            state.actor.moving = false;
+                            state.departed = true;
+                            self.event_positions.remove(&target);
+                            self.event_directions.remove(&target);
+                            self.event_opacities.remove(&target);
+                        }
+                        None => self.record_unsupported(
+                            host,
+                            format!("event teleport target {target} not on map"),
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_party_visibility(&mut self) {
+        let visible = !self.party_transparent
+            && self.party_members.first().is_some_and(|member| {
+                member.as_ref().is_some_and(|name| !name.trim().is_empty())
+            });
+        self.party_hero_visible = visible;
+        if let Some(session) = self.session.as_mut() {
+            session.set_hero_visible(visible);
+        }
+    }
+
+    fn set_party_hero_graphic(
+        &mut self,
+        host: &mut crate::frame_host::LoopHost,
+        graphic: Option<String>,
+    ) {
+        if self.party_members.is_empty() {
+            self.party_members.push(None);
+        }
+        self.party_members[0] = graphic.clone().filter(|name| !name.trim().is_empty());
+        self.hero_graphic_name = self.party_members[0].clone();
+        match self.hero_graphic_name.clone() {
+            Some(name) => {
+                // A route graphic override stays on top until it is cleared;
+                // the party graphic is what it falls back to.
+                if self.hero_actor.graphic_file.is_none() {
+                    let result = self.session.as_mut()
+                        .map(|session| session.set_hero_graphic(&name));
+                    match result {
+                        Some(Ok(())) => self.applied_hero_graphic = Some(name),
+                        Some(Err(error)) => self.record_unsupported(host, error),
+                        None => {}
+                    }
+                }
+            }
+            None => {
+                self.applied_hero_graphic = None;
+            }
+        }
+        self.sync_party_visibility();
+    }
+
+    /// Applies 270 party commands. Member 1 is the leader; members 2..6
+    /// are the route targets -3..-7 and draw as followers while following
+    /// is on. The member index and the graphic may both be variable
+    /// references: party-init common events loop over members with the
+    /// index in a CSelf slot and the walk graphic in a CSelf string slot.
+    fn apply_party_commands(&mut self, host: &mut crate::frame_host::LoopHost) {
+        for command in std::mem::take(&mut host.party_commands) {
+            let options = command.params.first().copied().unwrap_or(0);
+            let operation = options & 0x0F;
+            let special = (options >> 4) & 0x0F;
+            let member_raw = command.params.get(1).copied().unwrap_or(0);
+            let member = if member_raw >= 1_000_000 {
+                let key = crate::interpreter::refs::decode_variable_ref(member_raw);
+                self.interpreter.variables.get(&key).copied().unwrap_or(0)
+            } else {
+                member_raw
+            };
+            let graphic = if options & 0x100 != 0 {
+                command.params.get(2).map(|raw| {
+                    // A normal variable holds the string-variable index
+                    // that names the graphic; CSelf and string variables
+                    // name it directly.
+                    let key = if (2_000_000..=2_999_999).contains(raw) {
+                        let index_key =
+                            crate::interpreter::refs::decode_variable_ref(*raw);
+                        self.interpreter
+                            .variables
+                            .get(&index_key)
+                            .copied()
+                            .unwrap_or(0)
+                    } else {
+                        crate::interpreter::refs::decode_string_ref(*raw)
+                    };
+                    self.interpreter.strings.get(&key).cloned().unwrap_or_default()
+                })
+            } else {
+                command.strings.first().cloned()
+            };
+            let graphic = graphic.filter(|name| !name.trim().is_empty());
+            match operation {
+                // Remove member.
+                0 => {
+                    if member <= 1 {
+                        self.set_party_hero_graphic(host, None);
+                    } else if (2..=6).contains(&member) {
+                        let index = (member - 1) as usize;
+                        if index < self.party_members.len() {
+                            self.party_members.remove(index);
+                        }
+                    }
+                }
+                // Insert at the front.
+                1 => {
+                    self.party_members.insert(0, graphic);
+                    self.party_members.truncate(6);
+                    let leader = self.party_members.first().cloned().flatten();
+                    self.set_party_hero_graphic(host, leader);
+                }
+                // Replace / add member.
+                2 => {
+                    if member <= 1 {
+                        self.set_party_hero_graphic(host, graphic);
+                    } else if (2..=6).contains(&member) {
+                        let index = (member - 1) as usize;
+                        while self.party_members.len() <= index {
+                            self.party_members.push(None);
+                        }
+                        self.party_members[index] = graphic;
+                    } else {
+                        self.record_unsupported(
+                            host,
+                            format!("party member {member} params={:?}", command.params),
+                        );
+                    }
+                }
+                // Remove by graphic name.
+                3 => {
+                    if let Some(name) = graphic {
+                        if self.hero_graphic_name.as_deref() == Some(name.as_str()) {
+                            self.set_party_hero_graphic(host, None);
+                        }
+                        self.party_members.retain(|member| {
+                            member.as_deref() != Some(name.as_str())
+                        });
+                        if self.party_members.is_empty() {
+                            self.party_members.push(None);
+                        }
+                        let leader = self.party_members.first().cloned().flatten();
+                        self.hero_graphic_name = leader;
+                        self.sync_party_visibility();
+                    }
+                }
+                4 => match special {
+                    // Push member to front.
+                    0 => {
+                        if (2..=6).contains(&member) {
+                            let index = (member - 1) as usize;
+                            if index < self.party_members.len() {
+                                let moved = self.party_members.remove(index);
+                                self.party_members.insert(0, moved);
+                                let leader =
+                                    self.party_members.first().cloned().flatten();
+                                self.set_party_hero_graphic(host, leader);
+                            }
+                        }
+                    }
+                    // Erase all members.
+                    1 => {
+                        self.party_members = vec![None];
+                        self.set_party_hero_graphic(host, None);
+                    }
+                    // Warp party to hero.
+                    2 => self.reset_follower_trail(),
+                    // Synchro on/off.
+                    3 => self.party_synchro = true,
+                    4 => self.party_synchro = false,
+                    // Transparency on/off.
+                    5 => {
+                        self.party_transparent = true;
+                        self.sync_party_visibility();
+                    }
+                    6 => {
+                        self.party_transparent = false;
+                        self.sync_party_visibility();
+                    }
+                    // Save / load members.
+                    7 => {
+                        self.saved_party_members = Some(self.party_members.clone());
+                        self.saved_party_transparent = self.party_transparent;
+                        self.saved_party_following = self.party_following;
+                        self.saved_party_graphic = Some(self.hero_graphic_name.clone());
+                        self.saved_party_visible = self.party_hero_visible;
+                    }
+                    8 => {
+                        if let Some(saved) = self.saved_party_members.clone() {
+                            self.party_members = saved;
+                            self.party_transparent = self.saved_party_transparent;
+                            self.party_following = self.saved_party_following;
+                            let leader = self.party_members.first().cloned().flatten();
+                            self.set_party_hero_graphic(host, leader);
+                        } else if let Some(saved) = self.saved_party_graphic.clone() {
+                            self.set_party_hero_graphic(host, saved);
+                        }
+                        }
+                    // Following on/off.
+                    9 => {
+                        self.party_following = true;
+                        self.reset_follower_trail();
+                    }
+                    10 => self.party_following = false,
+                    _ => self.record_unsupported(
+                        host,
+                        format!("party special {special} params={:?}", command.params),
+                    ),
+                },
+                _ => self.record_unsupported(
+                    host,
+                    format!("party command params={:?}", command.params),
+                ),
+            }
+        }
+    }
+
+    /// Advances 290 picture pattern-switch effects one frame.
+    fn tick_pattern_effects(&mut self, host: &mut crate::frame_host::LoopHost) {
+        let slots: Vec<i32> = self.picture_pattern_effects.keys().copied().collect();
+        let mut finished: Vec<i32> = Vec::new();
+        for slot in slots {
+            // StopNonPic freezes background (negative) picture layers;
+            // only pictures numbered 0 and above keep animating.
+            if self.stop_non_picture && slot < 0 {
+                continue;
+            }
+            let Some(picture) = self.picture_specs.iter_mut().find(|p| p.slot == slot) else {
+                self.picture_pattern_effects.remove(&slot);
+                continue;
+            };
+            let effect = self.picture_pattern_effects.get_mut(&slot).unwrap();
+            if picture.pattern != effect.current {
+                picture.pattern = effect.current;
+                host.pictures_changed = true;
+            }
+            effect.timer += 1;
+            if effect.timer < effect.duration.max(1) {
+                continue;
+            }
+            effect.timer = 0;
+            if effect.end <= effect.start {
+                effect.current = effect.start;
+                continue;
+            }
+            effect.current += effect.direction;
+            if effect.once && effect.current > effect.end {
+                effect.current = effect.restore;
+                finished.push(slot);
+            } else if effect.current > effect.end {
+                if effect.round_trip {
+                    effect.direction = -1;
+                    effect.current = effect.end - 1;
+                } else {
+                    effect.current = effect.start;
+                }
+            } else if effect.current < effect.start {
+                effect.direction = 1;
+                effect.current = effect.start + 1;
+            }
+        }
+        for slot in finished {
+            self.picture_pattern_effects.remove(&slot);
+        }
+    }
+
+    /// Colour offset for a character target from flash/flicker effects.
+    fn character_colour_offset(&self, target: i32) -> [i32; 3] {
+        let mut offset = [0i32; 3];
+        if let Some((left, total, rgb)) = self.character_flashes.get(&target) {
+            let total = (*total).max(1);
+            for c in 0..3 {
+                offset[c] += (rgb[c] as f64 * 2.55 * *left as f64 / total as f64) as i32;
+            }
+        }
+        for kind in [2, 3] {
+            if let Some((rgb, duration)) = self.character_flickers.get(&(target, kind)) {
+                let duration = (*duration).max(1) as u64;
+                let phase = self.frames % (duration * 2);
+                let strength = if kind == 2 {
+                    if phase < duration { 1.0 } else { 0.0 }
+                } else {
+                    let p = self.frames % duration;
+                    1.0 - p as f64 / duration as f64
+                };
+                for c in 0..3 {
+                    offset[c] += (rgb[c] as f64 * 2.55 * strength) as i32;
+                }
+            }
+        }
+        offset
+    }
+
+    fn refresh_native_events(&mut self) -> Result<(), String> {
+        self.refresh_native_events_inner(true)
+    }
+
+    fn refresh_native_events_inner(&mut self, tick_effects: bool) -> Result<(), String> {
+        self.sync_event_pages();
+        let tile = self.session.as_ref().map(|session| session.tile_size()).unwrap_or(16);
+        let patterns = self.session.as_ref().map_or(3, |session| session.chara_patterns());
+        let mut specs = Vec::new();
+        let mut colour_offsets: Vec<[i32; 3]> = Vec::new();
+        let mut follower_colours: Vec<[i32; 3]> = Vec::new();
+        {
+            let Some(session) = self.session.as_ref() else {
+                return Err("native events require render session".into());
+            };
+            for event in session.map_events() {
+                let Some(state) = self.event_actors.get(&event.event_id) else {
+                    continue;
+                };
+                if state.departed {
+                    continue;
+                }
+                let page = state.page_index.and_then(|index| event.pages.get(index));
+                let Some(page) = page else { continue };
+                let graphic = match &state.actor.graphic_file {
+                    Some(file) => file.clone(),
+                    None => page.graphic_file.clone(),
+                };
+                if graphic.trim().is_empty() {
+                    continue;
+                }
+                let mut pixel_x = state.actor.pixel_x.round() as i32;
+                let mut pixel_y = state.actor.pixel_y.round() as i32;
+                if let Some((frames, dx, dy)) = self.character_shakes.get(&event.event_id) {
+                    let sign = if frames % 2 == 0 { 1 } else { -1 };
+                    pixel_x += dx * sign;
+                    pixel_y += dy * sign;
+                }
+                let mut opacity = state.actor.opacity.clamp(0, 255);
+                let flickering = [2, 3].iter().any(|kind| {
+                    self.character_toggles
+                        .get(&(event.event_id, *kind))
+                        .is_some_and(|value| *value != 0)
+                });
+                if flickering && self.frames % 2 == 0 {
+                    opacity = 0;
+                }
+                if self.character_flashes.contains_key(&event.event_id) {
+                    opacity = 255;
+                }
+                colour_offsets.push(self.character_colour_offset(event.event_id));
+                specs.push((
+                    graphic,
+                    pixel_x.div_euclid(tile),
+                    pixel_y.div_euclid(tile),
+                    state.actor.facing.row(),
+                    state.actor.draw_column(patterns),
+                    opacity,
+                    pixel_x,
+                    pixel_y,
+                    state.actor.above_hero,
+                ));
+            }
+        }
+
+        let mut follower_specs = Vec::new();
+        if self.party_following && !self.party_transparent {
+            for index in 0..self.follower_actors.len() {
+                let Some(member) = self.party_members.get(index + 1) else {
+                    continue;
+                };
+                let actor = &self.follower_actors[index];
+                let graphic = match &actor.graphic_file {
+                    Some(file) if !file.trim().is_empty() => Some(file.clone()),
+                    Some(_) => None,
+                    None => member.clone(),
+                };
+                let Some(graphic) = graphic.filter(|name| !name.trim().is_empty()) else {
+                    continue;
+                };
+                let target = -3 - index as i32;
+                let mut pixel_x = actor.pixel_x.round() as i32;
+                let mut pixel_y = actor.pixel_y.round() as i32;
+                if let Some((frames, dx, dy)) = self.character_shakes.get(&target) {
+                    let sign = if frames % 2 == 0 { 1 } else { -1 };
+                    pixel_x += dx * sign;
+                    pixel_y += dy * sign;
+                }
+                let mut opacity = actor.opacity.clamp(0, 255);
+                let flickering = [2, 3].iter().any(|kind| {
+                    self.character_toggles
+                        .get(&(target, *kind))
+                        .is_some_and(|value| *value != 0)
+                });
+                if flickering && self.frames % 2 == 0 {
+                    opacity = 0;
+                }
+                if self.character_flashes.contains_key(&target) {
+                    opacity = 255;
+                }
+                follower_colours.push(self.character_colour_offset(target));
+                follower_specs.push((
+                    graphic,
+                    crate::game_session::FollowerSprite {
+                        pixel_x,
+                        pixel_y,
+                        row: actor.facing.row(),
+                        col: if self.party_synchro {
+                            self.hero_actor.draw_column(patterns)
+                        } else {
+                            actor.draw_column(patterns)
+                        },
+                        opacity,
+                        above_hero: actor.above_hero,
+                    },
+                ));
+            }
+        }
+
+        if tick_effects {
+            self.character_shakes.retain(|_, shake| {
+                shake.0 -= 1;
+                shake.0 > 0
+            });
+            self.character_flashes.retain(|_, flash| {
+                flash.0 -= 1;
+                flash.0 > 0
+            });
+        }
+        // Colour offsets are index-parallel to the drawn event/follower
+        // specs above, so flash/flicker tints survive the route actors.
+        let hero_colour = self.character_colour_offset(-2);
+        if let Some(session) = self.session.as_mut() {
+            session.set_character_colour_offsets(hero_colour, colour_offsets, follower_colours);
+        }
+        if self.native_event_specs != specs {
+            let Some(session) = self.session.as_mut() else {
+                return Err("native events require render session".into());
+            };
+            session.set_events_px(&specs)?;
+            self.native_event_specs = specs;
+        }
+        if self.native_follower_specs != follower_specs {
+            let Some(session) = self.session.as_mut() else {
+                return Err("native events require render session".into());
+            };
+            session.set_followers(&follower_specs)?;
+            self.native_follower_specs = follower_specs;
         }
         Ok(())
     }
 
+    /// Live event pixel positions by event id, sorted, for tools.
+    pub fn event_pixel_positions(&self) -> Vec<(i32, (i32, i32))> {
+        let mut positions: Vec<_> = self
+            .event_actors
+            .iter()
+            .filter(|(_, state)| !state.departed)
+            .map(|(id, state)| {
+                (
+                    *id,
+                    (
+                        state.actor.pixel_x.round() as i32,
+                        state.actor.pixel_y.round() as i32,
+                    ),
+                )
+            })
+            .collect();
+        if positions.is_empty() {
+            positions = self
+                .event_positions
+                .iter()
+                .map(|(id, position)| (*id, *position))
+                .collect();
+        }
+        positions.sort_by_key(|(id, _)| *id);
+        positions
+    }
+
     pub fn gameplay_diagnostics(&self) -> String {
-        format!("frames={} map={:?} pc={} blocked={:?} finished={} pictures={:?}\n{}\nrecent foreground commands:\n{}",
+        format!("frames={} map={:?} pc={} blocked={:?} finished={} pictures={:?}\n{}\n{}\nrecent foreground commands:\n{}",
             self.frames,self.session.as_ref().map(|s|s.map_name()),self.interpreter.current_pc(),
             self.interpreter.blocking(),self.interpreter.is_finished(),self.picture_specs,
-            self.common_runners.diagnostics(),self.interpreter.recent_commands())
+            self.common_runners.diagnostics(),self.map_runners.diagnostics(),self.interpreter.recent_commands())
     }
 
     /// Advances the frame identity when the content changed.
@@ -573,6 +3666,30 @@ impl AppState {
             StepOutcome::Continue
         }
     }
+}
+
+/// Loads a transition mask image by its database file name. The name is
+/// Data-relative and usually carries its folder; bare names also probe
+/// the standard graphic folders.
+fn load_mask_image(root: &std::path::Path, file: &str) -> Option<Image> {
+    let cleaned = file.trim_start_matches('/');
+    let rel = cleaned.strip_prefix("Data/").unwrap_or(cleaned);
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    let candidates = [
+        format!("Data/{rel}"),
+        rel.to_string(),
+        format!("Data/SystemGraphic/{base}"),
+        format!("Data/Picture/{base}"),
+        format!("Data/SystemFile/{base}"),
+    ];
+    for candidate in candidates {
+        if let Some(bytes) = crate::deployment_files::read_file(root, &candidate) {
+            if let Ok(image) = crate::png::decode_any(&bytes) {
+                return Some(image);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -841,6 +3958,35 @@ mod tests {
     }
 
     #[test]
+    fn save_selection_pages_slots_and_marks_official() {
+        let slots = (1..=20)
+            .map(|slot| SaveSlotInfo {
+                slot,
+                occupied: slot == 15,
+                official: slot == 15,
+                label: "official (1,2)".into(),
+            })
+            .collect();
+        let mut selection = SaveSelection::new(slots);
+        selection.on_key(2);
+        selection.on_key(10);
+        assert_eq!(selection.lines().len(), 10);
+        assert!(selection.lines()[0].contains("11:"));
+        assert!(selection
+            .lines()
+            .iter()
+            .any(|line| line.contains("> 15: official (1,2) [official]")));
+        selection.on_key(4);
+        assert!(selection.lines()[0].contains("1:"));
+        selection.on_key(6);
+        assert!(selection.lines()[0].contains("11:"));
+        assert!(matches!(
+            selection.on_key(10),
+            SaveSelectionResult::Confirmed(SaveAction::Load, 15)
+        ));
+    }
+
+    #[test]
     fn stepping_runs_the_interpreter_and_counts_frames() {
         let mut s = state();
         let mut host = TestHost::default();
@@ -897,5 +4043,150 @@ mod tests {
     fn the_game_size_is_the_virtual_resolution() {
         let s = state();
         assert_eq!(s.game_size(), (1280, 960));
+    }
+
+    #[test]
+    fn follower_route_request_detaches_and_gates_move_wait() {
+        let mut s = state();
+        let mut host = crate::frame_host::LoopHost::default();
+        host.route_requests.push((
+            crate::move_route::RouteTarget::Follower(0),
+            crate::wolfformat::event_command::MoveRoute {
+                animation_frequency: 3,
+                move_speed: 3,
+                move_frequency: 3,
+                move_route_mode: 0,
+                behavior_options_raw: 3,
+                route_options_raw: 2,
+                steps: vec![crate::wolfformat::event_command::RouteStep {
+                    step_type: 2,
+                    args_u4: Vec::new(),
+                    args_u1: vec![0],
+                }],
+            },
+            None,
+        ));
+        s.queue_route_requests(&mut host);
+        assert!(s.follower_detached[0]);
+        assert!(s.follower_actors[0].route.is_some());
+        assert!(!s.routes_idle());
+    }
+
+    #[test]
+    fn cross_map_event_teleport_parks_and_departs() {
+        let mut s = state();
+        s.event_actors.insert(
+            3,
+            EventActorState {
+                actor: crate::move_route::ActorState::new(80.0, 40.0, 1, 4),
+                page_index: Some(0),
+                cooldown: 0,
+                custom_route_done: false,
+                departed: false,
+            },
+        );
+        let mut host = crate::frame_host::LoopHost::default();
+        host.character_ops.push(crate::frame_host::CharacterOp::CrossMapTeleport {
+            target: 3,
+            map_id: 7,
+            tile_x: 4,
+            tile_y: 5,
+        });
+        s.apply_character_ops(&mut host);
+        assert!(s.event_actors[&3].departed);
+        let parked = &s.parked_events["Map007"][&3];
+        assert_eq!((parked.0, parked.1), (4, 5));
+        assert!(s.event_pixel_positions().is_empty());
+    }
+
+    #[test]
+    fn reset_event_queues_clears_reserved_calls_and_freeze_state() {
+        let mut s = state();
+        s.reserved_common_events
+            .push_back(crate::interpreter::ReservedCommonEvent {
+                id: 1,
+                self_variables: std::collections::HashMap::new(),
+                self_strings: std::collections::HashMap::new(),
+                return_destination: None,
+                return_self_index: -1,
+            });
+        s.pending_map_event_calls.push_back(2);
+        s.stop_non_picture = true;
+        s.move_during_event = false;
+        s.reset_event_queues();
+        assert!(s.reserved_common_events.is_empty());
+        assert!(s.pending_map_event_calls.is_empty());
+        assert!(!s.stop_non_picture());
+        assert!(s.move_during_event());
+    }
+
+    #[test]
+    fn pattern_effects_freeze_on_negative_slots_under_stop_non_picture() {
+        let mut s = state();
+        for slot in [-1, 1] {
+            let mut spec = crate::picture::PictureSpec::new(
+                slot,
+                "sheet.png".to_string(),
+                0,
+                0,
+                0,
+            );
+            spec.pattern = 0;
+            s.picture_specs.push(spec);
+            s.picture_pattern_effects.insert(
+                slot,
+                PatternEffect {
+                    start: 0,
+                    end: 2,
+                    current: 0,
+                    direction: 1,
+                    duration: 1,
+                    timer: 0,
+                    round_trip: false,
+                    once: false,
+                    restore: 0,
+                },
+            );
+        }
+        s.stop_non_picture = true;
+        let mut host = crate::frame_host::LoopHost::default();
+        s.tick_pattern_effects(&mut host);
+        assert_eq!(s.picture_pattern_effects[&-1].current, 0);
+        assert_eq!(s.picture_pattern_effects[&1].current, 1);
+    }
+
+    #[test]
+    fn party_commands_keep_follower_members() {
+        let mut s = state();
+        s.party_members = vec![Some("leader.png".to_string())];
+        let command = |params: Vec<i32>, strings: Vec<String>| {
+            crate::wolfformat::event_command::EventCommand {
+                param_count: params.len() as u8 + 1,
+                command_type: 270,
+                params,
+                branch_depth: 0,
+                strings,
+                route: None,
+            }
+        };
+        let mut host = crate::frame_host::LoopHost::default();
+        host.party_commands.push(command(
+            vec![2, 2],
+            vec!["follower.png".to_string()],
+        ));
+        host.party_commands.push(command(vec![4 | (7 << 4), 0], Vec::new()));
+        host.party_commands.push(command(vec![0, 2], Vec::new()));
+        s.apply_party_commands(&mut host);
+        assert_eq!(s.party_members, vec![Some("leader.png".to_string())]);
+
+        host.party_commands.push(command(vec![4 | (8 << 4), 0], Vec::new()));
+        s.apply_party_commands(&mut host);
+        assert_eq!(
+            s.party_members,
+            vec![
+                Some("leader.png".to_string()),
+                Some("follower.png".to_string()),
+            ]
+        );
     }
 }

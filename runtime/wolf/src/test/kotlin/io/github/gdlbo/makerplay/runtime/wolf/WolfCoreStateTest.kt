@@ -44,6 +44,21 @@ class WolfCoreStateTest {
     }
 
     @Test
+    fun partyMemberAndGraphicFromSelfVariables() {
+        // Party-init common events loop over members: the member index
+        // sits in a CSelf slot and the walk graphic in a CSelf string slot.
+        val party = WolfPartyState(null)
+        assertTrue(
+            party.apply(
+                cmd(270, listOf(257, 1_600_010, 1_600_009)),
+                resolveMember = { ref -> if (ref == 1_600_010) 1 else -1 },
+            ) { ref -> if (ref == 1_600_009) "hero.png" else null },
+        )
+        assertEquals("hero.png", party.leaderGraphic())
+        assertTrue(party.heroVisible())
+    }
+
+    @Test
     fun partySpecialsTransparentSaveLoadFollowing() {
         val party = WolfPartyState("hero.png")
         party.apply(cmd(270, listOf(1, 1), listOf("a.png"))) { null }
@@ -64,6 +79,29 @@ class WolfCoreStateTest {
         assertFalse(party.following)
         party.apply(cmd(270, listOf(4 or (9 shl 4)))) { null }
         assertTrue(party.following)
+    }
+
+    @Test
+    fun followerGraphicsSkipLeaderAndBlanksAndHideWithParty() {
+        val party = WolfPartyState("hero.png")
+        party.apply(cmd(270, listOf(1, 1), listOf("a.png"))) { null }
+        party.apply(cmd(270, listOf(1, 2))) { null }
+        party.apply(cmd(270, listOf(1, 3), listOf("b.png"))) { null }
+        assertEquals(listOf("a.png", "b.png"), party.followerGraphics())
+        // Removing the leader promotes the next member; it stops trailing.
+        party.apply(cmd(270, listOf(0, 0))) { null }
+        assertEquals("a.png", party.leaderGraphic())
+        assertEquals(listOf("b.png"), party.followerGraphics())
+        // Following off and transparency both hide the trail.
+        party.apply(cmd(270, listOf(4 or (10 shl 4)))) { null }
+        assertEquals(emptyList<String>(), party.followerGraphics())
+        party.apply(cmd(270, listOf(4 or (9 shl 4)))) { null }
+        party.apply(cmd(270, listOf(4 or (5 shl 4)))) { null }
+        assertEquals(emptyList<String>(), party.followerGraphics())
+        // Warp-to-hero special is recognised for the host trail reset.
+        assertTrue(party.isWarpToHero(cmd(270, listOf(4 or (2 shl 4)))))
+        assertFalse(party.isWarpToHero(cmd(270, listOf(4 or (9 shl 4)))))
+        assertFalse(party.isWarpToHero(cmd(270, listOf(1, 1), listOf("c.png"))))
     }
 
     @Test
@@ -110,10 +148,19 @@ class WolfCoreStateTest {
         assertTrue(input.allBanned)
         input.applyBan(cmd(126, listOf(0)))
         assertFalse(input.allBanned)
-        // Basic form: address up+confirm (0x01|0x10), enable only confirm.
-        input.applyBan(cmd(126, listOf(0x11 or (0x10 shl 8))))
-        assertTrue(input.isBanned(WolfInputState.KEY_UP))
+        // Basic form: directions selected, mode 1 (movement NO, key OK),
+        // as Nasu's title issues (496): confirm polling stays alive.
+        input.applyBan(cmd(126, listOf(496)))
+        assertTrue(input.isMovementBanned(WolfInputState.KEY_UP))
+        assertTrue(input.isMovementBanned(WolfInputState.KEY_DOWN))
         assertFalse(input.isBanned(WolfInputState.KEY_CONFIRM))
+        assertFalse(input.isBanned(WolfInputState.KEY_UP))
+        // Mode 2 bans key polling too; mode 0 re-enables.
+        input.applyBan(cmd(126, listOf(0x01 or (2 shl 8))))
+        assertTrue(input.isBanned(WolfInputState.KEY_CONFIRM))
+        input.applyBan(cmd(126, listOf(0xF1)))
+        assertFalse(input.isBanned(WolfInputState.KEY_CONFIRM))
+        assertFalse(input.isMovementBanned(WolfInputState.KEY_UP))
         // Device form, keyboard key 10, disable (enabled byte != 0).
         input.applyBan(cmd(126, listOf((1 shl 24) or (1 shl 8), 10)))
         assertTrue(input.isBanned(WolfInputState.KEY_CONFIRM))
@@ -127,7 +174,7 @@ class WolfCoreStateTest {
     fun autoInputFormsAndExpiry() {
         val input = WolfInputState()
         // Basic mask: confirm bit.
-        input.applyAutoInput(cmd(125, listOf(0x10)))
+        input.applyAutoInput(cmd(125, listOf(0x01)))
         assertEquals(WolfInputState.KEY_CONFIRM, input.autoKey)
         input.tickAuto()
         assertEquals(WolfInputState.KEY_CONFIRM, input.autoKey)
@@ -168,6 +215,36 @@ class WolfCoreStateTest {
         ui.onKey(WolfInputState.KEY_CANCEL)
         assertEquals(WolfSaveLoadUi.Mode.CHOOSE_ACTION, ui.mode)
         assertEquals(WolfSaveLoadUi.Result.Cancelled, ui.onKey(WolfInputState.KEY_CANCEL))
+    }
+
+    @Test
+    fun saveLoadUiPagesSlotsAndMarksOfficial() {
+        val slots = (1..20).map { slot ->
+            WolfSaveSlotInfo(
+                slot = slot,
+                occupied = slot == 15,
+                mapPath = "Data/MapData/town.mps",
+                tileX = 1,
+                tileY = 2,
+                official = slot == 15,
+            )
+        }
+        val ui = WolfSaveLoadUi(slots)
+        ui.onKey(WolfInputState.KEY_DOWN)
+        ui.onKey(WolfInputState.KEY_CONFIRM)
+        // Load starts on the first occupied slot, on its page.
+        assertEquals(10, ui.lines().size)
+        assertTrue(ui.lines().first().contains("11:"))
+        assertTrue(ui.lines().any { it.contains("> 15: town (1,2) [official]") })
+        ui.onKey(WolfInputState.KEY_LEFT)
+        assertTrue(ui.lines().first().contains("1:"))
+        ui.onKey(WolfInputState.KEY_RIGHT)
+        assertTrue(ui.lines().first().contains("11:"))
+        val result = ui.onKey(WolfInputState.KEY_CONFIRM)
+        assertEquals(
+            WolfSaveLoadUi.Result.Confirmed(WolfSaveLoadUi.Action.LOAD, 15),
+            result,
+        )
     }
 
     @Test

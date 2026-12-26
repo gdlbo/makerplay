@@ -6,8 +6,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.geometry.Offset
@@ -17,10 +20,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -47,6 +48,8 @@ import io.github.gdlbo.makerplay.runtime.api.WolfNativeBridge
 import io.github.gdlbo.makerplay.wolfformat.EventCommand
 import io.github.gdlbo.makerplay.wolfformat.GameDataSource
 import io.github.gdlbo.makerplay.wolfformat.GameDat
+import io.github.gdlbo.makerplay.wolfformat.InitialMap
+import io.github.gdlbo.makerplay.wolfformat.LooseGamePaths
 import io.github.gdlbo.makerplay.wolfformat.WolfFormatException
 import io.github.gdlbo.makerplay.input.GameAction
 import io.github.gdlbo.makerplay.wolfformat.CommonEventDat
@@ -453,8 +456,41 @@ class WolfRuntimeBackend(
                             "video error slot=${failed.slot} ${failed.identity} " +
                                 "what=$what extra=$extra",
                         )
+                        // The audio track may still decode in Rust even
+                        // when the picture codec is missing (OGV/Theora).
+                        uiState.videoErrorHandler?.invoke(failed)
                         if (uiState.video?.generation == failed.generation) {
                             uiState.video = null
+                        }
+                    },
+                )
+            }
+            uiState.textInput?.let { request ->
+                var text by remember(request) { mutableStateOf(request.current) }
+                AlertDialog(
+                    onDismissRequest = { request.submit(request.current) },
+                    title = { Text("Name") },
+                    text = {
+                        OutlinedTextField(
+                            value = text,
+                            onValueChange = { value ->
+                                text = if (request.maxLength > 0) {
+                                    value.take(request.maxLength)
+                                } else {
+                                    value
+                                }
+                            },
+                            singleLine = true,
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { request.submit(text) }) {
+                            Text("OK")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { request.submit(request.current) }) {
+                            Text("Cancel")
                         }
                     },
                 )
@@ -505,15 +541,21 @@ class WolfRuntimeBackend(
         heroRow: Int,
         heroCol: Int,
         heroOpacity: Int,
+        heroColourOffset: Triple<Int, Int, Int> = Triple(0, 0, 0),
+        heroAboveHero: Boolean = false,
         tickCount: Long,
         cameraExtra: Pair<Int, Int>,
+        cameraLock: Pair<Int?, Int?> = null to null,
         eventStates: List<WolfGameEngine.EventState>,
+        followers: List<WolfSceneLoader.FollowerSprite> = emptyList(),
         pictures: List<WolfPictureState.Picture>,
         message: String?,
         choices: List<String>,
         selectedChoice: Int,
         width: Int,
         height: Int,
+        mapZoom: WolfSceneLoader.MapZoom = WolfSceneLoader.MapZoom.IDENTITY,
+        charaPatterns: Int = 3,
     ): WolfSceneLoader.StaticFrame? {
         val jni = nativeBridge as? WolfNativeJni ?: return null
         if (!jni.isAvailable) return null
@@ -527,12 +569,25 @@ class WolfRuntimeBackend(
         val spec = buildString {
             append("map=").append(mapName).append('\n')
             append("tick=").append(tickCount).append('\n')
-            // hero=<tileX>,<tileY>,<pixelX>,<pixelY>,<row>,<col>,<opacity>
+            // hero=<tileX>,<tileY>,<pixelX>,<pixelY>,<row>,<col>,<opacity>,<above>|<r,g,b>
             append("hero=").append(hero.tileX).append(',').append(hero.tileY)
                 .append(',').append(heroPixelX).append(',').append(heroPixelY)
                 .append(',').append(heroRow).append(',').append(heroCol)
-                .append(',').append(heroOpacity).append('\n')
+                .append(',').append(heroOpacity)
+                .append(',').append(if (heroAboveHero) 1 else 0).append('|')
+                .append(heroColourOffset.first).append(',')
+                .append(heroColourOffset.second).append(',')
+                .append(heroColourOffset.third).append('\n')
             append("cam=").append(cameraExtra.first).append(',').append(cameraExtra.second).append('\n')
+            // camlock=<x>,<y>: absolute locked camera axes, empty follows.
+            append("camlock=")
+                .append(cameraLock.first?.toString() ?: "").append(',')
+                .append(cameraLock.second?.toString() ?: "").append('\n')
+            // mapzoom=<centerX>,<centerY>,<zoomPercent> (effect 290).
+            // The caller keeps zoomed frames on the Kotlin compositor.
+            append("mapzoom=").append(mapZoom.centerX).append(',')
+                .append(mapZoom.centerY).append(',')
+                .append(mapZoom.zoomPercent).append('\n')
             if (!message.isNullOrBlank()) {
                 append("msg=").append(message.replace('\n', ' ')).append('\n')
             }
@@ -549,33 +604,47 @@ class WolfRuntimeBackend(
                 val option = (picture.anchor shl 12) or (picture.blendMode shl 8)
                 val tail = buildString {
                     append('|').append(picture.opacity)
-                    append('|').append(picture.zoom)
-                    append('|').append(picture.zoomY)
+                    append('|').append(picture.drawZoomX)
+                    append('|').append(picture.drawZoomY)
                     append('|').append(picture.angleTenths)
-                    append('|').append(picture.colourR)
-                    append('|').append(picture.colourG)
-                    append('|').append(picture.colourB)
+                    append('|').append(picture.colourR + picture.effectColourR)
+                    append('|').append(picture.colourG + picture.effectColourG)
+                    append('|').append(picture.colourB + picture.effectColourB)
                     append('|').append(picture.displayType)
                 }
+                val shape = WolfPictureState.parseShape(picture.fileName)
                 if (picture.isText) {
-                    val fillW = picture.fillWidth
-                    val fillH = picture.fillHeight
-                    val generated = if (fillW != null && fillH != null) {
-                        "@fill:$fillW:$fillH:${picture.fillColor ?: 0xFF000000.toInt()}"
-                    } else {
-                        val text = WolfText.stripPresentationMarkup(picture.fileName)
-                        "@text:" + text.toByteArray(Charsets.UTF_8).joinToString("") {
-                            "%02x".format(it.toInt() and 0xFF)
+                    val generated = when {
+                        shape != null ->
+                            "@shape:$shape:${picture.fillWidth ?: 1}:${picture.fillHeight ?: 1}"
+                        WolfPictureState.isMapScreenshot(picture.fileName) ->
+                            "@map-screenshot:${picture.captureRevision}"
+                        WolfPictureState.isScreenshot(picture.fileName) ->
+                            "@screenshot:${picture.captureRevision}"
+                        else -> {
+                            val text = WolfText.stripPresentationMarkup(picture.fileName)
+                            "@text:" + text.toByteArray(Charsets.UTF_8).joinToString("") {
+                                "%02x".format(it.toInt() and 0xFF)
+                            }
                         }
                     }
                     append("pic=").append(picture.slot).append('|').append(generated).append('|')
-                        .append(picture.x).append('|').append(picture.y).append('|')
-                        .append(option).append("|1|1|0").append(tail).append('\n')
+                        .append(picture.drawX).append('|').append(picture.drawY).append('|')
+                        .append(option).append('|')
+                        .append(picture.divisionWidth).append('|')
+                        .append(picture.divisionHeight).append('|')
+                        .append(picture.pattern).append(tail).append('\n')
                 } else if (picture.fileName.isNotBlank()) {
+                    val name = if (picture.cutLeft >= 0) {
+                        "@cut:${picture.cutLeft}:${picture.cutTop}:" +
+                            "${picture.cutRight}:${picture.cutBottom}:${picture.fileName}"
+                    } else {
+                        picture.fileName
+                    }
                     append("pic=").append(picture.slot).append('|')
-                        .append(picture.fileName).append('|')
-                        .append(picture.x).append('|')
-                        .append(picture.y).append('|')
+                        .append(name).append('|')
+                        .append(picture.drawX).append('|')
+                        .append(picture.drawY).append('|')
                         .append(option).append('|')
                         .append(picture.divisionWidth).append('|').append(picture.divisionHeight).append('|')
                         .append(picture.pattern).append(tail).append('\n')
@@ -583,28 +652,62 @@ class WolfRuntimeBackend(
             }
             eventStates.forEach { state ->
                 val page = state.page
-                if (page.graphicFile.isNotBlank()) {
+                val graphicFile = state.graphicFile ?: page.graphicFile
+                if (graphicFile.isNotBlank()) {
                     val row = when (state.facing) {
                         WolfGameEngine.Direction.DOWN -> 0
                         WolfGameEngine.Direction.LEFT -> 1
                         WolfGameEngine.Direction.RIGHT -> 2
                         WolfGameEngine.Direction.UP -> 3
                     }
-                    val col = if (state.moving) {
-                        intArrayOf(1, 0, 1, 2)[((state.walkFrames / 6) % 4).toInt()]
-                    } else {
-                        page.graphicCol
+                    val col = when {
+                        state.moving && state.moveAnimation ->
+                            WolfSceneLoader.charaWalkColumn(charaPatterns, state.walkFrames)
+                        !state.moving && state.idleAnimation ->
+                            WolfSceneLoader.charaWalkColumn(charaPatterns, state.walkFrames)
+                        else -> state.patternColumn ?: page.graphicCol
                     }
-                    // ev=<file>|<tileX>|<tileY>|<row>|<col>|<opacity>|<pixelX>|<pixelY>
-                    append("ev=").append(page.graphicFile).append('|')
+                    // ev=<file>|<tileX>|<tileY>|<row>|<col>|<opacity>|<pixelX>|<pixelY>|<above>|<r,g,b>
+                    append("ev=").append(graphicFile).append('|')
                         .append(state.event.x).append('|')
                         .append(state.event.y).append('|')
                         .append(row).append('|')
                         .append(col).append('|')
                         .append(state.opacity).append('|')
                         .append(state.pixelX.toInt()).append('|')
-                        .append(state.pixelY.toInt()).append('\n')
+                        .append(state.pixelY.toInt()).append('|')
+                        .append(if (state.aboveHero) 1 else 0).append('|')
+                        .append(state.colourOffset.first).append(',')
+                        .append(state.colourOffset.second).append(',')
+                        .append(state.colourOffset.third).append('\n')
                 }
+            }
+            followers.forEach { follower ->
+                val row = when (follower.facing) {
+                    WolfGameEngine.Direction.DOWN -> 0
+                    WolfGameEngine.Direction.LEFT -> 1
+                    WolfGameEngine.Direction.RIGHT -> 2
+                    WolfGameEngine.Direction.UP -> 3
+                }
+                val col = when {
+                    follower.moving && follower.moveAnimation ->
+                        WolfSceneLoader.charaWalkColumn(charaPatterns, follower.walkFrames)
+                    !follower.moving && follower.idleAnimation ->
+                        WolfSceneLoader.charaWalkColumn(charaPatterns, follower.walkFrames)
+                    else -> follower.patternColumn ?:
+                        WolfSceneLoader.charaStandColumn(charaPatterns)
+                }
+                // fol=<file>|<pixelX>|<pixelY>|<row>|<col>|<opacity>|<above>|<r,g,b>
+                append("fol=").append(follower.graphic).append('|')
+                    .append(follower.pixelX.toInt()).append('|')
+                    .append(follower.pixelY.toInt()).append('|')
+                    .append(row).append('|')
+                    .append(col).append('|')
+                    .append(follower.opacity).append('|')
+                    .append(if (follower.aboveHero) 1 else 0).append('|')
+                    .append(follower.colourOffset.first).append(',')
+                    .append(follower.colourOffset.second).append(',')
+                    .append(follower.colourOffset.third).append('\n')
             }
         }
 
@@ -676,7 +779,9 @@ class WolfRuntimeBackend(
             latchedWolfKeyTtl.set(0)
             currentWolfKey.set(0)
             openDataSource(stored).use { source ->
-                val (initialPath, initialMap) = initialMapPath(source)
+                val initialStart = InitialMap.loadStart(source)
+                val initialPath = initialStart.candidate.path
+                val initialMap = initialStart.candidate.map
                 var mapPath = initialPath
                 val commonEvents = HashMap<Int, List<EventCommand>>()
                 val commonEventsByName = HashMap<String, List<EventCommand>>()
@@ -701,13 +806,14 @@ class WolfRuntimeBackend(
                 )
                 var interpreter: WolfInterpreter? = null
                 val parallelCommonInterpreters = HashMap<Int, WolfInterpreter>()
-                val parallelMapInterpreters = HashMap<Int, WolfInterpreter>()
-                // Which trigger owns [interpreter]; parallel pages must not hide the hero.
-                var activeTrigger: WolfGameEngine.Trigger? = null
-                var activeEventId: Int? = null
-                var choiceIndex = 0
-                var choiceArmed = false
-                var choicesOpenedAtMs = 0L
+                /** Auto-start common events already fired for this activation. */
+                val firedAutoCommonEvents = HashSet<Int>()
+                val reservedCommonEvents =
+                    ArrayDeque<WolfInterpreter.ReservedCommonEvent>()
+                val pendingMapEventCalls = ArrayDeque<Int>()
+                var stopNonPicture = false
+                var frozenBaseFrame: WolfSceneLoader.StaticFrame? = null
+
                 // Persisted machine state: saves snapshot the live interpreter,
                 // loads seed every subsequently created interpreter.
                 val machineVariables = HashMap<Int, Int>()
@@ -715,7 +821,48 @@ class WolfRuntimeBackend(
                 machineVariables[-1_000_116] = project.screenWidth
                 machineVariables[-1_000_117] = project.screenHeight
                 val machineStrings = HashMap<Int, String>()
-                val startTile = titleMenuStartTile(initialMap)
+                /** Run-condition test for auto/parallel common events. */
+                fun commonEventConditionMet(
+                    ce: io.github.gdlbo.makerplay.wolfformat.CommonEventDat.CommonEvent,
+                ): Boolean {
+                    val raw = ce.conditionVariableRaw
+                    val key = when (raw) {
+                        in 2_000_000..2_999_999 -> raw - 2_000_000
+                        in 9_000_000..9_999_999 -> -(raw - 9_000_000) - 1_000_000
+                        in 1_600_000..1_699_999 -> -1_000_000 - (raw - 1_600_000)
+                        else -> raw
+                    }
+                    val actual = if (raw in 1_600_000..1_699_999) {
+                        parallelCommonInterpreters[ce.id]?.variables?.get(key)
+                            ?: interpreter?.takeIf { it.currentCommonEventId() == ce.id }
+                                ?.variables?.get(key)
+                            ?: 0
+                    } else {
+                        interpreter?.variables?.get(key)
+                            ?: machineVariables[key] ?: 0
+                    }
+                    val expected = ce.conditionValue
+                    return when (ce.conditionOperator) {
+                        0 -> actual > expected
+                        1 -> actual >= expected
+                        2 -> actual == expected
+                        3 -> actual <= expected
+                        4 -> actual < expected
+                        5 -> actual != expected
+                        6 -> (actual and expected) == expected
+                        else -> false
+                    }
+                }
+                val parallelMapInterpreters = HashMap<Int, WolfInterpreter>()
+                // Which trigger owns [interpreter]; parallel pages must not hide the hero.
+                var activeTrigger: WolfGameEngine.Trigger? = null
+                var activeEventId: Int? = null
+                var choiceIndex = 0
+                var choiceArmed = false
+                var choicesOpenedAtMs = 0L
+                // The editor starting position outranks the title-menu
+                // guess when the boot map is the position map.
+                val startTile = initialStart.hero ?: titleMenuStartTile(initialMap)
                 val engine = WolfGameEngine(
                     project, map, tilesets,
                     initialX = startTile?.first ?: 0,
@@ -729,6 +876,14 @@ class WolfRuntimeBackend(
                 // cleared on map replace: fade-to-black, teleport, fade-in
                 // is the standard sequence and the tone must survive it.
                 val screenEffects = WolfScreenEffectState()
+                // Map zoom (effect 290, options word 2). Like the Rust
+                // MapTransform it survives teleports -- scripts that zoom
+                // a map re-apply or reset it themselves -- and resets when
+                // the session restarts (return to title, load).
+                val mapZoom = WolfSceneLoader.MapZoomState()
+                // Resolved transition masks by id, misses included: parallel
+                // events re-select the same transition every frame.
+                val transitionMasks = HashMap<Int, WolfScreenEffectState.MaskSource?>()
                 /** Last presented frame, captured by transition prepare (161). */
                 var lastPresentedFrame: WolfSceneLoader.StaticFrame? = null
                 /** Monotonic id per video show; a re-show restarts playback. */
@@ -741,6 +896,7 @@ class WolfRuntimeBackend(
                 var machineRandomState = 0
                 /** Screen-space bounds of the pictures drawn in the last frame. */
                 val pictureBounds = java.util.concurrent.ConcurrentHashMap<Int, android.graphics.Rect>()
+                engine.currentMapKey = mapPath
                 engine.onMapReplaced = {
                     pictures.clear()
                     ui.video = null
@@ -754,6 +910,53 @@ class WolfRuntimeBackend(
                 val savesRoot = File(stored.gameRoot, "MakerPlaySaves")
                 val saveManager = WolfGameSaveManager(savesRoot)
                 val audio = WolfAudioPlayer().also { activeAudio = it }
+                val soundPreloadCache = WolfSoundPreloadCache()
+                // A video MediaPlayer cannot decode (OGV/Theora on most
+                // devices) still has a Vorbis/Opus audio track the Rust
+                // decoders can play alone; the picture is dropped, the
+                // sound is not. Decoding runs off the main thread and a
+                // stale generation (erased or replaced meanwhile) is
+                // dropped instead of starting late.
+                ui.videoErrorHandler = { failed ->
+                    gameLoopScope.launch(Dispatchers.IO) {
+                        val wav = when {
+                            failed.file != null ->
+                                WolfArchiveNative.decodeAudioFileWav(failed.file.path)
+                            failed.bytes?.isNotEmpty() == true ->
+                                WolfArchiveNative.decodeAudioWav(
+                                    failed.bytes!!,
+                                    WolfAudioFiles.extensionOf(failed.identity),
+                                )
+                            else -> null
+                        }
+                        if (wav == null) {
+                            android.util.Log.w(
+                                "WolfRuntime",
+                                "video audio track undecodable slot=${failed.slot} " +
+                                    failed.identity,
+                            )
+                        } else if (ui.videoAudioGeneration == failed.generation) {
+                            android.util.Log.i(
+                                "WolfRuntime",
+                                "video playing audio only slot=${failed.slot} " +
+                                    failed.identity,
+                            )
+                            audio.playBytes(
+                                WolfSoundRequest(
+                                    channel = WolfAudioPlayer.VIDEO_AUDIO_CHANNEL,
+                                    resourceId = -1,
+                                    dataPath = failed.identity,
+                                    volumePercent = failed.volumePercent,
+                                    frequencyPercent = 100,
+                                    fadeFrames = 0,
+                                    looping = failed.loop,
+                                ),
+                                failed.identity,
+                                wav,
+                            )
+                        }
+                    }
+                }
                 // Load databases lazily: full user DB files are multi-megabyte
                 // and must not block the first rendered frames.
                 var database: WolfDatabase? = null
@@ -783,6 +986,15 @@ class WolfRuntimeBackend(
                     in 1_600_000..1_699_999 -> -1_000_000 - (raw - 1_600_000)
                     else -> raw
                 }
+                fun readStringRef(raw: Int): String {
+                    val key = decodeStringRef(raw)
+                    return interpreter?.strings?.get(key) ?: machineStrings[key] ?: ""
+                }
+                fun writeStringRef(raw: Int, value: String) {
+                    val key = decodeStringRef(raw)
+                    interpreter?.strings?.set(key, value)
+                    machineStrings[key] = value
+                }
                 fun readNumberRef(raw: Int): Int {
                     // Same read-side refs as the interpreter: 8M+X rolls
                     // random, 3M+X reads a string variable as a number.
@@ -811,16 +1023,92 @@ class WolfRuntimeBackend(
                     interpreter?.variables?.set(key, value)
                     machineVariables[key] = value
                 }
-                fun readStringRef(raw: Int): String {
-                    val key = decodeStringRef(raw)
-                    return interpreter?.strings?.get(key) ?: machineStrings[key] ?: ""
-                }
-                fun writeStringRef(raw: Int, value: String) {
-                    val key = decodeStringRef(raw)
-                    interpreter?.strings?.set(key, value)
-                    machineStrings[key] = value
-                }
                 var forceCompose = true
+                fun needsRustDecode(path: String): Boolean =
+                    WolfAudioFiles.extensionOf(path) in
+                        setOf("mid", "midi", "aiff", "aif", "ogv", "wma", "asf")
+
+                /**
+                 * Resolves a transition mask id through system database
+                 * type 11 (transition types): entry name plus its
+                 * registered image when one loads. Null for fade/reuse
+                 * ids and unresolvable entries; the effect state then
+                 * uses a crossfade or a procedural pattern.
+                 */
+                fun resolveTransitionMaskById(
+                    maskId: Int,
+                ): WolfScreenEffectState.MaskSource? {
+                    if (maskId < 0) return null
+                    if (transitionMasks.containsKey(maskId)) {
+                        return transitionMasks[maskId]
+                    }
+                    val resolved = runCatching {
+                        val type = ensureDatabase()
+                            .bank(WolfDatabase.Kind.SYSTEM)
+                            ?.typeAt(WolfScreenEffectState.TRANSITION_TYPE_INDEX)
+                            ?: return@runCatching null
+                        if (maskId !in type.entries.indices) return@runCatching null
+                        val entryName = type.entryNames.getOrElse(maskId) { "" }
+                        val file = if (type.isStringField(0)) {
+                            type.readString(maskId, 0).trim()
+                        } else {
+                            ""
+                        }
+                        val image = if (file.isEmpty()) {
+                            null
+                        } else {
+                            pictures.resolvePath(source, file)?.let { path ->
+                                WolfSceneLoader.decodeImageRgba(source, path)?.let {
+                                    WolfScreenEffectState.Snapshot(it.rgba, it.width, it.height)
+                                }
+                            }
+                        }
+                        WolfScreenEffectState.MaskSource(image, entryName)
+                    }.getOrNull()
+                    transitionMasks[maskId] = resolved
+                    return resolved
+                }
+
+                /** Restarts saved BGM/BGS at their positions; stops channels
+                 *  the save had silent so a load never keeps the old track. */
+                fun restoreLoopingAudio(saved: List<WolfSaveFormat.LoopingAudio>) {
+                    for (channel in 0..1) {
+                        if (saved.none { it.channel == channel }) {
+                            audio.stopChannel(channel, 0)
+                        }
+                    }
+                    for (track in saved) {
+                        if (track.channel !in 0..1 || track.path.isBlank()) continue
+                        val request = WolfSoundRequest(
+                            channel = track.channel,
+                            resourceId = -1,
+                            dataPath = track.path,
+                            volumePercent = track.volumePercent,
+                            frequencyPercent = track.frequencyPercent,
+                            fadeFrames = 0,
+                            looping = true,
+                        )
+                        val file = File(stored.gameRoot, track.path)
+                        if (file.isFile && !needsRustDecode(track.path)) {
+                            audio.play(request, file, track.positionMs)
+                        } else {
+                            val bytes = runCatching { source.read(track.path) }.getOrNull()
+                                ?.let { raw ->
+                                    if (needsRustDecode(track.path)) {
+                                        WolfArchiveNative.decodeAudioWav(
+                                            raw,
+                                            WolfAudioFiles.extensionOf(track.path),
+                                        )
+                                    } else {
+                                        raw
+                                    }
+                                }
+                            if (bytes != null) {
+                                audio.playBytes(request, track.path, bytes, track.positionMs)
+                            }
+                        }
+                    }
+                }
                 /** Full save snapshot including party/chip/input/random state. */
                 fun snapshotGameState(): WolfSaveFormat.GameState {
                     interpreter?.let {
@@ -853,6 +1141,31 @@ class WolfRuntimeBackend(
                             .flatMap { (cell, chip) -> listOf(cell.first, cell.second, cell.third, chip) },
                         bannedInputs = inputState.bannedSnapshot(),
                         randomState = machineRandomState,
+                        pictures = pictures.all(),
+                        toneRed = screenEffects.tone.red,
+                        toneGreen = screenEffects.tone.green,
+                        toneBlue = screenEffects.tone.blue,
+                        transitionMaskId = screenEffects.transitionConfig?.maskId ?: -1,
+                        transitionFrames = screenEffects.transitionConfig?.durationFrames ?: 0,
+                        transitionFlag = screenEffects.transitionConfig?.flag ?: false,
+                        partySavedMembers = party.savedSnapshot()?.map { it.orEmpty() },
+                        partySavedTransparent = party.savedTransparent(),
+                        partySavedFollowing = party.savedFollowing(),
+                        placement = engine.placementSnapshot(),
+                        database = ensureDatabase().snapshot(),
+                        loopingAudio = audio.loopingVoices().mapNotNull { voice ->
+                            val root = stored.gameRoot.canonicalPath
+                            val path = when {
+                                voice.identity.startsWith(root) ->
+                                    voice.identity.removePrefix(root).trimStart('/', '\\')
+                                voice.identity.contains("://") -> return@mapNotNull null
+                                else -> voice.identity
+                            }
+                            WolfSaveFormat.LoopingAudio(
+                                voice.channel, path, voice.volumePercent,
+                                voice.frequencyPercent, voice.positionMs,
+                            )
+                        },
                     )
                 }
                 /** Restores the core section of a save; call after replaceMap. */
@@ -891,7 +1204,29 @@ class WolfRuntimeBackend(
                         machineRandomState = state.randomState
                         interpreter?.randomState = state.randomState
                     }
+                    pictures.restoreAll(state.pictures)
+                    screenEffects.restoreTone(
+                        WolfScreenEffectState.Tone(
+                            state.toneRed, state.toneGreen, state.toneBlue,
+                        ),
+                        state.transitionMaskId.takeIf { it >= 0 }?.let {
+                            WolfScreenEffectState.TransitionConfig(
+                                it, state.transitionFrames, state.transitionFlag,
+                            )
+                        },
+                        state.transitionMaskId.takeIf { it >= 0 }
+                            ?.let { resolveTransitionMaskById(it) },
+                    )
+                    party.restoreSavedSnapshot(
+                        state.partySavedMembers?.map { it.ifBlank { null } },
+                        state.partySavedTransparent,
+                        state.partySavedFollowing,
+                    )
+                    engine.restorePlacement(state.placement)
+                    ensureDatabase().restoreSnapshot(state.database)
+                    restoreLoopingAudio(state.loopingAudio)
                 }
+
                 /** Stops the live event and parallel runners (load/title/end). */
                 fun stopAllRunners() {
                     interpreter?.stopRun()
@@ -899,9 +1234,53 @@ class WolfRuntimeBackend(
                     activeTrigger = null
                     parallelCommonInterpreters.clear()
                     parallelMapInterpreters.clear()
+                    firedAutoCommonEvents.clear()
+                    reservedCommonEvents.clear()
+                    pendingMapEventCalls.clear()
+                    stopNonPicture = false
+                    frozenBaseFrame = null
+                    engine.moveDuringEvent = true
                     ui.message = null
                     ui.choices = emptyList()
+                    ui.textInput = null
                 }
+                fun resolveMapPathForId(mapId: Int): String? {
+                    if (mapId < 0) return null
+                    val type = ensureDatabase()
+                        .bank(WolfDatabase.Kind.SYSTEM)?.typeAt(0)
+                    if (type != null && type.isStringField(0) &&
+                        mapId in type.entries.indices
+                    ) {
+                        val file = type.readString(mapId, 0).replace('\\', '/').trim()
+                        if (file.isNotEmpty()) {
+                            val stem = file.substringAfterLast('/')
+                            val candidates = listOf(
+                                if (file.startsWith("Data/", ignoreCase = true)) file
+                                else "Data/$file",
+                                "Data/MapData/$stem",
+                            ).distinct()
+                            candidates.firstOrNull {
+                                runCatching { source.has(it) }.getOrDefault(false)
+                            }?.let { return it }
+                        }
+                    }
+                    return resolveMapPath(source, mapId)
+                }
+                engine.routeVariableReader = { raw -> readNumberRef(raw) }
+                engine.routeVariableWriter = { raw, value -> writeNumberRef(raw, value) }
+                engine.routeGraphicResolver = { entry ->
+                    val type = ensureDatabase()
+                        .bank(WolfDatabase.Kind.SYSTEM)?.typeAt(8)
+                    if (type == null || entry !in type.entries.indices ||
+                        !type.isStringField(0)
+                    ) {
+                        null
+                    } else {
+                        type.readString(entry, 0).replace('\\', '/')
+                    }
+                }
+                var routeSoundHandler: (Int) -> Unit = {}
+                engine.routeSoundPlayer = { entry -> routeSoundHandler(entry) }
                 var composeJob: kotlinx.coroutines.Job? = null
                 var composeGeneration = 0
                 var lastAutosavePath: String? = null
@@ -914,6 +1293,11 @@ class WolfRuntimeBackend(
                         latchedWolfKeyTtl.set(0)
                         ui.message = text
                     }
+                    override fun onStringInput(
+                        maxLength: Int,
+                        current: String,
+                    ): String? = null
+
                     override fun onMessageClosed() {
                         ui.message = null
                         forceCompose = true
@@ -951,6 +1335,23 @@ class WolfRuntimeBackend(
                             database = database,
                         )
                     }
+                    override fun onStopNonPicture(stopped: Boolean) {
+                        if (stopped && !stopNonPicture) {
+                            stopNonPicture = true
+                            frozenBaseFrame = null
+                        } else if (!stopped && stopNonPicture) {
+                            stopNonPicture = false
+                            frozenBaseFrame = null
+                        }
+                        forceCompose = true
+                    }
+                    override fun onMoveDuringEvent(enabled: Boolean) {
+                        engine.moveDuringEvent = enabled
+                    }
+                    override fun onCallMapEvent(eventId: Int, reserve: Boolean): Boolean {
+                        pendingMapEventCalls.addLast(eventId)
+                        return true
+                    }
                     override fun onKeyPoll(): Int {
                         // Mouse buttons take precedence when pressed: WOLF's
                         // picture menus poll for codes 20/21/22 (see
@@ -987,6 +1388,80 @@ class WolfRuntimeBackend(
                         }
                         return found
                     }
+                    override fun onCharacterQuery(target: Int, field: Int): Int? =
+                        engine.characterField(target, field)
+
+                    override fun onPositionQuery(field: Int, x: Int, y: Int): Int? =
+                        engine.positionField(field, x, y)
+
+                    override fun onPictureQuery(slot: Int, field: Int): Int? {
+                        val picture = pictures.all().firstOrNull { it.slot == slot }
+                        val bounds = pictureBounds[slot]
+                        return when (field) {
+                            0 -> picture?.x ?: 0
+                            1 -> picture?.y ?: 0
+                            2 -> bounds?.width() ?: 0
+                            3 -> bounds?.height() ?: 0
+                            4 -> (picture?.pattern ?: -1) + 1
+                            5 -> picture?.opacity ?: 0
+                            6 -> picture?.angleTenths ?: 0
+                            7 -> picture?.zoom ?: 0
+                            8 -> picture?.zoomY ?: 0
+                            9 -> {
+                                val cursor = onPointerPosition()
+                                if (cursor != null && bounds?.contains(
+                                        cursor.first, cursor.second,
+                                    ) == true
+                                ) 1 else 0
+                            }
+                            10 -> if (picture != null) 1 else 0
+                            else -> null
+                        }
+                    }
+
+                    override fun onOtherQuery(field: Int): Int? = when (field) {
+                        0 -> {
+                            val name = mapPath.substringAfterLast('/')
+                                .removeSuffix(".mps")
+                            Regex("""^Map0*(\d+)$""", RegexOption.IGNORE_CASE)
+                                .find(name)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: -1
+                        }
+                        7 -> if (onKeyPoll() == POINTER_KEY_LEFT) 1 else 0
+                        8 -> if (onKeyPoll() == 21) 1 else 0
+                        9 -> if (onKeyPoll() == 22) 1 else 0
+                        10 -> 0
+                        14 -> engine.currentEventId ?: -1
+                        15 -> engine.mapSize().first
+                        16 -> engine.mapSize().second
+                        20 -> onPointerPosition()?.first ?: 0
+                        21 -> onPointerPosition()?.second ?: 0
+                        else -> null
+                    }
+
+                    override fun onKeyboardPoll(specific: Int?): Int {
+                        // Basic confirm/cancel/sub/directions map to the
+                        // keyboard codes scripts poll (Z/X/Shift/arrows);
+                        // automatic input counts the same way.
+                        val basic = when {
+                            inputState.autoKey != 0 -> inputState.autoKey
+                            latchedWolfKey.get() != 0 -> latchedWolfKey.get()
+                            else -> currentWolfKey.get()
+                        }
+                        val code = when (basic) {
+                            WolfInputState.KEY_CONFIRM -> 144
+                            WolfInputState.KEY_CANCEL -> 145
+                            WolfInputState.KEY_SHIFT -> 142
+                            WolfInputState.KEY_MENU -> 115
+                            WolfInputState.KEY_UP -> 300
+                            WolfInputState.KEY_DOWN -> 308
+                            WolfInputState.KEY_LEFT -> 303
+                            WolfInputState.KEY_RIGHT -> 305
+                            else -> 0
+                        }
+                        if (code == 0 || inputState.isBanned(basic)) return 0
+                        return if (specific == null || specific == code) code else 0
+                    }
+
                     override fun onKeyConsumed() {
                         android.util.Log.i("WolfRuntime", "key consumed")
                         latchedWolfKey.set(0)
@@ -1006,29 +1481,36 @@ class WolfRuntimeBackend(
                         }
                     }
                     override fun onTeleportTarget(mapId: Int, tileX: Int, tileY: Int, target: Int) {
-                        if (target != -2) {
-                            // Event target: move the NPC inside the current map.
-                            // Moving an event to another map is not supported;
-                            // never move the hero in its place.
-                            val eventId = if (target == -1) engine.currentEventId else target
-                            val destPath = resolveMapPath(source, mapId)
-                            if (eventId != null && eventId >= 0 &&
-                                (destPath == null || destPath == mapPath)
-                            ) {
-                                engine.teleportEvent(eventId, tileX, tileY)
-                                forceCompose = true
-                            } else {
-                                android.util.Log.i(
-                                    "WolfRuntime",
-                                    "teleport target=$target mapId=$mapId ignored (cross-map event move)",
+                        if (target != -1) {
+                            // Event target (-2 calling event, >= 0 event id).
+                            // A destination on another map parks the event
+                            // there; it must never move the hero instead.
+                            val eventId = if (target == -2) engine.currentEventId else target
+                            if (eventId == null || eventId < 0) return
+                            val destPath = resolveMapPathForId(mapId)
+                            when {
+                                mapId < 0 || destPath == mapPath ->
+                                    engine.teleportEvent(eventId, tileX, tileY)
+                                destPath != null ->
+                                    engine.teleportEventToMap(
+                                        eventId, destPath, tileX, tileY,
+                                    )
+                                else -> engine.teleportEventToMap(
+                                    eventId, "map:$mapId", tileX, tileY,
                                 )
                             }
+                            forceCompose = true
+                            return
+                        }
+                        if (mapId < 0) {
+                            engine.teleportHero(tileX, tileY)
+                            forceCompose = true
                             return
                         }
                         // WOLF applies a move-place immediately: the map and
                         // hero change at the teleport point, and the calling
                         // event continues on the new map (fade/inits run after).
-                        val target = resolveMapPath(source, mapId)
+                        val target = resolveMapPathForId(mapId)
                         val bytes = target?.let { runCatching { source.read(it) }.getOrNull() }
                         android.util.Log.i(
                             "WolfRuntime",
@@ -1044,7 +1526,7 @@ class WolfRuntimeBackend(
                             composeJob?.cancel()
                             composeJob = null
                             forceCompose = true
-                            engine.replaceMap(nextMap, tileX, tileY)
+                            engine.replaceMap(nextMap, tileX, tileY, target)
                         } else {
                             // Missing destination (common in partial deployments):
                             // drop overlays so the current map stays playable.
@@ -1075,23 +1557,37 @@ class WolfRuntimeBackend(
                                 onLoad(slot)
                                 return true
                             }
+                            // No MakerPlay snapshot: a shipped official
+                            // save is still a Continue target.
+                            for (official in 1..WolfSaveSelection.MAX_PROBE_SLOTS) {
+                                if (officialSaveName(official) != null &&
+                                    loadOfficialSlot(official)
+                                ) {
+                                    return true
+                                }
+                            }
                         }
                         // In game, 220 opens the host save/load selection.
                         // The loop pauses the event while it is open and
                         // renders it through the in-frame message path.
+                        val sysDat = runCatching {
+                            io.github.gdlbo.makerplay.wolfformat.DataBaseDat.parse(
+                                source.read("Data/BasicData/SysDatabase.dat"),
+                            )
+                        }.getOrNull()
                         val slots = (1..WolfSaveSelection.MAX_PROBE_SLOTS).map { slot ->
                             val state = runCatching { saveManager.load(slotSaveName(slot)) }
                                 .getOrNull()
-                            if (state == null) {
-                                WolfSaveSlotInfo(slot = slot, occupied = false)
-                            } else {
-                                WolfSaveSlotInfo(
+                            when {
+                                state != null -> WolfSaveSlotInfo(
                                     slot = slot,
                                     occupied = true,
                                     mapPath = state.mapPath,
                                     tileX = state.tileX,
                                     tileY = state.tileY,
                                 )
+                                else -> officialSlotInfo(slot, sysDat)
+                                    ?: WolfSaveSlotInfo(slot = slot, occupied = false)
                             }
                         }
                         saveLoadUi = WolfSaveLoadUi(slots)
@@ -1113,8 +1609,8 @@ class WolfRuntimeBackend(
                         if (runCatching { source.has(dataPath) }.getOrDefault(false)) return true
                         val root = stored.gameRoot
                         val dirs = listOf(
-                            File(root, "Data/Save"),
-                            File(root, "Save"),
+                            LooseGamePaths.resolve(root, "Data/Save") ?: File(root, "Data/Save"),
+                            LooseGamePaths.resolve(root, "Save") ?: File(root, "Save"),
                             File(root, "MakerPlaySaves"),
                         )
                         if (dirs.any { File(it, saveRel).isFile }) return true
@@ -1126,7 +1622,9 @@ class WolfRuntimeBackend(
                         // game - which is exactly what happened on device: a
                         // cold start after saving in Map119 resumed into
                         // Map114 (25,15) instead of the saved (16,20).
-                        return hasAnyMakerPlaySnapshot()
+                        return hasAnyMakerPlaySnapshot() ||
+                            (1..WolfSaveSelection.MAX_PROBE_SLOTS)
+                                .any { officialSaveName(it) != null }
                     }
 
                     /** True when at least one MakerPlay snapshot can be resumed. */
@@ -1139,9 +1637,11 @@ class WolfRuntimeBackend(
                         val saveRel = cleaned.removePrefix("Save/").removePrefix("Data/")
                         return runCatching {
                             if (!isSafeSaveRel(saveRel)) return@runCatching false
-                            val saveDir = File(stored.gameRoot, "Data/Save")
+                            val saveDir = LooseGamePaths.resolve(stored.gameRoot, "Data/Save")
+                                ?: File(stored.gameRoot, "Data/Save")
                             saveDir.mkdirs()
-                            val marker = File(saveDir, saveRel)
+                            val marker = LooseGamePaths.resolve(saveDir, saveRel)
+                                ?: File(saveDir, saveRel)
                             marker.parentFile?.mkdirs()
                             // Never overwrite a shipped official save.
                             if (!marker.exists()) marker.writeBytes(byteArrayOf(1))
@@ -1158,11 +1658,71 @@ class WolfRuntimeBackend(
                         }.getOrDefault(false)
                     }
 
+                    override fun onDeleteFile(name: String): Boolean {
+                        val cleaned = name.removePrefix("/").replace("\\", "/")
+                        val saveRel = cleaned.removePrefix("Save/").removePrefix("Data/")
+                            .removePrefix("Save/")
+                        if (!isSafeSaveRel(saveRel)) return false
+                        var deleted = false
+                        for (dir in listOf(
+                            LooseGamePaths.resolve(stored.gameRoot, "Data/Save")
+                                ?: File(stored.gameRoot, "Data/Save"),
+                            LooseGamePaths.resolve(stored.gameRoot, "Save")
+                                ?: File(stored.gameRoot, "Save"),
+                            File(stored.gameRoot, "MakerPlaySaves"),
+                        )) {
+                            val file = LooseGamePaths.resolve(dir, saveRel) ?: File(dir, saveRel)
+                            if (file.isFile && file.delete()) deleted = true
+                        }
+                        return deleted
+                    }
+
                     override fun onReadSaveNumber(name: String, field: Int): Int =
-                        WolfNamedSaveFields.read(stored.gameRoot, name, field)
+                        WolfNamedSaveFields.readOrNull(stored.gameRoot, name, field)
+                            ?: officialSaveField(name)?.normalVariables
+                                ?.get(field - 2_000_000)
+                            ?: 0
 
                     override fun onWriteSaveNumber(name: String, field: Int, value: Int): Boolean =
                         WolfNamedSaveFields.write(stored.gameRoot, name, field, value)
+
+                    override fun onReadSaveString(name: String, field: Int): String =
+                        WolfNamedSaveFields.readStringOrNull(stored.gameRoot, name, field)
+                            ?: officialSaveField(name)?.stringVariables
+                                ?.get(field - 3_000_000)
+                            .orEmpty()
+
+                    override fun onWriteSaveString(
+                        name: String,
+                        field: Int,
+                        value: String,
+                    ): Boolean =
+                        WolfNamedSaveFields.writeString(stored.gameRoot, name, field, value)
+
+                    /**
+                     * Shipped official save behind a named field, so unlock
+                     * flags a game ships in `Save/System.sav` read back
+                     * before MakerPlay has written its own record.
+                     */
+                    private fun officialSaveField(
+                        name: String,
+                    ): WolfOfficialSave.PartialSave? {
+                        val normalized = WolfNamedSaveFields.normalizeName(name)
+                            ?: return null
+                        val candidates = listOf(
+                            normalized,
+                            "Data/$normalized",
+                            normalized.removePrefix("Save/"),
+                        )
+                        val found = candidates.firstOrNull {
+                            runCatching { source.has(it) }.getOrDefault(false)
+                        } ?: return null
+                        return runCatching {
+                            WolfOfficialSave.parsePartial(
+                                WolfOfficialSave.decrypt(source.read(found)),
+                            )
+                        }.getOrNull()
+                    }
 
                     private fun isSafeSaveRel(rel: String): Boolean =
                         rel.isNotBlank() && rel.split('/').none {
@@ -1182,7 +1742,8 @@ class WolfRuntimeBackend(
                             // Mirror an existence marker into the game's Data/Save
                             // so its own load screen probes pass (AUTO{n}/Manual{n}).
                             runCatching {
-                                val saveDir = File(stored.gameRoot, "Data/Save")
+                                val saveDir = LooseGamePaths.resolve(stored.gameRoot, "Data/Save")
+                                    ?: File(stored.gameRoot, "Data/Save")
                                 saveDir.mkdirs()
                                 val name = when (slot) {
                                     0 -> "System.sav"
@@ -1207,6 +1768,7 @@ class WolfRuntimeBackend(
                             // that issued the load does not resume.
                             stopAllRunners()
                             saveLoadUi = null
+                            mapZoom.reset()
                             if (source.has(state.mapPath)) {
                                 map = MapFile.parse(source.read(state.mapPath))
                                 mapPath = state.mapPath
@@ -1216,7 +1778,7 @@ class WolfRuntimeBackend(
                                 composeGeneration++
                                 composeJob?.cancel()
                                 composeJob = null
-                                engine.replaceMap(map, state.tileX, state.tileY)
+                                engine.replaceMap(map, state.tileX, state.tileY, mapPath)
                             }
                             restoreCoreState(state)
                             forceCompose = true
@@ -1229,52 +1791,206 @@ class WolfRuntimeBackend(
                     private fun slotSaveName(slot: Int): String =
                         if (slot == 0) "slot-0" else "slot-$slot"
 
-                    /** Shipped `Save/SaveDataNN.sav` when no MakerPlay slot exists. */
-                    private fun loadOfficialSlot(slot: Int): Boolean {
-                        if (slot < 1) return false
-                        val saveName = "Save/SaveData%02d.sav".format(slot)
-                        if (!runCatching { source.has(saveName) }.getOrDefault(false)) return false
-                        return runCatching {
-                            val plain = WolfOfficialSave.decrypt(source.read(saveName))
-                            val sysDat = io.github.gdlbo.makerplay.wolfformat.DataBaseDat.parse(
-                                source.read("Data/BasicData/SysDatabase.dat"),
+                    /** First shipped official save file for [slot], if any. */
+                    private fun officialSaveName(slot: Int): String? =
+                        WolfOfficialSave.slotCandidates(slot).firstOrNull { name ->
+                            runCatching { source.has(name) }.getOrDefault(false)
+                        }
+
+                    /** Selection row for an official slot, from its header and map id. */
+                    private fun officialSlotInfo(
+                        slot: Int,
+                        sysDat: io.github.gdlbo.makerplay.wolfformat.DataBaseDat?,
+                    ): WolfSaveSlotInfo? {
+                        val name = officialSaveName(slot) ?: return null
+                        val parsed = runCatching {
+                            WolfOfficialSave.parsePartial(
+                                WolfOfficialSave.decrypt(source.read(name)),
                             )
-                            val state = WolfOfficialSave.officialSlotState(plain, sysDat)
+                        }.getOrNull() ?: return WolfSaveSlotInfo(
+                            slot = slot, occupied = true, official = true,
+                        )
+                        val mapPath = parsed.mapId?.let { mapId ->
+                            sysDat?.let { WolfOfficialSave.databaseMapPath(it, mapId) }
+                                ?: resolveMapPath(source, mapId)
+                        }.orEmpty()
+                        return WolfSaveSlotInfo(
+                            slot = slot,
+                            occupied = true,
+                            mapPath = mapPath,
+                            tileX = parsed.hero?.tileX ?: 0,
+                            tileY = parsed.hero?.tileY ?: 0,
+                            official = true,
+                        )
+                    }
+
+                    /**
+                     * Shipped official save when no MakerPlay slot exists.
+                     * Partial by design: every section the parser recovered
+                     * is applied, and a section that failed to parse does
+                     * not block the rest. Only a missing map or hero record
+                     * makes the load fail outright.
+                     */
+                    private fun loadOfficialSlot(slot: Int): Boolean {
+                        val saveName = officialSaveName(slot) ?: return false
+                        return runCatching {
+                            val parsed = WolfOfficialSave.parsePartial(
+                                WolfOfficialSave.decrypt(source.read(saveName)),
+                            )
+                            val hero = parsed.hero ?: return@runCatching false
+                            val mapId = parsed.mapId ?: return@runCatching false
+                            val sysDat = runCatching {
+                                io.github.gdlbo.makerplay.wolfformat.DataBaseDat.parse(
+                                    source.read("Data/BasicData/SysDatabase.dat"),
+                                )
+                            }.getOrNull()
+                            val path = sysDat
+                                ?.let { WolfOfficialSave.databaseMapPath(it, mapId) }
+                                ?.takeIf { runCatching { source.has(it) }.getOrDefault(false) }
+                                ?: resolveMapPath(source, mapId)
                                 ?: return@runCatching false
-                            if (!source.has(state.mapPath)) return@runCatching false
-                            val officialHeader = WolfOfficialSave.header(plain)
-                            if (officialHeader.version > WolfOfficialSave.HIGHEST_SUPPORTED_VERSION) {
-                                return@runCatching false
+                            val parsedMap = MapFile.parse(source.read(path))
+                            if (parsed.errors.isNotEmpty()) {
+                                android.util.Log.w(
+                                    "WolfRuntime",
+                                    "official save slot=$slot partial: ${parsed.errors}",
+                                )
                             }
-                            val parsedMap = MapFile.parse(source.read(state.mapPath))
-                            val savedPictures = WolfOfficialSave.part5Pictures(plain, officialHeader)
-                            val savedRows = WolfOfficialSave.userDatabaseRows(plain, officialHeader)
-                            database?.applySavedUserRows(savedRows)
-                            WolfOfficialSave.mergeNormalVariables(machineVariables, state.variables)
-                            interpreter?.variables?.let {
-                                WolfOfficialSave.mergeNormalVariables(it, state.variables)
+                            runCatching {
+                                ensureDatabase().applySavedUserRows(parsed.userRows)
+                            }.onFailure {
+                                android.util.Log.w(
+                                    "WolfRuntime",
+                                    "official save database rows failed: ${it.message}",
+                                )
+                            }
+                            WolfOfficialSave.mergeNormalVariables(
+                                machineVariables, parsed.normalVariables,
+                            )
+                            WolfOfficialSave.mergeStringVariables(
+                                machineStrings, parsed.stringVariables,
+                            )
+                            interpreter?.let { active ->
+                                if (active.variables !== machineVariables) {
+                                    WolfOfficialSave.mergeNormalVariables(
+                                        active.variables, parsed.normalVariables,
+                                    )
+                                }
+                                if (active.strings !== machineStrings) {
+                                    WolfOfficialSave.mergeStringVariables(
+                                        active.strings, parsed.stringVariables,
+                                    )
+                                }
                             }
                             stopAllRunners()
                             saveLoadUi = null
                             map = parsedMap
-                            mapPath = state.mapPath
-                            pictures.clear()
+                            mapPath = path
                             ui.video = null
-                            // Official saves carry party/input state this
-                            // partial loader does not decode; start clean
-                            // rather than leaking the previous session's.
-                            party.reset(project.startingHeroGraphic)
                             inputState.clear()
-                            for (picture in savedPictures) {
-                                pictures.restoreSaved(picture)
-                            }
+                            mapZoom.reset()
+                            screenEffects.restoreTone(
+                                WolfScreenEffectState.Tone.NEUTRAL, null,
+                            )
                             WolfSceneLoader.clearCache()
                             composeGeneration++
                             composeJob?.cancel()
                             composeJob = null
-                            engine.replaceMap(map, state.tileX, state.tileY)
+                            engine.replaceMap(map, hero.tileX, hero.tileY, mapPath)
+                            // replaceMap cleared pictures and chip state;
+                            // the saved ones go back on top.
+                            pictures.clear()
+                            for (picture in parsed.pictures) {
+                                pictures.restoreSaved(picture)
+                            }
+                            parsed.grid?.let { grid ->
+                                WolfOfficialSave.chipOverwrites(
+                                    grid, parsedMap.layers,
+                                    parsedMap.width, parsedMap.height,
+                                )?.let { cells ->
+                                    engine.restoreChipState(emptyMap(), null, cells)
+                                }
+                            }
+                            val tile = project.tileSize.toDouble()
+                            engine.restorePlacement(
+                                WolfGameEngine.PlacementSnapshot(
+                                    heroPixelX = hero.rawX / 2.0 * tile,
+                                    heroPixelY = hero.rawY / 2.0 * tile,
+                                    events = parsed.mapCharacters
+                                        .filter { it.id >= 0 }
+                                        .map { event ->
+                                            WolfGameEngine.EventPlacement(
+                                                eventId = event.id,
+                                                pixelX = event.rawX / 2.0 * tile,
+                                                pixelY = event.rawY / 2.0 * tile,
+                                                facing = "",
+                                                opacity = 255,
+                                                slipThrough = false,
+                                                aboveHero = false,
+                                                fixedDirection = false,
+                                                cooldown = 0,
+                                                customRouteDone = false,
+                                            )
+                                        },
+                                ),
+                            )
+                            val graphics = (listOf(hero) + parsed.partyCharacters)
+                                .map { it.graphic.replace('\\', '/').trim() }
+                                .filter { graphic ->
+                                    graphic.contains('.') &&
+                                        graphic.none { it.code < 32 }
+                                }
+                                .take(6)
+                            if (graphics.isEmpty()) {
+                                party.reset(project.startingHeroGraphic)
+                            } else {
+                                party.restore(
+                                    graphics.map { it as String? },
+                                    transparent = false,
+                                    following = true,
+                                    synchro = false,
+                                )
+                            }
+                            // The saved BGM replaces whatever was playing;
+                            // no saved track means silence, not the old one.
+                            val bgm = parsed.audioPaths.firstNotNullOfOrNull { audioPath ->
+                                listOf(audioPath, "Data/$audioPath")
+                                    .firstOrNull {
+                                        runCatching { source.has(it) }
+                                            .getOrDefault(false)
+                                    }
+                            }
+                            restoreLoopingAudio(
+                                if (bgm == null) {
+                                    emptyList()
+                                } else {
+                                    listOf(
+                                        WolfSaveFormat.LoopingAudio(
+                                            channel = 0, path = bgm,
+                                            volumePercent = 100,
+                                            frequencyPercent = 100,
+                                            positionMs = 0,
+                                        ),
+                                    )
+                                },
+                            )
+                            android.util.Log.i(
+                                "WolfRuntime",
+                                "official load slot=$slot -> $path " +
+                                    "pos=${hero.tileX},${hero.tileY} " +
+                                    "vars=${parsed.normalVariables.size} " +
+                                    "strings=${parsed.stringVariables.size} " +
+                                    "pictures=${parsed.pictures.size} " +
+                                    "events=${parsed.mapCharacters.size} " +
+                                    "complete=${parsed.complete}",
+                            )
                             forceCompose = true
                             true
+                        }.onFailure {
+                            android.util.Log.w(
+                                "WolfRuntime",
+                                "official load slot=$slot failed: ${it.message}",
+                            )
                         }.getOrDefault(false)
                     }
 
@@ -1327,6 +2043,11 @@ class WolfRuntimeBackend(
                         when {
                             process == 2 || process == 3 -> {
                                 if (ui.video?.slot == slot) ui.video = null
+                                ui.videoAudioGeneration = -1L
+                                audio.stopChannel(
+                                    WolfAudioPlayer.VIDEO_AUDIO_CHANNEL,
+                                    0,
+                                )
                             }
                             process == 1 -> {
                                 val current = ui.video
@@ -1347,21 +2068,55 @@ class WolfRuntimeBackend(
                             fileName != null && WolfVideo.isVideoFile(fileName) -> {
                                 val picture = pictures.all()
                                     .firstOrNull { it.slot == slot }
-                                val resolved = pictures.resolvePath(source, fileName)
-                                // Videos may also sit outside Data/ (the
-                                // editor allows ../Folder/movie.mp4); probe
-                                // loose candidates inside the game root.
-                                val looseOutsideData = looseVideoFile(fileName)
-                                val loose = resolved
-                                    ?.let { File(stored.gameRoot, it) }
-                                    ?.takeIf { it.isFile }
-                                    ?: looseOutsideData
-                                val bytes = if (loose != null || resolved == null) {
-                                    null
+                                // Same base name in a format Android can
+                                // decode wins over a named OGV/AVI/MPG,
+                                // and stands in when the named file is
+                                // missing; the named file is tried before
+                                // the remaining fallbacks.
+                                val fallbacks = WolfVideo.fallbackNames(fileName)
+                                val candidates = if (WolfVideo.prefersFallback(fileName)) {
+                                    fallbacks.filter {
+                                        WolfAudioFiles.extensionOf(it) in
+                                            setOf("mp4", "webm")
+                                    } + fileName + fallbacks
                                 } else {
-                                    runCatching { source.read(resolved) }
-                                        .getOrNull()
-                                        ?.takeIf { it.isNotEmpty() }
+                                    listOf(fileName) + fallbacks
+                                }.distinct()
+                                var identity: String? = null
+                                var loose: File? = null
+                                var bytes: ByteArray? = null
+                                for (candidate in candidates) {
+                                    val resolved =
+                                        pictures.resolvePath(source, candidate)
+                                    // Videos may also sit outside Data/
+                                    // (the editor allows
+                                    // ../Folder/movie.mp4); probe loose
+                                    // candidates inside the game root.
+                                    val candidateLoose = resolved
+                                        ?.let { File(stored.gameRoot, it) }
+                                        ?.takeIf { it.isFile }
+                                        ?: looseVideoFile(candidate)
+                                    val candidateBytes =
+                                        if (candidateLoose != null || resolved == null) {
+                                            null
+                                        } else {
+                                            runCatching { source.read(resolved) }
+                                                .getOrNull()
+                                                ?.takeIf { it.isNotEmpty() }
+                                        }
+                                    if (candidateLoose != null || candidateBytes != null) {
+                                        identity = resolved ?: candidate
+                                        loose = candidateLoose
+                                        bytes = candidateBytes
+                                        if (candidate != fileName) {
+                                            android.util.Log.i(
+                                                "WolfRuntime",
+                                                "video slot=$slot file=$fileName " +
+                                                    "playing $candidate instead",
+                                            )
+                                        }
+                                        break
+                                    }
                                 }
                                 if (loose == null && bytes == null) {
                                     // Missing/unreadable video: stop whatever
@@ -1372,11 +2127,22 @@ class WolfRuntimeBackend(
                                         "video not found slot=$slot file=$fileName",
                                     )
                                     if (ui.video?.slot == slot) ui.video = null
+                                    ui.videoAudioGeneration = -1L
+                                    audio.stopChannel(
+                                        WolfAudioPlayer.VIDEO_AUDIO_CHANNEL,
+                                        0,
+                                    )
                                     return
                                 }
+                                val generation = ++videoGeneration
+                                ui.videoAudioGeneration = generation
+                                audio.stopChannel(
+                                    WolfAudioPlayer.VIDEO_AUDIO_CHANNEL,
+                                    0,
+                                )
                                 ui.video = WolfVideoRequest(
                                     slot = slot,
-                                    identity = resolved ?: fileName,
+                                    identity = identity ?: fileName,
                                     file = loose,
                                     bytes = bytes,
                                     loop = WolfVideo.isLooping(fileName),
@@ -1385,10 +2151,17 @@ class WolfRuntimeBackend(
                                     zoom = picture?.zoom ?: 100,
                                     opacity = picture?.opacity ?: 255,
                                     anchor = picture?.anchor ?: 0,
-                                    generation = ++videoGeneration,
+                                    generation = generation,
                                 )
                             }
-                            ui.video?.slot == slot -> ui.video = null
+                            ui.video?.slot == slot -> {
+                                ui.video = null
+                                ui.videoAudioGeneration = -1L
+                                audio.stopChannel(
+                                    WolfAudioPlayer.VIDEO_AUDIO_CHANNEL,
+                                    0,
+                                )
+                            }
                         }
                     }
 
@@ -1442,7 +2215,12 @@ class WolfRuntimeBackend(
                         // 151 tone, 160 transition select, 161 capture,
                         // 162 execute. Picture slots are untouched (title
                         // menus keep art through tone changes and fades).
-                        screenEffects.apply(command) {
+                        val mask = if (command.commandType == 160) {
+                            command.params.firstOrNull()?.let { resolveTransitionMaskById(it) }
+                        } else {
+                            null
+                        }
+                        screenEffects.apply(command, mask) {
                             lastPresentedFrame?.let { presented ->
                                 WolfScreenEffectState.Snapshot(
                                     presented.rgba.copyOf(),
@@ -1461,16 +2239,21 @@ class WolfRuntimeBackend(
                         val wait = (route.routeOptionsRaw and WolfGameEngine.ROUTE_WAIT) != 0
                         val skip = (route.routeOptionsRaw and WolfGameEngine.ROUTE_SKIP_IMPOSSIBLE) != 0
                         val repeat = (route.routeOptionsRaw and WolfGameEngine.ROUTE_REPEAT) != 0
-                        // Targets: -2 hero, -1 calling event, >= 0 map event,
-                        // -3..-7 party members (followers not implemented).
+                        // The 201 header carries editor defaults (speed and
+                        // frequency 3 in the sampled games), not per-route
+                        // settings; speed/frequency steps change the actor.
                         when {
                             target == -2 -> engine.queueHeroRoute(
                                 route.steps,
                                 waitUntilDone = wait,
                                 skipImpossible = skip || wait,
                                 repeat = repeat,
-                                moveSpeedSetting = route.moveSpeed.takeIf { it > 0 }
-                                    ?: project.heroMoveSpeed,
+                            )
+                            target in -7..-3 -> engine.queueFollowerRoute(
+                                -target - 3,
+                                route.steps,
+                                skipImpossible = skip || wait,
+                                repeat = repeat,
                             )
                             target == -1 || target >= 0 -> {
                                 val eventId = if (target == -1) engine.currentEventId else target
@@ -1480,13 +2263,12 @@ class WolfRuntimeBackend(
                                         route.steps,
                                         skipImpossible = skip || wait,
                                         repeat = repeat,
-                                        moveSpeedSetting = route.moveSpeed,
                                     )
                                 }
                             }
                             else -> android.util.Log.i(
                                 "WolfRuntime",
-                                "move route target=$target (party member) not implemented",
+                                "move route target=$target not implemented",
                             )
                         }
                         forceCompose = true
@@ -1496,7 +2278,10 @@ class WolfRuntimeBackend(
 
                     /** 270 Party Graphics: member walk graphics and party flags. */
                     override fun onParty(command: EventCommand) {
-                        val changed = party.apply(command) { ref ->
+                        val changed = party.apply(
+                            command,
+                            resolveMember = { ref -> readNumberRef(ref) },
+                        ) { ref ->
                             when (ref) {
                                 in 3_000_000..3_999_999 -> readStringRef(ref)
                                 in 1_600_000..1_699_999 -> readStringRef(ref)
@@ -1507,6 +2292,7 @@ class WolfRuntimeBackend(
                                 else -> readStringRef(ref)
                             }.takeIf { it.isNotBlank() }
                         }
+                        if (party.isWarpToHero(command)) engine.warpFollowersToHero()
                         android.util.Log.i(
                             "WolfRuntime",
                             "party args=${command.params.take(3)} members=${party.members} changed=$changed",
@@ -1566,6 +2352,7 @@ class WolfRuntimeBackend(
                         party.reset(project.startingHeroGraphic)
                         inputState.clear()
                         pictures.clear()
+                        mapZoom.reset()
                         ui.video = null
                         database = null
                         map = initialMap
@@ -1578,6 +2365,7 @@ class WolfRuntimeBackend(
                             initialMap,
                             startTile?.first ?: 0,
                             startTile?.second ?: 0,
+                            initialPath,
                         )
                         engine.setFacing(WolfGameEngine.Direction.DOWN)
                         lastAutosavePath = null
@@ -1623,6 +2411,8 @@ class WolfRuntimeBackend(
                             1 -> engine.unlockScroll() // BackToHero
                             2 -> engine.setScrollLock(true) // LockScroll
                             3 -> engine.unlockScroll() // UnlockScroll
+                            4 -> engine.lockScrollX()
+                            5 -> engine.lockScrollY()
                         }
                         forceCompose = true
                     }
@@ -1632,46 +2422,97 @@ class WolfRuntimeBackend(
                         val targetKind = options and 0x0F
                         val effectType = (options ushr 4) and 0x0F
                         when {
+                            // Map zoom: [2, frames, 0, 0, centerX, centerY,
+                            // zoomPercent]. Scales the map/entity layers
+                            // around the centre over `frames` logical frames
+                            // (0 = immediate); pictures and the message box
+                            // stay unzoomed. Zoom below 100% expands the
+                            // culling viewport in both compositors.
+                            options == 2 && command.params.size >= 7 -> {
+                                mapZoom.configure(
+                                    centerX = command.params[4],
+                                    centerY = command.params[5],
+                                    zoomPercent = command.params[6],
+                                    frames = command.params[1],
+                                )
+                                android.util.Log.i(
+                                    "WolfRuntime",
+                                    "map zoom center=${command.params[4]},${command.params[5]} " +
+                                        "zoom=${command.params[6]}% frames=${command.params[1]}",
+                                )
+                            }
                             targetKind == 0 -> {
                                 pictures.applyEffect(command)
                                 syncVideoAfterEffect(command)
                             }
-                            // Character/map shake has the same visible result
-                            // at this renderer boundary when it targets the hero.
                             targetKind == 2 && effectType == 1 -> engine.startShake(
                                 power = kotlin.math.abs(command.params.getOrNull(4) ?: 0),
                                 durationFrames = command.params.getOrNull(1) ?: 0,
                             )
-                            targetKind == 1 && effectType == 1 &&
-                                (command.params.getOrNull(2) == -1 || command.params.getOrNull(2) == -2) ->
-                                engine.startShake(
-                                    power = kotlin.math.abs(command.params.getOrNull(4) ?: 0),
-                                    durationFrames = command.params.getOrNull(1) ?: 0,
-                                )
+                            // Character form: [options, duration, target,
+                            // range, v1, v2, v3]. Type 7 shifts by pixels
+                            // (velocity scripts re-issue it every frame),
+                            // 4 sets opacity, 1 shakes, 0 flashes, and
+                            // 2/3/11/12 are on/off toggles.
+                            targetKind == 1 -> {
+                                val target = command.params.getOrNull(2) ?: 0
+                                val duration = command.params.getOrNull(1) ?: 0
+                                val v1 = command.params.getOrNull(4) ?: 0
+                                val v2 = command.params.getOrNull(5) ?: 0
+                                when (effectType) {
+                                    0 -> engine.flashCharacter(
+                                        target, duration,
+                                        Triple(v1, command.params.getOrNull(5) ?: 0,
+                                            command.params.getOrNull(6) ?: 0),
+                                    )
+                                    1 -> engine.shakeCharacter(target, duration, v1, v2)
+                                    2, 3, 11, 12 ->
+                                        engine.setCharacterToggle(
+                                            target, effectType, v1,
+                                            Triple(v1, v2, command.params.getOrNull(6) ?: 0),
+                                            duration,
+                                        )
+                                    4 -> engine.setCharacterOpacity(target, v1)
+                                    7 -> engine.shiftCharacter(target, v1, v2)
+                                    else -> android.util.Log.i(
+                                        "WolfRuntime",
+                                        "character effect type=$effectType " +
+                                            "params=${command.params.take(7)} not implemented",
+                                    )
+                                }
+                            }
                         }
                         forceCompose = true
                     }
 
                     override fun onSound(command: EventCommand) {
-                        // Loose files play directly; archive entries are
-                        // read through the data source, with MIDI rendered
-                        // to WAV by the Rust synth first.
+                        // Loose files play directly through MediaPlayer
+                        // (Ogg/Vorbis, Ogg/Opus, MP3, WAV, AAC, FLAC);
+                        // archive entries are read through the data
+                        // source. Formats MediaPlayer cannot decode —
+                        // MIDI, AIFF, an OGV's audio track, and WMA
+                        // (renamed content only; real WMA has no decoder)
+                        // — are decoded to WAV by the Rust decoders first.
                         fun mediaBytes(path: String): ByteArray? {
                             val bytes = runCatching { source.read(path) }.getOrNull()
                                 ?: return null
-                            val isMidi = path.endsWith(".mid", true) ||
-                                path.endsWith(".midi", true)
-                            return if (isMidi) {
-                                WolfArchiveNative.renderMidiWav(bytes)
+                            return if (needsRustDecode(path)) {
+                                WolfArchiveNative.decodeAudioWav(
+                                    bytes,
+                                    WolfAudioFiles.extensionOf(path),
+                                )
                             } else {
                                 bytes
                             }
                         }
                         fun playRequest(request: WolfSoundRequest, path: String) {
+                            val preloaded = soundPreloadCache.get(request.dataPath)
+                            if (preloaded != null) {
+                                audio.playBytes(request, path, preloaded)
+                                return
+                            }
                             val file = File(stored.gameRoot, path)
-                            val isMidi = path.endsWith(".mid", true) ||
-                                path.endsWith(".midi", true)
-                            if (file.isFile && !isMidi) {
+                            if (file.isFile && !needsRustDecode(path)) {
                                 audio.play(request, file)
                             } else {
                                 val bytes = mediaBytes(path)
@@ -1680,74 +2521,81 @@ class WolfRuntimeBackend(
                                 } else {
                                     android.util.Log.w(
                                         "WolfRuntime",
-                                        "sound file missing: $path",
+                                        if (WolfAudioFiles.extensionOf(path) in
+                                            setOf("wma", "asf")
+                                        ) {
+                                            "WMA sound is not supported " +
+                                                "(no decoder) and no same-name " +
+                                                "file in another format: $path"
+                                        } else {
+                                            "sound file missing or undecodable: $path"
+                                        },
                                     )
                                 }
                             }
                         }
-                        // Resource form first, as in the Rust runtime: the
-                        // options word picks channel and resource, the
-                        // system database entry carries file, volume and
-                        // frequency, and resource 0xFFFF stops the channel
-                        // with an optional fade. A stop needs no database.
-                        val options = command.params.getOrNull(0) ?: 1
-                        val resolved = WolfSoundCommand.resolveResource(
+                        // All opcode-140 forms resolve through
+                        // WolfSoundCommand, as in the Rust runtime:
+                        // database entry, variable-named entry, and
+                        // filename (empty stops the channel). Filename
+                        // and stop forms need no database.
+                        val options = command.params.getOrNull(0) ?: 0
+                        val sourceType = (options ushr 24) and 0xFF
+                        val resolved = WolfSoundCommand.resolve(
                             command,
-                            if (WolfSoundCommand.isStop(command) || options and 0xF != 0) {
+                            if (sourceType == 2 || WolfSoundCommand.isStop(command)) {
                                 null
                             } else {
                                 ensureDatabase()
                             },
+                            readNumber = { raw -> readNumberRef(raw) },
+                            expandFilename = { name -> expandText(name) },
                         )
                         val request = resolved.getOrNull()
-                        if (request != null) {
-                            if (request.isStop) {
-                                audio.stopChannel(request.channel, request.fadeFrames)
-                            } else {
-                                val dir = request.dataPath.substringBeforeLast('/', "")
-                                val name = request.dataPath.substringAfterLast('/')
-                                val path = resolveMedia(source, dir, name)
-                                    ?: request.dataPath
-                                android.util.Log.d(
-                                    "WolfRuntime",
-                                    "sound channel=${request.channel} " +
-                                        "resource=${request.resourceId} file=$path " +
-                                        "volume=${request.volumePercent} " +
-                                        "frequency=${request.frequencyPercent} " +
-                                        "fade=${request.fadeFrames}",
-                                )
-                                playRequest(request, path)
-                            }
-                            return
-                        }
-                        // File form: the first string names the media file
-                        // and the folder it lives in decides BGM vs SE.
-                        // Kept as a fallback for editor revisions whose
-                        // options word the resource form rejects.
-                        val raw = command.strings.firstOrNull()?.takeIf { it.isNotBlank() }
-                        if (raw == null) {
+                        if (request == null) {
                             android.util.Log.w(
                                 "WolfRuntime",
                                 "sound unsupported: ${resolved.exceptionOrNull()?.message} " +
-                                    "params=${command.params.toList()}",
+                                    "params=${command.params.toList()} " +
+                                    "strings=${command.strings}",
                             )
                             return
                         }
-                        android.util.Log.d("WolfRuntime", "sound raw=$raw")
-                        val mediaName = if (raw.contains('\\')) expandText(raw) else raw
-                        if (mediaName.contains('\\')) return
-                        val name = mediaName.substringAfterLast('/').removePrefix("/")
-                        val bgmPath = resolveMedia(source, "Data/BGM", name)
-                        val sePath = resolveMedia(source, "Data/SE", name)
-                        when {
-                            bgmPath != null -> playRequest(
-                                WolfSoundRequest(0, -1, bgmPath, 100, 100, 0, true),
-                                bgmPath,
+                        if (request.isFreeMemory) {
+                            // Freeing the cached entry never stops a voice.
+                            soundPreloadCache.remove(request.dataPath)
+                        } else if (request.isStop && !request.isPreload) {
+                            audio.stopChannel(request.channel, request.fadeFrames)
+                        } else if (request.isStop) {
+                            // Preload of a stop-form operand names no resource.
+                        } else {
+                            val dir = request.dataPath.substringBeforeLast('/', "")
+                            val name = request.dataPath.substringAfterLast('/')
+                            val path = resolveMedia(source, dir, name)
+                                ?: request.dataPath
+                            if (request.isPreload) {
+                                val bytes = mediaBytes(path)
+                                if (bytes != null) {
+                                    soundPreloadCache.put(request.dataPath, bytes)
+                                } else {
+                                    android.util.Log.w(
+                                        "WolfRuntime",
+                                        "sound preload missing or undecodable: $path",
+                                    )
+                                }
+                                return
+                            }
+                            android.util.Log.d(
+                                "WolfRuntime",
+                                "sound channel=${request.channel} " +
+                                    "resource=${request.resourceId} file=$path " +
+                                    "volume=${request.volumePercent} " +
+                                    "frequency=${request.frequencyPercent} " +
+                                    "fade=${request.fadeFrames} " +
+                                    "delay=${request.delayFrames} " +
+                                    "start=${request.startMs}",
                             )
-                            sePath != null -> playRequest(
-                                WolfSoundRequest(2, -1, sePath, 100, 100, 0, false),
-                                sePath,
-                            )
+                            playRequest(request, path)
                         }
                     }
 
@@ -1781,7 +2629,7 @@ class WolfRuntimeBackend(
                 fun applyCheat(operation: CheatOperation, session: WolfNativeSession) {
                     when (operation) {
                         is CheatOperation.Teleport -> {
-                            val target = resolveMapPath(source, operation.mapId)
+                            val target = resolveMapPathForId(operation.mapId)
                             val bytes = target?.let { runCatching { source.read(it) }.getOrNull() }
                             if (target == null || bytes == null) {
                                 android.util.Log.w(
@@ -1798,7 +2646,7 @@ class WolfRuntimeBackend(
                             composeGeneration++
                             composeJob?.cancel()
                             composeJob = null
-                            engine.replaceMap(nextMap, operation.x, operation.y)
+                            engine.replaceMap(nextMap, operation.x, operation.y, target)
                             forceCompose = true
                             android.util.Log.i(
                                 "WolfRuntime",
@@ -1842,7 +2690,7 @@ class WolfRuntimeBackend(
                                 composeGeneration++
                                 composeJob?.cancel()
                                 composeJob = null
-                                engine.replaceMap(restored, state.tileX, state.tileY)
+                                engine.replaceMap(restored, state.tileX, state.tileY, mapPath)
                                 restoreCoreState(state)
                                 forceCompose = true
                             }
@@ -1876,6 +2724,29 @@ class WolfRuntimeBackend(
                             },
                     ),
                 )
+                routeSoundHandler = { entry ->
+                    hostCallbacks.onSound(
+                        EventCommand(
+                            paramCount = 2,
+                            commandType = 140,
+                            params = intArrayOf((2 shl 4) or (entry shl 8)),
+                            branchDepth = 0,
+                            strings = emptyList(),
+                            route = null,
+                        ),
+                    )
+                }
+                fun newInterpreter(parallel: Boolean = false): WolfInterpreter =
+                    WolfInterpreter(
+                        hostCallbacks, commonEvents, commonEventsByName,
+                        sharedVariables = machineVariables,
+                        sharedStrings = machineStrings,
+                        fps = project.fps,
+                        randomSeed = machineRandomState,
+                        commonEventDefinitions = commonEventsList,
+                        parallelContext = parallel,
+                    )
+
                 while (isActive) {
                     val loopStarted = android.os.SystemClock.elapsedRealtime()
                     loopSerial++
@@ -2071,7 +2942,7 @@ class WolfRuntimeBackend(
                             latchedWolfKey.set(0)
                         }
                         engine.pendingTransfer?.let { (mapId, pos) ->
-                            val target = resolveMapPath(source, mapId)
+                            val target = resolveMapPathForId(mapId)
                             if (target == null) {
                                 engine.clearPendingTransfer()
                                 pictures.clear()
@@ -2085,12 +2956,15 @@ class WolfRuntimeBackend(
                                 map = nextMap
                                 mapPath = target
                                 pictures.clear()
+                                stopNonPicture = false
+                                frozenBaseFrame = null
+                                pendingMapEventCalls.clear()
                                 WolfSceneLoader.clearCache()
                                 composeGeneration++
                                 composeJob?.cancel()
                                 composeJob = null
                                 forceCompose = true
-                                engine.replaceMap(nextMap, pos.first, pos.second)
+                                engine.replaceMap(nextMap, pos.first, pos.second, target)
                             } else {
                                 engine.clearPendingTransfer()
                             }
@@ -2139,6 +3013,52 @@ class WolfRuntimeBackend(
                             // Consume one latched edge used for map confirm.
                             pendingConfirmEdges.updateAndGet { n -> if (n > 0) n - 1 else 0 }
                         }
+                        if (interpreter?.finished != false &&
+                            reservedCommonEvents.isNotEmpty()
+                        ) {
+                            val reserved = reservedCommonEvents.removeFirst()
+                            val runner = newInterpreter()
+                            if (runner.startReservedCommonEvent(reserved)) {
+                                interpreter = runner
+                                activeTrigger = WolfGameEngine.Trigger.AUTORUN
+                                activeEventId = null
+                            }
+                        }
+                        if (interpreter?.finished != false &&
+                            pendingMapEventCalls.isNotEmpty()
+                        ) {
+                            val eventId = pendingMapEventCalls.removeFirst()
+                            val event = map.events.firstOrNull { it.eventId == eventId }
+                            val page = event?.let { engine.activePage(it) }
+                            if (event != null && page != null) {
+                                val runner = newInterpreter()
+                                runner.start(page.commands)
+                                interpreter = runner
+                                activeTrigger = WolfGameEngine.Trigger.AUTORUN
+                                activeEventId = eventId
+                                engine.currentEventId = eventId
+                            }
+                        }
+                        // Auto-start common events (run condition 1) fire
+                        // once per activation, re-arming when the condition
+                        // goes false again.
+                        if (interpreter?.finished != false) {
+                            for (ce in commonEventsList) {
+                                if (ce.runCondition != 1) continue
+                                if (!commonEventConditionMet(ce)) {
+                                    firedAutoCommonEvents.remove(ce.id)
+                                    continue
+                                }
+                                if (ce.id in firedAutoCommonEvents) continue
+                                firedAutoCommonEvents.add(ce.id)
+                                val runner = newInterpreter()
+                                runner.startCommonEvent(ce.id)
+                                interpreter = runner
+                                activeTrigger = WolfGameEngine.Trigger.AUTORUN
+                                activeEventId = null
+                                break
+                            }
+                        }
                         val fired = engine.drainFiredTriggers()
                         for (trigger in fired) {
                             if (trigger.trigger == WolfGameEngine.Trigger.PARALLEL) continue
@@ -2146,13 +3066,7 @@ class WolfRuntimeBackend(
                             if (trigger.trigger == WolfGameEngine.Trigger.AUTORUN) {
                                 engine.markAutorunStarted(trigger.eventId)
                             }
-                            val runner = WolfInterpreter(
-                                hostCallbacks, commonEvents, commonEventsByName,
-                                sharedVariables = machineVariables,
-                                sharedStrings = machineStrings,
-                                fps = project.fps,
-                                randomSeed = machineRandomState,
-                            )
+                            val runner = newInterpreter()
                             runner.start(trigger.page.commands)
                             interpreter = runner
                             activeTrigger = trigger.trigger
@@ -2166,6 +3080,7 @@ class WolfRuntimeBackend(
                     // KeyWait/MoveWait must not lose latches, so those pause.
                     val mainBlocking = interpreter?.currentBlocking()
                     val pauseParallel = saveLoadUi != null || gameEnded ||
+                        mainBlocking is WolfInterpreter.Blocking.StringInput ||
                         mainBlocking is WolfInterpreter.Blocking.Wait ||
                         mainBlocking is WolfInterpreter.Blocking.KeyWait ||
                         mainBlocking is WolfInterpreter.Blocking.MoveWait
@@ -2173,30 +3088,21 @@ class WolfRuntimeBackend(
                         // Parallel common event execution
                         for (ce in commonEventsList) {
                             if (ce.runCondition == 2 || ce.runCondition == 3) {
-                                val activeCe = if (ce.runCondition == 3) true else {
-                                    val rawVar = ce.conditionVariableRaw
-                                    if (rawVar == 0) true else {
-                                        val varId = if (rawVar in 2_000_000..2_999_999) rawVar - 2_000_000 else rawVar
-                                        val actual = machineVariables[varId] ?: machineVariables[rawVar] ?: 0
-                                        actual >= ce.conditionValue
-                                    }
-                                }
+                                val activeCe = ce.runCondition == 3 ||
+                                    commonEventConditionMet(ce)
                                 if (activeCe) {
                                     var runner = parallelCommonInterpreters[ce.id]
                                     if (runner == null || (runner.finished && runner.currentBlocking() == null)) {
-                                        runner = WolfInterpreter(
-                                            hostCallbacks, commonEvents, commonEventsByName,
-                                            sharedVariables = machineVariables,
-                                            sharedStrings = machineStrings,
-                                            fps = project.fps,
-                                            randomSeed = machineRandomState,
-                                        )
-                                        runner.start(ce.commands)
+                                        runner = newInterpreter(parallel = true)
+                                        runner.startCommonEvent(ce.id)
                                         parallelCommonInterpreters[ce.id] = runner
                                     }
                                     engine.currentEventId = null
                                     runner.tick(WolfInterpreter.MAX_PARALLEL_COMMANDS_PER_TICK)
                                     machineRandomState = runner.randomState
+                                    reservedCommonEvents.addAll(
+                                        runner.takeReservedCommonEvents(),
+                                    )
                                 } else {
                                     parallelCommonInterpreters.remove(ce.id)
                                 }
@@ -2209,35 +3115,65 @@ class WolfRuntimeBackend(
                             if (page.triggerCondition == 2) {
                                 var runner = parallelMapInterpreters[event.eventId]
                                 if (runner == null || (runner.finished && runner.currentBlocking() == null)) {
-                                    runner = WolfInterpreter(
-                                        hostCallbacks, commonEvents, commonEventsByName,
-                                        sharedVariables = machineVariables,
-                                        sharedStrings = machineStrings,
-                                        fps = project.fps,
-                                        randomSeed = machineRandomState,
-                                    )
+                                    runner = newInterpreter(parallel = true)
                                     runner.start(page.commands)
                                     parallelMapInterpreters[event.eventId] = runner
                                 }
                                 engine.currentEventId = event.eventId
                                 runner.tick(WolfInterpreter.MAX_PARALLEL_COMMANDS_PER_TICK)
                                 machineRandomState = runner.randomState
+                                reservedCommonEvents.addAll(
+                                    runner.takeReservedCommonEvents(),
+                                )
                             } else {
                                 parallelMapInterpreters.remove(event.eventId)
                             }
                         }
+                    }
+                    // Name entry (122): whichever runner blocked on it
+                    // gets the dialog; submitting resumes that runner.
+                    val inputRunner = sequenceOf(interpreter)
+                        .plus(parallelCommonInterpreters.values)
+                        .plus(parallelMapInterpreters.values)
+                        .firstOrNull {
+                            it?.currentBlocking() is
+                                WolfInterpreter.Blocking.StringInput
+                        }
+                    val inputBlocking = inputRunner?.currentBlocking()
+                        as? WolfInterpreter.Blocking.StringInput
+                    if (inputRunner != null && inputBlocking != null) {
+                        if (ui.textInput?.runner !== inputRunner) {
+                            ui.textInput = WolfUiState.TextInputRequest(
+                                maxLength = inputBlocking.maxLength,
+                                current = inputBlocking.current,
+                                runner = inputRunner,
+                            ) { value ->
+                                inputRunner.submitStringInput(value)
+                                ui.textInput = null
+                                pendingConfirmEdges.set(0)
+                                latchedWolfKey.set(0)
+                                latchedWolfKeyTtl.set(0)
+                                forceCompose = true
+                            }
+                        }
+                    } else if (ui.textInput != null) {
+                        ui.textInput = null
                     }
                     // Advance picture tweens and screen tone/transition one
                     // logical frame. Both animate during Wait (tone 100
                     // frames, then wait 100), so they must force a recompose
                     // instead of waiting for the next visible-state change.
                     val pictureVersionBefore = pictures.version()
-                    pictures.advanceEffects()
+                    pictures.advanceEffects(nonnegativeOnly = stopNonPicture)
                     if (pictures.version() != pictureVersionBefore) forceCompose = true
                     if (screenEffects.isAnimating) {
                         screenEffects.tick()
                         forceCompose = true
                     }
+                    // Map zoom interpolates one step per logical frame,
+                    // including the frame that configured it (the Rust
+                    // host configures, then ticks, in the same step).
+                    if (!stopNonPicture && mapZoom.tick()) forceCompose = true
                     // Recompose only when something visible changed: hero moved
                     // or an event switched the presented state.
                     // Hide the hero during autorun/action scripts, not parallel pages.
@@ -2261,6 +3197,45 @@ class WolfRuntimeBackend(
                     // Recompose while routes/shakes animate even if hero tile is unchanged.
                     if (!engine.routesIdle()) forceCompose = true
                     val camKey = engine.cameraOffset()
+                    // Followers hide with the hero (transparent party, title
+                    // and cutscene scripts); synchro copies the hero's walk
+                    // cycle instead of each follower's own.
+                    val followerSprites = if (heroPos == null) {
+                        emptyList()
+                    } else {
+                        val graphics = party.followerGraphics()
+                        engine.followerStates(graphics.size).mapIndexed { index, state ->
+                            WolfSceneLoader.FollowerSprite(
+                                graphic = state.graphicFile ?: graphics[index],
+                                pixelX = state.pixelX,
+                                pixelY = state.pixelY,
+                                facing = state.facing,
+                                moving = if (party.synchro) engine.heroMoving else state.moving,
+                                walkFrames = if (party.synchro) {
+                                    engine.heroWalkFrames
+                                } else {
+                                    state.walkFrames
+                                },
+                                opacity = state.opacity,
+                                colourOffset = state.colourOffset,
+                                patternColumn = state.patternColumn,
+                                idleAnimation = state.idleAnimation,
+                                moveAnimation = state.moveAnimation,
+                                aboveHero = state.aboveHero,
+                            )
+                        }
+                    }
+                    var followerKey = 0
+                    for (follower in followerSprites) {
+                        followerKey = followerKey * 31 + follower.graphic.hashCode()
+                        followerKey = followerKey * 31 + follower.pixelX.toInt()
+                        followerKey = followerKey * 31 + follower.pixelY.toInt()
+                        followerKey = followerKey * 31 + follower.facing.ordinal
+                        followerKey = followerKey * 31 + if (follower.moving) 1 else 0
+                        followerKey = followerKey * 31 + follower.opacity
+                        followerKey = followerKey * 31 + (follower.patternColumn ?: -1)
+                        followerKey = followerKey * 31 + follower.walkFrames.toInt()
+                    }
                     val npcStates = engine.eventStates()
                     var npcKey = 0
                     for (state in npcStates) {
@@ -2268,6 +3243,9 @@ class WolfRuntimeBackend(
                         npcKey = npcKey * 31 + state.pixelY.toInt()
                         npcKey = npcKey * 31 + state.facing.ordinal
                         npcKey = npcKey * 31 + state.opacity
+                        npcKey = npcKey * 31 + (state.graphicFile?.hashCode() ?: 0)
+                        npcKey = npcKey * 31 + (state.patternColumn ?: -1)
+                        npcKey = npcKey * 31 + state.walkFrames.toInt()
                     }
                     if (autotileMapPath != mapPath) {
                         autotileMapPath = mapPath
@@ -2277,8 +3255,8 @@ class WolfRuntimeBackend(
                     // Do not key on raw tickCount: that forced a full bitmap
                     // recompose every 16 frames and stalled title/input on device.
                     val mapKey = Triple(mapPath, heroPos?.tileX to heroPos?.tileY, (heroPos?.offsetX to heroPos?.offsetY) to engine.facing) to
-                        (msgText to (choiceOpts to choiceIndex)) to camKey to (npcKey to autotileKey)
-                    val key = mapKey to pictures.version()
+                        (msgText to (choiceOpts to choiceIndex)) to camKey to (npcKey to autotileKey) to followerKey
+                    val key = mapKey to pictures.version() to (mapZoom.currentZoom to stopNonPicture)
                     val nowMs = android.os.SystemClock.elapsedRealtime()
                     val wantsCompose = key != lastFrameKey || forceCompose
                     val blockingNow = active?.currentBlocking()
@@ -2332,7 +3310,15 @@ class WolfRuntimeBackend(
                                     picture
                                 }
                             }
-                        val composePartyGraphic = party.leaderGraphic()
+                        val composePartyGraphic = if (party.heroVisible()) {
+                            engine.heroGraphicFile ?: party.leaderGraphic()
+                        } else {
+                            party.leaderGraphic()
+                        }
+                        val composeHeroPattern = engine.heroPatternColumn
+                        val composeHeroIdleAnimation = engine.heroIdleAnimation
+                        val composeHeroMoveAnimation = engine.heroMoveAnimation
+                        val composeHeroAboveHero = engine.heroAboveHero
                         val composeChipState = WolfChipState().also { copy ->
                             copy.restore(
                                 HashMap(engine.chipState.chipSettings),
@@ -2345,12 +3331,17 @@ class WolfRuntimeBackend(
                         val composeChoiceIndex = choiceIndex
                         val composeCam = engine.cameraOffset()
                         val composeStates = npcStates
+                        val composeFollowers = followerSprites
                         val composeHeroPx = engine.playerPixelX.toInt()
                         val composeHeroPy = engine.playerPixelY.toInt()
                         val composeHeroMoving = engine.heroMoving
                         val composeHeroWalk = engine.heroWalkFrames
                         val composeHeroOpacity = if (composeHero == null) 0 else engine.heroOpacity
-                        val composeScrollLocked = engine.isScrollLocked()
+                        val composeScrollLockedX = engine.isScrollLockedX()
+                        val composeScrollLockedY = engine.isScrollLockedY()
+                        val composeMapZoom = mapZoom.currentZoom
+                        val composeStopNonPicture = stopNonPicture
+                        val composeFrozenBase = frozenBaseFrame
                         val composeStarted = nowMs
                         val loopNo = loopSerial
                         val generation = composeGeneration
@@ -2363,11 +3354,18 @@ class WolfRuntimeBackend(
                                 // Rust while the engine above stays Kotlin. A null
                                 // result falls through to the Kotlin compositor, which
                                 // keeps the app working if the library is older.
-                                // The Rust compositor knows neither party
-                                // graphics nor chip overrides, and always
-                                // draws a hero; fall back to Kotlin then.
+                                // The Rust compositor draws followers but
+                                // not a party leader override or chip
+                                // overrides, and always draws a hero; fall
+                                // back to Kotlin then. Map zoom also stays
+                                // on Kotlin: the Rust scene spec carries a
+                                // mapzoom line, but apply_scene does not
+                                // parse it yet, so a Rust frame would drop
+                                // the zoom entirely.
                                 val rustFrame = if (
+                                    composeStopNonPicture ||
                                     composeHero == null ||
+                                    !composeMapZoom.isIdentity ||
                                     (composePartyGraphic != null &&
                                         composePartyGraphic != project.startingHeroGraphic) ||
                                     composeChipState.chipSettings.isNotEmpty() ||
@@ -2388,21 +3386,40 @@ class WolfRuntimeBackend(
                                         WolfGameEngine.Direction.RIGHT -> 2
                                         WolfGameEngine.Direction.UP -> 3
                                     },
-                                    heroCol = if (composeHeroMoving) {
-                                        intArrayOf(1, 0, 1, 2)[((composeHeroWalk / 6) % 4).toInt()]
-                                    } else {
-                                        1
+                                    heroCol = when {
+                                        composeHeroMoving && composeHeroMoveAnimation ->
+                                            WolfSceneLoader.charaWalkColumn(
+                                                project.charaPatterns, composeHeroWalk,
+                                            )
+                                        !composeHeroMoving && composeHeroIdleAnimation ->
+                                            WolfSceneLoader.charaWalkColumn(
+                                                project.charaPatterns, composeHeroWalk,
+                                            )
+                                        else -> composeHeroPattern ?:
+                                            WolfSceneLoader.charaStandColumn(
+                                                project.charaPatterns,
+                                            )
                                     },
                                     heroOpacity = composeHeroOpacity,
+                                    heroColourOffset = engine.heroColourOffset(),
+                                    heroAboveHero = composeHeroAboveHero,
                                     tickCount = composeTick,
-                                    cameraExtra = if (composeScrollLocked) 0 to 0 else composeCam,
+                                    cameraExtra = (if (composeScrollLockedX) 0 else composeCam.first) to
+                                        (if (composeScrollLockedY) 0 else composeCam.second),
+                                    cameraLock = (if (composeScrollLockedX) composeCam.first else null) to
+                                        (if (composeScrollLockedY) composeCam.second else null),
                                     eventStates = composeStates,
+                                    followers = composeFollowers,
                                     pictures = composePics,
-                                    message = composeMsg,
-                                    choices = composeChoices,
-                                    selectedChoice = composeChoiceIndex,
+                                    // Scene only: the message/choice
+                                    // overlay draws after tone/transition.
+                                    message = null,
+                                    choices = emptyList(),
+                                    selectedChoice = 0,
                                     width = project.screenWidth,
                                     height = project.screenHeight,
+                                    mapZoom = composeMapZoom,
+                                    charaPatterns = project.charaPatterns,
                                 )
                                 if (rustFrame != null) {
                                     // Publish where Rust actually drew each picture, so
@@ -2426,6 +3443,48 @@ class WolfRuntimeBackend(
                                             }
                                         }
                                     rustFrame
+                                } else if (composeStopNonPicture) {
+                                    val base = composeFrozenBase ?: WolfSceneLoader.composeFrame(
+                                        source = source,
+                                        project = project,
+                                        map = composeMap,
+                                        tilesets = tilesets,
+                                        cameraTile = engine.position(),
+                                        heroTile = composeHero,
+                                        heroFacing = composeFacing,
+                                        activeEvents = activePages,
+                                        eventStates = composeStates,
+                                        heroMoving = composeHeroMoving,
+                                        heroWalkFrames = composeHeroWalk,
+                                        heroOpacity = engine.heroOpacity,
+                                        tickCount = composeTick,
+                                        pictures = composePics.filter { it.slot < 0 },
+                                        messageText = null,
+                                        choiceOptions = emptyList(),
+                                        selectedChoice = 0,
+                                        cameraExtraX = if (composeScrollLockedX) 0 else composeCam.first,
+                                        cameraExtraY = if (composeScrollLockedY) 0 else composeCam.second,
+                                        lockedCamX = if (composeScrollLockedX) composeCam.first else null,
+                                        lockedCamY = if (composeScrollLockedY) composeCam.second else null,
+                                        heroGraphic = composePartyGraphic,
+                                        followers = composeFollowers,
+                                        chipState = composeChipState,
+                                        mapZoom = composeMapZoom,
+                                    ).also { frozenBaseFrame = it }
+                                    WolfSceneLoader.composeFrame(
+                                        source = source,
+                                        project = project,
+                                        map = composeMap,
+                                        tilesets = tilesets,
+                                        pictures = composePics,
+                                        messageText = null,
+                                        choiceOptions = emptyList(),
+                                        selectedChoice = 0,
+                                        frozenBase = base,
+                                        onPictureBounds = { slot, left, top, right, bottom ->
+                                            pictureBounds[slot] = android.graphics.Rect(left, top, right, bottom)
+                                        },
+                                    )
                                 } else {
                                 WolfSceneLoader.composeFrame(
                                     source = source,
@@ -2440,17 +3499,24 @@ class WolfRuntimeBackend(
                                     heroMoving = composeHeroMoving,
                                     heroWalkFrames = composeHeroWalk,
                                     heroOpacity = engine.heroOpacity,
+                                    heroColourOffset = engine.heroColourOffset(),
                                     tickCount = composeTick,
                                     pictures = composePics,
-                                    messageText = composeMsg,
-                                    choiceOptions = composeChoices,
-                                    selectedChoice = composeChoiceIndex,
-                                    cameraExtraX = if (composeScrollLocked) 0 else composeCam.first,
-                                    cameraExtraY = if (composeScrollLocked) 0 else composeCam.second,
-                                    lockedCamX = if (composeScrollLocked) composeCam.first else null,
-                                    lockedCamY = if (composeScrollLocked) composeCam.second else null,
+                                    messageText = null,
+                                    choiceOptions = emptyList(),
+                                    selectedChoice = 0,
+                                    cameraExtraX = if (composeScrollLockedX) 0 else composeCam.first,
+                                    cameraExtraY = if (composeScrollLockedY) 0 else composeCam.second,
+                                    lockedCamX = if (composeScrollLockedX) composeCam.first else null,
+                                    lockedCamY = if (composeScrollLockedY) composeCam.second else null,
                                     heroGraphic = composePartyGraphic,
+                                    heroPatternColumn = composeHeroPattern,
+                                    heroIdleAnimation = composeHeroIdleAnimation,
+                                    heroMoveAnimation = composeHeroMoveAnimation,
+                                    heroAboveHero = composeHeroAboveHero,
+                                    followers = composeFollowers,
                                     chipState = composeChipState,
+                                    mapZoom = composeMapZoom,
                                     onPictureBounds = { slot, left, top, right, bottom ->
                                         pictureBounds[slot] = android.graphics.Rect(left, top, right, bottom)
                                         if (POINTER_DEBUG && slot in 0..40) {
@@ -2477,10 +3543,14 @@ class WolfRuntimeBackend(
                                         "compose ${composeMs}ms ${frame.width}x${frame.height} path=$composeMapPath",
                                     )
                                 }
-                                // Tone/transition post-process, whichever
-                                // compositor built the frame. Applied once,
-                                // to the fresh frame, before presenting.
+                                // Tone/transition post-process on the scene,
+                                // whichever compositor built it, then the
+                                // message/choice overlay on top so dialogue
+                                // is not dimmed or wiped with the scene.
                                 screenEffects.applyToFrame(frame.rgba, frame.width, frame.height)
+                                WolfSceneLoader.drawMessageOverlay(
+                                    frame, composeMsg, composeChoices, composeChoiceIndex,
+                                )
                                 lastPresentedFrame = frame
                                 lastFrame = frame
                                 // Present through the SDL loop that owns the
@@ -2543,6 +3613,8 @@ class WolfRuntimeBackend(
                 (stored.logger ?: logger)
                     .error("runtime.loop_crashed", mapOf("error" to (e.message ?: "unknown")))
             } finally {
+                ui.videoErrorHandler = null
+                ui.videoAudioGeneration = -1L
                 activeAudio?.release()
                 stored.loopJob = null
             }
@@ -2585,104 +3657,21 @@ class WolfRuntimeBackend(
             }?.let { "Data/MapData/$it" }
     }
 
-    /** Finds a media file by base name (extension- and case-insensitive). */
+    /**
+     * Finds a media file by base name (case-insensitive), preferring a
+     * format that actually decodes: a named `.wma` loses to a same-name
+     * `.ogg`, and a missing `.ogg` falls back to a same-name `.mp3`.
+     * See [WolfAudioFiles.rank].
+     */
     private fun resolveMedia(
         source: GameDataSource,
         dir: String,
         name: String,
-    ): String? {
-        val lower = name.lowercase()
-        val base = lower.substringBeforeLast('.')
-        return source.list(dir).firstOrNull {
-            val entry = it.lowercase()
-            entry == lower || entry.substringBeforeLast('.') == base
-        }?.let { "$dir/$it" }
-    }
+    ): String? =
+        WolfAudioFiles.rank(source.list(dir), name)
+            .firstOrNull()
+            ?.let { "$dir/$it" }
 
-    /**
-     * Picks the first map file whose bytes actually parse. Some deployments
-     * ship special pseudo-maps (000title.mps) or format variants that the
-     * parser rejects; skipping them lets compatible maps still boot.
-     */
-    /** Picks the first map file whose bytes actually parse, returning the parsed map. */
-    private fun initialMapPath(source: GameDataSource): Pair<String, MapFile> {
-        val mapNames = source.list("Data/MapData")
-            .filter { it.endsWith(".mps", true) }
-        // Only the conventional boot alias is forced. "TitleMap.mps" can be a
-        // field-style menu map that is not the real opening script.
-        val candidates = mapNames
-            .filter { it.equals("000title.mps", true) }
-            .sorted()
-            .plus(mapNames.filterNot { it.equals("000title.mps", true) }.sorted())
-        val errors = mutableListOf<String>()
-        var fallback: Pair<String, MapFile>? = null
-        var bestAutorun: Pair<String, MapFile>? = null
-        var bestAutorunCommands = -1
-        for (name in candidates) {
-            val path = "Data/MapData/$name"
-            try {
-                val parsed = MapFile.parse(source.read(path))
-                if (name.equals("000title.mps", true)) {
-                    return path to parsed
-                }
-                // Prefer early non-stub autorun maps. Alphabetical order alone
-                // picks redirect stubs; global max-command picks mid-game maps.
-                val autoPages = parsed.events.flatMap { it.pages }.filter { it.triggerCondition == 1 }
-                if (autoPages.isEmpty()) {
-                    if (fallback == null) fallback = path to parsed
-                    continue
-                }
-                val autoCommands = autoPages.maxOf { it.commands.size }
-                val mapNum = Regex("""^Map0*(\d+)\.mps$""", RegexOption.IGNORE_CASE)
-                    .find(name)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                val callsTitleCe = autoPages.any { page ->
-                    page.commands.any { it.commandType == 300 || it.commandType == 210 }
-                }
-                val stub = autoPages.all { page ->
-                    val meaningful = page.commands.count { it.commandType != 0 && it.commandType != 103 }
-                    meaningful <= 3 && page.commands.any { it.commandType == 300 }
-                }
-                // Map001-style boots are often only "call title CE + erase".
-                if (stub && mapNum == 1 && callsTitleCe) {
-                    return path to parsed
-                }
-                if (stub) {
-                    if (fallback == null) fallback = path to parsed
-                    continue
-                }
-                // Compact "title" maps that only autorun a common-event menu
-                // (few events, moderate script) beat early numbered field maps.
-                // Large multi-event title maps are field menus — skip the boost.
-                val titleScript = name.contains("title", ignoreCase = true) &&
-                    parsed.events.size <= 3 &&
-                    autoCommands in 10..200 &&
-                    callsTitleCe
-                if (titleScript) {
-                    return path to parsed
-                }
-                // Prefer the earliest small-id opening map with real content over
-                // later maps that merely have longer autorun scripts.
-                val earlyOpening = mapNum != null && mapNum in 1..15 && autoCommands >= 10
-                if (earlyOpening) {
-                    val score = 10_000 - mapNum + autoCommands
-                    if (score > bestAutorunCommands) {
-                        bestAutorunCommands = score
-                        bestAutorun = path to parsed
-                    }
-                } else if (bestAutorun == null && autoCommands >= 10) {
-                    bestAutorunCommands = autoCommands
-                    bestAutorun = path to parsed
-                }
-                if (fallback == null) fallback = path to parsed
-            } catch (e: WolfFormatException) {
-                errors += "$name: ${e.message?.take(60)}"
-            }
-        }
-        return bestAutorun ?: fallback ?: throw WolfFormatException(
-            "No parseable map found under Data/MapData (${errors.size} tried)" +
-                if (errors.isNotEmpty()) ": ${errors.first()}" else "",
-        )
-    }
 
     private fun ensureNativeSession(
         session: PreparedSession,
@@ -2764,8 +3753,8 @@ class WolfRuntimeBackend(
         }
         // Game.exe is optional (some distributions omit it); the data files
         // are the authoritative WOLF signature, matching the detector.
-        val hasGameData = root.resolve(GAME_DATA).isFile ||
-            root.resolve(DATA_BASIC_GAME_DATA).isFile
+        val hasGameData = LooseGamePaths.resolve(root, GAME_DATA)?.isFile == true ||
+            LooseGamePaths.resolve(root, DATA_BASIC_GAME_DATA)?.isFile == true
         if (!hasGameData) {
             throw IllegalArgumentException(
                 "The imported game is not a WOLF RPG deployment.",
@@ -2847,6 +3836,28 @@ class WolfRuntimeBackend(
 class WolfUiState {
     var message: String? by mutableStateOf(null)
     var choices: List<String> by mutableStateOf(emptyList())
+
+    /** Name-entry dialog request from a blocked 122 form, if any. */
+    var textInput: TextInputRequest? by mutableStateOf(null)
+
+    class TextInputRequest(
+        val maxLength: Int,
+        val current: String,
+        val runner: WolfInterpreter,
+        val submit: (String) -> Unit,
+    )
     /** Video picture overlay, when a Picture command shows a video file. */
     var video: WolfVideoRequest? by mutableStateOf(null)
+
+    /**
+     * Registered by the game loop while it runs: plays a failed video's
+     * audio track alone (an OGV's Vorbis/Opus track, decoded in Rust)
+     * when MediaPlayer has no codec for the picture.
+     */
+    @Volatile
+    var videoErrorHandler: ((WolfVideoRequest) -> Unit)? = null
+
+    /** Generation whose audio-only fallback may still start; -1 when erased. */
+    @Volatile
+    var videoAudioGeneration: Long = -1L
 }

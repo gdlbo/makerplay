@@ -618,12 +618,16 @@ impl AesContext {
     }
 }
 
-struct XorShift32 {
+pub(crate) struct XorShift32 {
     state: u32,
 }
 
 impl XorShift32 {
-    fn next(&mut self) -> u32 {
+    pub(crate) fn new(seed: u32) -> Self {
+        Self { state: seed }
+    }
+
+    pub(crate) fn next(&mut self) -> u32 {
         self.state ^= self.state << 11;
         self.state ^= self.state >> 19;
         self.state ^= self.state << 7;
@@ -1186,4 +1190,33 @@ mod tests {
         assert!(!is_pro_key_archive_name("BasicData.wolf"));
         assert!(!is_pro_key_archive_name("Game.exe"));
     }
+}
+
+/// AES key/IV derivation for Pro data files: run the generator chain from
+/// the first two seed bytes, mix 48 output bytes, then shuffle them with an
+/// MSVC `rand` seeded from the middle seed bytes.
+pub(crate) fn aes_key_gen(seed_bytes: [u8; 4]) -> ([u8; 16], [u8; 16]) {
+    let mut rng = ProRng::new();
+    rng.run_chain(u32::from(seed_bytes[0]), u32::from(seed_bytes[1]));
+    let mut generated = [0u8; 48];
+    for i in 0..48u32 {
+        rng.mix_one(
+            i.wrapping_add(u32::from(seed_bytes[3])),
+            u32::from(seed_bytes[2]).wrapping_sub(i),
+            i as usize,
+            &mut generated,
+        );
+    }
+    let mut indexes: [u8; 48] = std::array::from_fn(|i| i as u8);
+    let mut rand = MsvcRandom::new(u32::from(seed_bytes[1] ^ seed_bytes[2]));
+    for i in 0..48 {
+        let j = (rand.next() % 48) as usize;
+        indexes.swap(i, j);
+    }
+    let shuffled: [u8; 48] = std::array::from_fn(|i| generated[indexes[i] as usize]);
+    let mut key = [0u8; 16];
+    let mut iv = [0u8; 16];
+    key.copy_from_slice(&shuffled[..16]);
+    iv.copy_from_slice(&shuffled[16..32]);
+    (key, iv)
 }

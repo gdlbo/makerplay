@@ -19,6 +19,21 @@ object WolfText {
         strings: Map<Int, String>,
         database: WolfDatabase? = null,
     ): String {
+        var current = raw
+        repeat(16) {
+            val next = interpolateOnce(current, variables, strings, database)
+            if (next == current) return next
+            current = next
+        }
+        return current
+    }
+
+    private fun interpolateOnce(
+        raw: String,
+        variables: Map<Int, Int>,
+        strings: Map<Int, String>,
+        database: WolfDatabase?,
+    ): String {
         if (!raw.contains('\\')) return raw
         var out = simpleRef.replace(raw) { match ->
             val kind = match.groupValues[1].lowercase()
@@ -29,8 +44,8 @@ object WolfText {
                 // else numeric bank (both live at decoded -1000000 - n).
                 "cself" -> {
                     val decoded = -1_000_000 - id
-                    strings[decoded] ?: strings[1_600_000 + id] ?: strings[id]
-                        ?: (variables[decoded] ?: variables[id] ?: 0).toString()
+                    strings[decoded] ?: strings[1_600_000 + id]
+                        ?: (variables[decoded] ?: 0).toString()
                 }
                 "s" -> strings[id].orEmpty()
                 else -> match.value

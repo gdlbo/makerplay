@@ -10,8 +10,12 @@ import io.github.gdlbo.makerplay.wolfformat.EventCommand
  * channel 2 is one-shot and voices stack. A [resourceId] of `0xFFFF` is a
  * stop for the channel: [fadeFrames] 0 stops at once, otherwise the voice
  * fades out over that many frames. On a play request [fadeFrames] is the
- * fade-in length. [volumePercent] and [frequencyPercent] come from the
- * resource entry in the system database, where 0 means 100.
+ * fade-in length (looping channels), [delayFrames] the wait before an SE
+ * starts, [startMs] the playback offset and [loopPointMs] the loop
+ * restart offset. A filename request carries [resourceId] -1.
+ * [process] is 0 for playback, 1 for preload into the sound cache and
+ * 3 for freeing the cached entry; preload/free never start or stop a
+ * voice, and a stop-form operand under them names no resource.
  */
 data class WolfSoundRequest(
     val channel: Int,
@@ -21,11 +25,20 @@ data class WolfSoundRequest(
     val frequencyPercent: Int,
     val fadeFrames: Int,
     val looping: Boolean,
+    val startMs: Int = 0,
+    val loopPointMs: Int = 0,
+    val delayFrames: Int = 0,
+    val process: Int = PROCESS_PLAY,
 ) {
     val isStop: Boolean get() = resourceId == STOP_RESOURCE_ID
+    val isPreload: Boolean get() = process == PROCESS_PRELOAD
+    val isFreeMemory: Boolean get() = process == PROCESS_FREE_MEMORY
 
     companion object {
         const val STOP_RESOURCE_ID = 0xFFFF
+        const val PROCESS_PLAY = 0
+        const val PROCESS_PRELOAD = 1
+        const val PROCESS_FREE_MEMORY = 3
     }
 }
 
@@ -38,76 +51,202 @@ internal fun wolfSoundFadeGain(from: Float, to: Float, total: Int, remaining: In
 
 object WolfSoundCommand {
 
-    /** True when [command] is the resource-form stop, which needs no database. */
+    /**
+     * True when [command] stops its channel without needing the database:
+     * the entry form with entry -1 (masked or sign-extended into the
+     * source byte), or the filename form with an empty name.
+     */
     fun isStop(command: EventCommand): Boolean {
         if (command.commandType != 140) return false
         val options = command.params.getOrNull(0) ?: return false
-        return ((options ushr 8) and 0xFFFF) == WolfSoundRequest.STOP_RESOURCE_ID &&
-            options and 0xF == 0
+        if (options and 0xF != 0) return false
+        val entry = ((options ushr 8) and 0xFFFF).toShort().toInt()
+        val source = (options ushr 24) and 0xFF
+        return when (source) {
+            2 -> command.strings.firstOrNull().isNullOrBlank()
+            0, 0xFF -> entry == -1
+            else -> false
+        }
     }
 
     /**
-     * Resolves the resource form of opcode 140 against the system database.
-     * File/control forms (a nonzero low nibble in the options word, nonzero
-     * words past the fade length) fail explicitly instead of being guessed
-     * at, exactly as in the Rust resolver. [database] may be null only for
-     * a stop request.
+     * Resolves opcode 140 exactly as the Rust resolver does. The options
+     * word packs process type (bits 0..3; 0 playback, 1 preload,
+     * 3 free memory), channel (bits 4..7: 0 BGM, 1 BGS, 2 SE), a signed
+     * system-database entry (bits 8..23; -1 stops) and the source type
+     * (bits 24..31: 0 database entry, 1 variable naming an entry, 2
+     * filename in the first string, empty meaning stop). The remaining
+     * words are fade/delay frames, the entry variable, start position
+     * in milliseconds, volume and frequency in percent (0 means 100)
+     * and the loop point in milliseconds; any may be a variable
+     * reference, read through [readNumber]. [expandFilename] expands
+     * string escapes in a filename. [database] is only needed for entry
+     * forms. A trailing eighth word from newer editors is accepted and
+     * not applied.
+     */
+    fun resolve(
+        command: EventCommand,
+        database: WolfDatabase?,
+        readNumber: (Int) -> Int,
+        expandFilename: (String) -> String,
+    ): Result<WolfSoundRequest> = runCatching {
+        require(command.commandType == 140) { "not a sound command" }
+        require(command.params.size <= 8) {
+            "sound command with ${command.params.size} parameters is not implemented"
+        }
+        val options = command.params.getOrNull(0)
+            ?: throw IllegalArgumentException("sound command has no options")
+        val process = options and 0xF
+        require(process == 0 || process == 1 || process == 3) {
+            "sound process type $process is not implemented"
+        }
+        val channel = (options ushr 4) and 0xF
+        require(channel <= 2) { "unsupported sound channel $channel" }
+        val headerEntry = ((options ushr 8) and 0xFFFF).toShort().toInt()
+        val source = (options ushr 24) and 0xFF
+        fun word(index: Int): Int {
+            val raw = command.params.getOrNull(index) ?: 0
+            return if (raw >= 1_000_000) readNumber(raw) else raw
+        }
+        val fadeOrDelay = word(1).coerceAtLeast(0)
+        val startMs = word(3).coerceAtLeast(0)
+        val loopPointMs = if (channel < 2) word(6).coerceAtLeast(0) else 0
+        fun percent(index: Int): Int? = word(index).takeIf { it != 0 }
+        fun stop() = WolfSoundRequest(
+            channel = channel,
+            resourceId = WolfSoundRequest.STOP_RESOURCE_ID,
+            dataPath = "",
+            volumePercent = 100,
+            frequencyPercent = 100,
+            fadeFrames = fadeOrDelay,
+            looping = false,
+            process = process,
+        )
+        fun play(
+            resourceId: Int,
+            dataPath: String,
+            volumePercent: Int,
+            frequencyPercent: Int,
+            loopPoint: Int = loopPointMs,
+        ) = WolfSoundRequest(
+            channel = channel,
+            resourceId = resourceId,
+            dataPath = dataPath,
+            volumePercent = volumePercent,
+            frequencyPercent = frequencyPercent,
+            fadeFrames = if (channel == 2) 0 else fadeOrDelay,
+            looping = channel < 2,
+            startMs = startMs,
+            loopPointMs = if (channel < 2) loopPoint else 0,
+            delayFrames = if (channel == 2) fadeOrDelay else 0,
+            process = process,
+        )
+        fun dataPath(name: String): String =
+            if (name.startsWith("Data/", ignoreCase = true)) name else "Data/$name"
+
+        when (source) {
+            2 -> {
+                val expanded = expandFilename(command.strings.firstOrNull() ?: "")
+                // Hidden filename form: name, then volume, frequency
+                // and loop point on following lines.
+                val lines = expanded.lines()
+                val firstLine = lines.firstOrNull()?.trim() ?: ""
+                val unexpanded = Regex("""\\[A-Za-z]+\[""").containsMatchIn(firstLine)
+                require(!unexpanded) { "unexpanded sound filename $firstLine" }
+                val name = firstLine.replace('\\', '/').trimStart('/')
+                if (name.isEmpty()) return@runCatching stop()
+                fun lineNumber(index: Int): Int? =
+                    lines.getOrNull(index)?.trim()?.toIntOrNull()?.takeIf { it != 0 }
+                play(
+                    resourceId = -1,
+                    dataPath = dataPath(name),
+                    volumePercent = lineNumber(1) ?: percent(4) ?: 100,
+                    frequencyPercent = lineNumber(2) ?: percent(5) ?: 100,
+                    loopPoint = lineNumber(3)?.coerceAtLeast(0) ?: loopPointMs,
+                )
+            }
+            0, 1, 0xFF -> {
+                val entry = if (source == 1) word(2) else headerEntry
+                if (entry == -1) return@runCatching stop()
+                require(source != 0xFF) { "unsupported sound source type $source" }
+                require(entry >= 0) { "unsupported sound entry $entry" }
+                val bank = database?.bank(WolfDatabase.Kind.SYSTEM)
+                    ?: throw IllegalArgumentException("sound system database is absent")
+                val soundType = bank.typeAt(channel + 1)
+                    ?: throw IllegalArgumentException("sound resource list is absent")
+                require(soundType.entries.getOrNull(entry) != null) {
+                    "sound resource $entry is absent from channel $channel"
+                }
+                require(
+                    soundType.isStringField(0) &&
+                        soundType.isNumberField(1) &&
+                        soundType.isNumberField(2),
+                ) { "invalid sound resource field layout" }
+                val name = soundType.readString(entry, 0).replace('\\', '/')
+                require(name.isNotEmpty()) { "sound resource $entry has no file" }
+                fun entryPercent(field: Int): Int {
+                    val raw = soundType.readNumber(entry, field)
+                    return if (raw == 0) 100 else raw
+                }
+                play(
+                    resourceId = entry,
+                    dataPath = dataPath(name),
+                    volumePercent = percent(4) ?: entryPercent(1),
+                    frequencyPercent = percent(5) ?: entryPercent(2),
+                )
+            }
+            else -> throw IllegalArgumentException(
+                "unsupported sound source type $source",
+            )
+        }
+    }
+
+    /**
+     * Entry-form resolution without variable access: variable sources
+     * and variable-valued words read as 0, filename escapes stay
+     * unexpanded. [database] may be null only for a stop or filename.
      */
     fun resolveResource(
         command: EventCommand,
         database: WolfDatabase?,
-    ): Result<WolfSoundRequest> = runCatching {
-        require(command.commandType == 140) { "not a sound command" }
-        require(command.params.drop(2).all { it == 0 }) {
-            "extended sound controls are not implemented"
+    ): Result<WolfSoundRequest> = resolve(command, database, { 0 }, { it })
+}
+
+/**
+ * Bytes held for opcode 140 preload requests, keyed by the resolved
+ * data path. Bounded by total bytes; the least recently used entry
+ * goes first. A free-memory request removes its entry.
+ */
+class WolfSoundPreloadCache(
+    private val maxBytes: Long = 64L * 1024 * 1024,
+) {
+    private val entries = LinkedHashMap<String, ByteArray>(16, 0.75f, true)
+    private var totalBytes = 0L
+
+    @Synchronized
+    fun put(path: String, bytes: ByteArray) {
+        entries.remove(path)?.let { totalBytes -= it.size }
+        if (bytes.size > maxBytes) return
+        entries[path] = bytes
+        totalBytes += bytes.size
+        val iterator = entries.entries.iterator()
+        while (totalBytes > maxBytes && iterator.hasNext()) {
+            totalBytes -= iterator.next().value.size
+            iterator.remove()
         }
-        val options = command.params.getOrNull(0)
-            ?: throw IllegalArgumentException("sound command has no options")
-        val channel = (options ushr 4) and 0xF
-        val resourceId = (options ushr 8) and 0xFFFF
-        val stop = resourceId == WolfSoundRequest.STOP_RESOURCE_ID
-        require((stop || options and 0xFF00_0000.toInt() == 0) && options and 0xF == 0) {
-            "unsupported sound source/control options ${options.toString(16)}"
-        }
-        require(channel <= 2) { "unsupported sound channel $channel" }
-        val fadeFrames = (command.params.getOrNull(1) ?: 0).coerceAtLeast(0)
-        if (stop) {
-            return@runCatching WolfSoundRequest(
-                channel = channel,
-                resourceId = resourceId,
-                dataPath = "",
-                volumePercent = 100,
-                frequencyPercent = 100,
-                fadeFrames = fadeFrames,
-                looping = false,
-            )
-        }
-        val bank = database?.bank(WolfDatabase.Kind.SYSTEM)
-            ?: throw IllegalArgumentException("sound system database is absent")
-        val soundType = bank.typeAt(channel + 1)
-            ?: throw IllegalArgumentException("sound resource list is absent")
-        require(soundType.entries.getOrNull(resourceId) != null) {
-            "sound resource $resourceId is absent from channel $channel"
-        }
-        require(
-            soundType.isStringField(0) &&
-                soundType.isNumberField(1) &&
-                soundType.isNumberField(2),
-        ) { "invalid sound resource field layout" }
-        val name = soundType.readString(resourceId, 0).replace('\\', '/')
-        require(name.isNotEmpty()) { "sound resource $resourceId has no file" }
-        fun percent(field: Int): Int {
-            val raw = soundType.readNumber(resourceId, field)
-            return if (raw == 0) 100 else raw
-        }
-        WolfSoundRequest(
-            channel = channel,
-            resourceId = resourceId,
-            dataPath = if (name.startsWith("Data/")) name else "Data/$name",
-            volumePercent = percent(1),
-            frequencyPercent = percent(2),
-            fadeFrames = fadeFrames,
-            looping = channel < 2,
-        )
+    }
+
+    @Synchronized
+    fun get(path: String): ByteArray? = entries[path]
+
+    @Synchronized
+    fun remove(path: String) {
+        entries.remove(path)?.let { totalBytes -= it.size }
+    }
+
+    @Synchronized
+    fun clear() {
+        entries.clear()
+        totalBytes = 0L
     }
 }

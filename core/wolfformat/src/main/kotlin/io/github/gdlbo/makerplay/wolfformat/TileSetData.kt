@@ -44,6 +44,18 @@ data class TileSetData(
         private const val REVISION_V3 = 210
 
         fun parse(data: ByteArray): TileSetData {
+            var lastError: WolfFormatException? = null
+            for (candidate in ProProtection.candidates(data, ProFileKind.TileSetData)) {
+                try {
+                    return parsePlain(candidate.data)
+                } catch (error: WolfFormatException) {
+                    lastError = error
+                }
+            }
+            throw lastError ?: WolfFormatException("No unprotected candidate")
+        }
+
+        private fun parsePlain(data: ByteArray): TileSetData {
             val reader = BoundedReader(data)
             val v3 = WolfContainer.readCore(reader)
             val tag = reader.readBytes(3, "tileset file tag")

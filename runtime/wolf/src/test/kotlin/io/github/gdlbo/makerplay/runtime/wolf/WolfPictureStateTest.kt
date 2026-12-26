@@ -69,44 +69,108 @@ class WolfPictureStateTest {
     }
 
     @Test
-    fun effectTypeFiveSetsOpacityAndDuration() {
+    fun effectTypeFiveFlickersColour() {
         val state = WolfPictureState()
         assertTrue(state.apply(cmd(0x0F, 3, "window.png")))
         val effect = EventCommand(
             paramCount = 8,
             commandType = 290,
-            params = intArrayOf(80, 20, 3, 3, 100, 100, 40),
+            params = intArrayOf(80, 20, 3, 3, 100, 0, 0),
             branchDepth = 0,
             strings = emptyList(),
             route = null,
         )
         assertTrue(state.applyEffect(effect))
+        assertEquals(100, state.all().single().effectColourR)
         assertEquals(255, state.all().single().opacity)
-        state.advanceEffects()
-        assertTrue(state.all().single().opacity < 255)
-        repeat(19) { state.advanceEffects() }
-        val picture = state.all().single()
-        assertEquals(40, picture.opacity)
-        assertEquals(0, picture.effectFrames)
+        repeat(20) { state.advanceEffects() }
+        assertEquals(0, state.all().single().effectColourR)
     }
 
     @Test
-    fun effectTypeSevenTweensZoom() {
+    fun effectTypeSevenAutoZoomsAndReturns() {
         val state = WolfPictureState()
         assertTrue(state.apply(cmd(0x0F, 3, "window.png")))
         val effect = EventCommand(
             paramCount = 8,
             commandType = 290,
-            params = intArrayOf(112, 2, 3, 3, 30, 30, 0),
+            params = intArrayOf(112, 2, 3, 3, 30, 10, 0),
             branchDepth = 0,
             strings = emptyList(),
             route = null,
         )
         assertTrue(state.applyEffect(effect))
+        assertEquals(100, state.all().single().drawZoomX)
+        state.advanceEffects()
+        state.advanceEffects()
+        assertEquals(130, state.all().single().drawZoomX)
+        assertEquals(110, state.all().single().drawZoomY)
+        state.advanceEffects()
+        state.advanceEffects()
+        assertEquals(100, state.all().single().drawZoomX)
         assertEquals(100, state.all().single().zoom)
-        state.advanceEffects()
-        state.advanceEffects()
-        assertEquals(130, state.all().single().zoom)
+    }
+
+    @Test
+    fun shapeAndScreenshotPicturesParse() {
+        assertEquals("square-frame", WolfPictureState.parseShape("<SQUARE>FRAME"))
+        assertEquals("tri-up-frame", WolfPictureState.parseShape("<TRI-UP><FRAME>"))
+        assertEquals("line:3", WolfPictureState.parseShape("<LINE-3>"))
+        assertEquals(
+            "gradx:255:0:0:0:0:255",
+            WolfPictureState.parseShape("<GRADX-900-009>"),
+        )
+        assertEquals(null, WolfPictureState.parseShape("window.png"))
+        val state = WolfPictureState()
+        val show = EventCommand(
+            paramCount = 18,
+            commandType = 150,
+            params = intArrayOf(
+                0x40, 5, 0, 64, 32, 1, 255, 10, 20, 100, 0,
+                0, 0, 0, 0, 100, 0, 0,
+            ),
+            branchDepth = 0,
+            strings = listOf("<CIRCLE>"),
+            route = null,
+        )
+        assertTrue(state.apply(show))
+        val picture = state.all().single()
+        assertEquals(64, picture.fillWidth)
+        assertEquals(32, picture.fillHeight)
+        // Colour correction 100,0,0 on a white shape is red.
+        assertEquals(0xFFFF0101.toInt(), picture.fillColor)
+        val shot = show.copy(strings = listOf("<MAP_SCREENSHOT>"))
+        assertTrue(state.apply(shot))
+        assertTrue(state.all().single().captureRevision > 0)
+    }
+
+    @Test
+    fun cutPrefixCropsFilePicture() {
+        val state = WolfPictureState()
+        assertTrue(state.apply(cmd(0x0F, 3, "<CUT=X10-150-Y40-300>Picture/a.jpg")))
+        val picture = state.all().single()
+        assertEquals("Picture/a.jpg", picture.fileName)
+        assertEquals(10, picture.cutLeft)
+        assertEquals(300, picture.cutBottom)
+    }
+
+    @Test
+    fun effectShiftShakeAndClear() {
+        val state = WolfPictureState()
+        assertTrue(state.apply(cmd(0x0F, 3, "window.png", x = 10, y = 20)))
+        fun effect(type: Int, duration: Int, a: Int, b: Int, c: Int = 0) = EventCommand(
+            paramCount = 8,
+            commandType = 290,
+            params = intArrayOf(type shl 4, duration, 3, 3, a, b, c),
+            branchDepth = 0,
+            strings = emptyList(),
+            route = null,
+        )
+        assertTrue(state.applyEffect(effect(2, 0, 5, -3)))
+        assertEquals(15, state.all().single().drawX)
+        assertEquals(10, state.all().single().x)
+        assertTrue(state.applyEffect(effect(11, 0, 0, 0)))
+        assertEquals(10, state.all().single().drawX)
     }
 
     @Test
@@ -124,7 +188,7 @@ class WolfPictureStateTest {
         val effect = EventCommand(
             paramCount = 8,
             commandType = 290,
-            params = intArrayOf(144, 2, 3, 3, 0, 0, 0),
+            params = intArrayOf(144, 1, 3, 3, 0, 0, 0),
             branchDepth = 0,
             strings = emptyList(),
             route = null,

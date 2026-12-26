@@ -2,6 +2,7 @@ package io.github.gdlbo.makerplay.runtime.wolf
 
 import io.github.gdlbo.makerplay.wolfformat.GameDat
 import io.github.gdlbo.makerplay.wolfformat.GameDataSource
+import io.github.gdlbo.makerplay.wolfformat.LooseGamePaths
 import io.github.gdlbo.makerplay.wolfformat.WolfFormatException
 import java.io.File
 
@@ -67,18 +68,13 @@ class WolfArchiveGameDataSource(
     }
 
     private fun plainFile(relativePath: String): File? {
-        val candidates = listOf(
-            gameRoot.resolve(relativePath),
-            gameRoot.resolve("Data").resolve(relativePath),
-        )
-        for (candidate in candidates) {
-            val canonical = candidate.canonicalFile
-            if (!canonical.toPath().startsWith(gameRoot.canonicalFile.toPath())) {
-                throw WolfFormatException("Resolved path escapes game root: $relativePath")
-            }
-            if (canonical.isFile) return canonical
+        val resolved = LooseGamePaths.resolveWithDataFallback(gameRoot, relativePath)
+            ?: return null
+        val canonical = resolved.canonicalFile
+        if (!canonical.toPath().startsWith(gameRoot.canonicalFile.toPath())) {
+            throw WolfFormatException("Resolved path escapes game root: $relativePath")
         }
-        return null
+        return canonical.takeIf { it.isFile }
     }
 
     override fun read(relativePath: String): ByteArray {
@@ -103,8 +99,8 @@ class WolfArchiveGameDataSource(
     override fun list(relativeDir: String): List<String> {
         val names = sortedSetOf(String.CASE_INSENSITIVE_ORDER)
         for (dir in listOf(relativeDir, "Data/$relativeDir")) {
-            val plain = gameRoot.resolve(dir)
-            if (plain.isDirectory) {
+            val plain = LooseGamePaths.resolve(gameRoot, dir)
+            if (plain != null && plain.isDirectory) {
                 plain.listFiles()?.forEach { names.add(it.name) }
             }
         }

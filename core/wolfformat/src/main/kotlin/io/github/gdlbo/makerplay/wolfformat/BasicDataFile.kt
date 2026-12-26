@@ -17,25 +17,15 @@ package io.github.gdlbo.makerplay.wolfformat
  *
  * `MapTree.dat` records are `[s32 parentId][s32 mapId]`, where `parentId` is
  * the parent node in the editor's map tree (negative = top level) and `mapId`
- * selects `Data/MapData/MapNNN.mps`. That layout is verified against the
- * deployment: the shipped file yields 240 records, ids `0..239` with no
- * duplicates, and every one of those ids has a matching `MapNNN.mps` on disk.
+ * selects `Data/MapData/MapNNN.mps`.
  *
- * `SysDataBaseBasic.dat` record bodies are **not** decoded. Two independent
- * reasons, recorded so this is not mistaken for an oversight:
- *
- * 1. No engine consumer reaches them. `GamePro.exe` contains no reference to
- *    the string `SysDataBaseBasic` in either ASCII or UTF-16, while it does
- *    reference `CommonEvent.dat`, `TileSetData.dat`, `Game.dat`, `CDataBase`
- *    and `MapTree.dat`. Nothing in this runtime reads the file either.
- * 2. There is no public specification, and the payload is a packed bit-field
- *    stream (values such as `0x100`, `0x10000`, `0x1000000`, `0x10000000`)
- *    rather than a record array. Its records cannot be separated without
- *    guessing, and a guessed layout would be worse than an honest boundary.
- *
- * The bodies are therefore exposed as raw bytes so a future consumer can decode
- * them once a reference exists, while the framing is validated strictly: a
- * wrong count or footer is reported instead of being silently accepted.
+ * `SysDataBaseBasic.dat` holds the editor's built-in system database types
+ * (map settings, BGM/BGS/SE lists, variable-name tables, ...). Each record
+ * is a database type body without the sub-header: property positions, then
+ * entries of numbers followed by strings, exactly as in [DataBaseDat]. That
+ * layout parses shipped files to the byte, footer included. Nothing in the
+ * runtime consumes the values yet; they are decoded so the file is no longer
+ * an opaque boundary.
  */
 sealed class BasicDataFile {
     abstract val marker: Int
@@ -59,18 +49,12 @@ sealed class BasicDataFile {
         override val declaredCount: Int get() = nodes.size
     }
 
-    /** Framing-only view of `SysDataBaseBasic.dat`; bodies stay raw. */
-    data class OpaqueSystemBasics(
+    /** Decoded `SysDataBaseBasic.dat`: the built-in system database types. */
+    data class SystemBasics(
         override val marker: Int,
-        override val declaredCount: Int,
-        val payload: ByteArray,
+        val types: List<DataBaseDat.DbType>,
     ) : BasicDataFile() {
-        override fun equals(other: Any?): Boolean = other is OpaqueSystemBasics &&
-            marker == other.marker &&
-            declaredCount == other.declaredCount &&
-            payload.contentEquals(other.payload)
-
-        override fun hashCode(): Int = marker * 31 + declaredCount + payload.size
+        override val declaredCount: Int get() = types.size
     }
 
     companion object {
@@ -108,13 +92,18 @@ sealed class BasicDataFile {
             return MapTree(marker, nodes)
         }
 
-        /** Validates the framing of `SysDataBaseBasic.dat` and keeps the bodies raw. */
-        fun parseSystemBasics(data: ByteArray): OpaqueSystemBasics {
+        /**
+         * Decodes `SysDataBaseBasic.dat` into its database types. The file
+         * carries no version byte, so the string encoding comes from the
+         * caller: [v3] for UTF-8 games, Shift-JIS otherwise.
+         */
+        fun parseSystemBasics(data: ByteArray, v3: Boolean = false): SystemBasics {
             val (marker, reader) = openFramed(data, "SysDataBaseBasic.dat")
             val count = reader.readCount("system basics type")
-            val body = reader.readBytes(reader.remaining - 1, "SysDataBaseBasic.dat payload")
+            val types = ArrayList<DataBaseDat.DbType>(count)
+            repeat(count) { types.add(DataBaseDat.readBareType(reader, v3)) }
             requireFooter(reader, marker, "SysDataBaseBasic.dat")
-            return OpaqueSystemBasics(marker, count, body)
+            return SystemBasics(marker, types)
         }
 
         /** Opens the shared zero header and marker, returning a reader positioned at the count. */
@@ -133,8 +122,7 @@ sealed class BasicDataFile {
             // ends 0xC0 behind a 0xC0 marker. Accept either, plus the shared
             // database footers, so both framings validate without special cases.
             if (footer != marker && footer != FOOTER_MAP_TREE &&
-                footer != WolfContainer.FOOTER_V2 &&
-                footer != WolfContainer.FOOTER_V30 && footer != WolfContainer.FOOTER_V33
+                footer !in WolfContainer.DATABASE_FOOTERS
             ) {
                 throw WolfFormatException(
                     "$what has unexpected footer 0x${footer.toString(16)} " +

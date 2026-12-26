@@ -39,6 +39,51 @@ fn move_route_target_resolves_cself_reference_before_host_dispatch() {
 }
 
 #[test]
+fn party_command_resolves_member_and_graphic_self_variables() {
+    // Party-init common events loop over members with the index in a
+    // CSelf slot and the walk graphic in a CSelf string slot; both must
+    // resolve before host dispatch, while that bank is still live.
+    struct PartyHost(Option<EventCommand>);
+    impl Host for PartyHost {
+        fn on_party(&mut self, command: &EventCommand) {
+            self.0 = Some(command.clone());
+        }
+    }
+    let mut interpreter = Interpreter::new(60);
+    interpreter
+        .variables
+        .insert(super::refs::self_var_key(10), 1);
+    interpreter
+        .strings
+        .insert(super::refs::self_var_key(9), "CharaChip/hero.png".into());
+    interpreter.start(vec![p(270, &[257, 1_600_010, 1_600_009])]);
+    let mut host = PartyHost(None);
+    interpreter.tick_default(&mut host);
+    let command = host.0.expect("party command dispatched");
+    assert_eq!(command.params, vec![1, 1, 1_600_009]);
+    assert_eq!(command.strings, vec!["CharaChip/hero.png".to_string()]);
+}
+
+#[test]
+fn pro_feature_subcommand_7_registers_a_wolfx_key() {
+    struct ProHost(Vec<i32>);
+    impl Host for ProHost {
+        fn on_pro_feature(&mut self, command: &EventCommand) {
+            self.0.push(command.params.first().copied().unwrap_or(-1));
+        }
+    }
+    let mut interpreter = Interpreter::new(60);
+    interpreter.start(vec![
+        cmd(1000, vec![7], vec!["Data/Picture/sample.png", "sample-key"], 0),
+        cmd(1000, vec![3], Vec::new(), 0),
+    ]);
+    let mut host = ProHost(Vec::new());
+    interpreter.tick_default(&mut host);
+    assert_eq!(host.0, vec![7, 3]);
+    assert_eq!(interpreter.wolfx_keys.key_for("Picture/sample.png.wolfx"), "sample-key");
+}
+
+#[test]
 fn common_runner_shares_globals_and_preserves_each_stacks_self_bank() {
     let mut main = Interpreter::new(60);
     main.variables.insert(7, 10);
@@ -124,10 +169,14 @@ struct RecordingHost {
     move_finished: bool,
     pointer: Option<(i32, i32)>,
     hovered: Vec<(i32, i32, i32, i32)>,
+    held_keyboard: Vec<i32>,
     picture_at_result: i32,
     file_exists: bool,
     save_files: Vec<String>,
     expand: Option<fn(&str) -> String>,
+    stop_non_picture: Vec<bool>,
+    move_during_event: Vec<bool>,
+    map_event_calls: Vec<(i32, bool)>,
 }
 
 impl RecordingHost {
@@ -233,8 +282,42 @@ impl Host for RecordingHost {
         self.hovered.push((x, y, first_slot, count));
         self.picture_at_result
     }
+    fn on_character_query(&mut self, target: i32, field: i32) -> Option<i32> {
+        Some(target * 100 + field)
+    }
+    fn on_position_query(&mut self, field: i32, x: i32, y: i32) -> Option<i32> {
+        Some(field * 1000 + x * 10 + y)
+    }
+    fn on_picture_query(&mut self, slot: i32, field: i32) -> Option<i32> {
+        Some(slot * 10 + field)
+    }
+    fn on_other_query(&mut self, field: i32) -> Option<i32> {
+        Some(1000 + field)
+    }
+    fn on_keyboard_poll(&mut self, specific: Option<i32>) -> i32 {
+        match specific {
+            Some(code) => {
+                if self.held_keyboard.contains(&code) {
+                    code
+                } else {
+                    0
+                }
+            }
+            None => self.held_keyboard.first().copied().unwrap_or(0),
+        }
+    }
     fn on_unhandled(&mut self, command: &EventCommand) {
         self.unhandled.push(command.command_type);
+    }
+    fn on_stop_non_picture(&mut self, stopped: bool) {
+        self.stop_non_picture.push(stopped);
+    }
+    fn on_move_during_event(&mut self, enabled: bool) {
+        self.move_during_event.push(enabled);
+    }
+    fn on_call_map_event(&mut self, event_id: i32, reserve: bool) -> bool {
+        self.map_event_calls.push((event_id, reserve));
+        true
     }
 }
 
@@ -486,7 +569,8 @@ fn string_condition_compares_stored_strings() {
     let mut i = interpreter();
     i.strings.insert(2, "モノクロ".to_string());
     i.start(vec![
-        cmd(112, vec![2], vec!["モノクロ"], 1),
+        cmd(112, vec![1, 3_000_002], vec!["モノクロ"], 1),
+        p(401, &[1]),
         cmd(101, vec![], vec!["MATCH"], 1),
         cmd(499, vec![], vec![], 1),
     ]);
@@ -664,6 +748,71 @@ fn named_number_save_roundtrips_field_and_value_through_host() {
 }
 
 #[test]
+fn named_string_field_roundtrips_through_host() {
+    #[derive(Default)]
+    struct Fields(HashMap<(String, i32), String>);
+    impl Host for Fields {
+        fn on_write_save_string(&mut self, name: &str, field: i32, value: &str) -> bool {
+            self.0.insert((name.into(), field), value.into());
+            true
+        }
+        fn on_read_save_string(&mut self, name: &str, field: i32) -> String {
+            self.0
+                .get(&(name.into(), field))
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
+    let mut i = interpreter();
+    i.strings.insert(4, "Save/System.sav".into());
+    i.strings.insert(1, "主人公".into());
+    i.start(vec![
+        p(222, &[3_000_001, 3_000_004, 3_000_009, 0]),
+        p(221, &[3_000_002, 3_000_004, 3_000_009, 0]),
+    ]);
+    let mut host = Fields::default();
+    i.tick_default(&mut host);
+    assert_eq!(
+        host.0.get(&("Save/System.sav".into(), 3_000_009)),
+        Some(&"主人公".to_string())
+    );
+    assert_eq!(i.strings.get(&2), Some(&"主人公".to_string()));
+}
+
+#[test]
+fn name_entry_blocks_until_submitted() {
+    struct AskUser;
+    impl Host for AskUser {
+        fn on_string_input(&mut self, _max_length: i32, _current: &str) -> Option<String> {
+            None
+        }
+    }
+    let mut i = interpreter();
+    i.start(vec![
+        p(122, &[3_000_001, 8195, 4]),
+        EventCommand {
+            param_count: 2,
+            command_type: 122,
+            params: vec![3_000_002],
+            branch_depth: 0,
+            strings: vec!["done".into()],
+            route: None,
+        },
+    ]);
+    let mut host = AskUser;
+    i.tick_default(&mut host);
+    assert!(matches!(
+        i.blocking(),
+        Some(Blocking::StringInput { max_length: 4, .. })
+    ));
+    assert_eq!(i.strings.get(&2), None);
+    i.submit_string_input("Heroine");
+    i.tick_default(&mut host);
+    assert_eq!(i.strings.get(&1), Some(&"Hero".to_string()));
+    assert_eq!(i.strings.get(&2), Some(&"done".to_string()));
+}
+
+#[test]
 fn named_save_files_map_to_their_slot_number() {
     let mut host = RecordingHost::new();
     let mut i = interpreter();
@@ -750,6 +899,263 @@ fn call_arguments_land_in_the_callee_self_variables() {
     i.start(vec![p(210, &[7, 1, 42])]);
     run(&mut i, &mut host);
     assert_eq!(i.variables.get(&1), Some(&42));
+}
+
+
+fn definition(
+    id: i32,
+    title: &str,
+    commands: Vec<EventCommand>,
+) -> crate::wolfformat::common_event::CommonEvent {
+    crate::wolfformat::common_event::CommonEvent {
+        id,
+        run_condition: 0,
+        condition_raw: 0x20,
+        condition_variable: Some(2_000_000),
+        condition_value: Some(0),
+        condition_block: Vec::new(),
+        title: title.to_string(),
+        commands,
+        number_arg_count: 0,
+        string_arg_count: 0,
+        numeric_arg_defaults: Vec::new(),
+        return_self_index: -1,
+    }
+}
+
+#[test]
+fn string_arguments_defaults_and_numeric_return_use_cself_slots() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    let mut event = definition(
+        7,
+        "args",
+        vec![
+            p(121, &[2_000_001, 1_600_000, 0, 0]),
+            p(121, &[2_000_002, 1_600_001, 0, 0]),
+            s(101, &[r"\cself[5]"]),
+            p(121, &[1_600_010, 77, 0, 0]),
+        ],
+    );
+    event.number_arg_count = 2;
+    event.string_arg_count = 1;
+    event.numeric_arg_defaults = vec![10, 20];
+    event.return_self_index = 10;
+    i.set_common_event_definitions(vec![event]);
+    i.variables.insert(super::refs::self_var_key(0), 111);
+    i.variables.insert(super::refs::self_var_key(1), 222);
+    i.strings
+        .insert(super::refs::self_var_key(5), "caller".into());
+    i.strings.insert(0, "hello".into());
+    i.start(vec![p(
+        210,
+        &[500_007, 0x0100_0011, 42, 3_000_000, 1_600_001],
+    )]);
+    run(&mut i, &mut host);
+    assert_eq!(host.messages, vec!["hello"]);
+    i.advance();
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&1), Some(&42));
+    assert_eq!(i.variables.get(&2), Some(&20));
+    assert_eq!(
+        i.variables.get(&super::refs::self_var_key(0)),
+        Some(&111)
+    );
+    assert_eq!(i.variables.get(&super::refs::self_var_key(1)), Some(&77));
+    assert_eq!(
+        i.strings
+            .get(&super::refs::self_var_key(5))
+            .map(String::as_str),
+        Some("caller")
+    );
+}
+
+#[test]
+fn string_return_is_written_after_the_caller_bank_is_restored() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    let mut event = definition(
+        8,
+        "string return",
+        vec![cmd(122, vec![1_600_005], vec!["result"], 0)],
+    );
+    event.return_self_index = 5;
+    i.set_common_event_definitions(vec![event]);
+    i.strings
+        .insert(super::refs::self_var_key(5), "caller".into());
+    i.strings.insert(1, "old".into());
+    i.start(vec![p(210, &[8, 0x0100_0000, 3_000_001])]);
+    run(&mut i, &mut host);
+    assert_eq!(i.strings.get(&1).map(String::as_str), Some("result"));
+    assert_eq!(
+        i.strings
+            .get(&super::refs::self_var_key(5))
+            .map(String::as_str),
+        Some("caller")
+    );
+}
+
+#[test]
+fn variable_target_can_call_a_common_or_map_event() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.set_common_event_definitions(vec![definition(
+        7,
+        "target",
+        vec![p(121, &[2_000_003, 9, 0, 0])],
+    )]);
+    i.variables
+        .insert(super::refs::self_var_key(10), 500_007);
+    i.variables.insert(super::refs::self_var_key(11), 12);
+    i.start(vec![
+        p(210, &[1_600_010, 0]),
+        p(210, &[1_600_011, 0]),
+    ]);
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&3), Some(&9));
+    assert_eq!(host.map_event_calls, vec![(12, false)]);
+}
+
+#[test]
+fn relative_call_uses_the_current_common_event() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.set_common_event_definitions(vec![
+        definition(9, "wrong", vec![s(101, &["wrong"])]),
+        definition(10, "current", vec![p(210, &[600_101, 0])]),
+        definition(11, "next", vec![s(101, &["next"])]),
+    ]);
+    assert!(i.start_common_event(10));
+    run(&mut i, &mut host);
+    assert_eq!(host.messages, vec!["next"]);
+}
+
+#[test]
+fn name_call_expands_the_name_and_later_duplicates_win() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.set_common_event_definitions(vec![
+        definition(1, "duplicate", vec![s(101, &["first"])]),
+        definition(2, "duplicate", vec![s(101, &["second"])]),
+        definition(3, "dynamic", vec![s(101, &["dynamic"])]),
+    ]);
+    i.strings
+        .insert(super::refs::self_var_key(5), "dynamic".into());
+    i.start(vec![
+        cmd(300, vec![0, 0], vec!["duplicate"], 0),
+        cmd(300, vec![0, 0], vec![r"\cself[5]"], 0),
+    ]);
+    run(&mut i, &mut host);
+    i.advance();
+    run(&mut i, &mut host);
+    assert_eq!(host.messages, vec!["second", "dynamic"]);
+}
+
+#[test]
+fn reserved_common_events_run_in_order_after_the_root_event() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.set_common_event_definitions(vec![
+        definition(1, "one", vec![s(101, &["reserved one"])]),
+        definition(2, "two", vec![s(101, &["reserved two"])]),
+    ]);
+    i.start(vec![
+        p(211, &[500_001, 0]),
+        p(211, &[500_002, 0]),
+        s(101, &["root"]),
+    ]);
+    run(&mut i, &mut host);
+    assert_eq!(host.messages, vec!["root"]);
+    i.advance();
+    run(&mut i, &mut host);
+    assert_eq!(host.messages, vec!["root", "reserved one"]);
+    i.advance();
+    run(&mut i, &mut host);
+    assert_eq!(
+        host.messages,
+        vec!["root", "reserved one", "reserved two"]
+    );
+}
+
+#[test]
+fn reserved_common_event_keeps_its_arguments_and_self_snapshot() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.set_common_event_definitions(vec![definition(
+        1,
+        "reserved",
+        vec![
+            p(121, &[2_000_001, 1_600_000, 0, 0]),
+            p(121, &[2_000_002, 1_600_003, 0, 0]),
+        ],
+    )]);
+    i.variables.insert(super::refs::self_var_key(3), 33);
+    i.start(vec![
+        p(211, &[500_001, 1, 42]),
+        p(121, &[1_600_003, 99, 0, 0]),
+    ]);
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&1), Some(&42));
+    assert_eq!(i.variables.get(&2), Some(&33));
+}
+
+#[test]
+fn parallel_reserve_is_queued_for_the_foreground() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.set_common_event_definitions(vec![definition(
+        1,
+        "reserved",
+        vec![s(101, &["reserved"])],
+    )]);
+    i.set_parallel_context(true);
+    i.start(vec![
+        p(211, &[500_001, 0]),
+        p(121, &[2_000_004, 6, 0, 0]),
+    ]);
+    run(&mut i, &mut host);
+    assert!(host.messages.is_empty());
+    assert_eq!(i.variables.get(&4), Some(&6));
+    let reserved = i.take_reserved_common_events();
+    assert_eq!(reserved.len(), 1);
+    assert_eq!(reserved[0].id, 1);
+}
+
+#[test]
+fn stop_non_picture_and_move_during_event_reach_the_host() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.start(vec![m(177), m(231), m(178), m(230)]);
+    run(&mut i, &mut host);
+    assert_eq!(host.stop_non_picture, vec![true, false]);
+    assert_eq!(host.move_during_event, vec![false, true]);
+}
+
+#[test]
+fn message_choice_and_string_assignment_expand_local_tags() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.variables.insert(12, 5);
+    i.variables.insert(super::refs::self_var_key(0), 9);
+    i.strings
+        .insert(super::refs::self_var_key(5), "name".into());
+    i.strings.insert(0, "text".into());
+    i.start(vec![
+        s(101, &[r"\v[12] \cself[0] \cself[5] \s[0] \cself[\v[12]]"]),
+        cmd(
+            122,
+            vec![3_000_002],
+            vec![r"\cself[5]-\v[12]"],
+            0,
+        ),
+        cmd(102, Vec::new(), vec![r"\cself[5]", "other"], 0),
+    ]);
+    run(&mut i, &mut host);
+    assert_eq!(host.messages, vec!["5 9 name text name"]);
+    i.advance();
+    run(&mut i, &mut host);
+    assert_eq!(i.strings.get(&2).map(String::as_str), Some("name-5"));
+    assert_eq!(host.choices, vec![vec!["name", "other"]]);
 }
 
 // --- robustness -------------------------------------------------------------
@@ -891,11 +1297,12 @@ fn jump_to_label_matches_by_string() {
 #[test]
 fn key_wait_poll_stores_the_pressed_key() {
     let mut host = RecordingHost::new();
-    host.key_poll_result = 5;
+    host.key_poll_result = 6;
     let mut i = interpreter();
+    // Options 1 = Dir4 selection; a confirm press must read as no key.
     i.start(vec![p(123, &[0, 1]), s(101, &["after key"])]);
     run(&mut i, &mut host);
-    assert_eq!(i.variables.get(&0), Some(&5));
+    assert_eq!(i.variables.get(&0), Some(&6));
     assert!(matches!(i.blocking(), Some(Blocking::Message(_))));
 }
 
@@ -918,7 +1325,8 @@ fn pointer_button_code_is_visible_to_input_key() {
     let mut host = RecordingHost::new();
     host.key_poll_result = 20;
     let mut i = interpreter();
-    i.start(vec![p(123, &[5, 1])]);
+    // Mouse form: input type 3 in byte 1.
+    i.start(vec![p(123, &[5, 3 << 8])]);
     run(&mut i, &mut host);
     assert_eq!(i.variables.get(&5), Some(&20));
 }
@@ -1016,31 +1424,75 @@ fn set_variable_ex_uses_the_same_variable_bank() {
 }
 
 #[test]
-fn set_variable_ex_answers_key_down_queries() {
+fn set_variable_ex_character_query_reads_target_field() {
     let mut host = RecordingHost::new();
-    host.key_poll_result = 5;
     let mut i = interpreter();
-    i.start(vec![p(124, &[7, 0x3000, 5])]);
+    i.start(vec![
+        // Hero tile tag (field 9).
+        p(124, &[7, 4096, -2, 9]),
+        // Header 4352 = character query with += assignment.
+        p(124, &[8, 4352, -2, 2]),
+        // Current event screen X (field 6).
+        p(124, &[9, 4096, -1, 6]),
+    ]);
+    i.variables.insert(8, 10);
     run(&mut i, &mut host);
-    assert_eq!(i.variables.get(&7), Some(&1), "key 5 is down");
+    assert_eq!(i.variables.get(&7), Some(&-191));
+    assert_eq!(i.variables.get(&8), Some(&-188));
+    assert_eq!(i.variables.get(&9), Some(&-94));
 }
 
 #[test]
-fn picture_hit_test_reports_hovered_slot_or_minus_one() {
+fn set_variable_ex_position_query_reads_layer_tag_at_character_tile() {
     let mut host = RecordingHost::new();
     let mut i = interpreter();
-    // No cursor: -1.
-    i.start(vec![p(124, &[7, 0x4000, 1, 3])]);
+    i.start(vec![
+        // Layer 1 tag at this event's tile (9190000/9190001).
+        p(124, &[7, 532480, 9190000, 9190001]),
+        // Layer 2 tag at the hero tile (9180000/9180001).
+        p(124, &[8, 598016, 9180000, 9180001]),
+    ]);
     run(&mut i, &mut host);
-    assert_eq!(i.variables.get(&7), Some(&-1));
+    assert_eq!(i.variables.get(&7), Some(&6901));
+    assert_eq!(i.variables.get(&8), Some(&6801));
+}
 
-    let mut host2 = RecordingHost::new();
-    host2.pointer = Some((100, 200));
-    let mut i2 = interpreter();
-    i2.start(vec![p(124, &[7, 0x4000, 1, 3])]);
-    run(&mut i2, &mut host2);
-    assert_eq!(i2.variables.get(&7), Some(&2));
-    assert_eq!(host2.hovered, vec![(100, 200, 1, 3)]);
+#[test]
+fn set_variable_ex_other_and_picture_queries() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.start(vec![
+        // Other kind, field 0: current map id.
+        p(124, &[7, 0x3000, 0]),
+        // Picture kind: slot 1, field 3 (height).
+        p(124, &[8, 0x4000, 1, 3]),
+    ]);
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&7), Some(&1000));
+    assert_eq!(i.variables.get(&8), Some(&13));
+}
+
+#[test]
+fn input_key_keyboard_specific_and_basic_poll_forms() {
+    let mut host = RecordingHost::new();
+    host.held_keyboard = vec![144];
+    host.key_poll_result = 6;
+    let mut i = interpreter();
+    i.start(vec![
+        // Specific keyboard key 144 (Z) held.
+        p(123, &[7, 4352, 144]),
+        // Basic direction poll form.
+        p(123, &[8, 131073]),
+    ]);
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&7), Some(&144));
+    assert_eq!(i.variables.get(&8), Some(&6));
+
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.start(vec![p(123, &[7, 4352, 144])]);
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&7), Some(&0));
 }
 
 #[test]
@@ -1184,4 +1636,29 @@ fn force_close_message_clears_the_window() {
     i.advance();
     run(&mut i, &mut host);
     assert_eq!(i.variables.get(&1), Some(&7));
+}
+
+#[test]
+fn string_condition_runs_only_the_matched_case() {
+    // Misao name check shape: three cases against one string variable.
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.start(vec![
+        cmd(122, vec![3_000_001, 8195, 10], vec![], 0),
+        cmd(112, vec![3, 3_000_001, 3_000_001, 3_000_001], vec!["", "Misao", "Onigawara"], 0),
+        p(401, &[1]),
+        s(101, &["empty"]),
+        m(0),
+        p(401, &[2]),
+        s(101, &["forbidden"]),
+        m(0),
+        p(401, &[3]),
+        s(101, &["forbidden2"]),
+        m(0),
+        m(499),
+        s(101, &["accepted"]),
+    ]);
+    run(&mut i, &mut host);
+    assert_eq!(i.strings.get(&1).map(String::as_str), Some("Hero"));
+    assert_eq!(host.messages, vec!["accepted"]);
 }

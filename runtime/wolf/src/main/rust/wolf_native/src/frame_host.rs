@@ -4,7 +4,27 @@ use crate::interpreter::Host;
 use crate::picture::PictureSpec;
 use crate::wolfformat::event_command::EventCommand;
 
-pub(crate) enum PictureOp {
+/// Save/load work for the app, which owns the session being saved.
+/// The host only records the request during the frame step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveRequest {
+    Save(i32),
+    Load(i32),
+    Selection,
+    SaveFile(String),
+}
+
+/// One opcode 281 scroll request, in command order. `x`/`y` are the raw
+/// MoveScreen operands; the session converts tile units to pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollCommand {
+    pub op: i32,
+    pub x: i32,
+    pub y: i32,
+    pub pixel_units: bool,
+}
+
+pub enum PictureOp {
     Erase(i32,i32),
     ResetEffects(i32,i32),
     Update(PictureSpec),
@@ -12,8 +32,74 @@ pub(crate) enum PictureOp {
     Effect(EventCommand),
 }
 
+/// One character as 124 queries and 290 effects see it this frame.
+/// Keyed in the host by target: -2 hero, >= 0 map event id.
+#[derive(Debug, Clone, Default)]
+pub struct CharacterSnapshot {
+    pub pixel_x: i32,
+    pub pixel_y: i32,
+    /// Numpad direction (2/4/6/8).
+    pub direction: i32,
+    pub opacity: i32,
+    pub moving: bool,
+    pub active_page: i32,
+    pub run_condition: i32,
+    pub range_x: i32,
+    pub range_y: i32,
+    pub pattern: i32,
+}
+
+/// Tile grids a 124 position query reads, shared across frames until
+/// the map changes.
+#[derive(Debug, Clone, Default)]
+pub struct MapSnapshot {
+    pub tile_size: i32,
+    pub width: i32,
+    pub height: i32,
+    /// Camera top-left in map pixels, for screen coordinates.
+    pub camera: (i32, i32),
+    pub screen: (i32, i32),
+    /// Per-layer tag grids, row-major.
+    pub layer_tags: std::sync::Arc<Vec<Vec<i32>>>,
+    pub upper_tags: std::sync::Arc<Vec<i32>>,
+    /// Per-layer editor chip numbers, row-major.
+    pub layer_chips: std::sync::Arc<Vec<Vec<i32>>>,
+    pub upper_chips: std::sync::Arc<Vec<i32>>,
+    pub passable: std::sync::Arc<Vec<bool>>,
+    /// Tile -> event id standing there (smallest id wins).
+    pub event_at: std::collections::HashMap<(i32, i32), i32>,
+}
+
+impl MapSnapshot {
+    fn cell<T: Copy>(&self, grid: &[T], x: i32, y: i32) -> Option<T> {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return None;
+        }
+        grid.get((y * self.width + x) as usize).copied()
+    }
+}
+
+/// A 290 character effect for the app to apply after the frame step.
+/// The host snapshot is updated immediately, so a 124 later in the
+/// same frame already sees the shift/opacity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CharacterOp {
+    Shift { target: i32, dx: i32, dy: i32 },
+    Opacity { target: i32, value: i32 },
+    Shake { target: i32, duration: i32, dx: i32, dy: i32 },
+    /// Flicker/auto-flash (types 2/3: rgb diff over duration frames;
+    /// all-zero rgb or zero duration stops it) and the newer animation
+    /// toggles (11/12: value is the on/off the script set).
+    Toggle { target: i32, kind: i32, value: i32, rgb: [i32; 3], duration: i32 },
+    Flash { target: i32, duration: i32, rgb: [i32; 3] },
+    /// 130 event move within the current map, in pixels.
+    Teleport { target: i32, pixel_x: i32, pixel_y: i32 },
+    /// 130 event move to another map; parked until that map loads.
+    CrossMapTeleport { target: i32, map_id: i32, tile_x: i32, tile_y: i32 },
+}
+
 #[derive(Default)]
-pub(crate) struct LoopHost {
+pub struct LoopHost {
     pub message: Option<String>,
     pub pictures: Vec<PictureSpec>,
     pub pictures_changed: bool,
@@ -22,7 +108,7 @@ pub(crate) struct LoopHost {
     key: i32,
     cursor: Option<(i32, i32)>,
     pub map_transform: Option<[i32;4]>,
-    pub scroll_locks: Vec<i32>,
+    pub scroll_commands: Vec<ScrollCommand>,
     pub save_root: Option<std::path::PathBuf>,
     pub empty_auto_inputs: u64,
     pub sound_commands: Vec<EventCommand>,
@@ -31,40 +117,239 @@ pub(crate) struct LoopHost {
     pub screen_effect_commands: Vec<EventCommand>,
     pub deployment_root: Option<std::path::PathBuf>,
     pub no_target_routes: u64,
-    pub event_route_opacities: Vec<(i32,u8)>,
-    pub hero_route_opacity: Option<u8>,
-    pub hero_route_speed: Option<u16>,
+    /// Opcode-201 routes queued this frame: target, route, calling event.
+    pub route_requests: Vec<(
+        crate::move_route::RouteTarget,
+        crate::wolfformat::event_command::MoveRoute,
+        Option<i32>,
+    )>,
+    /// Whether every command route had finished at frame start (202).
+    pub move_finished: bool,
     pub current_map_event: Option<i32>,
     pub bounds: Vec<(i32, i32, i32, i32, i32)>,
     pub key_consumed: bool,
-    /// Basic inputs banned by 126 during this frame step, by key id.
+    /// Basic inputs banned by 126 for key polling, by key id.
     pub banned_keys: Vec<i32>,
+    /// Basic inputs banned by 126 for hero movement only (mode 1:
+    /// movement NO, key input OK), by key id.
+    pub movement_banned_keys: Vec<i32>,
+    /// Host-checking mode: record unsupported operations and keep running
+    /// instead of failing the frame. The app leaves this off, so a gap in
+    /// the native host stays loud there; tools/wolf-headless turns it on
+    /// to see how far a game gets and what it hit on the way.
+    pub collect_unsupported: bool,
+    pub unsupported_ops: Vec<String>,
     /// Virtual key synthesised by 125 during this frame step.
     pub auto_key: i32,
+    /// Queued answer for the next 122 user-input form.
+    pub text_input: Option<String>,
+    /// Characters by 124/290 target (-2 hero, >= 0 event id).
+    pub characters: std::collections::HashMap<i32, CharacterSnapshot>,
+    pub map_snapshot: Option<MapSnapshot>,
+    pub character_ops: Vec<CharacterOp>,
+    /// Held keyboard codes (100 + DirectInput scancode).
+    pub held_keyboard: Vec<i32>,
+    /// Picture specs at frame start, for 124 picture queries.
+    pub picture_query_specs: Vec<PictureSpec>,
+    /// Current map id for 124 "other" queries, -1 when unknown.
+    pub map_id: i32,
+    /// 270 party commands for the app to apply after the step.
+    pub party_commands: Vec<EventCommand>,
+    pub save_requests: Vec<SaveRequest>,
+    /// 240/241/242 chip commands for the app to apply after the step.
+    pub chip_commands: Vec<EventCommand>,
+    /// 1000 ProFeature commands for the app; subcommand 7 is applied
+    /// by the interpreter, the rest are reported unsupported here.
+    pub pro_commands: Vec<EventCommand>,
+    /// Capture revision for <SCREENSHOT>/<MAP_SCREENSHOT> shows; the app
+    /// seeds and reads it back so a re-show recaptures but a per-frame
+    /// picture sync does not.
+    pub capture_revision: u64,
+    pub stop_non_picture: Option<bool>,
+    pub move_during_event: Option<bool>,
+    pub map_event_calls: Vec<(i32, bool)>,
 }
 
-/// Basic-input mask bits in editor order; same table as the Kotlin host.
+/// Basic-input mask bits (125/126 byte 0): confirm, cancel, sub, then
+/// down/left/right/up in the high nibble. Same table as the Kotlin host.
 const BASIC_INPUT_BITS: [(i32, i32); 7] = [
-    (0x01, 8),  // up
-    (0x02, 2),  // down
-    (0x04, 4),  // left
-    (0x08, 6),  // right
-    (0x10, 10), // confirm
-    (0x20, 11), // cancel
-    (0x40, 7),  // shift
+    (0x01, 10), // confirm
+    (0x02, 11), // cancel
+    (0x04, 7),  // sub/shift
+    (0x10, 2),  // down
+    (0x20, 4),  // left
+    (0x40, 6),  // right
+    (0x80, 8),  // up
 ];
 
+/// Slot number behind a `SaveDataNN.sav` name, when it has one.
+pub fn save_data_slot(name: &str) -> Option<i32> {
+    let base = name.replace('\\', "/");
+    let base = base.rsplit('/').next().unwrap_or(&base);
+    let digits = base
+        .strip_prefix("SaveData")
+        .or_else(|| base.strip_prefix("savedata"))?
+        .trim_end_matches(".sav")
+        .trim_end_matches(".SAV");
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 impl LoopHost {
+    /// A MakerPlay snapshot or a shipped official save for this slot.
+    pub fn slot_exists(&self, slot: i32) -> bool {
+        if let Some(root) = &self.save_root {
+            if crate::save_snapshot::slot_path(root, slot).is_file() {
+                return true;
+            }
+        }
+        if let Some(root) = &self.deployment_root {
+            return crate::official_save::slot_candidates(slot)
+                .iter()
+                .any(|candidate| {
+                    crate::deployment_files::file_exists(root, candidate).unwrap_or(false)
+                });
+        }
+        false
+    }
+
+    /// Shipped official save behind a named field, if the game has one.
+    fn official_named_save(
+        &self,
+        name: &str,
+    ) -> Option<crate::official_save::PartialSave> {
+        let root = self.deployment_root.as_ref()?;
+        let normalized = crate::named_numbers::normalize_name(name).ok()?;
+        for candidate in [
+            normalized.clone(),
+            format!("Data/{normalized}"),
+            normalized.strip_prefix("Save/").unwrap_or(&normalized).to_string(),
+        ] {
+            if let Some(bytes) = crate::deployment_files::read_file(root, &candidate) {
+                return crate::official_save::parse_partial(
+                    &crate::official_save::decrypt(&bytes),
+                )
+                .ok();
+            }
+        }
+        None
+    }
+
     fn unsupported(&mut self, operation: &str) {
-        if self.error.is_none() { self.error = Some(format!("native host does not implement {operation}")); }
+        if self.collect_unsupported {
+            let operation = operation.to_string();
+            if !self.unsupported_ops.contains(&operation) {
+                self.unsupported_ops.push(operation);
+            }
+        } else if self.error.is_none() {
+            self.error = Some(format!("native host does not implement {operation}"));
+        }
     }
     pub fn from_input(input: &InputState) -> Self {
-        Self { key: input.poll_key(), cursor: input.cursor(), ..Self::default() }
+        Self {
+            key: input.poll_key(),
+            cursor: input.cursor(),
+            held_keyboard: input.held_keyboard().to_vec(),
+            map_id: -1,
+            move_finished: true,
+            ..Self::default()
+        }
+    }
+
+    /// Resolves a 124/290 target to a snapshot key: -1 is the calling
+    /// event, -2 the hero, >= 0 an event id. Party targets (-3..-7)
+    /// have no snapshot in this host.
+    fn character_key(&self, target: i32) -> Option<i32> {
+        match target {
+            -2 => Some(-2),
+            -1 => self.current_map_event,
+            // Party members: -3 is the first follower, down to -7.
+            -7..=-3 => Some(target),
+            id if id >= 0 => Some(id),
+            _ => None,
+        }
+    }
+
+    /// 290 character form: [options, duration, target, range, v1, v2, v3].
+    /// Types: 0 flash, 1 shake, 2 flicker switch, 3 auto-flash switch,
+    /// 4 opacity, 7 position shift in pixels (applied at once; scripts
+    /// re-issue it every frame with velocity values), 11/12 animation
+    /// toggles. Shift/opacity update the snapshot immediately.
+    fn character_effect(&mut self, command: &EventCommand) {
+        let p = &command.params;
+        let kind = (p.first().copied().unwrap_or(0) >> 4) & 15;
+        let duration = p.get(1).copied().unwrap_or(0);
+        let target = p.get(2).copied().unwrap_or(0);
+        let value = |index: usize| p.get(index).copied().unwrap_or(0);
+        let Some(key) = self.character_key(target) else {
+            // A calling-event effect outside a map event has no sprite
+            // to move; party targets have no snapshot in this host.
+            if target == -1 {
+                self.no_target_routes += 1;
+            } else {
+                self.unsupported(&format!("character effect target {target} params={p:?}"));
+            }
+            return;
+        };
+        match kind {
+            0 => self.character_ops.push(CharacterOp::Flash {
+                target: key,
+                duration,
+                rgb: [value(4), value(5), value(6)],
+            }),
+            1 => self.character_ops.push(CharacterOp::Shake {
+                target: key,
+                duration,
+                dx: value(4),
+                dy: value(5),
+            }),
+            2 | 3 | 11 | 12 => self.character_ops.push(CharacterOp::Toggle {
+                target: key,
+                kind,
+                value: value(4),
+                rgb: [value(4), value(5), value(6)],
+                duration,
+            }),
+            4 => {
+                let opacity = value(4).clamp(0, 255);
+                if let Some(character) = self.characters.get_mut(&key) {
+                    character.opacity = opacity;
+                }
+                self.character_ops.push(CharacterOp::Opacity { target: key, value: opacity });
+            }
+            7 => {
+                let (dx, dy) = (value(4), value(5));
+                if let Some(character) = self.characters.get_mut(&key) {
+                    character.pixel_x += dx;
+                    character.pixel_y += dy;
+                    character.moving = dx != 0 || dy != 0;
+                    if dx < 0 {
+                        character.direction = 4;
+                    } else if dx > 0 {
+                        character.direction = 6;
+                    }
+                }
+                self.character_ops.push(CharacterOp::Shift { target: key, dx, dy });
+            }
+            _ => self.unsupported(&format!("character effect type {kind} params={p:?}")),
+        }
     }
 }
 
 impl Host for LoopHost {
     fn on_message(&mut self, text: &str) { self.message = Some(text.into()); }
+    fn on_stop_non_picture(&mut self, stopped: bool) {
+        self.stop_non_picture = Some(stopped);
+    }
+    fn on_move_during_event(&mut self, enabled: bool) {
+        self.move_during_event = Some(enabled);
+    }
+    fn on_call_map_event(&mut self, event_id: i32, reserve: bool) -> bool {
+        self.map_event_calls.push((event_id, reserve));
+        true
+    }
     fn on_picture(&mut self, command: &EventCommand) {
         let slot = command.params.get(1).copied().unwrap_or(0);
         let option = command.params.first().copied().unwrap_or(0);
@@ -88,7 +373,22 @@ impl Host for LoopHost {
             return;
         }
         let mut name = command.strings.first().filter(|s| !s.trim().is_empty()).cloned().unwrap_or_default();
-        if (option >> 4) & 15 == 2 && !name.is_empty() {
+        if let Some(shape) = crate::picture::Shape::parse(&name) {
+            // Built-in shape: params[3]/[4] are its size; the colour
+            // correction params tint the white raster.
+            let p = &command.params;
+            let width = p.get(3).copied().unwrap_or(1).clamp(-4096, 4096);
+            let height = p.get(4).copied().unwrap_or(1).clamp(-4096, 4096);
+            name = format!("@shape:{}:{}:{}", shape.descriptor(), width, height);
+        } else if name.eq_ignore_ascii_case("<SCREENSHOT>") {
+            self.capture_revision += 1;
+            name = format!("@screenshot:{}", self.capture_revision);
+        } else if name.eq_ignore_ascii_case("<MAP_SCREENSHOT>") {
+            self.capture_revision += 1;
+            name = format!("@map-screenshot:{}", self.capture_revision);
+        } else if let Some((left, top, right, bottom, path)) = crate::picture::parse_cut(&name) {
+            name = format!("@cut:{left}:{top}:{right}:{bottom}:{path}");
+        } else if (option >> 4) & 15 == 2 && !name.is_empty() {
             name=format!("@text:{}",name.as_bytes().iter().map(|byte|format!("{byte:02x}")).collect::<String>());
         }
         let spec = PictureSpec::from_params(&command.params, name);
@@ -96,6 +396,38 @@ impl Host for LoopHost {
         self.pictures.push(spec);
     }
     fn on_teleport(&mut self, _: i32, _: i32, _: i32) { self.teleports += 1; }
+    fn on_event_teleport(&mut self, target: i32, map_id: i32, tile_x: i32, tile_y: i32) {
+        let key = if target == -2 {
+            self.current_map_event
+        } else {
+            Some(target)
+        };
+        let Some(key) = key else {
+            self.no_target_routes += 1;
+            return;
+        };
+        if map_id >= 0 && map_id != self.map_id {
+            self.character_ops.push(CharacterOp::CrossMapTeleport {
+                target: key,
+                map_id,
+                tile_x,
+                tile_y,
+            });
+            return;
+        }
+        let tile = self.map_snapshot.as_ref().map(|m| m.tile_size).unwrap_or(16).max(1);
+        let (pixel_x, pixel_y) = (tile_x * tile, tile_y * tile);
+        if let Some(character) = self.characters.get_mut(&key) {
+            character.pixel_x = pixel_x;
+            character.pixel_y = pixel_y;
+        }
+        self.character_ops.push(CharacterOp::Teleport { target: key, pixel_x, pixel_y });
+    }
+    fn on_string_input(&mut self, _max_length: i32, current: &str) -> Option<String> {
+        Some(self.text_input.take().unwrap_or_else(|| {
+            if current.trim().is_empty() { "Hero".to_string() } else { current.to_string() }
+        }))
+    }
     fn on_key_poll(&mut self) -> i32 {
         if self.auto_key != 0 {
             self.auto_key
@@ -109,6 +441,15 @@ impl Host for LoopHost {
     fn on_unhandled(&mut self, command: &EventCommand) {
         self.unsupported(&format!("command {}", command.command_type));
     }
+    fn on_pro_feature(&mut self, command: &EventCommand) {
+        if command.params.first() != Some(&7) {
+            self.unsupported(&format!(
+                "ProFeature subcommand {:?}",
+                command.params.first()
+            ));
+        }
+        self.pro_commands.push(command.clone());
+    }
     fn on_sound(&mut self, command: &EventCommand) {
         self.sound_commands.push(command.clone());
     }
@@ -117,12 +458,43 @@ impl Host for LoopHost {
         // owns the presented frame a 161 capture needs.
         self.screen_effect_commands.push(command.clone());
     }
-    fn on_save(&mut self, _: i32) -> bool { self.unsupported("save"); false }
-    fn on_load(&mut self, _: i32) -> bool { self.unsupported("load"); false }
-    fn on_save_load(&mut self) -> bool { self.unsupported("save/load selection"); false }
+    fn on_save(&mut self, slot: i32) -> bool {
+        if self.save_root.is_none() {
+            self.unsupported("save without a save directory");
+            return false;
+        }
+        self.save_requests.push(SaveRequest::Save(slot));
+        true
+    }
+    fn on_load(&mut self, slot: i32) -> bool {
+        // The interpreter stops the issuing event on a true answer, so
+        // only claim the load when a snapshot or official save exists.
+        if !self.slot_exists(slot) {
+            return false;
+        }
+        self.save_requests.push(SaveRequest::Load(slot));
+        true
+    }
+    fn on_save_load(&mut self) -> bool {
+        self.save_requests.push(SaveRequest::Selection);
+        true
+    }
     fn on_file_exists(&mut self, name: &str) -> bool {
+        if let Some(slot) = save_data_slot(name) {
+            if self.slot_exists(slot) {
+                return true;
+            }
+        }
+        if let Some(root) = &self.save_root {
+            if let Ok(normalized) = crate::named_numbers::normalize_name(name) {
+                let rel = normalized.strip_prefix("Save/").unwrap_or(&normalized);
+                if root.join(rel).is_file() || root.join(&normalized).is_file() {
+                    return true;
+                }
+            }
+        }
         let Some(root) = self.deployment_root.as_ref() else {
-            self.unsupported("file existence query without deployment root"); return false;
+            return false;
         };
         match crate::deployment_files::file_exists(root, name) {
             Ok(exists) => exists,
@@ -135,11 +507,72 @@ impl Host for LoopHost {
         match result {Ok(())=>true,Err(error)=>{self.unsupported(&error);false}}
     }
     fn on_read_save_number(&mut self, name: &str, field:i32) -> i32 {
-        let result=self.save_root.as_ref().ok_or("native save directory is not configured".to_string())
-            .and_then(|root|crate::named_numbers::read(root,name,field));
-        match result {Ok(value)=>value,Err(error)=>{self.unsupported(&error);0}}
+        if let Some(root) = &self.save_root {
+            match crate::named_numbers::read_or_none(root, name, field) {
+                Ok(Some(value)) => return value,
+                Ok(None) => {}
+                Err(error) => { self.unsupported(&error); return 0; }
+            }
+        }
+        // No MakerPlay record yet: a shipped official file still answers.
+        self.official_named_save(name)
+            .and_then(|parsed| parsed.normal_variables.get(&(field - 2_000_000)).copied())
+            .unwrap_or(0)
     }
-    fn on_save_file(&mut self, name: &str) -> bool { self.unsupported(&format!("save file {name:?}")); false }
+    fn on_write_save_string(&mut self, name: &str, field:i32, value:&str) -> bool {
+        let result=self.save_root.as_ref().ok_or("native save directory is not configured".to_string())
+            .and_then(|root|crate::named_numbers::write_string(root,name,field,value));
+        match result {Ok(())=>true,Err(error)=>{self.unsupported(&error);false}}
+    }
+    fn on_read_save_string(&mut self, name: &str, field:i32) -> String {
+        if let Some(root) = &self.save_root {
+            match crate::named_numbers::read_string_or_none(root, name, field) {
+                Ok(Some(value)) => return value,
+                Ok(None) => {}
+                Err(error) => { self.unsupported(&error); return String::new(); }
+            }
+        }
+        self.official_named_save(name)
+            .and_then(|parsed| parsed.string_variables.get(&(field - 3_000_000)).cloned())
+            .unwrap_or_default()
+    }
+    fn on_save_file(&mut self, name: &str) -> bool {
+        if self.save_root.is_none() {
+            self.unsupported("save file without a save directory");
+            return false;
+        }
+        self.save_requests.push(SaveRequest::SaveFile(name.to_string()));
+        true
+    }
+    fn on_delete_file(&mut self, name: &str) -> bool {
+        let rel = name.trim_start_matches('/').replace('\\', "/");
+        let rel = rel.strip_prefix("Save/").unwrap_or(&rel);
+        let rel = rel.strip_prefix("Data/").unwrap_or(rel);
+        if rel.is_empty() || rel.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.contains(':')) {
+            return false;
+        }
+        let mut deleted = false;
+        if let Some(root) = &self.deployment_root {
+            for dir in ["Data/Save", "Save"] {
+                if let Some(path) =
+                    crate::deployment_files::resolve_path(root, &format!("{dir}/{rel}"))
+                {
+                    if std::fs::remove_file(path).is_ok() { deleted = true; }
+                }
+            }
+        }
+        if let Some(root) = &self.save_root {
+            if let Some(path) = crate::deployment_files::resolve_path(root, rel) {
+                if std::fs::remove_file(path).is_ok() { deleted = true; }
+            }
+            if let Some(slot) = save_data_slot(name) {
+                if std::fs::remove_file(crate::save_snapshot::slot_path(root, slot)).is_ok() {
+                    deleted = true;
+                }
+            }
+        }
+        deleted
+    }
     fn on_auto_input(&mut self, command: &EventCommand) {
         let options=command.params.first().copied().unwrap_or(-1) as u32;
         if options==0x10000000 && command.params.len()==2 && command.params[1]<=100 {
@@ -171,11 +604,9 @@ impl Host for LoopHost {
         };
     }
     fn on_ban_input(&mut self, banned: bool) {
-        self.banned_keys = if banned {
-            BASIC_INPUT_BITS.iter().map(|(_, key)| *key).collect()
-        } else {
-            Vec::new()
-        };
+        let all: Vec<i32> = BASIC_INPUT_BITS.iter().map(|(_, key)| *key).collect();
+        self.banned_keys = if banned { all.clone() } else { Vec::new() };
+        self.movement_banned_keys = if banned { all } else { Vec::new() };
     }
     fn on_ban_input_command(&mut self, command: &EventCommand) {
         let Some(word) = command.params.first().copied() else {
@@ -186,12 +617,14 @@ impl Host for LoopHost {
             self.on_ban_input(word != 0);
             return;
         }
+        // Byte 0 selects inputs, byte 1 is the mode (0 movement+key OK,
+        // 1 movement NO / key OK, 2 movement+key NO), byte 3 the type.
         let addressed = word & 0xFF;
-        let enabled = (word >> 8) & 0xFF;
+        let mode = (word >> 8) & 0xFF;
         let input_type = (word >> 24) & 0xFF;
         if input_type != 0 {
-            // Device form: enabled byte 0 means enable.
-            let enable = enabled == 0;
+            // Device form: mode byte 0 means enable.
+            let enable = mode == 0;
             let key_code = command.params.get(1).copied();
             if addressed == 0
                 && key_code.is_some_and(|code| BASIC_INPUT_BITS.iter().any(|(_, key)| *key == code))
@@ -199,8 +632,12 @@ impl Host for LoopHost {
                 let code = key_code.unwrap();
                 if enable {
                     self.banned_keys.retain(|key| *key != code);
-                } else if !self.banned_keys.contains(&code) {
-                    self.banned_keys.push(code);
+                    self.movement_banned_keys.retain(|key| *key != code);
+                } else {
+                    if !self.banned_keys.contains(&code) { self.banned_keys.push(code); }
+                    if !self.movement_banned_keys.contains(&code) {
+                        self.movement_banned_keys.push(code);
+                    }
                 }
             } else {
                 self.on_ban_input(!enable);
@@ -211,10 +648,23 @@ impl Host for LoopHost {
             if addressed & bit == 0 {
                 continue;
             }
-            if enabled & bit != 0 {
-                self.banned_keys.retain(|k| *k != key);
-            } else if !self.banned_keys.contains(&key) {
-                self.banned_keys.push(key);
+            match mode {
+                0 => {
+                    self.banned_keys.retain(|k| *k != key);
+                    self.movement_banned_keys.retain(|k| *k != key);
+                }
+                1 => {
+                    self.banned_keys.retain(|k| *k != key);
+                    if !self.movement_banned_keys.contains(&key) {
+                        self.movement_banned_keys.push(key);
+                    }
+                }
+                _ => {
+                    if !self.banned_keys.contains(&key) { self.banned_keys.push(key); }
+                    if !self.movement_banned_keys.contains(&key) {
+                        self.movement_banned_keys.push(key);
+                    }
+                }
             }
         }
     }
@@ -224,33 +674,160 @@ impl Host for LoopHost {
             .and_then(|raw| crate::move_route::resolve_target(raw, self.current_map_event));
         match target {
             Ok(crate::move_route::RouteTarget::NoTarget) => self.no_target_routes += 1,
-            Ok(crate::move_route::RouteTarget::Hero) => {
-                let Some(route) = &command.route else {
-                    self.unsupported("move route without route data"); return;
-                };
-                if route.steps.iter().all(|step| matches!(step.step_type, 29 | 45) && !step.args_u4.is_empty()) {
-                    for step in &route.steps {
-                        match step.step_type {
-                            29 => self.hero_route_speed = Some(step.args_u4[0] as u16),
-                            45 => self.hero_route_opacity = Some(step.args_u4[0].clamp(0, 255) as u8),
-                            _ => unreachable!(),
-                        }
-                    }
-                } else { self.unsupported(&format!("hero move-route steps {:?}", route.steps)); }
-            }
-            Ok(crate::move_route::RouteTarget::MapEvent(id)) => {
-                if let Some(route)=&command.route {
-                    if route.steps.iter().all(|step|step.step_type==45 && !step.args_u4.is_empty()) {
-                        for step in &route.steps {self.event_route_opacities.push((id,step.args_u4[0].clamp(0,255) as u8));}
-                    } else {self.unsupported(&format!("map event {id} move-route steps {:?}",route.steps));}
-                } else {self.unsupported("map event move route without route data");}
-            }
-            Ok(target) => self.unsupported(&format!("move route target={target:?} route={:?}", command.route)),
+            Ok(target) => match &command.route {
+                Some(route) => self.route_requests.push((
+                    target,
+                    route.clone(),
+                    self.current_map_event,
+                )),
+                None => self.unsupported("move route without route data"),
+            },
             Err(error) => if self.error.is_none() { self.error = Some(error); },
         }
     }
+    fn on_move_finished(&mut self) -> bool {
+        self.move_finished
+    }
     fn on_database(&mut self, _: &EventCommand) { self.unsupported("database without loaded database"); }
-    fn on_party(&mut self, _: &EventCommand) { self.unsupported("party"); }
+    fn on_party(&mut self, command: &EventCommand) {
+        self.party_commands.push(command.clone());
+    }
+    fn on_keyboard_poll(&mut self, specific: Option<i32>) -> i32 {
+        // Automatic input presses a basic key; its keyboard equivalent
+        // (confirm = Z) counts for a keyboard-form poll.
+        let auto = crate::input::keyboard_code_for_basic(self.auto_key);
+        match specific {
+            Some(code) => {
+                if self.held_keyboard.contains(&code) || auto == Some(code) {
+                    code
+                } else {
+                    0
+                }
+            }
+            None => auto
+                .filter(|code| *code > 0)
+                .or_else(|| self.held_keyboard.first().copied())
+                .unwrap_or(0),
+        }
+    }
+    fn on_character_query(&mut self, target: i32, field: i32) -> Option<i32> {
+        let key = self.character_key(target)?;
+        let character = self.characters.get(&key)?;
+        let map = self.map_snapshot.as_ref();
+        let tile = map.map(|m| m.tile_size).unwrap_or(16).max(1);
+        let tile_x = character.pixel_x.div_euclid(tile);
+        let tile_y = character.pixel_y.div_euclid(tile);
+        let screen = map
+            .map(|m| (character.pixel_x - m.camera.0, character.pixel_y - m.camera.1))
+            .unwrap_or((character.pixel_x, character.pixel_y));
+        // Field list: 0/1 tile X/Y, 2/3 precise (half-tile) X/Y with
+        // precise Y counted from the tile's lower half, 4 height,
+        // 5 direction, 6/7 screen X/Y, 8 shadow, 9 tile tag,
+        // 10 event id, 11 on screen, 12 active page, 13 run
+        // condition, 14/15 range extension, 16 pattern, 17 moving,
+        // 28/29 screen X/Y with map zoom reflected (same value here:
+        // the compositor camera already carries the zoom centre).
+        Some(match field {
+            0 => tile_x,
+            1 => tile_y,
+            2 => character.pixel_x.div_euclid(tile / 2),
+            3 => (character.pixel_y * 2).div_euclid(tile) - 1,
+            4 => 0,
+            5 => character.direction,
+            6 | 28 => screen.0,
+            7 | 29 => screen.1,
+            8 => 0,
+            9 => map
+                .and_then(|m| m.cell(&m.upper_tags, tile_x, tile_y))
+                .unwrap_or(0),
+            10 => key,
+            11 => {
+                let (w, h) = map.map(|m| m.screen).unwrap_or((0, 0));
+                i32::from(screen.0 >= -tile && screen.1 >= -tile && screen.0 < w && screen.1 < h)
+            }
+            12 => character.active_page,
+            13 => character.run_condition,
+            14 => character.range_x,
+            15 => character.range_y,
+            16 => character.pattern,
+            17 => i32::from(character.moving),
+            18 => character.opacity,
+            _ => return None,
+        })
+    }
+    fn on_position_query(&mut self, field: i32, x: i32, y: i32) -> Option<i32> {
+        let map = self.map_snapshot.as_ref()?;
+        // 0 uppermost tag, 1 event id, 2 passable (tile), 3 passable
+        // (tile + event), 4 uppermost chip, 5/6/7 layer chip,
+        // 8/9/10 layer tag. Passable answers YES=0, NO=1.
+        Some(match field {
+            0 => map.cell(&map.upper_tags, x, y).unwrap_or(0),
+            1 => map.event_at.get(&(x, y)).copied().unwrap_or(-1),
+            2 => i32::from(!map.cell(&map.passable, x, y).unwrap_or(false)),
+            3 => i32::from(
+                !map.cell(&map.passable, x, y).unwrap_or(false)
+                    || map.event_at.contains_key(&(x, y)),
+            ),
+            4 => map.cell(&map.upper_chips, x, y).unwrap_or(0),
+            5..=7 => map
+                .layer_chips
+                .get((field - 5) as usize)
+                .and_then(|grid| map.cell(grid, x, y))
+                .unwrap_or(0),
+            8..=10 => map
+                .layer_tags
+                .get((field - 8) as usize)
+                .and_then(|grid| map.cell(grid, x, y))
+                .unwrap_or(0),
+            _ => return None,
+        })
+    }
+    fn on_picture_query(&mut self, slot: i32, field: i32) -> Option<i32> {
+        let spec = self.picture_query_specs.iter().find(|p| p.slot == slot);
+        let bounds = self.bounds.iter().find(|(s, ..)| *s == slot);
+        // 0/1 position, 2/3 size, 4 pattern, 5 opacity, 6 angle,
+        // 7/8 zoom, 9 cursor hover, 10 in use.
+        Some(match field {
+            0 => spec.map(|p| p.x).unwrap_or(0),
+            1 => spec.map(|p| p.y).unwrap_or(0),
+            2 => bounds.map(|(_, l, _, r, _)| r - l).unwrap_or(0),
+            3 => bounds.map(|(_, _, t, _, b)| b - t).unwrap_or(0),
+            4 => spec.map(|p| p.pattern + 1).unwrap_or(0),
+            5 => spec.map(|p| p.opacity).unwrap_or(0),
+            6 => spec.map(|p| p.angle_tenths).unwrap_or(0),
+            7 => spec.map(|p| p.zoom_x).unwrap_or(0),
+            8 => spec.map(|p| p.zoom_y).unwrap_or(0),
+            9 => {
+                let hover = match (self.cursor, bounds) {
+                    (Some((x, y)), Some((_, l, t, r, b))) => {
+                        x >= *l && x < *r && y >= *t && y < *b
+                    }
+                    _ => false,
+                };
+                i32::from(hover)
+            }
+            10 => i32::from(spec.is_some()),
+            _ => return None,
+        })
+    }
+    fn on_other_query(&mut self, field: i32) -> Option<i32> {
+        let map = self.map_snapshot.as_ref();
+        // 0 map id, 7/8/9 mouse buttons, 10 wheel, 14 caller event
+        // id, 15/16 map size, 20/21 mouse position.
+        Some(match field {
+            0 => self.map_id,
+            7 => i32::from(self.key == 20),
+            8 => i32::from(self.key == 21),
+            9 => i32::from(self.key == 22),
+            10 => 0,
+            14 => self.current_map_event.unwrap_or(-1),
+            15 => map.map(|m| m.width).unwrap_or(0),
+            16 => map.map(|m| m.height).unwrap_or(0),
+            20 => self.cursor.map(|(x, _)| x).unwrap_or(0),
+            21 => self.cursor.map(|(_, y)| y).unwrap_or(0),
+            _ => return None,
+        })
+    }
     fn on_map_effect(&mut self, command: &EventCommand) {
         if command.command_type == 280 && command.params.len() >= 2 {
             self.shake_commands.push((command.params[0], command.params[1]));
@@ -259,25 +836,48 @@ impl Host for LoopHost {
         }
     }
     fn on_scroll(&mut self, command: &EventCommand) {
-        match command.params.first().copied() {
-            Some(op @ 2..=5)=>self.scroll_locks.push(op),
-            _=>self.unsupported(&format!("scroll params={:?}",command.params)),
+        // 281: [options, x, y]; the operation is the low nibble and the
+        // pixel-unit flag sits above it, as the Kotlin host decodes it.
+        let Some(options) = command.params.first().copied() else {
+            self.unsupported("scroll without options");
+            return;
+        };
+        let op = options & 0xF;
+        if !(0..=5).contains(&op) {
+            self.unsupported(&format!("scroll params={:?}", command.params));
+            return;
         }
+        self.scroll_commands.push(ScrollCommand {
+            op,
+            x: command.params.get(1).copied().unwrap_or(0),
+            y: command.params.get(2).copied().unwrap_or(0),
+            pixel_units: ((options >> 8) & 0b10) != 0,
+        });
     }
     fn on_effect(&mut self, command: &EventCommand) {
         if command.params.first() == Some(&2) && command.params.len() >= 7 {
-            if command.params[6] < 100 {
-                self.unsupported("map zoom below 100% requires expanded map viewport");
-            } else {
-                self.map_transform = Some([command.params[4], command.params[5], command.params[6], command.params[1]]);
-            }
+            self.map_transform = Some([command.params[4], command.params[5], command.params[6], command.params[1]]);
         } else if command.params.first().is_some_and(|options| options & 15 == 0) {
             self.picture_ops.push(PictureOp::Effect(command.clone()));
+        } else if command.params.first().is_some_and(|options| options & 15 == 1) {
+            self.character_effect(command);
+        } else if command.params.first().is_some_and(|options| options & 15 == 2) {
+            // Map shake (type 1): values are power/interval/count.
+            let kind = (command.params[0] >> 4) & 15;
+            if kind == 1 {
+                let power = command.params.get(4).copied().unwrap_or(0).abs();
+                let duration = command.params.get(1).copied().unwrap_or(0);
+                self.shake_commands.push((power, duration));
+            } else {
+                self.unsupported(&format!("map effect params={:?}", command.params));
+            }
         } else {
             self.unsupported(&format!("effect opcode={} params={:?}", command.command_type, command.params));
         }
     }
-    fn on_chip_change(&mut self, _: &EventCommand) { self.unsupported("chip change"); }
+    fn on_chip_change(&mut self, command: &EventCommand) {
+        self.chip_commands.push(command.clone());
+    }
     fn on_return_to_title(&mut self) { self.unsupported("return to title"); }
     fn on_end_game(&mut self) { self.unsupported("end game"); }
     fn on_choices(&mut self, _: &[String]) {} // AppState publishes interpreter blocking state.
@@ -339,16 +939,69 @@ mod tests {
         assert_eq!(host.auto_key,0);
         assert!(host.error.is_none());
         // Basic mask form presses the first set basic input (confirm).
-        command.params=vec![0x10];
+        command.params=vec![0x01];
         host.on_auto_input(&command);
         assert_eq!(host.on_key_poll(),10);
         // Ban confirm: the physical key is gated, auto input still passes.
         host.auto_key=0;
         host.key=10;
         command.command_type=126;
-        command.params=vec![0x10];
+        command.params=vec![0x01 | (2 << 8)];
         host.on_ban_input_command(&command);
         assert_eq!(host.on_key_poll(),0);
+        // Nasu title form: directions selected, mode 1 (movement NO, key
+        // input OK) must leave confirm polling alive.
+        host.banned_keys.clear();
+        host.on_ban_input_command(&{
+            let mut c = command.clone();
+            c.params = vec![496];
+            c
+        });
+        assert_eq!(host.on_key_poll(),10);
+        assert!(host.movement_banned_keys.contains(&2));
+        assert!(host.movement_banned_keys.contains(&8));
+    }
+
+    #[test]
+    fn scroll_decodes_operation_and_pixel_units() {
+        let mut host = LoopHost::default();
+        let mut command = picture(0, "", 0);
+        command.command_type = 281;
+        // MoveScreen in tiles, MoveScreen in pixels (bit above the
+        // operation nibble), then each lock form with flag bits set.
+        for params in [
+            vec![0, 2, -1],
+            vec![0x200, 30, 40],
+            vec![0x101],
+            vec![0x102, 0, 0],
+            vec![3],
+            vec![4],
+            vec![5],
+        ] {
+            command.params = params;
+            host.on_scroll(&command);
+        }
+        assert!(host.error.is_none());
+        assert_eq!(host.scroll_commands.len(), 7);
+        assert_eq!(host.scroll_commands[0], ScrollCommand { op: 0, x: 2, y: -1, pixel_units: false });
+        assert_eq!(host.scroll_commands[1], ScrollCommand { op: 0, x: 30, y: 40, pixel_units: true });
+        assert_eq!(host.scroll_commands[2].op, 1);
+        assert_eq!(host.scroll_commands[3].op, 2);
+        command.params = vec![6];
+        host.on_scroll(&command);
+        assert!(host.error.is_some());
+        assert_eq!(host.scroll_commands.len(), 7);
+    }
+
+    #[test]
+    fn map_zoom_below_100_is_accepted() {
+        let mut host = LoopHost::default();
+        let mut command = picture(0, "", 0);
+        command.command_type = 290;
+        command.params = vec![2, 30, 0, 0, 400, 300, 50];
+        host.on_effect(&command);
+        assert!(host.error.is_none());
+        assert_eq!(host.map_transform, Some([400, 300, 50, 30]));
     }
 
     #[test]
@@ -364,6 +1017,16 @@ mod tests {
         let bytes=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16).unwrap()).collect::<Vec<_>>();
         assert_eq!(String::from_utf8(bytes).unwrap(),"PUSH　ANY KEY");
         assert_eq!((x,y,option),(640,500,0x1020));
+    }
+
+    #[test]
+    fn square_picture_becomes_a_filled_rectangle() {
+        let mut host=LoopHost::default();
+        let mut command=picture(-100000,"<SQUARE>",4400);
+        command.params=vec![4400,-100000,0,640,440,1,255,640,312,100,0,0,33554432,0,0,200,0,0];
+        host.on_picture(&command);
+        assert!(host.error.is_none(), "{:?}", host.error);
+        assert_eq!(host.pictures[0].name, "@shape:square:640:440");
     }
 
     #[test]
@@ -392,42 +1055,54 @@ mod tests {
     }
 
     #[test]
-    fn no_current_event_route_is_counted_without_applying_hero_effects() {
+    fn no_current_event_route_is_counted_without_queueing() {
         let command = EventCommand { command_type: 201, param_count: 2,
             params: vec![-1], branch_depth: 0, strings: vec![], route: None };
         let mut host = LoopHost::default();
         host.on_move(&command);
         assert_eq!(host.no_target_routes, 1);
         assert!(host.error.is_none());
-        assert!(host.hero_route_speed.is_none());
-        assert!(host.hero_route_opacity.is_none());
+        assert!(host.route_requests.is_empty());
     }
 
     #[test]
-    fn hero_speed_route_preserves_zero_without_clamping() {
+    fn hero_event_and_follower_routes_queue_for_the_app() {
+        use crate::move_route::RouteTarget;
         use crate::wolfformat::event_command::{MoveRoute, RouteStep};
+        let route = MoveRoute { animation_frequency: 3, move_speed: 3, move_frequency: 3,
+            move_route_mode: 0, behavior_options_raw: 3, route_options_raw: 2,
+            steps: vec![RouteStep { step_type: 44, args_u4: vec![7], args_u1: vec![0] }] };
         let mut host = LoopHost::default();
-        let mut command = EventCommand { command_type: 201, param_count: 2,
-            params: vec![-2], branch_depth: 0, strings: vec![],
-            route: Some(MoveRoute { animation_frequency: 3, move_speed: 3, move_frequency: 3,
-                move_route_mode: 0, behavior_options_raw: 3, route_options_raw: 0,
-                steps: vec![RouteStep { step_type: 29, args_u4: vec![0], args_u1: vec![0] }] }) };
-        host.on_move(&command);
-        assert_eq!(host.hero_route_speed, Some(0));
-        assert!(host.error.is_none());
-        for (raw, opacity) in [(-1, 0), (128, 128), (300, 255)] {
-            command.route.as_mut().unwrap().steps[0].step_type = 45;
-            command.route.as_mut().unwrap().steps[0].args_u4[0] = raw;
-            host.on_move(&command);
-            assert_eq!(host.hero_route_opacity, Some(opacity));
+        host.current_map_event = Some(7);
+        for target in [-2, -1, 12, -3, -7] {
+            host.on_move(&EventCommand { command_type: 201, param_count: 2,
+                params: vec![target], branch_depth: 0, strings: vec![],
+                route: Some(route.clone()) });
         }
-        command.params[0] = -1;
-        let mut event_host = LoopHost::default();
-        event_host.current_map_event = Some(7);
-        event_host.on_move(&command);
-        assert!(event_host.error.is_none());
-        assert_eq!(event_host.event_route_opacities,vec![(7,255)]);
-        assert!(event_host.hero_route_speed.is_none());
+        assert!(host.error.is_none(), "{:?}", host.error);
+        let targets: Vec<_> = host.route_requests.iter().map(|(target, _, _)| *target).collect();
+        assert_eq!(targets, vec![
+            RouteTarget::Hero,
+            RouteTarget::MapEvent(7),
+            RouteTarget::MapEvent(12),
+            RouteTarget::Follower(0),
+            RouteTarget::Follower(4),
+        ]);
+        assert!(host.route_requests.iter().all(|(_, _, calling)| *calling == Some(7)));
+        host.move_finished = false;
+        assert!(!host.on_move_finished());
+    }
+
+    #[test]
+    fn cross_map_event_teleport_queues_a_parked_move() {
+        let mut host = LoopHost::default();
+        host.map_id = 1;
+        host.current_map_event = Some(4);
+        host.on_event_teleport(-2, 2, 3, 5);
+        assert_eq!(host.character_ops, vec![CharacterOp::CrossMapTeleport {
+            target: 4, map_id: 2, tile_x: 3, tile_y: 5,
+        }]);
+        assert!(host.error.is_none());
     }
 
     #[test]
@@ -462,7 +1137,7 @@ mod tests {
     #[test]
     fn empty_effect_range_is_counted_but_existing_picture_effect_is_not_ignored() {
         let effect = || EventCommand { command_type: 290, param_count: 8,
-            params: vec![128, 1, 1599, 1599, 1, 0, 0], branch_depth: 0, strings: vec![], route: None };
+            params: vec![240, 1, 1599, 1599, 1, 0, 0], branch_depth: 0, strings: vec![], route: None };
         let mut app = crate::app::AppState::new(320, 240);
         app.interpreter.start(vec![effect(), picture(1599, "sheet.png", 0)]);
         app.step_native(&[]);
@@ -537,6 +1212,120 @@ use crate::wolfformat::event_command::EventCommand;
         assert!(host.key_consumed);
         assert_eq!(state.input.poll_key(), 0);
         assert!(state.interpreter.is_finished());
+    }
+
+    #[test]
+    fn character_queries_and_effects_share_pixel_positions() {
+        let mut host = LoopHost::default();
+        host.collect_unsupported = true;
+        host.characters.insert(-2, CharacterSnapshot {
+            pixel_x: 37, pixel_y: 50, direction: 6, opacity: 200,
+            moving: true, ..Default::default()
+        });
+        host.characters.insert(1, CharacterSnapshot {
+            pixel_x: 112, pixel_y: 0, direction: 2, opacity: 0,
+            ..Default::default()
+        });
+        let mut upper_tags = vec![0; 15 * 12];
+        upper_tags[3 * 15 + 2] = 7;
+        let mut layer_tags = vec![vec![0; 15 * 12]; 3];
+        layer_tags[1][3 * 15 + 2] = 2;
+        host.map_snapshot = Some(MapSnapshot {
+            tile_size: 16, width: 15, height: 12,
+            camera: (10, 5), screen: (1280, 720),
+            layer_tags: std::sync::Arc::new(layer_tags),
+            upper_tags: std::sync::Arc::new(upper_tags),
+            layer_chips: std::sync::Arc::new(vec![vec![0; 15 * 12]; 3]),
+            upper_chips: std::sync::Arc::new(vec![0; 15 * 12]),
+            passable: std::sync::Arc::new(vec![true; 15 * 12]),
+            event_at: [((7, 0), 1)].into_iter().collect(),
+        });
+        assert_eq!(host.on_character_query(-2, 0), Some(2));
+        assert_eq!(host.on_character_query(-2, 1), Some(3));
+        assert_eq!(host.on_character_query(-2, 2), Some(4));
+        assert_eq!(host.on_character_query(-2, 3), Some(5));
+        assert_eq!(host.on_character_query(-2, 6), Some(27));
+        assert_eq!(host.on_character_query(-2, 7), Some(45));
+        assert_eq!(host.on_character_query(-2, 9), Some(7));
+        assert_eq!(host.on_character_query(-2, 17), Some(1));
+        assert_eq!(host.on_character_query(-2, 28), Some(27));
+        assert_eq!(host.on_character_query(-2, 29), Some(45));
+        assert_eq!(host.on_position_query(9, 2, 3), Some(2));
+        assert_eq!(host.on_position_query(1, 7, 0), Some(1));
+        assert_eq!(host.on_position_query(2, 2, 3), Some(0));
+
+        let effect = |params: Vec<i32>| EventCommand {
+            command_type: 290, param_count: params.len() as u8 + 1,
+            params, branch_depth: 0, strings: vec![], route: None,
+        };
+        // Velocity shift issued every frame accumulates in pixels.
+        host.on_effect(&effect(vec![113, 0, -2, 0, -1, 5, 0]));
+        host.on_effect(&effect(vec![113, 0, -2, 0, -1, 5, 0]));
+        assert_eq!(host.on_character_query(-2, 0), Some(2));
+        assert_eq!(host.on_character_query(-2, 1), Some(3));
+        assert_eq!(host.characters[&-2].pixel_x, 35);
+        assert_eq!(host.characters[&-2].pixel_y, 60);
+        host.on_effect(&effect(vec![65, 0, 1, 0, 255, 0, 0]));
+        host.on_effect(&effect(vec![17, 2, 1, 0, 10, 3, 10]));
+        host.on_effect(&effect(vec![177, 0, -2, 0, 1, 0, 0]));
+        host.on_effect(&effect(vec![193, 0, -2, 0, 0, 0, 0]));
+        assert_eq!(host.characters[&1].opacity, 255);
+        assert!(host.error.is_none());
+        assert!(host.unsupported_ops.is_empty(), "{:?}", host.unsupported_ops);
+        assert_eq!(host.character_ops.len(), 6);
+    }
+
+    #[test]
+    fn picture_pattern_effect_cycles_between_start_and_end() {
+        let mut state = crate::app::AppState::new(320, 240);
+        state.interpreter.start(vec![picture(-100000, "sheet.png", 0)]);
+        state.step_native(&[]);
+        let effect = EventCommand { command_type: 290, param_count: 8,
+            params: vec![144, 1, -100000, -100000, 17, 32, 0, 0],
+            branch_depth: 0, strings: vec![], route: None };
+        state.interpreter.start(vec![effect]);
+        state.step_native(&[]);
+        state.step_native(&[]);
+        let host = state.step_native(&[]);
+        assert!(host.error.is_none(), "{:?}", host.error);
+        assert_eq!(host.pictures[0].pattern, 17);
+    }
+
+    #[test]
+    fn picture_effects_shift_colour_zoom_and_clear() {
+        let mut state = crate::app::AppState::new(320, 240);
+        let mut show = picture(9, "a.png", 0);
+        show.params = vec![0, 9, 0, 1, 1, 1, 255, 100, 50, 100, 0, 0, 0, 0, 0, 100, 100, 100];
+        state.interpreter.start(vec![show]);
+        state.step_native(&[]);
+        let effect = |params: Vec<i32>| EventCommand {
+            command_type: 290, param_count: params.len() as u8 + 1,
+            params, branch_depth: 0, strings: vec![], route: None,
+        };
+        // Shift (type 2) is independent of the picture position.
+        state.interpreter.start(vec![effect(vec![32, 0, 9, 9, 5, -3, 0])]);
+        let host = state.step_native(&[]);
+        assert!(host.error.is_none(), "{:?}", host.error);
+        assert_eq!((host.pictures[0].x, host.pictures[0].shift_x), (100, 5));
+        assert_eq!(host.pictures[0].to_draw().x, 105);
+        // Colour correction add (type 1) clamps to the 0..200 range.
+        state.interpreter.start(vec![effect(vec![16, 0, 9, 9, 150, -150, 0])]);
+        let host = state.step_native(&[]);
+        assert_eq!(host.pictures[0].colour, (200, 0, 100));
+        // Zoom (type 4) about a centre scales position and zoom.
+        state.interpreter.start(vec![effect(vec![64, 0, 9, 9, 0, 0, 200])]);
+        let host = state.step_native(&[]);
+        assert_eq!((host.pictures[0].x, host.pictures[0].zoom_x), (200, 200));
+        // Clear all (type 11) drops the shift.
+        state.interpreter.start(vec![effect(vec![176, 0, 9, 9, 0, 0, 0])]);
+        let host = state.step_native(&[]);
+        assert_eq!(host.pictures[0].shift_x, 0);
+        // Screenshot shows get fresh capture revisions.
+        state.interpreter.start(vec![picture(10, "<SCREENSHOT>", 0),
+            picture(11, "<MAP_SCREENSHOT>", 0)]);
+        let host = state.step_native(&[]);
+        assert!(host.pictures.iter().any(|p| p.name.starts_with("@screenshot:")));
+        assert!(host.pictures.iter().any(|p| p.name.starts_with("@map-screenshot:")));
     }
 
     #[test]

@@ -172,25 +172,11 @@ impl<'a> BoundedReader<'a> {
     }
 }
 
-/// Minimal Shift-JIS decode for v2 files.
-///
-/// Only the ASCII range and the JIS X 0201 half-width katakana block are
-/// mapped; anything else becomes U+FFFD. That is enough to keep v2 titles and
-/// file names readable without pulling in a full encoding table, and v2
-/// deployments are out of scope for the current objective.
+/// Shift-JIS decode for v2 files. File names in v2 deployments are
+/// Japanese (Misao's tilesets are `MapChip/学校.png` and friends), so a
+/// lossy ASCII-only decode makes every such asset unresolvable.
 pub(crate) fn shift_jis(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    for &b in bytes {
-        if b < 0x80 {
-            out.push(b as char);
-        } else if (0xA1..=0xDF).contains(&b) {
-            // Half-width katakana: U+FF61 + (byte - 0xA1)
-            out.push(char::from_u32(0xFF61 + (b as u32 - 0xA1)).unwrap_or('\u{FFFD}'));
-        } else {
-            out.push('\u{FFFD}');
-        }
-    }
-    out
+    encoding_rs::SHIFT_JIS.decode(bytes).0.into_owned()
 }
 
 #[cfg(test)]
@@ -222,6 +208,12 @@ mod tests {
         let mut r = BoundedReader::new(&data);
         assert_eq!(r.string(true).unwrap(), "ab");
         assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn decodes_shift_jis_file_names() {
+        // 学校 in Shift-JIS.
+        assert_eq!(shift_jis(&[0x8A, 0x77, 0x8D, 0x5A]), "学校");
     }
 
     #[test]

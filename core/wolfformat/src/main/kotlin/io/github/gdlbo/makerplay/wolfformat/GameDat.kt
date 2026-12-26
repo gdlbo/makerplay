@@ -26,12 +26,29 @@ data class GameDat(
     val fps: Int,
     /** Raw hero/allies move speed byte (4 = 1x, up to 8 = 2x, 9 = custom). */
     val heroMoveSpeed: Int,
+    /** Character directions in the chip image: 4 or 8 (u8 settings index 1). */
+    val charaDirections: Int = 4,
+    /** Character animation patterns: 3 or 5 (u8 settings index 7). */
+    val charaPatterns: Int = 3,
 ) {
     /** Exact stored bytes of [encryptionKey], for archive key derivation. */
     var encryptionKeyBytes: ByteArray = ByteArray(0)
 
     companion object {
         fun parse(data: ByteArray): GameDat {
+            var lastError: WolfFormatException? = null
+            for (candidate in ProProtection.candidates(data, ProFileKind.GameDat)) {
+                try {
+                    return parsePlain(candidate.data)
+                } catch (error: WolfFormatException) {
+                    lastError = error
+                }
+            }
+            throw lastError ?: WolfFormatException("No unprotected candidate")
+        }
+
+        private fun parsePlain(data: ByteArray): GameDat {
+            val data = WolfContainer.stripNoticePrefix(data)
             if (data.size > BoundedReader.Limits.DEFAULT.maxFileBytes) {
                 throw WolfFormatException("Game.dat exceeds size limit")
             }
@@ -68,6 +85,10 @@ data class GameDat(
             // 15 = event move speed, 16 = hero/allies move speed.
             val fpsByte = u8SettingsByte(data, 4)
             val heroMoveSpeedByte = u8SettingsByte(data, 16).coerceIn(4, 9)
+            // game_dat.ksy: index 1 = character directions image (4 or 8),
+            // index 7 = character animation patterns (3 or 5).
+            val charaDirections = if (u8SettingsByte(data, 1) == 8) 8 else 4
+            val charaPatterns = if (u8SettingsByte(data, 7) == 5) 5 else 3
 
             // Editor revisions differ by a few bytes between the u8 settings
             // block and the string table (Pro fields, extra counters), so scan
@@ -99,8 +120,13 @@ data class GameDat(
             afterStrings.readU4() // static randoms section size marker ("filesize")
             afterStrings.readU4() // unknown
 
+            // Editor 2.10 writes only 16 u16 settings and stores no screen
+            // size at all; those games run at the editor's fixed 640x480.
             val u16Count = afterStrings.readCount("Game.dat u16 settings").also {
-                if (it < 19) throw WolfFormatException("Game.dat u16 settings too short: $it")
+                val minCount = if (v3) 19 else 16
+                if (it < minCount) {
+                    throw WolfFormatException("Game.dat u16 settings too short: $it")
+                }
             }
             var width = 0
             var height = 0
@@ -113,7 +139,10 @@ data class GameDat(
                     18 -> versionWord = value
                 }
             }
-            if (width <= 0 || height <= 0 || width > 16384 || height > 16384) {
+            if (u16Count < 19) {
+                width = 640
+                height = 480
+            } else if (width <= 0 || height <= 0 || width > 16384 || height > 16384) {
                 throw WolfFormatException("Unreasonable Game.dat resolution ${width}x$height")
             }
 
@@ -129,6 +158,8 @@ data class GameDat(
                 tileSize = tileSize,
                 fps = if (fpsByte == 60) 60 else 30,
                 heroMoveSpeed = heroMoveSpeedByte,
+                charaDirections = charaDirections,
+                charaPatterns = charaPatterns,
             ).apply { this.encryptionKeyBytes = encryptionKeyBytes }
         }
 
@@ -150,7 +181,6 @@ data class GameDat(
                 val headerOffset = searchBase + extra
                 if (headerOffset + 4 > data.size) break
                 val count = BoundedReader(data, offset = headerOffset).readU4().toInt()
-                System.out.println("LOCATE extra=$extra off=$headerOffset count=$count")
                 if (count !in expected) continue
                 val probe = BoundedReader(data, offset = headerOffset + 4)
                 var valid = true

@@ -30,9 +30,125 @@ pub struct EventSprite {
     pub row: u32,
     pub col: u32,
     pub opacity: i32,
+    pub above_hero: bool,
+}
+
+/// One party follower sprite, nearest the leader first in the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FollowerSprite {
+    pub pixel_x: i32,
+    pub pixel_y: i32,
+    pub row: u32,
+    pub col: u32,
+    pub opacity: i32,
+    pub above_hero: bool,
+}
+
+/// Parses one `fol=<file>|<pixelX>|<pixelY>|<row>|<col>|<opacity>[|<above>|<r>,<g>,<b>]` value.
+fn parse_follower(value: &str) -> Option<(String, FollowerSprite)> {
+    let parts: Vec<&str> = value.split('|').collect();
+    if parts.len() < 6 || parts[0].trim().is_empty() {
+        return None;
+    }
+    let num = |index: usize, fallback: i32| {
+        parts[index].trim().parse().unwrap_or(fallback)
+    };
+    Some((
+        parts[0].to_string(),
+        FollowerSprite {
+            pixel_x: num(1, 0),
+            pixel_y: num(2, 0),
+            row: num(3, 0).max(0) as u32,
+            col: num(4, 1).max(0) as u32,
+            opacity: num(5, 255).clamp(0, 255),
+            above_hero: parts.get(6).is_some_and(|value| value.trim() == "1"),
+        },
+    ))
+}
+
+/// Draw-order tie-break at equal Y: farther followers first, then the
+/// leader, then map events (the order this compositor already used for
+/// hero versus events).
+fn entity_order(kind: EntityKind) -> i32 {
+    match kind {
+        EntityKind::Follower(index) => -(index as i32) - 1,
+        EntityKind::Hero => 0,
+        EntityKind::Event => 1,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntityKind {
+    Follower(usize),
+    Hero,
+    Event,
 }
 
 /// Draws the message box: a translucent panel with a light border.
+/// Removes Wolf inline text codes (`<C>`, `<R>`, ...) for plain rendering,
+/// mirroring Kotlin `WolfText`.
+fn strip_text_tags(text: &str) -> String {
+    // Angle tags (`<C>`) and backslash directives (`\font[1]`, `\f[36]`,
+    // `\self[1]`, `\c[..]`) are presentation markup, not literal text;
+    // mirrors Kotlin `WolfText.stripPresentationMarkup`.
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '<' => {
+                let mut closed = false;
+                for next in chars.by_ref() {
+                    if next == '>' {
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    break;
+                }
+            }
+            '\\' => {
+                // Directive name: letters/digits, then optional [..].
+                let mut name = String::new();
+                while let Some(&next) = chars.peek() {
+                    if next.is_ascii_alphanumeric() {
+                        name.push(next);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if name.eq_ignore_ascii_case("space") {
+                    out.push(' ');
+                }
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == ']' {
+                            break;
+                        }
+                    }
+                } else if name.is_empty() {
+                    // Lone directives like \> (instant text) vanish too.
+                    if matches!(chars.peek(), Some('>') | Some('<') | Some('^')) {
+                        chars.next();
+                    } else {
+                        out.push('\\');
+                    }
+                }
+            }
+            '@' if out.is_empty() || out.ends_with('\n') => {
+                // @1 style window-position prefix at line start.
+                while matches!(chars.peek(), Some(d) if d.is_ascii_digit()) {
+                    chars.next();
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out.trim().to_string()
+}
+
 fn draw_message_box(frame: &mut Image, x: i32, y: i32, w: i32, h: i32) {
     let fill = [16u8, 16, 32, 210];
     let border = [220u8, 220, 235, 235];
@@ -80,6 +196,26 @@ fn picture_cell(sheet: &Image, columns: i32, rows: i32, pattern: i32) -> Image {
         cell.rgba[dst..dst + bytes].copy_from_slice(&sheet.rgba[src..src + bytes]);
     }
     cell
+}
+
+fn crop_image(sheet: &Image, left: i32, top: i32, right: i32, bottom: i32) -> Image {
+    let left = left.clamp(0, sheet.width as i32);
+    let top = top.clamp(0, sheet.height as i32);
+    let right = right.clamp(left, sheet.width as i32);
+    let bottom = bottom.clamp(top, sheet.height as i32);
+    let width = (right - left).max(1) as u32;
+    let height = (bottom - top).max(1) as u32;
+    let mut out = Image::new(width, height);
+    for y in 0..height {
+        let sy = (top as u32 + y).min(sheet.height.saturating_sub(1));
+        for x in 0..width {
+            let sx = (left as u32 + x).min(sheet.width.saturating_sub(1));
+            let src = ((sy * sheet.width + sx) * 4) as usize;
+            let dst = ((y * width + x) * 4) as usize;
+            out.rgba[dst..dst + 4].copy_from_slice(&sheet.rgba[src..src + 4]);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -131,6 +267,58 @@ mod picture_cell_tests {
     }
 }
 
+#[cfg(test)]
+mod follower_tests {
+    use super::*;
+
+    #[test]
+    fn follower_spec_parses_position_cell_and_opacity() {
+        let (name, sprite) = parse_follower("CharaChipA/a.png|80|120|2|0|128").unwrap();
+        assert_eq!(name, "CharaChipA/a.png");
+        assert_eq!(
+            sprite,
+            FollowerSprite {
+                pixel_x: 80,
+                pixel_y: 120,
+                row: 2,
+                col: 0,
+                opacity: 128,
+                above_hero: false,
+            }
+        );
+        // Above-hero flag rides before the colour offset triple.
+        let (_, sprite) = parse_follower("a.png|80|120|2|0|128|1|10,-20,30").unwrap();
+        assert!(sprite.above_hero);
+        assert!(parse_follower("|80|120|2|0|128").is_none());
+        assert!(parse_follower("a.png|80|120").is_none());
+        // Out-of-range values clamp instead of rejecting the scene.
+        let (_, sprite) = parse_follower("a.png|-40|0|-1|-2|999").unwrap();
+        assert_eq!((sprite.row, sprite.col, sprite.opacity), (0, 0, 255));
+    }
+
+    #[test]
+    fn equal_y_draws_farther_followers_then_leader_then_events() {
+        let mut kinds = [
+            EntityKind::Event,
+            EntityKind::Hero,
+            EntityKind::Follower(0),
+            EntityKind::Follower(2),
+            EntityKind::Follower(1),
+        ];
+        kinds.sort_by_key(|kind| entity_order(*kind));
+        assert_eq!(
+            kinds,
+            [
+                EntityKind::Follower(2),
+                EntityKind::Follower(1),
+                EntityKind::Follower(0),
+                EntityKind::Hero,
+                EntityKind::Event,
+            ]
+        );
+    }
+}
+
 fn map_name_for_id(names: &[String], id: i32) -> Option<String> {
     if id < 0 { return None; }
     for candidate in [format!("Map{id:03}.mps"), format!("Map{id:04}.mps"), format!("Map{id}.mps")] {
@@ -147,6 +335,19 @@ fn map_name_for_id(names: &[String], id: i32) -> Option<String> {
 }
 
 fn generated_picture(spec: &str, font: Option<&mut Font>) -> Result<Image, String> {
+    if let Some(value) = spec.strip_prefix("@shape:") {
+        // @shape:<descriptor>:<width>:<height>; the descriptor itself may
+        // contain ':' (line thickness, gradient colours).
+        let mut parts = value.rsplitn(3, ':');
+        let height: i32 = parts.next().and_then(|v| v.parse().ok())
+            .ok_or("invalid shape picture")?;
+        let width: i32 = parts.next().and_then(|v| v.parse().ok())
+            .ok_or("invalid shape picture")?;
+        let descriptor = parts.next().ok_or("invalid shape picture")?;
+        let shape = picture::Shape::from_descriptor(descriptor)
+            .ok_or("unknown shape picture")?;
+        return shape.rasterise(width, height).ok_or_else(|| "invalid shape size".to_string());
+    }
     if let Some(value) = spec.strip_prefix("@fill:") {
         let values: Vec<i32> = value.split(':').map(str::parse).collect::<Result<_, _>>()
             .map_err(|_| "invalid fill picture".to_string())?;
@@ -166,7 +367,7 @@ fn generated_picture(spec: &str, font: Option<&mut Font>) -> Result<Image, Strin
     let bytes = (0..hex.len()).step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
         .collect::<Result<Vec<_>, _>>().map_err(|_| "invalid text picture hex")?;
-    let text = String::from_utf8(bytes).map_err(|_| "invalid text picture UTF-8")?;
+    let text = strip_text_tags(&String::from_utf8(bytes).map_err(|_| "invalid text picture UTF-8")?);
     let font = font.ok_or("no font available for text picture")?;
     let lines: Vec<_> = text.split('\n').collect();
     let width = lines.iter().map(|line| font.measure(line).ceil() as u32).max().unwrap_or(1).clamp(1, 4096);
@@ -174,6 +375,18 @@ fn generated_picture(spec: &str, font: Option<&mut Font>) -> Result<Image, Strin
     let mut image = Image::new(width, height);
     text::draw_text(&mut image, font, &text, 0, 0, &TextStyle::default());
     Ok(image)
+}
+
+/// Editor chip number for a raw layer word: autotiles report their
+/// slot (1-based), base chips report the raw word, clear reports 0.
+pub fn chip_number(raw: i32) -> i32 {
+    if raw >= 100_000 {
+        raw / 100_000
+    } else if raw > 0 {
+        raw
+    } else {
+        0
+    }
 }
 
 fn strip_data_prefix(path: &str) -> &str {
@@ -188,6 +401,10 @@ pub struct ImageCache {
     images: HashMap<String, Option<Image>>,
     /// Total bytes held, so the cache can be bounded.
     bytes: usize,
+    /// `.wolfx` keys and variable snapshot for decrypting media.
+    wolfx_keys: crate::wolfformat::wolfx::WolfxKeys,
+    wolfx_strings: HashMap<i32, String>,
+    wolfx_variables: HashMap<i32, i32>,
 }
 
 /// Ceiling for the image cache. A single 320x8360 sheet is ~10.7 MB decoded, so
@@ -199,10 +416,26 @@ impl ImageCache {
         Self::default()
     }
 
+    /// Syncs the `.wolfx` keys and variables the interpreter holds;
+    /// a key change drops cached misses so encrypted media retries.
+    pub fn set_wolfx_state(
+        &mut self,
+        keys: crate::wolfformat::wolfx::WolfxKeys,
+        strings: HashMap<i32, String>,
+        variables: HashMap<i32, i32>,
+    ) {
+        if keys != self.wolfx_keys {
+            self.images.retain(|_, image| image.is_some());
+        }
+        self.wolfx_keys = keys;
+        self.wolfx_strings = strings;
+        self.wolfx_variables = variables;
+    }
+
     pub fn get(&mut self, root: &Path, relative: &str) -> Option<&Image> {
         if !self.images.contains_key(relative) {
-            let decoded = std::fs::read(root.join(relative))
-                .ok()
+            let decoded = crate::deployment_files::read_file(root, relative)
+                .map(|bytes| self.decrypt_wolfx(relative, bytes))
                 // Sniff the format: the deployment ships 16 JPEGs including the
                 // title background, so a PNG-only loader loses it.
                 .and_then(|bytes| png::decode_any(&bytes).ok());
@@ -218,6 +451,30 @@ impl ImageCache {
             self.images.insert(relative.to_string(), decoded);
         }
         self.images.get(relative).and_then(|o| o.as_ref())
+    }
+
+    fn decrypt_wolfx(&self, relative: &str, bytes: Vec<u8>) -> Vec<u8> {
+        if !crate::wolfformat::wolfx::is_wolfx(&bytes) {
+            return bytes;
+        }
+        let key = self.wolfx_keys.key_for(relative);
+        let strings = &self.wolfx_strings;
+        let variables = &self.wolfx_variables;
+        crate::wolfformat::wolfx::decrypt(
+            &bytes,
+            key,
+            &|index| strings.get(&index).cloned().unwrap_or_default(),
+            &|index| variables.get(&index).copied().unwrap_or(0),
+        )
+        .or_else(|| {
+            crate::wolfformat::wolfx::decrypt(
+                &bytes,
+                "",
+                &|index| strings.get(&index).cloned().unwrap_or_default(),
+                &|index| variables.get(&index).copied().unwrap_or(0),
+            )
+        })
+        .unwrap_or(bytes)
     }
 
     pub fn clear(&mut self) {
@@ -242,20 +499,38 @@ pub struct GameSession {
     base: Image,
     autotiles: Vec<Option<Image>>,
     tileset_index: usize,
+    /// Chip Management (240/241/242) overrides for the current map.
+    chip_settings: std::collections::HashMap<i32, i32>,
+    chipset_override: Option<usize>,
+    overwritten_cells: std::collections::HashMap<(usize, i32, i32), i32>,
     /// Hero tile, used for the follow camera.
     hero: (i32, i32),
     /// Hero sub-tile pixel position; negative means "use the tile position".
     hero_pixel: (i32, i32),
     hero_row: u32,
     hero_col: u32,
+    /// Pixel target of an in-progress tile step, if walking.
+    hero_target: Option<(i32, i32)>,
+    hero_walk_frames: u32,
+    hero_speed_setting: i32,
     /// Whether the hero sprite is composited.
     hero_opacity: u8,
     hero_visible: bool,
+    hero_above_hero: bool,
     frame_index: u32,
     /// Decoded starting-hero sheet, if the project names one.
     hero_sheet: Option<Image>,
     /// Pictures to draw above the tiles, in slot order.
     colour_pulses: std::collections::HashMap<i32,crate::picture_effect::ColourPulse>,
+    /// Effect 290 picture shake by slot: (frames left, dx, dy).
+    picture_shakes: std::collections::HashMap<i32, (i32, i32, i32)>,
+    /// Effect 290 auto zoom by slot: (dx percent, dy percent, duration, phase).
+    picture_auto_zooms: std::collections::HashMap<i32, (i32, i32, i32, i32)>,
+    /// Character colour offsets by event id (290 flash/flicker), and hero.
+    /// Parallel to `events` (the order set_events_px received them).
+    event_colour_offsets: Vec<[i32; 3]>,
+    hero_colour_offset: [i32; 3],
+    follower_colour_offsets: Vec<[i32; 3]>,
     pictures: Vec<PictureDraw>,
     /// Decoded picture sheets, parallel to `pictures`.
     picture_sheets: Vec<Option<Image>>,
@@ -263,6 +538,10 @@ pub struct GameSession {
     events: Vec<EventSprite>,
     /// Decoded event sheets, parallel to `events`.
     event_sheets: Vec<Option<Image>>,
+    /// Party followers to draw, y-sorted with the hero and events.
+    followers: Vec<FollowerSprite>,
+    /// Decoded follower sheets, parallel to `followers`.
+    follower_sheets: Vec<Option<Image>>,
     /// Loaded message font, if the deployment ships one.
     font: Option<Font>,
     /// Message text to draw in-frame, as the original does.
@@ -275,25 +554,30 @@ pub struct GameSession {
     map_transform: [i32;3],
     shake_extra: (i32, i32),
     camera_lock: crate::camera_lock::CameraLock,
+    /// Absolute locked camera axes pushed by an external engine scene
+    /// snapshot (`camlock=`); `None` follows the hero on that axis.
+    scene_camera: (Option<i32>, Option<i32>),
     camera_extra: (i32, i32),
     /// Last composed frame and the version that produced it.
     frame: Option<Image>,
     frame_version: u64,
+    stop_non_picture: bool,
+    frozen_base: Option<Image>,
     last_error: String,
 }
 
 impl GameSession {
     /// Opens a deployment. `root` is the game root (the folder containing `Data`).
     pub fn open(root: &Path, map_name: &str) -> Result<Self, String> {
-        let data = root.join("Data");
-        let project = GameDat::parse(&std::fs::read(data.join("BasicData/Game.dat")).map_err(|e| format!("Game.dat: {e}"))?)
+        let data = crate::deployment_files::data_dir(root);
+        let project = GameDat::parse(&crate::deployment_files::read_file(root, "Data/BasicData/Game.dat").ok_or("Game.dat: missing")?)
             .map_err(|e| format!("Game.dat: {e}"))?;
         let tilesets = TileSetData::parse(
-            &std::fs::read(data.join("BasicData/TileSetData.dat")).map_err(|e| format!("TileSetData: {e}"))?,
+            &crate::deployment_files::read_file(root, "Data/BasicData/TileSetData.dat").ok_or("TileSetData: missing")?,
         )
         .map_err(|e| format!("TileSetData: {e}"))?;
-        let map_bytes = std::fs::read(data.join(format!("MapData/{map_name}.mps")))
-            .map_err(|e| format!("{map_name}.mps: {e}"))?;
+        let map_bytes = crate::deployment_files::read_file(root, &format!("Data/MapData/{map_name}.mps"))
+            .ok_or_else(|| format!("{map_name}.mps: missing"))?;
         let map = MapFile::parse(&map_bytes).map_err(|e| format!("{map_name}.mps: {e}"))?;
 
         let mut session = Self {
@@ -305,10 +589,17 @@ impl GameSession {
             cache: ImageCache::new(),
             hero_sheet: None,
             colour_pulses: std::collections::HashMap::new(),
+            picture_shakes: std::collections::HashMap::new(),
+            picture_auto_zooms: std::collections::HashMap::new(),
+            event_colour_offsets: Vec::new(),
+            hero_colour_offset: [0; 3],
+            follower_colour_offsets: Vec::new(),
             pictures: Vec::new(),
             picture_sheets: Vec::new(),
             events: Vec::new(),
             event_sheets: Vec::new(),
+            followers: Vec::new(),
+            follower_sheets: Vec::new(),
             font: None,
             message: String::new(),
             choices: Vec::new(),
@@ -316,21 +607,32 @@ impl GameSession {
             map_transform: [0,0,100],
             shake_extra: (0, 0),
             camera_lock: crate::camera_lock::CameraLock::default(),
+            scene_camera: (None, None),
             camera_extra: (0, 0),
             base: Image::new(1, 1),
             autotiles: Vec::new(),
             tileset_index: usize::MAX,
+            chip_settings: std::collections::HashMap::new(),
+            chipset_override: None,
+            overwritten_cells: std::collections::HashMap::new(),
             hero: (0, 0),
             hero_pixel: (-1, -1),
             hero_row: 0,
             hero_col: 1,
+            hero_target: None,
+            hero_walk_frames: 0,
+            hero_speed_setting: 4,
             hero_opacity: 255,
             hero_visible: true,
+            hero_above_hero: false,
             frame_index: 0,
             frame: None,
             frame_version: 0,
+            stop_non_picture: false,
+            frozen_base: None,
             last_error: String::new(),
         };
+        session.hero_speed_setting = session.project.hero_move_speed;
         session.reload_tileset()?;
         // Prefer fonts supplied by the deployment. A missing optional font must
         // not turn dialogue into a blank box on Android.
@@ -345,9 +647,15 @@ impl GameSession {
         font_paths.extend([
             PathBuf::from("/system/fonts/NotoSansCJK-Regular.ttc"),
             PathBuf::from("/system/fonts/Roboto-Regular.ttf"),
+            // Host fallbacks so headless runs render dialogue text instead
+            // of an empty box when the game ships no font.
+            PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+            PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
         ]);
+        let font_size = (session.project.screen_height as f32 * 28.0 / 960.0).clamp(12.0, 28.0);
         for path in font_paths {
-            if let Ok(font) = Font::load(&path, 28.0) {
+            if let Ok(font) = Font::load(&path, font_size) {
                 session.font = Some(font);
                 break;
             }
@@ -372,14 +680,16 @@ impl GameSession {
 
     /// Resolves the current map's tileset images.
     fn reload_tileset(&mut self) -> Result<(), String> {
-        let index = self.map.tileset_id.max(0) as usize;
+        let index = self
+            .chipset_override
+            .unwrap_or_else(|| self.map.tileset_id.max(0) as usize);
         let tileset = self
             .tilesets
             .tilesets
             .get(index)
             .ok_or_else(|| format!("map references tileset {index} which does not exist"))?
             .clone();
-        let data = self.root.join("Data");
+        let data = crate::deployment_files::data_dir(&self.root);
         let base_rel = tileset.base_tileset_file.trim_start_matches('/').to_string();
         let base = self
             .cache
@@ -412,34 +722,45 @@ impl GameSession {
             .collect::<Vec<_>>();
         let destination = map_name_for_id(&names, map_id)
             .ok_or_else(|| format!("teleport destination map {map_id} not found"))?;
-        self.load_map(&destination)?;
+        self.teleport_to(&destination, x, y)
+    }
+
+    /// Teleports to a named map (database-resolved destination file).
+    pub fn teleport_to(&mut self, map_name: &str, x: i32, y: i32) -> Result<(), String> {
+        if self.map_name != map_name {
+            self.load_map(map_name)?;
+        }
         self.set_hero(x, y);
         Ok(())
     }
 
     /// Switches maps, reloading the tileset only when it changes.
     pub fn load_map(&mut self, map_name: &str) -> Result<(), String> {
-        let data = self.root.join("Data");
-        let map_dir = data.join("MapData");
         let file_name = format!("{map_name}.mps");
-        let direct = map_dir.join(&file_name);
-        let path = if direct.is_file() {
-            direct
-        } else {
-            std::fs::read_dir(&map_dir).map_err(|e| format!("map directory: {e}"))?
-                .filter_map(|entry| entry.ok())
-                .find(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case(&file_name))
-                .map(|entry| entry.path()).ok_or_else(|| format!("{file_name}: not found"))?
-        };
-        let bytes = std::fs::read(path).map_err(|e| format!("{file_name}: {e}"))?;
+        let bytes = crate::deployment_files::read_file(
+            &self.root,
+            &format!("Data/MapData/{file_name}"),
+        )
+        .ok_or_else(|| format!("{file_name}: not found"))?;
         let map = MapFile::parse(&bytes).map_err(|e| format!("{map_name}.mps: {e}"))?;
         let new_index = map.tileset_id.max(0) as usize;
         self.map = map;
         self.map_name = map_name.to_string();
+        // Chip overrides revert on map change.
+        self.chip_settings.clear();
+        self.chipset_override = None;
+        self.overwritten_cells.clear();
+        self.hero_target = None;
+        self.camera_lock.reset();
+        self.scene_camera = (None, None);
         self.events.clear();
         self.event_sheets.clear();
+        self.followers.clear();
+        self.follower_sheets.clear();
         self.frame = None;
         self.frame_version = self.frame_version.wrapping_add(1);
+        self.stop_non_picture = false;
+        self.frozen_base = None;
         if new_index != self.tileset_index {
             self.reload_tileset()?;
         }
@@ -461,16 +782,130 @@ impl GameSession {
         }
         self.invalidate();
     }
-    pub fn clear_picture_effects(&mut self, slot:i32) { self.colour_pulses.remove(&slot); }
-    pub fn tick_picture_effects(&mut self) {
-        if !self.colour_pulses.is_empty() {
-            for pulse in self.colour_pulses.values_mut() {pulse.tick();}
+    pub fn clear_picture_effects(&mut self, slot: i32) {
+        self.colour_pulses.remove(&slot);
+        self.picture_shakes.remove(&slot);
+        self.picture_auto_zooms.remove(&slot);
+    }
+    pub fn start_picture_flash(&mut self, slot: i32, raw: [i32; 3], duration: i32) {
+        self.colour_pulses.insert(slot, crate::picture_effect::ColourPulse::flash(raw, duration));
+        self.invalidate();
+    }
+    pub fn start_picture_shake(&mut self, slot: i32, duration: i32, dx: i32, dy: i32) {
+        self.picture_shakes.insert(slot, (duration.max(1), dx, dy));
+        self.invalidate();
+    }
+    pub fn start_picture_auto_zoom(&mut self, slot: i32, dx: i32, dy: i32, duration: i32) {
+        if dx == 0 && dy == 0 {
+            self.picture_auto_zooms.remove(&slot);
+        } else {
+            self.picture_auto_zooms.insert(slot, (dx, dy, duration.max(1), 0));
+        }
+        self.invalidate();
+    }
+    pub fn set_character_colour_offsets(
+        &mut self,
+        hero: [i32; 3],
+        events: Vec<[i32; 3]>,
+        followers: Vec<[i32; 3]>,
+    ) {
+        if self.hero_colour_offset != hero
+            || self.event_colour_offsets != events
+            || self.follower_colour_offsets != followers
+        {
+            self.hero_colour_offset = hero;
+            self.event_colour_offsets = events;
+            self.follower_colour_offsets = followers;
+            self.invalidate();
+        }
+    }
+    pub fn set_stop_non_picture(&mut self, stopped: bool) {
+        if stopped {
+            if !self.stop_non_picture {
+                self.stop_non_picture = true;
+                self.frozen_base = None;
+                self.invalidate();
+            }
+        } else if self.stop_non_picture {
+            self.stop_non_picture = false;
+            self.frozen_base = None;
             self.invalidate();
         }
     }
 
+    pub fn stop_non_picture(&self) -> bool {
+        self.stop_non_picture
+    }
+
+    pub fn tick_picture_effects(&mut self) {
+        // StopNonPic freezes negative (background) picture layers, so
+        // their pulses, shakes and auto zooms hold still too; pictures
+        // numbered 0 and above keep animating.
+        let stop_non_picture = self.stop_non_picture;
+        let frozen = |slot: &i32| stop_non_picture && *slot < 0;
+        let mut active = false;
+        for (slot, pulse) in self.colour_pulses.iter_mut() {
+            if frozen(slot) {
+                continue;
+            }
+            pulse.tick();
+            active = true;
+        }
+        self.colour_pulses
+            .retain(|slot, pulse| frozen(slot) || !pulse.is_done());
+        self.picture_shakes.retain(|slot, shake| {
+            if frozen(slot) {
+                return true;
+            }
+            shake.0 -= 1;
+            active = true;
+            shake.0 > 0
+        });
+        for (slot, zoom) in self.picture_auto_zooms.iter_mut() {
+            if frozen(slot) {
+                continue;
+            }
+            zoom.3 = (zoom.3 + 1) % (zoom.2.max(1) * 2);
+            active = true;
+        }
+        if active {
+            self.invalidate();
+        }
+    }
+    /// Captures the current scene as a picture sheet. Map capture excludes
+    /// foreground pictures (slot >= 0); full capture is the last composed
+    /// frame when one exists.
+    fn capture_picture(&mut self, map_only: bool) -> Image {
+        let width = self.project.screen_width.max(1);
+        let height = self.project.screen_height.max(1);
+        if !map_only {
+            if let Some(frame) = &self.frame {
+                return frame.clone();
+            }
+        }
+        let saved_pictures = std::mem::take(&mut self.pictures);
+        let saved_sheets = std::mem::take(&mut self.picture_sheets);
+        if map_only {
+            let (pictures, sheets): (Vec<_>, Vec<_>) = saved_pictures
+                .iter()
+                .zip(saved_sheets.iter())
+                .filter(|(draw, _)| draw.slot < 0)
+                .map(|(draw, sheet)| (draw.clone(), sheet.clone()))
+                .unzip();
+            self.pictures = pictures;
+            self.picture_sheets = sheets;
+        }
+        self.frame = None;
+        let (image, _) = self.compose_scene(width, height);
+        self.pictures = saved_pictures;
+        self.picture_sheets = saved_sheets;
+        self.frame = None;
+        self.invalidate();
+        image
+    }
+
     pub fn set_pictures(&mut self, specs: &[PictureSpec]) -> Result<(), String> {
-        let data = self.root.join("Data");
+        let data = crate::deployment_files::data_dir(&self.root);
         let previous: Vec<PictureDraw> = self.pictures.clone();
         let mut pictures = Vec::with_capacity(specs.len());
         let mut sheets = Vec::with_capacity(specs.len());
@@ -478,30 +913,59 @@ impl GameSession {
             if spec.name.trim().is_empty() {
                 continue;
             }
-            let name = &spec.name;
-            if name.starts_with("@text:") || name.starts_with("@fill:") {
-                if !self.cache.images.contains_key(name) {
-                    let generated = generated_picture(name, self.font.as_mut());
-                    match generated {
-                        Ok(image) => {
-                            if self.cache.bytes + image.rgba.len() > MAX_CACHE_BYTES {
-                                self.cache.clear();
-                            }
-                            self.cache.bytes += image.rgba.len();
-                            self.cache.images.insert(name.clone(), Some(image));
+            let name = spec.name.clone();
+            let generated = name.starts_with("@text:") || name.starts_with("@fill:")
+                || name.starts_with("@shape:");
+            if generated && !self.cache.images.contains_key(&name) {
+                match generated_picture(&name, self.font.as_mut()) {
+                    Ok(image) => {
+                        if self.cache.bytes + image.rgba.len() > MAX_CACHE_BYTES {
+                            self.cache.clear();
                         }
-                        Err(error) => {
-                            self.last_error = error.clone();
-                            return Err(error);
-                        }
+                        self.cache.bytes += image.rgba.len();
+                        self.cache.images.insert(name.clone(), Some(image));
+                    }
+                    Err(error) => {
+                        self.last_error = error.clone();
+                        return Err(error);
                     }
                 }
             }
-            let rel = strip_data_prefix(name).to_string();
+            let capture = if name.starts_with("@screenshot:") {
+                Some(false)
+            } else if name.starts_with("@map-screenshot:") {
+                Some(true)
+            } else {
+                None
+            };
+            if let Some(map_only) = capture {
+                if !self.cache.images.contains_key(&name) {
+                    let image = self.capture_picture(map_only);
+                    if self.cache.bytes + image.rgba.len() > MAX_CACHE_BYTES {
+                        self.cache.clear();
+                    }
+                    self.cache.bytes += image.rgba.len();
+                    self.cache.images.insert(name.clone(), Some(image));
+                }
+            }
+            let (rel, cut) = if let Some(rest) = name.strip_prefix("@cut:") {
+                let mut parts = rest.splitn(5, ':');
+                let nums: Vec<i32> = parts.by_ref().take(4)
+                    .map(|v| v.parse().unwrap_or(0)).collect();
+                let path = parts.next().unwrap_or_default().to_string();
+                (strip_data_prefix(&path).to_string(),
+                 Some((nums[0], nums[1], nums[2], nums[3])))
+            } else {
+                (strip_data_prefix(&name).to_string(), None)
+            };
             let Some(sheet) = self.cache.get(&data, &rel).cloned() else {
                 let error=format!("picture sheet {rel} could not be decoded");
                 self.last_error=error.clone();
                 return Err(error);
+            };
+            let sheet = match cut {
+                Some((left, top, right, bottom)) => crop_image(&sheet, left, top, right, bottom),
+                None => sheet,
             };
             let sheet = picture_cell(&sheet, spec.columns, spec.rows, spec.pattern);
             let mut spec = spec.clone();
@@ -533,9 +997,9 @@ impl GameSession {
     /// resolved the same way the Kotlin loader does: as-is when it already resolves
     /// under `Data/`, otherwise under `Data/CharaChip/`.
     pub fn set_events(&mut self, specs: &[(String, i32, i32, u32, u32, i32)]) -> Result<(),String> {
-        let with_px: Vec<(String, i32, i32, u32, u32, i32, i32, i32)> = specs
+        let with_px: Vec<(String, i32, i32, u32, u32, i32, i32, i32, bool)> = specs
             .iter()
-            .map(|(n, x, y, r, c, o)| (n.clone(), *x, *y, *r, *c, *o, -1, -1))
+            .map(|(n, x, y, r, c, o)| (n.clone(), *x, *y, *r, *c, *o, -1, -1, false))
             .collect();
         self.set_events_px(&with_px)
     }
@@ -543,12 +1007,12 @@ impl GameSession {
     /// Same as [set_events], with sub-tile pixel positions appended.
     pub fn set_events_px(
         &mut self,
-        specs: &[(String, i32, i32, u32, u32, i32, i32, i32)],
+        specs: &[(String, i32, i32, u32, u32, i32, i32, i32, bool)],
     ) -> Result<(), String> {
-        let data = self.root.join("Data");
+        let data = crate::deployment_files::data_dir(&self.root);
         let mut events = Vec::with_capacity(specs.len());
         let mut sheets = Vec::with_capacity(specs.len());
-        for (name, tx, ty, row, col, opacity, px, py) in specs {
+        for (name, tx, ty, row, col, opacity, px, py, above_hero) in specs {
             if name.trim().is_empty() {
                 continue;
             }
@@ -572,6 +1036,7 @@ impl GameSession {
                 row: *row,
                 col: *col,
                 opacity: (*opacity).clamp(0, 255),
+                above_hero: *above_hero,
             });
             sheets.push(Some(sheet));
         }
@@ -583,6 +1048,45 @@ impl GameSession {
 
     pub fn event_count(&self) -> usize {
         self.events.len()
+    }
+
+    /// Sets the party followers to draw, nearest the leader first. Graphic
+    /// names resolve like event graphics: under `Data/` as written, else
+    /// under `Data/CharaChip/`.
+    pub fn set_followers(
+        &mut self,
+        specs: &[(String, FollowerSprite)],
+    ) -> Result<(), String> {
+        let data = crate::deployment_files::data_dir(&self.root);
+        let mut followers = Vec::with_capacity(specs.len());
+        let mut sheets = Vec::with_capacity(specs.len());
+        for (name, sprite) in specs {
+            if name.trim().is_empty() {
+                continue;
+            }
+            let rel = strip_data_prefix(name);
+            let direct = rel.to_string();
+            let fallback = format!("CharaChip/{rel}");
+            let sheet = match self.cache.get(&data, &direct).cloned() {
+                Some(image) => Some(image),
+                None => self.cache.get(&data, &fallback).cloned(),
+            };
+            let Some(sheet) = sheet else {
+                let error = format!("follower sheet {direct} could not be decoded");
+                self.last_error = error.clone();
+                return Err(error);
+            };
+            followers.push(*sprite);
+            sheets.push(Some(sheet));
+        }
+        self.followers = followers;
+        self.follower_sheets = sheets;
+        self.invalidate();
+        Ok(())
+    }
+
+    pub fn follower_count(&self) -> usize {
+        self.followers.len()
     }
 
     /// Sets a free-transform quad on a picture slot (自由変形).
@@ -616,7 +1120,9 @@ impl GameSession {
             // A new message means no choice window is open any more.
             self.choices.clear();
             self.selected_choice = 0;
-            self.invalidate();
+            // The cached scene has no message box in it; only the
+            // presented version moves.
+            self.frame_version = self.frame_version.wrapping_add(1);
         }
     }
 
@@ -625,7 +1131,7 @@ impl GameSession {
         if self.choices != choices || self.selected_choice != selected {
             self.choices = choices;
             self.selected_choice = selected;
-            self.invalidate();
+            self.frame_version = self.frame_version.wrapping_add(1);
         }
     }
 
@@ -641,25 +1147,42 @@ impl GameSession {
     /// ```text
     /// map=<MapNNN>          switch map
     /// tick=<n>              engine tick (autotile animation clock)
-    /// hero=<x>,<y>[,<pixelX>,<pixelY>,<row>,<col>,<opacity>][/<visible>]
+    /// hero=<x>,<y>[,<pixelX>,<pixelY>,<row>,<col>,<opacity>,<above>][/<visible>][|<r>,<g>,<b>]
     /// cam=<dx>,<dy>         extra camera offset
+    /// camlock=<x>,<y>       absolute locked camera axes (empty = follow)
+    /// mapzoom=<cx>,<cy>,<zoomPercent>  map zoom (effect 290)
     /// msg=<text>            message text (empty clears)
     /// choice=<sel>|<opt>...  choice window
     /// pic=<slot>|<file>|<x>|<y>|<option>[|<columns>|<rows>|<pattern>
     ///     [|<opacity>|<zoomX>|<zoomY>|<angle>[|<colourR>|<colourG>|<colourB>|<displayType>]]]
-    /// ev=<file>|<x>|<y>|<row>|<col>|<opacity>[|<pixelX>|<pixelY>]
+    /// ev=<file>|<x>|<y>|<row>|<col>|<opacity>[|<pixelX>|<pixelY>|<above>|<r>,<g>,<b>]
+    /// fol=<file>|<pixelX>|<pixelY>|<row>|<col>|<opacity>[|<above>|<r>,<g>,<b>]
     /// ```
     ///
     /// Unknown lines are ignored rather than rejecting the whole update, so a newer
     /// caller cannot break an older library.
     pub fn apply_scene(&mut self, spec: &str) -> Result<(), String> {
         let mut pictures: Vec<PictureSpec> = Vec::new();
-        let mut events: Vec<(String, i32, i32, u32, u32, i32, i32, i32)> = Vec::new();
+        let mut events: Vec<(String, i32, i32, u32, u32, i32, i32, i32, bool)> = Vec::new();
+        let mut followers: Vec<(String, FollowerSprite)> = Vec::new();
+        let mut follower_colours: Vec<[i32; 3]> = Vec::new();
+        let mut event_colours: Vec<[i32; 3]> = Vec::new();
+        let mut hero_colour = [0i32; 3];
+        let parse_colour = |value: Option<&str>| -> [i32; 3] {
+            let mut colour = [0i32; 3];
+            if let Some(value) = value {
+                for (index, part) in value.split(',').take(3).enumerate() {
+                    colour[index] = part.trim().parse().unwrap_or(0);
+                }
+            }
+            colour
+        };
         let mut message: Option<String> = None;
         let mut choices_spec: Option<String> = None;
         let mut new_map: Option<String> = None;
-        let mut hero: Option<(i32, i32, bool, i32, i32, u32, u32, i32)> = None;
+        let mut hero: Option<(i32, i32, bool, i32, i32, u32, u32, i32, bool)> = None;
         let mut cam: Option<(i32, i32)> = None;
+        let mut camlock: (Option<i32>, Option<i32>) = (None, None);
 
         for line in spec.lines() {
             let line = line.trim();
@@ -680,6 +1203,11 @@ impl GameSession {
                     }
                 }
                 "hero" => {
+                    let (value, colour) = match value.split_once('|') {
+                        Some((coords, colour)) => (coords, Some(colour)),
+                        None => (value, None),
+                    };
+                    hero_colour = parse_colour(colour);
                     let (coords, visible) = match value.split_once('/') {
                         Some((c, v)) => (c, v.trim() != "0"),
                         None => (value, true),
@@ -698,6 +1226,7 @@ impl GameSession {
                             parts.get(4).copied().unwrap_or(0).max(0) as u32,
                             parts.get(5).copied().unwrap_or(1).max(0) as u32,
                             parts.get(6).copied().unwrap_or(255),
+                            parts.get(7).copied().unwrap_or(0) != 0,
                         ));
                     }
                 }
@@ -707,6 +1236,20 @@ impl GameSession {
                         if let (Ok(dx), Ok(dy)) = (dx.trim().parse(), dy.trim().parse()) {
                             cam = Some((dx, dy));
                         }
+                    }
+                }
+                "camlock" => {
+                    let mut parts = value.split(',');
+                    let axis = |part: Option<&str>| {
+                        part.and_then(|v| v.trim().parse::<i32>().ok())
+                    };
+                    camlock = (axis(parts.next()), axis(parts.next()));
+                }
+                "mapzoom" => {
+                    let parts: Vec<i32> = value.split(',')
+                        .map(|v| v.trim().parse().unwrap_or(0)).collect();
+                    if parts.len() >= 3 {
+                        self.set_map_transform([parts[0], parts[1], parts[2].max(1)]);
                     }
                 }
                 "msg" => message = Some(value.to_string()),
@@ -729,7 +1272,16 @@ impl GameSession {
                             parts[5].trim().parse().unwrap_or(255),
                             parts.get(6).map(|v| v.trim().parse().unwrap_or(-1)).unwrap_or(-1),
                             parts.get(7).map(|v| v.trim().parse().unwrap_or(-1)).unwrap_or(-1),
+                            parts.get(8).is_some_and(|v| v.trim() == "1"),
                         ));
+                        event_colours.push(parse_colour(parts.get(9).copied()));
+                    }
+                }
+                "fol" => {
+                    if let Some(follower) = parse_follower(value) {
+                        let colour = value.split('|').nth(7);
+                        follower_colours.push(parse_colour(colour));
+                        followers.push(follower);
                     }
                 }
                 _ => {}
@@ -741,14 +1293,20 @@ impl GameSession {
                 self.load_map(&name)?;
             }
         }
-        if let Some((x, y, visible, px, py, row, col, opacity)) = hero {
+        if let Some((x, y, visible, px, py, row, col, opacity, above)) = hero {
             self.set_hero(x, y);
             self.set_hero_pixel(px, py, row, col);
             self.set_hero_opacity(opacity.clamp(0, 255) as u8);
             self.set_hero_visible(visible);
+            self.set_hero_above_hero(above);
         }
         if let Some((dx, dy)) = cam {
             self.set_camera_extra(dx, dy);
+        }
+        // Complete snapshot: an omitted camlock line releases both axes.
+        if self.scene_camera != camlock {
+            self.scene_camera = camlock;
+            self.invalidate();
         }
         // Scene updates are complete snapshots. An omitted message means the
         // dialogue closed, just as an omitted choice list means choices closed.
@@ -765,6 +1323,8 @@ impl GameSession {
         }
         self.set_pictures(&pictures)?;
         self.set_events_px(&events)?;
+        self.set_followers(&followers)?;
+        self.set_character_colour_offsets(hero_colour, event_colours, follower_colours);
         Ok(())
     }
 
@@ -778,9 +1338,54 @@ impl GameSession {
         if self.shake_extra != offset { self.shake_extra = offset; self.invalidate(); }
     }
     pub fn fps(&self) -> i32 { self.project.fps }
+    pub fn chara_patterns(&self) -> i32 { self.project.chara_patterns }
+    pub fn hero_move_speed(&self) -> i32 { self.project.hero_move_speed }
+    pub fn starting_hero_graphic(&self) -> &str { &self.project.starting_hero_graphic }
+    pub fn set_hero_speed_setting(&mut self, setting: i32) {
+        self.hero_speed_setting = setting;
+    }
 
-    pub fn set_camera_lock(&mut self,operation:i32)->Result<(),String> {
-        self.camera_lock.command(operation)?;
+    /// Follow camera at the project screen size, before locks and shake.
+    fn follow_camera(&self) -> (i32, i32) {
+        let tile = self.tile_size();
+        let (screen_w, screen_h) = self.screen_size();
+        let width = if screen_w > 0 { screen_w } else { self.map.width * tile };
+        let height = if screen_h > 0 { screen_h } else { self.map.height * tile };
+        let (hero_px, hero_py) = self.hero_pixel_pos();
+        let camera = crate::scene::Camera::follow_px(
+            &self.map, hero_px, hero_py, tile, width, height,
+        );
+        (camera.x, camera.y)
+    }
+
+    /// Applies one opcode 281 scroll request. MoveScreen (0) shifts the
+    /// locked camera by `x`/`y` tiles, or pixels when `pixel_units` is
+    /// set, clamped to the map; 1/3 release both axes; 2 locks both and
+    /// 4/5 lock the X/Y axis at the current camera.
+    pub fn apply_scroll(
+        &mut self,
+        op: i32,
+        x: i32,
+        y: i32,
+        pixel_units: bool,
+    ) -> Result<(), String> {
+        let current = self.follow_camera();
+        match op {
+            0 => {
+                let tile = i64::from(self.tile_size());
+                let scale = if pixel_units { 1 } else { tile };
+                let dx = (i64::from(x) * scale).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                let dy = (i64::from(y) * scale).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                let (screen_w, screen_h) = self.screen_size();
+                let max = (
+                    (self.map.width * self.tile_size() - screen_w).max(0),
+                    (self.map.height * self.tile_size() - screen_h).max(0),
+                );
+                self.camera_lock.move_screen(dx, dy, current, max);
+            }
+            1..=5 => self.camera_lock.command(op, current)?,
+            _ => return Err(format!("unsupported scroll operation {op}")),
+        }
         self.invalidate();
         Ok(())
     }
@@ -850,6 +1455,13 @@ impl GameSession {
         }
     }
 
+    pub fn set_hero_above_hero(&mut self, above: bool) {
+        if self.hero_above_hero != above {
+            self.hero_above_hero = above;
+            self.invalidate();
+        }
+    }
+
     pub fn set_hero_opacity(&mut self, opacity: u8) {
         if self.hero_opacity != opacity {
             self.hero_opacity = opacity;
@@ -860,8 +1472,412 @@ impl GameSession {
     pub fn set_hero(&mut self, tile_x: i32, tile_y: i32) {
         if self.hero != (tile_x, tile_y) {
             self.hero = (tile_x, tile_y);
+            self.hero_target = None;
+            self.hero_pixel = (-1, -1);
             self.invalidate();
         }
+    }
+
+    pub fn hero_tile(&self) -> (i32, i32) { self.hero }
+    pub fn tile_size(&self) -> i32 { self.project.tile_size.max(1) }
+    pub fn map_size(&self) -> (i32, i32) { (self.map.width, self.map.height) }
+    pub fn screen_size(&self) -> (i32, i32) {
+        (self.project.screen_width, self.project.screen_height)
+    }
+    /// Hero pixel position, resolving the tile fallback.
+    pub fn hero_pixel_pos(&self) -> (i32, i32) {
+        let tile = self.tile_size();
+        (
+            if self.hero_pixel.0 >= 0 { self.hero_pixel.0 } else { self.hero.0 * tile },
+            if self.hero_pixel.1 >= 0 { self.hero_pixel.1 } else { self.hero.1 * tile },
+        )
+    }
+    pub fn hero_opacity(&self) -> u8 { self.hero_opacity }
+    pub fn hero_row_col(&self) -> (u32, u32) { (self.hero_row, self.hero_col) }
+    pub fn set_hero_row(&mut self, row: u32) {
+        if self.hero_row != row {
+            self.hero_row = row;
+            self.invalidate();
+        }
+    }
+    pub fn set_hero_col(&mut self, col: u32) {
+        if self.hero_col != col {
+            self.hero_col = col;
+            self.invalidate();
+        }
+    }
+    /// Moves the hero to a pixel position (effect shift): the tile
+    /// follows the pixel, and any tile step in progress is dropped.
+    pub fn set_hero_pixel_pos(&mut self, pixel_x: i32, pixel_y: i32) {
+        let tile = self.tile_size();
+        self.hero_pixel = (pixel_x, pixel_y);
+        self.hero = (pixel_x.div_euclid(tile), pixel_y.div_euclid(tile));
+        self.hero_target = None;
+        self.invalidate();
+    }
+    /// Raw chip word on one layer, or -1 outside the map/layer.
+    pub fn chip_at(&self, layer: usize, tile_x: i32, tile_y: i32) -> i32 {
+        if tile_x < 0 || tile_y < 0 || tile_x >= self.map.width || tile_y >= self.map.height {
+            return -1;
+        }
+        if let Some(raw) = self.overwritten_cells.get(&(layer, tile_x, tile_y)) {
+            return *raw;
+        }
+        self.map
+            .layers
+            .get(layer)
+            .map(|plane| plane[(tile_y * self.map.width + tile_x) as usize])
+            .unwrap_or(-1)
+    }
+
+    /// Applies one Chip Management command (240 settings, 241 tileset
+    /// switch, 242 cell overwrite) with operands already resolved.
+    pub fn apply_chip_change(&mut self, command_type: i32, params: &[i32]) -> Result<(), String> {
+        match command_type {
+            240 => {
+                let chip = params.first().copied().unwrap_or(-1);
+                if chip < 0 {
+                    self.chip_settings.clear();
+                } else {
+                    self.chip_settings
+                        .insert(chip, params.get(1).copied().unwrap_or(0));
+                }
+            }
+            241 => {
+                let index = params.first().copied().unwrap_or(0);
+                self.chipset_override = if index >= 0 {
+                    Some(index as usize)
+                } else {
+                    None
+                };
+                self.reload_tileset()?;
+            }
+            242 => {
+                if params.len() < 6 {
+                    return Ok(());
+                }
+                let (layer, x, y) = (params[0], params[1], params[2]);
+                let width = params[3].clamp(0, 512);
+                let height = params[4].clamp(0, 512);
+                // Chip numbers 0..15 name autotile slots, stored as
+                // (slot + 1) * 100000; 16+ are base chips as-is.
+                let chip = if (0..=15).contains(&params[5]) {
+                    (params[5] + 1) * 100_000
+                } else {
+                    params[5]
+                };
+                if layer >= 0 {
+                    for dy in 0..height {
+                        for dx in 0..width {
+                            self.overwritten_cells
+                                .insert((layer as usize, x + dx, y + dy), chip);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.invalidate();
+        Ok(())
+    }
+    /// Chip settings, tileset override and overwritten cells, for saves.
+    pub fn chip_state(
+        &self,
+    ) -> (
+        std::collections::HashMap<i32, i32>,
+        Option<i32>,
+        std::collections::HashMap<(i32, i32, i32), i32>,
+    ) {
+        (
+            self.chip_settings.clone(),
+            self.chipset_override.map(|index| index as i32),
+            self.overwritten_cells
+                .iter()
+                .map(|((layer, x, y), chip)| ((*layer as i32, *x, *y), *chip))
+                .collect(),
+        )
+    }
+
+    pub fn restore_chip_state(
+        &mut self,
+        settings: std::collections::HashMap<i32, i32>,
+        chipset_override: Option<i32>,
+        cells: std::collections::HashMap<(i32, i32, i32), i32>,
+    ) -> Result<(), String> {
+        self.chip_settings = settings;
+        self.overwritten_cells = cells
+            .into_iter()
+            .filter(|((layer, _, _), _)| *layer >= 0)
+            .map(|((layer, x, y), chip)| ((layer as usize, x, y), chip))
+            .collect();
+        let index = chipset_override.filter(|index| *index >= 0).map(|i| i as usize);
+        if index != self.chipset_override {
+            self.chipset_override = index;
+            self.reload_tileset()?;
+        }
+        self.invalidate();
+        Ok(())
+    }
+
+    /// The map's own tile layers, for diffing a saved chip grid.
+    pub fn map_layers(&self) -> Vec<Vec<i32>> {
+        self.map.layers.clone()
+    }
+
+    /// Tag number of a raw chip word; autotiles tag by slot.
+    fn tag_of_chip(&self, raw: i32) -> i32 {
+        if raw < 0 {
+            return 0;
+        }
+        let tileset = &self.tilesets.tilesets[self.tileset_index];
+        let index = if raw >= 100_000 {
+            (raw / 100_000) as usize
+        } else {
+            crate::wolfformat::tileset::autotile_cell_count(tileset) + raw as usize
+        };
+        tileset.tag_numbers.get(index).copied().unwrap_or(0) as i32
+    }
+    /// Tag on one layer (0-based), 0 for an empty/outside cell.
+    pub fn tile_tag_at(&self, layer: usize, tile_x: i32, tile_y: i32) -> i32 {
+        let raw = self.chip_at(layer, tile_x, tile_y);
+        if (layer > 0 && raw == 0) || (100_000..200_000).contains(&raw) {
+            return 0;
+        }
+        self.tag_of_chip(raw)
+    }
+    /// Uppermost tile tag: a tag-0 chip is transparent, so the first
+    /// non-zero tag from the top layer down decides.
+    pub fn uppermost_tile_tag(&self, tile_x: i32, tile_y: i32) -> i32 {
+        for layer in (0..self.map.layers.len()).rev() {
+            let tag = self.tile_tag_at(layer, tile_x, tile_y);
+            if tag != 0 {
+                return tag;
+            }
+        }
+        0
+    }
+    /// Uppermost chip number as the editor reports it: 0 clear,
+    /// 1-15 autotile slot, 16+ base chip.
+    pub fn uppermost_chip(&self, tile_x: i32, tile_y: i32) -> i32 {
+        for layer in (0..self.map.layers.len()).rev() {
+            let raw = self.chip_at(layer, tile_x, tile_y);
+            if (layer > 0 && raw == 0) || (100_000..200_000).contains(&raw) {
+                continue;
+            }
+            if raw < 0 {
+                continue;
+            }
+            return chip_number(raw);
+        }
+        0
+    }
+    /// True when no chip blocks the cell in any direction.
+    pub fn tile_passable(&self, tile_x: i32, tile_y: i32) -> bool {
+        if tile_x < 0 || tile_y < 0 || tile_x >= self.map.width || tile_y >= self.map.height {
+            return false;
+        }
+        match self.entry_at(tile_x, tile_y) {
+            None => true,
+            Some((entry, raw)) => {
+                if entry.counter_enabled {
+                    return false;
+                }
+                // 240 settings replace the direction bits wholesale.
+                let chip = if raw >= 100_000 { raw / 100_000 - 1 } else { raw };
+                if let Some(bits) = self.chip_settings.get(&chip) {
+                    return bits & 0x0F != 0x0F;
+                }
+                !(entry.upwards_not_passable
+                    && entry.downwards_not_passable
+                    && entry.leftwards_not_passable
+                    && entry.rightwards_not_passable)
+            }
+        }
+    }
+    /// Screen position of a map pixel under the follow camera, at the
+    /// project screen size. Map zoom is not folded in; the zoom-reflected
+    /// character fields use the same value as an approximation.
+    pub fn screen_pos(&self, pixel_x: i32, pixel_y: i32) -> (i32, i32) {
+        let (width, height) = self.screen_size();
+        let (hero_px, hero_py) = self.hero_pixel_pos();
+        let mut camera = crate::scene::Camera::follow_px(
+            &self.map,
+            hero_px,
+            hero_py,
+            self.tile_size(),
+            width,
+            height,
+        );
+        let (locked_x, locked_y) = self.camera_lock.peek(camera.x, camera.y);
+        camera.x = self.scene_camera.0.unwrap_or(locked_x)
+            + self.camera_extra.0 + self.shake_extra.0;
+        camera.y = self.scene_camera.1.unwrap_or(locked_y)
+            + self.camera_extra.1 + self.shake_extra.1;
+        (pixel_x - camera.x, pixel_y - camera.y)
+    }
+    /// Sets the hero sheet by Data-relative name (270 party graphic).
+    pub fn set_hero_graphic(&mut self, name: &str) -> Result<(), String> {
+        let data = crate::deployment_files::data_dir(&self.root);
+        let rel = strip_data_prefix(name).to_string();
+        let sheet = self
+            .cache
+            .get(&data, &rel)
+            .cloned()
+            .ok_or_else(|| format!("hero sheet {rel} could not be decoded"))?;
+        self.hero_sheet = Some(sheet);
+        self.invalidate();
+        Ok(())
+    }
+    pub fn clear_hero_graphic(&mut self) {
+        if self.hero_sheet.take().is_some() {
+            self.invalidate();
+        }
+    }
+
+    /// Raw layer words and deciding passability raw at a cell, for tools.
+    pub fn cell_debug(&self, tile_x: i32, tile_y: i32) -> (Vec<i32>, Option<u16>) {
+        let chips = (0..self.map.layers.len())
+            .map(|layer| self.chip_at(layer, tile_x, tile_y))
+            .collect();
+        (chips, self.entry_at(tile_x, tile_y).map(|(e, _)| e.raw))
+    }
+    pub fn hero_facing_row(&self) -> u32 { self.hero_row }
+    pub fn hero_is_moving(&self) -> bool { self.hero_target.is_some() }
+
+    /// Passability entry deciding a cell, top layer first (Kotlin
+    /// `WolfGameEngine.entryAt`): empty upper cells and down-arrow chips
+    /// defer to the layer below.
+    fn entry_at(&self, tile_x: i32, tile_y: i32)
+        -> Option<(&crate::wolfformat::tileset::Passability, i32)>
+    {
+        if tile_x < 0 || tile_y < 0 || tile_x >= self.map.width || tile_y >= self.map.height {
+            return None;
+        }
+        let tileset = &self.tilesets.tilesets[self.tileset_index];
+        let autotile_cells = crate::wolfformat::tileset::autotile_cell_count(tileset);
+        for layer_index in (0..self.map.layers.len()).rev() {
+            let raw = self.chip_at(layer_index, tile_x, tile_y);
+            // Empty cells: chip 0 on upper layers, or the reserved
+            // blank autotile ID 1 (raw 100000..199999).
+            if (layer_index > 0 && raw == 0) || (100_000..200_000).contains(&raw) {
+                continue;
+            }
+            if raw < 0 {
+                continue;
+            }
+            let entry = if raw >= 100_000 {
+                tileset.tile_passability.get((raw / 100_000) as usize)
+            } else {
+                tileset.tile_passability.get(autotile_cells + raw as usize)
+            };
+            let Some(entry) = entry else { continue };
+            if entry.down_arrow && layer_index > 0 {
+                continue;
+            }
+            return Some((entry, raw));
+        }
+        None
+    }
+
+    /// Whether the hero may enter a cell travelling in `(dx, dy)`.
+    pub fn walkable(&self, tile_x: i32, tile_y: i32, dx: i32, dy: i32) -> bool {
+        if tile_x < 0 || tile_y < 0 || tile_x >= self.map.width || tile_y >= self.map.height {
+            return false;
+        }
+        let Some((entry, raw)) = self.entry_at(tile_x, tile_y) else { return true };
+        if entry.counter_enabled {
+            return false;
+        }
+        // 240 settings replace the direction bits wholesale. Chip
+        // numbers 0..15 name autotile slots; 16+ name base chips.
+        let chip = if raw >= 100_000 { raw / 100_000 - 1 } else { raw };
+        if let Some(bits) = self.chip_settings.get(&chip) {
+            return !match (dx, dy) {
+                (0, 1) => bits & 0x01 != 0,
+                (-1, 0) => bits & 0x02 != 0,
+                (1, 0) => bits & 0x04 != 0,
+                _ => bits & 0x08 != 0,
+            };
+        }
+        if entry.quarter_tile {
+            return match (dx, dy) {
+                (1, _) => entry.top_left_passable && entry.bottom_left_passable,
+                (-1, _) => entry.top_right_passable && entry.bottom_right_passable,
+                (_, 1) => entry.top_left_passable && entry.top_right_passable,
+                _ => entry.bottom_left_passable && entry.bottom_right_passable,
+            };
+        }
+        !match (dx, dy) {
+            (0, -1) => entry.upwards_not_passable,
+            (0, 1) => entry.downwards_not_passable,
+            (-1, 0) => entry.leftwards_not_passable,
+            _ => entry.rightwards_not_passable,
+        }
+    }
+
+    /// Starts a one-tile hero step. Returns the destination tile when the
+    /// step started, or the refused destination when blocked (solid event,
+    /// impassable chip, map edge) so callers can fire touch triggers.
+    pub fn try_move_hero(&mut self, dx: i32, dy: i32) -> Result<(i32, i32), (i32, i32)> {
+        self.hero_row = match (dx, dy) {
+            (-1, _) => 1,
+            (1, _) => 2,
+            (0, -1) => 3,
+            _ => 0,
+        };
+        if self.hero_target.is_some() {
+            return Ok(self.hero);
+        }
+        let dest = (self.hero.0 + dx, self.hero.1 + dy);
+        let solid_event = self.events.iter().any(|e| {
+            e.opacity > 0 && (e.tile_x, e.tile_y) == dest
+        });
+        if solid_event || !self.walkable(dest.0, dest.1, dx, dy) {
+            self.invalidate();
+            return Err(dest);
+        }
+        let tile = self.project.tile_size.max(1);
+        if self.hero_pixel.0 < 0 {
+            self.hero_pixel = (self.hero.0 * tile, self.hero.1 * tile);
+        }
+        self.hero = dest;
+        self.hero_target = Some((dest.0 * tile, dest.1 * tile));
+        self.invalidate();
+        Ok(dest)
+    }
+
+    fn tick_hero(&mut self) {
+        let Some(target) = self.hero_target else { return };
+        // Editor speed table: setting N = N * 0.25 px/frame at tile 16,
+        // scaled with tile size so a step takes the same frames at 32/40.
+        let tile = self.project.tile_size.max(1) as f32;
+        let speed = (self.hero_speed_setting.max(1) as f32 * 0.25 * tile / 16.0).max(0.25);
+        let (mut px, mut py) = (self.hero_pixel.0 as f32, self.hero_pixel.1 as f32);
+        if self.hero_pixel.0 < 0 {
+            px = self.hero.0 as f32 * tile;
+            py = self.hero.1 as f32 * tile;
+        }
+        let step = |from: f32, to: i32| {
+            let to = to as f32;
+            if (to - from).abs() <= speed { to } else { from + speed * (to - from).signum() }
+        };
+        px = step(px, target.0);
+        py = step(py, target.1);
+        self.hero_pixel = (px.round() as i32, py.round() as i32);
+        self.hero_walk_frames = self.hero_walk_frames.wrapping_add(1);
+        // Walk cycle: pattern columns cycle while moving, stand at rest.
+        if self.project.chara_patterns == 5 {
+            let cycle = [2u32, 1, 0, 1, 2, 3, 4, 3];
+            self.hero_col = cycle[((self.hero_walk_frames / 6) % 8) as usize];
+        } else {
+            let cycle = [1u32, 0, 1, 2];
+            self.hero_col = cycle[((self.hero_walk_frames / 6) % 4) as usize];
+        }
+        if (px.round() as i32, py.round() as i32) == target {
+            self.hero_target = None;
+            self.hero_col = if self.project.chara_patterns == 5 { 2 } else { 1 };
+        }
+        self.invalidate();
     }
 
     /// Sub-tile hero position and sprite cell; negative pixels use the tile.
@@ -876,11 +1892,22 @@ impl GameSession {
 
     /// Advances the autotile animation clock.
     pub fn tick(&mut self) {
-        self.frame_index = self.frame_index.wrapping_add(1);
+        if !self.stop_non_picture {
+            self.tick_hero();
+            self.frame_index = self.frame_index.wrapping_add(1);
+        }
+        // Autotile animation advances every 16 ticks; without this the
+        // cached frame freezes it at whatever phase it was composed in.
+        if self.frame_index % 16 == 0 {
+            self.invalidate();
+        }
         // Advance per-picture tweens, including 発動ディレイ. A picture that is
         // mid-tween must invalidate the cached frame so the fade is visible.
         let mut changed = false;
         for draw in self.pictures.iter_mut() {
+            if self.stop_non_picture && draw.slot < 0 {
+                continue;
+            }
             let Some(tween) = draw.tween.as_mut() else {
                 continue;
             };
@@ -915,14 +1942,105 @@ impl GameSession {
         &self.last_error
     }
 
+    pub fn set_wolfx_state(
+        &mut self,
+        keys: crate::wolfformat::wolfx::WolfxKeys,
+        strings: HashMap<i32, String>,
+        variables: HashMap<i32, i32>,
+    ) {
+        self.cache.set_wolfx_state(keys, strings, variables);
+    }
+
     pub fn cached_bytes(&self) -> usize {
         self.cache.cached_bytes()
     }
 
-    /// Composes the frame for a viewport, reusing the previous one when nothing
-    /// changed. Returns the frame and its version.
+    /// Composes the full frame: scene plus message/choice overlay.
     pub fn compose(&mut self, width: i32, height: i32) -> (Image, u64) {
-        let reuse = self
+        let (mut image, version) = self.compose_scene(width, height);
+        self.draw_message_overlay(&mut image);
+        (image, version)
+    }
+
+    /// Composes the scene without the message/choice overlay, reusing the
+    /// previous one when nothing changed. Screen tone and transitions
+    /// apply to this layer; the overlay draws after them so dialogue
+    /// stays readable under a dark tone. Returns the frame and version.
+    pub fn compose_scene(&mut self, width: i32, height: i32) -> (Image, u64) {
+        if self.stop_non_picture {
+            let reuse = self
+                .frame
+                .as_ref()
+                .map(|f| f.width as i32 == width && f.height as i32 == height)
+                .unwrap_or(false);
+            if reuse {
+                return (
+                    self.frame.as_ref().expect("checked above").clone(),
+                    self.frame_version,
+                );
+            }
+            let base_matches = self
+                .frozen_base
+                .as_ref()
+                .map(|f| f.width as i32 == width && f.height as i32 == height)
+                .unwrap_or(false);
+            if !base_matches {
+                let (base, _) = self.compose_scene_inner(width, height, Some(false));
+                self.frozen_base = Some(base);
+            }
+            let mut image = self.frozen_base.as_ref().expect("frozen base").clone();
+            self.draw_pictures(&mut image, Some(true));
+            self.frame = Some(image);
+            self.frame_version = self.frame_version.wrapping_add(1);
+            return (
+                self.frame.as_ref().expect("just set").clone(),
+                self.frame_version,
+            );
+        }
+        self.compose_scene_inner(width, height, None)
+    }
+
+    fn draw_pictures(&self, image: &mut Image, nonnegative: Option<bool>) {
+        for (draw, sheet) in self.pictures.iter().zip(self.picture_sheets.iter()) {
+            if let Some(nonnegative) = nonnegative {
+                if (draw.slot >= 0) != nonnegative {
+                    continue;
+                }
+            }
+            if let Some(sheet) = sheet {
+                let mut effected = draw.clone();
+                if let Some(pulse) = self.colour_pulses.get(&draw.slot) {
+                    effected.effect_colour_offset = pulse.offsets();
+                }
+                if let Some((frames, dx, dy)) = self.picture_shakes.get(&draw.slot) {
+                    let sign = if frames % 2 == 0 { 1 } else { -1 };
+                    effected.x += dx * sign;
+                    effected.y += dy * sign;
+                }
+                if let Some((dx, dy, duration, phase)) =
+                    self.picture_auto_zooms.get(&draw.slot)
+                {
+                    let duration = (*duration).max(1);
+                    let triangle = if *phase < duration {
+                        *phase
+                    } else {
+                        duration * 2 - *phase
+                    };
+                    effected.zoom_x += dx * triangle / duration;
+                    effected.zoom_y += dy * triangle / duration;
+                }
+                picture::draw_picture(image, sheet, &effected);
+            }
+        }
+    }
+
+    fn compose_scene_inner(
+        &mut self,
+        width: i32,
+        height: i32,
+        nonnegative_pictures: Option<bool>,
+    ) -> (Image, u64) {
+        let reuse = nonnegative_pictures.is_none() && self
             .frame
             .as_ref()
             .map(|f| f.width as i32 == width && f.height as i32 == height)
@@ -947,10 +2065,32 @@ impl GameSession {
         let mut camera =
             Camera::follow_px(&self.map, hero_px, hero_py, tile as i32, width, height);
         let (locked_x,locked_y)=self.camera_lock.apply(camera.x,camera.y);
-        camera.x=locked_x;camera.y=locked_y;
+        camera.x=self.scene_camera.0.unwrap_or(locked_x);
+        camera.y=self.scene_camera.1.unwrap_or(locked_y);
         // Engine shake/scroll shifts the viewport without moving the hero.
         camera.x += self.camera_extra.0 + self.shake_extra.0;
         camera.y += self.camera_extra.1 + self.shake_extra.1;
+        // Zooming out reveals map past the plain viewport: render the
+        // expanded source rectangle, then sample it down to the frame.
+        let [cx, cy, zoom] = self.map_transform;
+        let expanded = crate::map_transform::expanded_source_rect(
+            (cx, cy),
+            zoom,
+            (width, height),
+            (
+                -camera.x,
+                -camera.y,
+                self.map.width * tile as i32 - camera.x,
+                self.map.height * tile as i32 - camera.y,
+            ),
+        );
+        let (origin_x, origin_y) = expanded.map_or((0, 0), |(x, y, _, _)| (x, y));
+        if let Some((_, _, expanded_w, expanded_h)) = expanded {
+            camera.x += origin_x;
+            camera.y += origin_y;
+            camera.width = expanded_w;
+            camera.height = expanded_h;
+        }
         let tiles = SceneTileset {
             tileset: &self.tilesets.tilesets[self.tileset_index],
             base: self.base.clone(),
@@ -970,26 +2110,61 @@ impl GameSession {
         // draws in front, which is what makes the original's depth read correctly.
         struct Entity<'a> {
             y_sort: i32,
+            order: i32,
             sheet: &'a Image,
             pixel_x: i32,
             pixel_y: i32,
             row: u32,
             col: u32,
             opacity: i32,
+            colour_offset: [i32; 3],
         }
         let mut entities: Vec<Entity> = Vec::new();
         if let Some(sheet) = self.hero_sheet.as_ref().filter(|_| self.hero_visible) {
             entities.push(Entity {
-                y_sort: hero_py + tile as i32,
+                y_sort: if self.hero_above_hero {
+                    i32::MAX / 2
+                } else {
+                    hero_py + tile as i32
+                },
+                order: entity_order(EntityKind::Hero),
                 sheet,
                 pixel_x: hero_px,
                 pixel_y: hero_py,
                 row: self.hero_row,
                 col: self.hero_col,
                 opacity: i32::from(self.hero_opacity),
+                colour_offset: self.hero_colour_offset,
             });
         }
-        for (event, sheet) in self.events.iter().zip(self.event_sheets.iter()) {
+        if self.hero_visible {
+            for (index, (follower, sheet)) in self
+                .followers
+                .iter()
+                .zip(self.follower_sheets.iter())
+                .enumerate()
+            {
+                if let Some(sheet) = sheet {
+                    entities.push(Entity {
+                        y_sort: if follower.above_hero {
+                            i32::MAX / 2
+                        } else {
+                            follower.pixel_y + tile as i32
+                        },
+                        order: entity_order(EntityKind::Follower(index)),
+                        sheet,
+                        pixel_x: follower.pixel_x,
+                        pixel_y: follower.pixel_y,
+                        row: follower.row,
+                        col: follower.col,
+                        opacity: follower.opacity,
+                        colour_offset: self.follower_colour_offsets
+                            .get(index).copied().unwrap_or([0; 3]),
+                    });
+                }
+            }
+        }
+        for (index, (event, sheet)) in self.events.iter().zip(self.event_sheets.iter()).enumerate() {
             if let Some(sheet) = sheet {
                 let px = if event.pixel_x >= 0 {
                     event.pixel_x
@@ -1002,21 +2177,24 @@ impl GameSession {
                     event.tile_y * tile as i32
                 };
                 entities.push(Entity {
-                    y_sort: py + tile as i32,
+                    y_sort: if event.above_hero { i32::MAX / 2 } else { py + tile as i32 },
+                    order: entity_order(EntityKind::Event),
                     sheet,
                     pixel_x: px,
                     pixel_y: py,
                     row: event.row,
                     col: event.col,
                     opacity: event.opacity,
+                    colour_offset: self.event_colour_offsets
+                        .get(index).copied().unwrap_or([0; 3]),
                 });
             }
         }
-        entities.sort_by_key(|e| e.y_sort);
+        entities.sort_by_key(|e| (e.y_sort, e.order));
         for entity in entities {
             let px = entity.pixel_x - camera.x;
             let py = entity.pixel_y - camera.y;
-            scene::draw_chara_chip_with(
+            scene::draw_chara_chip_tinted(
                 &mut image,
                 entity.sheet,
                 px,
@@ -1025,15 +2203,19 @@ impl GameSession {
                 entity.row,
                 entity.col,
                 entity.opacity,
+                scene::chara_columns(self.project.chara_directions, self.project.chara_patterns),
+                entity.colour_offset,
             );
         }
         scene::compose_overhead(&mut image, &tiles, &overhead, tile, self.frame_index / 16);
-        let [cx,cy,zoom] = self.map_transform;
         if zoom != 100 {
-            let original = image.clone();
+            let original = image;
+            image = Image::new(width.max(1) as u32, height.max(1) as u32);
             for y in 0..image.height { for x in 0..image.width {
-                let sx=i64::from(cx)+(i64::from(x)-i64::from(cx))*100/i64::from(zoom.max(1));
-                let sy=i64::from(cy)+(i64::from(y)-i64::from(cy))*100/i64::from(zoom.max(1));
+                let sx=i64::from(cx)+(i64::from(x)-i64::from(cx))*100/i64::from(zoom.max(1))
+                    - i64::from(origin_x);
+                let sy=i64::from(cy)+(i64::from(y)-i64::from(cy))*100/i64::from(zoom.max(1))
+                    - i64::from(origin_y);
                 let pixel=if sx>=0 && sy>=0 && sx<i64::from(original.width) && sy<i64::from(original.height) {
                     original.pixel(sx as u32,sy as u32)
                 } else { [0,0,0,255] };
@@ -1041,35 +2223,38 @@ impl GameSession {
                 image.rgba[index..index+4].copy_from_slice(&pixel);
             }}
         }
-        // Pictures draw above everything, in slot order.
-        for (draw, sheet) in self.pictures.iter().zip(self.picture_sheets.iter()) {
-            if let Some(sheet) = sheet {
-                if let Some(pulse)=self.colour_pulses.get(&draw.slot) {
-                    let mut effected=draw.clone();
-                    effected.effect_colour_offset=pulse.offsets();
-                    picture::draw_picture(&mut image,sheet,&effected);
-                } else { picture::draw_picture(&mut image, sheet, draw); }
-            }
-        }
+        self.draw_pictures(&mut image, nonnegative_pictures);
+        self.frame = Some(image);
+        self.frame_version = self.frame_version.wrapping_add(1);
+        (
+            self.frame.as_ref().expect("just set").clone(),
+            self.frame_version,
+        )
+    }
+
+    /// Draws the message/choice box over a composed scene frame.
+    pub fn draw_message_overlay(&mut self, image: &mut Image) {
         // The message box draws last, in-frame, as the original does.
         let frame_w = image.width as i32;
         let frame_h = image.height as i32;
         if !self.message.is_empty() || !self.choices.is_empty() {
-            // A simple box at the bottom of the viewport, with the same margin
-            // the original uses for its 1280x960 layout.
-            let margin = 24i32;
-            let box_h = (frame_h / 4).max(120);
+            // Geometry scales with the frame: the 1280x960 layout constants
+            // would cover half of a 320x240 screen.
+            let scale = (frame_h as f32 / 960.0).clamp(0.25, 1.0);
+            let margin = (24.0 * scale).round().max(6.0) as i32;
+            let pad = (16.0 * scale).round().max(6.0) as i32;
+            let box_h = frame_h / 4;
             let box_y = frame_h - box_h - margin;
-            draw_message_box(&mut image, margin, box_y, frame_w - margin * 2, box_h);
+            draw_message_box(image, margin, box_y, frame_w - margin * 2, box_h);
             if let Some(font) = self.font.as_mut() {
-                let mut text_y = box_y + 14;
+                let mut text_y = box_y + (14.0 * scale).round().max(4.0) as i32;
                 if !self.message.is_empty() {
                     let style = TextStyle {
                         colour: [255, 255, 255, 255],
-                        wrap_width: Some((frame_w - margin * 2 - 32) as f32),
+                        wrap_width: Some((frame_w - margin * 2 - pad * 2) as f32),
                         ..Default::default()
                     };
-                    text::draw_text(&mut image, font, &self.message, margin + 16, text_y, &style);
+                    text::draw_text(image, font, &strip_text_tags(&self.message), margin + pad, text_y, &style);
                     // The message occupies the upper part of the box; choices list
                     // below it, which is how the original lays out a choice window.
                     text_y += (font.line_height() * 2.0) as i32;
@@ -1084,25 +2269,19 @@ impl GameSession {
                             } else {
                                 [220, 220, 230, 255]
                             },
-                            wrap_width: Some((frame_w - margin * 2 - 64) as f32),
+                            wrap_width: Some((frame_w - margin * 2 - pad * 4) as f32),
                             ..Default::default()
                         };
                         // A caret marks the active row, as the original does.
                         if is_selected {
-                            text::draw_text(&mut image, font, "▶", margin + 20, text_y, &style);
+                            text::draw_text(image, font, ">", margin + pad, text_y, &style);
                         }
-                        text::draw_text(&mut image, font, choice, margin + 56, text_y, &style);
-                        text_y += font.line_height() as i32 + 6;
+                        text::draw_text(image, font, &strip_text_tags(choice), margin + pad * 3, text_y, &style);
+                        text_y += font.line_height() as i32 + (6.0 * scale).round().max(2.0) as i32;
                     }
                 }
             }
         }
-        self.frame = Some(image);
-        self.frame_version = self.frame_version.wrapping_add(1);
-        (
-            self.frame.as_ref().expect("just set").clone(),
-            self.frame_version,
-        )
     }
 
     /// Renders the whole map at its true size. Used by diagnostics and tests.

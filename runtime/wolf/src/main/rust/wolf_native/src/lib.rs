@@ -4,6 +4,8 @@ mod session;
 pub mod app;
 pub mod event_scheduler;
 pub mod common_runners;
+pub mod map_runners;
+pub mod initial_map;
 pub mod move_route;
 pub mod screen_effect;
 pub mod map_shake;
@@ -19,26 +21,29 @@ pub mod game_session;
 pub mod picture;
 pub mod camera_lock;
 pub mod named_numbers;
+pub mod official_save;
+pub mod save_snapshot;
 pub mod picture_effect;
 pub mod png;
 pub mod scene;
 pub mod wolfformat;
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(feature = "headless")))]
 mod gles;
-#[cfg(not(test))]
+#[cfg(all(not(test), not(feature = "headless")))]
 mod renderer;
-#[cfg(not(test))]
+#[cfg(all(not(test), not(feature = "headless")))]
 pub mod sdl;
 pub mod sdl_event;
 pub mod text;
-#[cfg(not(test))]
+#[cfg(all(not(test), not(feature = "headless")))]
 mod archive_jni;
-#[cfg(not(test))]
+#[cfg(all(not(test), not(feature = "headless")))]
 mod jni_bridge;
 mod frame_host;
 
 pub use session::smoke_test_registry;
+pub use frame_host::LoopHost;
 
 #[no_mangle]
 pub extern "C" fn wolf_rust_abi_version() -> i32 {

@@ -422,8 +422,8 @@ class GameImportEngine(
         const val COPY_WORKERS = 4
         const val CONTROLLER_LAYOUT_FILE = "gamepad.json"
         const val MAX_DEPTH = 64
-        const val MAX_FILE_BYTES = 2L * 1024 * 1024 * 1024
         const val MAX_TOTAL_BYTES = 16L * 1024 * 1024 * 1024
+        const val MAX_FILE_BYTES = MAX_TOTAL_BYTES
         const val MIN_EVB_IMAGE_BYTES = 1L * 1024 * 1024
         const val SCAN_PROGRESS_INTERVAL_NANOS = 200L * 1_000_000L
     }
