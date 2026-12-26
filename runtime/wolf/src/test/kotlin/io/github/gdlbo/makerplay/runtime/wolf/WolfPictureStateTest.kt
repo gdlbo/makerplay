@@ -169,7 +169,7 @@ class WolfPictureStateTest {
         assertTrue(state.applyEffect(effect(2, 0, 5, -3)))
         assertEquals(15, state.all().single().drawX)
         assertEquals(10, state.all().single().x)
-        assertTrue(state.applyEffect(effect(11, 0, 0, 0)))
+        assertTrue(state.applyEffect(effect(25, 0, 0, 0)))
         assertEquals(10, state.all().single().drawX)
     }
 

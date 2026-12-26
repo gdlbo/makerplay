@@ -225,7 +225,7 @@ class WolfGameEngine(
         var patternColumn: Int? = null
         var basePatternColumn = 1
         var moveSpeedSetting = 4
-        var moveFrequency: Int = 0,
+        var moveFrequency = 0
         var animationFrequency = 3
         var opacity = 255
         var moving = false
@@ -1998,6 +1998,11 @@ class WolfGameEngine(
                 Direction.LEFT -> bits and 0x02 != 0
                 Direction.RIGHT -> bits and 0x04 != 0
                 Direction.UP -> bits and 0x08 != 0
+                // Diagonal entry is blocked when either component side is.
+                Direction.DOWN_LEFT -> bits and 0x03 != 0
+                Direction.DOWN_RIGHT -> bits and 0x05 != 0
+                Direction.UP_LEFT -> bits and 0x0A != 0
+                Direction.UP_RIGHT -> bits and 0x0C != 0
             }
         }
         if (entry.quarterTile) {
@@ -2007,6 +2012,14 @@ class WolfGameEngine(
                 Direction.LEFT -> entry.topRightPassable && entry.bottomRightPassable
                 Direction.DOWN -> entry.topLeftPassable && entry.topRightPassable
                 Direction.UP -> entry.bottomLeftPassable && entry.bottomRightPassable
+                Direction.DOWN_LEFT ->
+                    entry.topLeftPassable && entry.topRightPassable && entry.bottomRightPassable
+                Direction.DOWN_RIGHT ->
+                    entry.topLeftPassable && entry.topRightPassable && entry.bottomLeftPassable
+                Direction.UP_LEFT ->
+                    entry.bottomLeftPassable && entry.bottomRightPassable && entry.topRightPassable
+                Direction.UP_RIGHT ->
+                    entry.bottomLeftPassable && entry.bottomRightPassable && entry.topLeftPassable
             }
         }
         return !when (direction) {
@@ -2014,6 +2027,10 @@ class WolfGameEngine(
             Direction.DOWN -> entry.downwardsNotPassable
             Direction.LEFT -> entry.leftwardsNotPassable
             Direction.RIGHT -> entry.rightwardsNotPassable
+            Direction.DOWN_LEFT -> entry.downwardsNotPassable || entry.leftwardsNotPassable
+            Direction.DOWN_RIGHT -> entry.downwardsNotPassable || entry.rightwardsNotPassable
+            Direction.UP_LEFT -> entry.upwardsNotPassable || entry.leftwardsNotPassable
+            Direction.UP_RIGHT -> entry.upwardsNotPassable || entry.rightwardsNotPassable
         }
     }
 
