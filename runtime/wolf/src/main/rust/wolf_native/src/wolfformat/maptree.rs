@@ -8,12 +8,16 @@
 //! verified against the deployment: 240 records, ids 0..239 with no duplicates,
 //! and every id has a matching `MapNNN.mps` on disk.
 //!
-//! `SysDataBaseBasic.dat` bodies are deliberately **not** decoded: `GamePro.exe`
-//! contains no reference to that filename, nothing in this runtime reads it, and
-//! the payload is a packed field stream with no public specification. The framing
-//! is validated strictly and the bodies are kept raw.
+//! `SysDataBaseBasic.dat` holds the editor's built-in system database types
+//! (map settings, BGM/BGS/SE lists, variable-name tables, ...). Each record
+//! is a database type body without the sub-header: property positions, then
+//! entries of numbers followed by strings, exactly as in `database.rs`. That
+//! layout parses shipped files to the byte, footer included. Nothing in the
+//! runtime consumes the values yet; they are decoded so the file is no longer
+//! an opaque boundary.
 
 use super::bounded::{BoundedReader, FormatError, Result};
+use super::database::{read_bare_type, DbType};
 
 pub const ZERO_HEADER: usize = 10;
 pub const MARKER_MAP_TREE: u8 = 0x90;
@@ -38,8 +42,13 @@ pub struct MapTree {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemBasics {
     pub marker: u8,
-    pub declared_count: usize,
-    pub payload: Vec<u8>,
+    pub types: Vec<DbType>,
+}
+
+impl SystemBasics {
+    pub fn declared_count(&self) -> usize {
+        self.types.len()
+    }
 }
 
 /// True when `data` starts with the ten zero bytes these files use.
@@ -66,6 +75,7 @@ fn require_footer(r: &mut BoundedReader<'_>, marker: u8, what: &str) -> Result<(
     let accepted = [
         marker,
         FOOTER_MAP_TREE,
+        0xC1,
         0xC2,
         0xC3,
         0xC4,
@@ -108,17 +118,17 @@ impl MapTree {
 }
 
 impl SystemBasics {
-    pub fn parse(data: &[u8]) -> Result<Self> {
+    /// The file carries no version byte, so the string encoding comes from
+    /// the caller: `v3` for UTF-8 games, Shift-JIS otherwise.
+    pub fn parse(data: &[u8], v3: bool) -> Result<Self> {
         let (marker, mut r) = open_framed(data, "SysDataBaseBasic.dat")?;
-        let declared_count = r.count("system basics type")?;
-        let body_len = r.remaining().saturating_sub(1);
-        let payload = r.bytes(body_len, "SysDataBaseBasic.dat payload")?.to_vec();
+        let count = r.count("system basics type")?;
+        let mut types = Vec::with_capacity(count);
+        for _ in 0..count {
+            types.push(read_bare_type(&mut r, v3)?);
+        }
         require_footer(&mut r, marker, "SysDataBaseBasic.dat")?;
-        Ok(Self {
-            marker,
-            declared_count,
-            payload,
-        })
+        Ok(Self { marker, types })
     }
 }
 
@@ -174,16 +184,67 @@ mod tests {
         assert!(MapTree::parse(b"\x00W\x00\x00OL").is_err());
     }
 
-    #[test]
-    fn parses_system_basics_framing_and_keeps_bodies_raw() {
+    fn system_basics(types: &[(&[u32], &[(Vec<i32>, Vec<&str>)])]) -> Vec<u8> {
         let mut v = vec![0u8; ZERO_HEADER];
         v.push(MARKER_SYSTEM_BASICS);
-        v.extend_from_slice(&12u32.to_le_bytes());
-        v.extend_from_slice(b"payload bytes here");
+        v.extend_from_slice(&(types.len() as u32).to_le_bytes());
+        for (positions, entries) in types {
+            v.extend_from_slice(&(positions.len() as u32).to_le_bytes());
+            for position in *positions {
+                v.extend_from_slice(&position.to_le_bytes());
+            }
+            v.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for (numbers, strings) in *entries {
+                for number in numbers {
+                    v.extend_from_slice(&number.to_le_bytes());
+                }
+                for string in strings {
+                    let mut b = string.as_bytes().to_vec();
+                    b.push(0);
+                    v.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                    v.extend_from_slice(&b);
+                }
+            }
+        }
         v.push(MARKER_SYSTEM_BASICS);
-        let basics = SystemBasics::parse(&v).unwrap();
+        v
+    }
+
+    #[test]
+    fn decodes_system_basics_types() {
+        // Shapes mirror a shipped file: a string+number type, a fieldless
+        // name table, and a numbers-only type.
+        let data = system_basics(&[
+            (
+                &[2000, 1000],
+                &[
+                    (vec![7], vec!["sample"]),
+                    (vec![-1], vec![""]),
+                ],
+            ),
+            (&[], &[(vec![], vec![]), (vec![], vec![])]),
+            (&[1000, 1001, 1002], &[(vec![1, 2, 3], vec![])]),
+        ]);
+        let basics = SystemBasics::parse(&data, true).unwrap();
         assert_eq!(basics.marker, MARKER_SYSTEM_BASICS);
-        assert_eq!(basics.declared_count, 12);
-        assert_eq!(basics.payload, b"payload bytes here");
+        assert_eq!(basics.declared_count(), 3);
+        assert_eq!(basics.types[0].property_positions, vec![2000, 1000]);
+        assert_eq!(basics.types[0].entries[0].numbers, vec![7]);
+        assert_eq!(basics.types[0].entries[0].strings, vec!["sample"]);
+        assert_eq!(basics.types[0].entries[1].numbers, vec![-1]);
+        assert_eq!(basics.types[1].entries.len(), 2);
+        assert_eq!(basics.types[2].entries[0].numbers, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn rejects_system_basics_with_a_bad_footer_or_trailing_bytes() {
+        let mut data = system_basics(&[(&[2000], &[(vec![], vec!["x"])])]);
+        let last = data.len() - 1;
+        data[last] = 0x00;
+        assert!(SystemBasics::parse(&data, true).is_err());
+
+        let mut data = system_basics(&[]);
+        data.push(0xFF);
+        assert!(SystemBasics::parse(&data, true).is_err());
     }
 }

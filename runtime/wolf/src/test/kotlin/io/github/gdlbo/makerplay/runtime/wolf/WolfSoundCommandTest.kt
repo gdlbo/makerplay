@@ -182,9 +182,9 @@ class WolfSoundCommandTest {
         assertTrue(
             WolfSoundCommand.resolveResource(command(intArrayOf(0x220, 0)), db).isFailure,
         )
-        // Preload process type and unknown source type.
+        // Unknown process type and unknown source type.
         assertTrue(
-            WolfSoundCommand.resolveResource(command(intArrayOf(0x21, 0)), db).isFailure,
+            WolfSoundCommand.resolveResource(command(intArrayOf(0x22, 0)), db).isFailure,
         )
         assertTrue(
             WolfSoundCommand.resolveResource(
@@ -208,6 +208,55 @@ class WolfSoundCommandTest {
                 db,
             ).isFailure,
         )
+    }
+
+    @Test
+    fun `preload and free resolve like playback`() {
+        val db = database()
+        val preload = WolfSoundCommand.resolveResource(
+            command(intArrayOf(0x121, 0)), db,
+        ).getOrThrow()
+        assertTrue(preload.isPreload)
+        assertEquals("Data/SE/hit.ogg", preload.dataPath)
+        val free = WolfSoundCommand.resolveResource(
+            command(intArrayOf(0x123, 0)), db,
+        ).getOrThrow()
+        assertTrue(free.isFreeMemory)
+        assertEquals("Data/SE/hit.ogg", free.dataPath)
+        // Filename form keeps its process; an empty name under preload
+        // names no resource instead of stopping the channel.
+        val named = WolfSoundCommand.resolveResource(
+            command(intArrayOf(33554432 + 3, 0, 0, 0, 30, 100, 0, 0), listOf("BGM/theme.ogg")),
+            null,
+        ).getOrThrow()
+        assertTrue(named.isFreeMemory)
+        assertEquals("Data/BGM/theme.ogg", named.dataPath)
+        val empty = WolfSoundCommand.resolveResource(
+            command(intArrayOf(33554432 + 1, 0), listOf("")),
+            null,
+        ).getOrThrow()
+        assertTrue(empty.isPreload)
+        assertTrue(empty.isStop)
+    }
+
+    @Test
+    fun `preload cache evicts least recently used and frees by path`() {
+        val cache = WolfSoundPreloadCache(maxBytes = 10)
+        cache.put("a", ByteArray(6))
+        cache.put("b", ByteArray(6))
+        assertEquals(null, cache.get("a"))
+        assertEquals(6, cache.get("b")?.size)
+        cache.put("c", ByteArray(4))
+        cache.get("b")
+        cache.put("d", ByteArray(4))
+        // b was touched after c, so c is the eviction victim.
+        assertEquals(null, cache.get("c"))
+        assertEquals(6, cache.get("b")?.size)
+        cache.remove("b")
+        assertEquals(null, cache.get("b"))
+        // An entry larger than the whole cache is not stored.
+        cache.put("big", ByteArray(11))
+        assertEquals(null, cache.get("big"))
     }
 
     @Test

@@ -1,6 +1,8 @@
 package io.github.gdlbo.makerplay.runtime.wolf
 
+import io.github.gdlbo.makerplay.wolfformat.CommonEventDat
 import io.github.gdlbo.makerplay.wolfformat.EventCommand
+import io.github.gdlbo.makerplay.wolfformat.WolfxKeys
 
 /**
  * Vertical-slice event interpreter (milestone 6).
@@ -29,9 +31,20 @@ class WolfInterpreter(
     sharedStrings: MutableMap<Int, String>? = null,
     private val fps: Int = 60,
     randomSeed: Int = DEFAULT_RANDOM_SEED,
+    private val commonEventDefinitions: List<CommonEventDat.CommonEvent> = emptyList(),
+    parallelContext: Boolean = false,
 ) {
+    var parallelContext: Boolean = parallelContext
+        private set
+
+    fun setParallelContext(parallel: Boolean) {
+        parallelContext = parallel
+    }
     /** LCG state for 121 random / 8M random refs; identical in the Rust mirror. */
     var randomState: Int = if (randomSeed == 0) DEFAULT_RANDOM_SEED else randomSeed
+
+    /** `.wolfx` decryption keys set by ProFeature subcommand 7. */
+    val wolfxKeys = WolfxKeys()
 
     interface Host {
         fun database(): WolfDatabase? = null
@@ -106,9 +119,12 @@ class WolfInterpreter(
         /** Writes a named save probe file (System.sav / AUTOn.sav markers). */
         fun onSaveFile(name: String): Boolean = false
 
-        /** Field form of 221/222: one numeric field of a named save file. */
+        /** Field form of 221/222: one variable of a named save file. */
         fun onReadSaveNumber(name: String, field: Int): Int = 0
         fun onWriteSaveNumber(name: String, field: Int, value: Int): Boolean = false
+        /** Field form with a string-variable destination/value. */
+        fun onReadSaveString(name: String, field: Int): String = ""
+        fun onWriteSaveString(name: String, field: Int, value: String): Boolean = false
 
         /** Key-wait poll (123); return true once the awaited key is pressed. */
         fun onKeyWait(command: EventCommand): Boolean = true
@@ -121,9 +137,12 @@ class WolfInterpreter(
         /** Clears a one-shot key latch after a waiting InputKey accepts it. */
         fun onKeyConsumed() {}
 
-        /** 122 user-input form; hosts without a keyboard keep the current
-         *  value or a placeholder so name-entry scripts can proceed. */
-        fun onStringInput(maxLength: Int, current: String): String =
+        /**
+         * 122 user-input form. Return the entered text, or null to block
+         * the event until the host calls [submitStringInput] (the Android
+         * name-entry dialog). Hosts without a keyboard answer at once.
+         */
+        fun onStringInput(maxLength: Int, current: String): String? =
             current.ifBlank { "Hero" }
 
         /** Input gating (125 auto input, 126 ban/unban). */
@@ -138,6 +157,15 @@ class WolfInterpreter(
         /** Event movement (201 move, 202 wait-for-move poll). */
         fun onMove(command: EventCommand) {}
         fun onMoveFinished(): Boolean = true
+
+        /** 177/178: freeze or resume every layer except pictures >= 0. */
+        fun onStopNonPicture(stopped: Boolean) {}
+
+        /** 230/231: autonomous map-event movement during event processing. */
+        fun onMoveDuringEvent(enabled: Boolean) {}
+
+        /** Map event selected through the variable form of 210/211. */
+        fun onCallMapEvent(eventId: Int, reserve: Boolean): Boolean = false
 
         /** Database operations (250 read/write, 251/252/255 import family). */
         fun onDatabase(command: EventCommand) {}
@@ -172,6 +200,13 @@ class WolfInterpreter(
          */
         fun onPictureAt(x: Int, y: Int, firstSlot: Int, count: Int): Int = -1
 
+        /**
+         * 1000 ProFeature; params[0] selects the function. Subcommand 7
+         * (set a `.wolfx` decryption key) is also recorded by the
+         * interpreter itself in [WolfInterpreter.wolfxKeys].
+         */
+        fun onProFeature(command: EventCommand) {}
+
         /** Called for opcodes this interpreter does not implement yet. */
         fun onUnhandled(command: EventCommand) {}
     }
@@ -198,6 +233,12 @@ class WolfInterpreter(
         data class Wait(val remainingTicks: Int, val deadlineElapsedMs: Long = 0L) : Blocking()
         data class KeyWait(val command: EventCommand) : Blocking()
         data class MoveWait(val command: EventCommand) : Blocking()
+        /** 122 name entry waiting for [submitStringInput]. */
+        data class StringInput(
+            val maxLength: Int,
+            val current: String,
+            val targetKey: Int,
+        ) : Blocking()
     }
 
     // Machine state exposed for saves and cheat surfaces.
@@ -270,14 +311,34 @@ class WolfInterpreter(
     private class Frame(
         val commands: List<EventCommand>,
         var pc: Int = 0,
-        /** True for map-event pages and extracted case bodies: BreakEvent (172)
-         *  in such a frame ends the entire run; called common events (300/210)
-         *  break back to their caller. */
         val root: Boolean = false,
-        /** Caller CSelf snapshots restored when a called common event returns. */
+        val commonEventId: Int? = null,
         val savedSelf: Map<Int, Int>? = null,
         val savedSelfStrings: Map<Int, String>? = null,
+        val returnDestination: Int? = null,
+        val returnSelfIndex: Int = -1,
     )
+
+    data class ReservedCommonEvent(
+        val id: Int,
+        val selfVariables: Map<Int, Int>,
+        val selfStrings: Map<Int, String>,
+        val returnDestination: Int? = null,
+        val returnSelfIndex: Int = -1,
+    )
+
+    private val reservedCommonEvents = ArrayDeque<ReservedCommonEvent>()
+
+    fun takeReservedCommonEvents(): List<ReservedCommonEvent> {
+        val out = reservedCommonEvents.toList()
+        reservedCommonEvents.clear()
+        return out
+    }
+
+    fun hasReservedCommonEvents(): Boolean = reservedCommonEvents.isNotEmpty()
+
+    fun currentCommonEventId(): Int? =
+        frames.asReversed().firstNotNullOfOrNull { it.commonEventId }
 
     /** Starts executing an event's command list, resetting any prior run. */
     fun start(commands: List<EventCommand>) {
@@ -288,6 +349,73 @@ class WolfInterpreter(
         if (commands.isNotEmpty()) frames.addLast(Frame(commands, root = true))
     }
 
+    fun startCommonEvent(id: Int): Boolean {
+        val body = commonEvents[id] ?: commonEventDefinitions.lastOrNull { it.id == id }?.commands
+            ?: return false
+        frames.clear()
+        loops.clear()
+        blocking = null
+        finished = body.isEmpty() && reservedCommonEvents.isEmpty()
+        if (body.isNotEmpty()) frames.addLast(Frame(body, root = true, commonEventId = id))
+        return true
+    }
+
+    fun startReservedCommonEvent(reserved: ReservedCommonEvent): Boolean {
+        val body = commonEvents[reserved.id]
+            ?: commonEventDefinitions.lastOrNull { it.id == reserved.id }?.commands
+            ?: return false
+        clearSelfVars()
+        clearSelfStrings()
+        variables.putAll(reserved.selfVariables)
+        strings.putAll(reserved.selfStrings)
+        frames.clear()
+        loops.clear()
+        blocking = null
+        finished = body.isEmpty() && reservedCommonEvents.isEmpty()
+        if (body.isNotEmpty()) {
+            frames.addLast(
+                Frame(
+                    body, root = true, commonEventId = reserved.id,
+                    returnDestination = reserved.returnDestination,
+                    returnSelfIndex = reserved.returnSelfIndex,
+                ),
+            )
+        }
+        return true
+    }
+
+    private fun startNextReservedCommonEvent(): Boolean {
+        val reserved = reservedCommonEvents.removeFirstOrNull() ?: return false
+        val body = commonEvents[reserved.id]
+            ?: commonEventDefinitions.lastOrNull { it.id == reserved.id }?.commands
+            ?: return startNextReservedCommonEvent()
+        clearSelfVars()
+        clearSelfStrings()
+        variables.putAll(reserved.selfVariables)
+        strings.putAll(reserved.selfStrings)
+        frames.clear()
+        loops.clear()
+        blocking = null
+        finished = body.isEmpty()
+        if (body.isNotEmpty()) {
+            frames.addLast(
+                Frame(
+                    body, root = true, commonEventId = reserved.id,
+                    returnDestination = reserved.returnDestination,
+                    returnSelfIndex = reserved.returnSelfIndex,
+                ),
+            )
+        }
+        return true
+    }
+
+    private fun finishCurrentRun() {
+        frames.clear()
+        loops.clear()
+        blocking = null
+        if (parallelContext || !startNextReservedCommonEvent()) finished = true
+    }
+
     /**
      * Advances one logical frame: executes commands until a blocking state is
      * reached, decrements active waits, and finishes cleanly when all frames
@@ -295,7 +423,9 @@ class WolfInterpreter(
      */
     fun tick(maxCommands: Int = MAX_COMMANDS_PER_TICK) {
         commandBudget = maxCommands.coerceAtLeast(1)
-        if (finished) return
+        if (finished) {
+            if (parallelContext || !startNextReservedCommonEvent()) return
+        }
         val current = blocking
         when (current) {
             is Blocking.Wait -> {
@@ -350,10 +480,26 @@ class WolfInterpreter(
                 logBlocking("Choices(${current.options.size})")
                 return
             }
+            is Blocking.StringInput -> {
+                logBlocking("StringInput")
+                return
+            }
             null -> Unit
         }
         if (blocking != null) return // message/choice still unresolved
         runUntilBlocked()
+    }
+
+    /** Answers a blocked 122 name-entry form and resumes the event. */
+    fun submitStringInput(value: String) {
+        val input = blocking as? Blocking.StringInput ?: return
+        strings[input.targetKey] = if (input.maxLength > 0) {
+            value.take(input.maxLength)
+        } else {
+            value
+        }
+        blocking = null
+        lastLoggedBlocking = null
     }
 
     /** Dismisses the current message window. */
@@ -376,6 +522,7 @@ class WolfInterpreter(
         frames.clear()
         loops.clear()
         blocking = null
+        reservedCommonEvents.clear()
         finished = true
     }
 
@@ -443,7 +590,7 @@ class WolfInterpreter(
             cancel -> bodies.cancel
             else -> bodies.cases[wolfIndex] ?: bodies.cancel
         } ?: emptyList()
-        if (body.isNotEmpty()) frames.addLast(Frame(body))
+        if (body.isNotEmpty()) frames.addLast(Frame(body, commonEventId = currentCommonEventId()))
         else if (bodies.resumedFromPc >= 0) frames.lastOrNull()?.let { it.pc = bodies.resumedFromPc }
     }
 
@@ -463,8 +610,11 @@ class WolfInterpreter(
         var executed = 0
         while (!finished && blocking == null) {
             if (frames.isEmpty()) {
-                finished = true
-                return
+                if (parallelContext || !startNextReservedCommonEvent()) {
+                    finished = true
+                    return
+                }
+                continue
             }
             val frame = frames.last()
             if (frame.pc >= frame.commands.size) {
@@ -523,7 +673,7 @@ class WolfInterpreter(
                 }
             }
             124 -> setVariablePlus(command)
-            125 -> host.onAutoInput(command)
+            125 -> host.onAutoInput(resolveCommandRefs(command))
             126 -> host.onBanInputCommand(command)
             130 -> teleport(command)
             140 -> host.onSound(command)
@@ -535,16 +685,14 @@ class WolfInterpreter(
             170 -> beginLoop(command, remaining = null)
             171 -> breakLoop()
             172, 173 -> {
-                // BreakEvent / EraseEvent ends the current EVENT expansion
-                val frame = frames.lastOrNull()
-                if (frame == null) return
+                val frame = frames.lastOrNull() ?: return
                 if (frame.root || command.commandType == 173) {
-                    frames.clear()
-                    loops.clear()
-                    finished = true
+                    while (frames.size > 1) popFrame()
+                    if (frames.lastOrNull()?.returnDestination != null) popFrame()
+                    finishCurrentRun()
                 } else {
                     popFrame()
-                    if (frames.isEmpty()) finished = true
+                    if (frames.isEmpty()) finishCurrentRun()
                 }
             }
             174 -> {
@@ -556,14 +704,16 @@ class WolfInterpreter(
                 stopRun()
             }
             176 -> beginLoop2(command)
-            177, 178 -> Unit // StopNonPic / ResumeNonPic
+            177 -> host.onStopNonPicture(true)
+            178 -> host.onStopNonPicture(false)
             179 -> beginLoop(command, remaining = loopCount(command))
             180 -> beginWait(command)
             201 -> host.onMove(command)
             202 -> { blocking = Blocking.MoveWait(command) }
             212 -> Unit // label marker: resolved by 213 scans
             213 -> jumpToLabel(command)
-            210, 211 -> callCommonEventById(command)
+            210 -> callCommonEventById(command, reserve = false)
+            211 -> callCommonEventById(command, reserve = true)
             220 -> host.onSaveLoad()
             221 -> {
                 // Title/New Game scripts issue field/file 221 probes; only a
@@ -581,17 +731,25 @@ class WolfInterpreter(
                             ?: strings[decodeVariableRef(nameRef)]
                             .orEmpty()
                         val rawField = command.params.getOrNull(2)
-                        variables[decodeVariableRef(dest)] = when {
-                            name.isBlank() -> 0
-                            rawField != null -> host.onReadSaveNumber(
-                                name,
-                                if ((command.params.getOrNull(3) ?: 0) and 1 != 0) {
-                                    varValue(rawField)
-                                } else {
-                                    rawField
-                                },
-                            )
-                            else -> if (host.onFileExists(name)) 1 else 0
+                        val field = rawField?.let {
+                            if ((command.params.getOrNull(3) ?: 0) and 1 != 0) {
+                                varValue(it)
+                            } else {
+                                it
+                            }
+                        }
+                        if (field != null && (isStringRef(dest) || isStringRef(field))) {
+                            strings[decodeStringRef(dest)] = if (name.isBlank()) {
+                                ""
+                            } else {
+                                host.onReadSaveString(name, field)
+                            }
+                        } else {
+                            variables[decodeVariableRef(dest)] = when {
+                                name.isBlank() -> 0
+                                field != null -> host.onReadSaveNumber(name, field)
+                                else -> if (host.onFileExists(name)) 1 else 0
+                            }
                         }
                     }
                 }
@@ -613,11 +771,20 @@ class WolfInterpreter(
                                 } else {
                                     rawField
                                 }
-                                host.onWriteSaveNumber(
-                                    name,
-                                    field,
-                                    varValue(command.params[0]),
-                                )
+                                val valueRef = command.params[0]
+                                if (isStringRef(valueRef) || isStringRef(field)) {
+                                    host.onWriteSaveString(
+                                        name,
+                                        field,
+                                        strings[decodeStringRef(valueRef)].orEmpty(),
+                                    )
+                                } else {
+                                    host.onWriteSaveNumber(
+                                        name,
+                                        field,
+                                        varValue(valueRef),
+                                    )
+                                }
                             } else {
                                 host.onSaveFile(name)
                             }
@@ -625,7 +792,8 @@ class WolfInterpreter(
                     }
                 }
             }
-            230, 231 -> Unit // move-during-event flag: engine-level default
+            230 -> host.onMoveDuringEvent(true)
+            231 -> host.onMoveDuringEvent(false)
             240, 241, 242 -> host.onChipChange(command)
             // Database + XY-array family. GamePro.exe dispatches all six:
             // 250/251/252 to the database stores (sub_A23E80 / sub_A29180 /
@@ -659,7 +827,19 @@ class WolfInterpreter(
             }
             498 -> loopEnd()
             499 -> Unit // branch end: natural flow
-            1000 -> Unit // ProFeature (WOLF RPG Editor Pro / v3+ features)
+            1000 -> {
+                // ProFeature: only subcommand 7 (set a `.wolfx`
+                // decryption key, strings[0] path/folder, strings[1]
+                // key) has a confirmed encoding; the rest go to the
+                // host, which reports what it cannot do.
+                if (command.params.firstOrNull() == 7) {
+                    wolfxKeys.set(
+                        command.strings.getOrNull(0) ?: "",
+                        command.strings.getOrNull(1) ?: "",
+                    )
+                }
+                host.onProFeature(command)
+            }
             else -> host.onUnhandled(command)
         }
     }
@@ -862,8 +1042,11 @@ class WolfInterpreter(
         }
     }
 
+    private fun expandText(text: String): String =
+        host.expandText(WolfText.interpolate(text, variables, strings, host.database()))
+
     private fun showMessage(command: EventCommand) {
-        val text = host.expandText(command.strings.joinToString("\n")).ifBlank { "…" }
+        val text = expandText(command.strings.joinToString("\n")).ifBlank { "…" }
         blocking = Blocking.Message(text)
         host.onMessage(text)
     }
@@ -885,7 +1068,7 @@ class WolfInterpreter(
         // Blank options (including \s[?]/\v[?] expanding to nothing) are not
         // shown or selectable; keep each visible option's original position
         // so it still maps onto its case body.
-        val expanded = command.strings.map(host::expandText)
+        val expanded = command.strings.map { expandText(it) }
         val visible = expanded.withIndex().filter { it.value.isNotBlank() }
         val options = if (visible.isEmpty()) listOf("…") else visible.map { it.value }
         val positions = if (visible.isEmpty()) listOf(0) else visible.map { it.index }
@@ -1040,7 +1223,7 @@ class WolfInterpreter(
                     frame.pc = branchEndAfter(frame, endPc)
                     // Case bodies are nested frames; root=true would make 172
                     // BreakEvent wipe the whole interpreter (title/chapter CEs).
-                    if (body.isNotEmpty()) frames.addLast(Frame(body, root = false))
+                    if (body.isNotEmpty()) frames.addLast(Frame(body, root = false, commonEventId = currentCommonEventId()))
                     return
                 }
                 caseIndex++
@@ -1142,7 +1325,7 @@ class WolfInterpreter(
             if (caseIndex == matched) {
                 val body = frame.commands.subList(cursor, endPc).toList()
                 frame.pc = branchEndAfter(frame, endPc)
-                if (body.isNotEmpty()) frames.addLast(Frame(body, root = false))
+                if (body.isNotEmpty()) frames.addLast(Frame(body, root = false, commonEventId = currentCommonEventId()))
                 return
             }
             caseIndex++
@@ -1337,12 +1520,16 @@ class WolfInterpreter(
         if ((options and 0x0F) == 3 && command.strings.all { it.isEmpty() }) {
             val maxLength = p.getOrNull(2) ?: 0
             val target = decodeStringRef(p[0])
-            var value = host.onStringInput(maxLength, strings[target].orEmpty())
-            if (maxLength > 0) value = value.take(maxLength)
-            strings[target] = value
+            val current = strings[target].orEmpty()
+            val value = host.onStringInput(maxLength, current)
+            if (value == null) {
+                blocking = Blocking.StringInput(maxLength, current, target)
+            } else {
+                strings[target] = if (maxLength > 0) value.take(maxLength) else value
+            }
             return
         }
-        val expanded = host.expandText(command.strings.firstOrNull().orEmpty())
+        val expanded = expandText(command.strings.firstOrNull().orEmpty())
         if (expanded.startsWith("<<GET_FILE_EXIST>>")) {
             val file = expanded.removePrefix("<<GET_FILE_EXIST>>").trim()
             strings[decodeStringRef(p[0])] = if (host.onFileExists(file)) "1" else "0"
@@ -1374,6 +1561,12 @@ class WolfInterpreter(
         else -> raw
     }
 
+    /**
+     * String-variable reference. CSelf slots (1.6M) hold numbers and
+     * strings in the same range, so they do not decide the 221/222 form.
+     */
+    private fun isStringRef(raw: Int): Boolean = raw in 3_000_000..3_999_999
+
     private fun decodeStringRef(raw: Int): Int = when (raw) {
         in 3_000_000..3_999_999 -> raw - 3_000_000
         // CSelf string slots share the 1.6M range with numeric CSelf.
@@ -1395,7 +1588,7 @@ class WolfInterpreter(
         val tileX = p.getOrNull(xIndex)?.let(::operandValue) ?: return
         val tileY = p.getOrNull(yIndex)?.let(::operandValue) ?: return
         val target = if (p.size >= 4) operandValue(p[0]) else -1
-        if (mapId >= 0) host.onTeleportTarget(mapId, tileX, tileY, target)
+        if (mapId >= -1) host.onTeleportTarget(mapId, tileX, tileY, target)
     }
 
     private fun beginWait(command: EventCommand) {
@@ -1415,44 +1608,129 @@ class WolfInterpreter(
         }
     }
 
-    private fun callCommonEventById(command: EventCommand) {
+    private sealed class CommonEventTarget {
+        data class Common(val id: Int) : CommonEventTarget()
+        data class MapEvent(val id: Int) : CommonEventTarget()
+    }
+
+    private data class CommonEventCall(
+        val numericArgs: List<Int>,
+        val stringArgs: List<String>,
+        val returnDestination: Int?,
+        val returnSelfIndex: Int,
+    )
+
+    private fun callCommonEventById(command: EventCommand, reserve: Boolean) {
         val rawId = command.params.firstOrNull() ?: return
-        // v3.5 namespaced indexed CE references: 600100 -> id 100 and
-        // 500005 -> id 5 (init/party CE calls).
-        val id = when {
-            rawId in 600_000..699_999 -> rawId - 600_000
-            rawId in 500_000..599_999 -> rawId - 500_000
-            else -> rawId
+        when (val target = resolveCommonEventTarget(rawId)) {
+            is CommonEventTarget.Common -> {
+                if (reserve) reserveCommonEvent(target.id, command)
+                else callCommonEvent(target.id, command)
+            }
+            is CommonEventTarget.MapEvent -> host.onCallMapEvent(target.id, reserve)
         }
-        val body = commonEvents[id]
-        if (body == null) {
-            debugLog("CE id miss raw=$rawId id=$id")
-            return
+    }
+
+    private fun resolveCommonEventTarget(raw: Int): CommonEventTarget {
+        if (raw >= 1_000_000) {
+            val value = varValue(raw)
+            return if (value >= 500_000) {
+                CommonEventTarget.Common(value - 500_000)
+            } else {
+                CommonEventTarget.MapEvent(value)
+            }
         }
-        val args = numericCallArgs(command.params, argCountIndex = 1)
-        debugLog("CE id hit id=$id args=${args.toList()} depth=${frames.size}")
-        // 210/211: [id, argCount, arg0..]
-        pushCommonEventFrame(body, numericArgs = args)
+        if (raw in 500_000 until 600_000) return CommonEventTarget.Common(raw - 500_000)
+        if (raw in 600_050..600_150) {
+            val current = currentCommonEventId()
+            return CommonEventTarget.Common(
+                if (current != null) current + raw - 600_100 else raw - 600_000,
+            )
+        }
+        if (raw in 600_000 until 700_000) return CommonEventTarget.Common(raw - 600_000)
+        return CommonEventTarget.Common(raw)
+    }
+
+    private fun reserveCommonEvent(id: Int, command: EventCommand) {
+        if (commonEvents[id] == null &&
+            commonEventDefinitions.none { it.id == id }
+        ) return
+        val definition = commonEventDefinitions.lastOrNull { it.id == id }
+        val call = decodeCommonEventCall(command, definition)
+        val selfVariables = HashMap(snapshotSelfVars())
+        val selfStrings = HashMap(snapshotSelfStrings())
+        call.numericArgs.forEachIndexed { index, value ->
+            selfVariables[decodeVariableRef(1_600_000 + index)] = value
+        }
+        call.stringArgs.forEachIndexed { index, value ->
+            selfStrings[decodeStringRef(1_600_005 + index)] = value
+        }
+        reservedCommonEvents.addLast(
+            ReservedCommonEvent(
+                id, selfVariables, selfStrings,
+                call.returnDestination, call.returnSelfIndex,
+            ),
+        )
     }
 
     private fun callCommonEventByName(command: EventCommand) {
-        val name = command.strings.firstOrNull() ?: return
-        val body = commonEventsByName[name]
-        if (body == null) {
-            debugLog("CE name miss name=$name")
+        val rawName = command.strings.firstOrNull() ?: return
+        val name = WolfText.interpolate(rawName, variables, strings, host.database())
+        val definition = commonEventDefinitions.lastOrNull { it.title == name }
+        if (definition != null) {
+            callCommonEvent(definition.id, command)
             return
         }
-        // 300: [flags, argCount, arg0..] — wolfrpg-map-parser number_arguments.
-        val args = numericCallArgs(command.params, argCountIndex = 1)
-        // Optional return variable sits immediately after the numeric args.
-        // Title scripts test it after New Game; clear so a stale menu value
-        // cannot force an immediate return-to-title.
-        val returnRef = command.params.getOrNull(2 + args.size)
-        if (returnRef != null && returnRef >= 1_000_000) {
-            variables[decodeVariableRef(returnRef)] = 0
+        val body = commonEventsByName[name] ?: return
+        pushCommonEventFrame(null, body, decodeCommonEventCall(command, null))
+    }
+
+    private fun callCommonEvent(id: Int, command: EventCommand) {
+        val definition = commonEventDefinitions.lastOrNull { it.id == id }
+        val body = commonEvents[id] ?: definition?.commands ?: return
+        pushCommonEventFrame(id, body, decodeCommonEventCall(command, definition))
+    }
+
+    private fun decodeCommonEventCall(
+        command: EventCommand,
+        definition: CommonEventDat.CommonEvent?,
+    ): CommonEventCall {
+        val word = command.params.getOrNull(1) ?: 0
+        val numericCount = (word and 0x0F).coerceIn(0, 5)
+        val stringCount = ((word ushr 4) and 0x0F).coerceIn(0, 5)
+        var cursor = 2
+        val numericArgs = ArrayList<Int>()
+        repeat(numericCount) {
+            val raw = command.params.getOrNull(cursor) ?: return@repeat
+            cursor++
+            numericArgs.add(operandValue(raw))
         }
-        debugLog("CE name hit name=$name args=${args.toList()} ret=$returnRef depth=${frames.size}")
-        pushCommonEventFrame(body, numericArgs = args)
+        if (definition != null) {
+            val wanted = definition.numberArgCount.coerceIn(0, 5)
+            while (numericArgs.size < wanted) {
+                numericArgs.add(
+                    definition.numericArgDefaults.getOrElse(numericArgs.size) { 0 },
+                )
+            }
+        }
+        val stringArgs = ArrayList<String>()
+        repeat(stringCount) { index ->
+            val raw = command.params.getOrNull(cursor) ?: return@repeat
+            cursor++
+            stringArgs.add(stringCallArg(command, raw, index))
+        }
+        val returnSelfIndex = definition?.returnSelfIndex ?: -1
+        val hasReturnDestination = word and 0x0100_0000 != 0 ||
+            (returnSelfIndex >= 0 && cursor < command.params.size) ||
+            (definition == null && cursor < command.params.size)
+        return CommonEventCall(
+            numericArgs = numericArgs,
+            stringArgs = stringArgs,
+            returnDestination = if (hasReturnDestination) {
+                command.params.getOrNull(cursor)
+            } else null,
+            returnSelfIndex = returnSelfIndex,
+        )
     }
 
     private fun logBlocking(label: String) {
@@ -1469,40 +1747,57 @@ class WolfInterpreter(
 
     private fun debugLog(@Suppress("UNUSED_PARAMETER") message: String) = Unit
 
-    /**
-     * Common-event CSelf (1.6M) vars are per-event in the editor runtime.
-     * Snapshot the caller bank, clear for the callee, apply call args into
-     * CSelf0..N, and restore the caller bank on pop.
-     */
-    private fun pushCommonEventFrame(body: List<EventCommand>, numericArgs: IntArray = IntArray(0)) {
+    private fun stringCallArg(command: EventCommand, raw: Int, index: Int): String {
+        if (raw >= 1_000_000) {
+            return strings[decodeStringRef(raw)]
+                ?: strings[decodeVariableRef(raw)]
+                ?: strings[raw]
+                ?: ""
+        }
+        return command.strings.getOrElse(index + 1) { "" }
+    }
+
+    private fun pushCommonEventFrame(
+        id: Int?,
+        body: List<EventCommand>,
+        call: CommonEventCall,
+    ) {
         if (frames.size >= 64) return
         val saved = snapshotSelfVars()
         val savedStrings = snapshotSelfStrings()
         clearSelfVars()
         clearSelfStrings()
-        for (i in numericArgs.indices) {
-            variables[decodeVariableRef(1_600_000 + i)] = numericArgs[i]
+        call.numericArgs.forEachIndexed { index, value ->
+            variables[decodeVariableRef(1_600_000 + index)] = value
+        }
+        call.stringArgs.forEachIndexed { index, value ->
+            strings[decodeStringRef(1_600_005 + index)] = value
         }
         frames.addLast(
-            Frame(body, root = false, savedSelf = saved, savedSelfStrings = savedStrings),
+            Frame(
+                body,
+                root = false,
+                commonEventId = id,
+                savedSelf = saved,
+                savedSelfStrings = savedStrings,
+                returnDestination = call.returnDestination,
+                returnSelfIndex = call.returnSelfIndex,
+            ),
         )
-    }
-
-    /** Reads [argCount] values after [argCountIndex] from a 210/300 param list. */
-    private fun numericCallArgs(params: IntArray, argCountIndex: Int): IntArray {
-        // wolfrpg-map-parser ArgumentCount: low nibble = number args, high = string args.
-        // Some dumps pack extra option bits into the same word (e.g. 0x01000001).
-        val count = (params.getOrNull(argCountIndex) ?: return IntArray(0)) and 0x0F
-        if (count == 0) return IntArray(0)
-        val start = argCountIndex + 1
-        if (start >= params.size) return IntArray(0)
-        val n = minOf(count, params.size - start)
-        return IntArray(n) { i -> operandValue(params[start + i]) }
     }
 
     private fun popFrame() {
         val frame = frames.removeLastOrNull() ?: return
         loops.removeAll { it.frame === frame }
+        val destination = frame.returnDestination
+        val numericReturn = if (destination != null && frame.returnSelfIndex !in 5..9) {
+            if (frame.returnSelfIndex >= 0) {
+                variables[decodeVariableRef(1_600_000 + frame.returnSelfIndex)] ?: 0
+            } else 0
+        } else null
+        val stringReturn = if (destination != null && frame.returnSelfIndex in 5..9) {
+            strings[decodeStringRef(1_600_000 + frame.returnSelfIndex)].orEmpty()
+        } else null
         frame.savedSelf?.let { saved ->
             clearSelfVars()
             variables.putAll(saved)
@@ -1510,6 +1805,16 @@ class WolfInterpreter(
         frame.savedSelfStrings?.let { saved ->
             clearSelfStrings()
             strings.putAll(saved)
+        }
+        if (destination != null && numericReturn != null) {
+            if (destination >= 1_000_000_000) {
+                host.database()?.writeRef(destination, numericReturn)
+            } else {
+                variables[decodeVariableRef(destination)] = numericReturn
+            }
+        }
+        if (destination != null && stringReturn != null) {
+            strings[decodeStringRef(destination)] = stringReturn
         }
     }
 

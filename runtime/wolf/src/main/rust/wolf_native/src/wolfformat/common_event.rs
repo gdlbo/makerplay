@@ -43,6 +43,11 @@ pub struct CommonEvent {
     pub condition_block: Vec<u8>,
     pub title: String,
     pub commands: Vec<EventCommand>,
+    pub number_arg_count: i32,
+    pub string_arg_count: i32,
+    pub numeric_arg_defaults: Vec<i32>,
+    /// CSelf slot returned to the caller, or -1 when the event returns nothing.
+    pub return_self_index: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +92,23 @@ impl CommonEvent {
 
 impl CommonEventDat {
     pub fn parse(data: &[u8]) -> Result<Self> {
+        let candidates = super::pro_protection::unprotect_candidates(
+            data,
+            super::pro_protection::ProFileKind::CommonEvent,
+        )?;
+        let mut last_error = None;
+        for candidate in &candidates {
+            match Self::parse_plain(&candidate.data) {
+                Ok(parsed) => return Ok(parsed),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            super::bounded::FormatError("no unprotected candidate".into())
+        }))
+    }
+
+    fn parse_plain(data: &[u8]) -> Result<Self> {
         let data = WolfContainer::strip_notice_prefix(data);
         let mut header = BoundedReader::new(data);
         let v3 = WolfContainer::read_core(&mut header)?;
@@ -154,7 +176,7 @@ fn read_event_v35(r: &mut BoundedReader<'_>, v3: bool) -> Result<CommonEvent> {
     r.string(v3)?; // editor name
     r.string(v3)?; // memo
     require_separator(r, SEPARATOR_ARGS, "arguments", id)?;
-    read_event_metadata(r, v3, id, false)?;
+    let metadata = read_event_metadata(r, v3, id, false)?;
     Ok(CommonEvent {
         id,
         run_condition: condition_raw & 0xF,
@@ -164,6 +186,10 @@ fn read_event_v35(r: &mut BoundedReader<'_>, v3: bool) -> Result<CommonEvent> {
         condition_block: Vec::new(),
         title,
         commands,
+        number_arg_count: i32::from(number_args),
+        string_arg_count: i32::from(string_args),
+        numeric_arg_defaults: metadata.numeric_arg_defaults,
+        return_self_index: metadata.return_self_index,
     })
 }
 
@@ -197,7 +223,7 @@ fn read_event(r: &mut BoundedReader<'_>, v3: bool) -> Result<CommonEvent> {
     r.skip(5, "common event unknown block")?;
     r.string(v3)?; // memo
     require_separator(r, SEPARATOR_ARGS, "arguments", id)?;
-    read_event_metadata(r, v3, id, true)?;
+    let metadata = read_event_metadata(r, v3, id, true)?;
 
     Ok(CommonEvent {
         id,
@@ -208,6 +234,10 @@ fn read_event(r: &mut BoundedReader<'_>, v3: bool) -> Result<CommonEvent> {
         condition_block: Vec::new(),
         title,
         commands,
+        number_arg_count: i32::from(number_args),
+        string_arg_count: i32::from(string_args),
+        numeric_arg_defaults: metadata.numeric_arg_defaults,
+        return_self_index: metadata.return_self_index,
     })
 }
 
@@ -215,7 +245,12 @@ fn read_event(r: &mut BoundedReader<'_>, v3: bool) -> Result<CommonEvent> {
 /// closing block differs: pre-3.5 files store a five-byte skip and then a
 /// mandatory return-value block, v3.5 a cself name string and an optional
 /// return-value block.
-fn read_event_metadata(r: &mut BoundedReader<'_>, v3: bool, id: i32, legacy: bool) -> Result<()> {
+struct EventMetadata {
+    numeric_arg_defaults: Vec<i32>,
+    return_self_index: i32,
+}
+
+fn read_event_metadata(r: &mut BoundedReader<'_>, v3: bool, id: i32, legacy: bool) -> Result<EventMetadata> {
     read_string_array(r, v3)?; // argument names
     let mode_pages = r.count("special specification mode page")?;
     r.skip(mode_pages, "special specification mode")?;
@@ -227,7 +262,7 @@ fn read_event_metadata(r: &mut BoundedReader<'_>, v3: bool, id: i32, legacy: boo
     for _ in 0..option_value_pages {
         read_i32_array(r)?;
     }
-    read_i32_array(r)?; // argument number default values
+    let numeric_arg_defaults = read_i32_array(r)?;
 
     require_separator(r, SEPARATOR_COLOR, "color", id)?;
     r.u32()?; // colour
@@ -239,22 +274,25 @@ fn read_event_metadata(r: &mut BoundedReader<'_>, v3: bool, id: i32, legacy: boo
         r.skip(5, "common event unknown tail")?;
         require_separator(r, SEPARATOR_RETURN, "return", id)?;
         r.string(v3)?; // return name
-        r.u32()?; // return value id
+        let return_self_index = r.i32()?;
         require_separator(r, SEPARATOR_RETURN, "return end", id)?;
-        return Ok(());
+        return Ok(EventMetadata { numeric_arg_defaults, return_self_index });
     }
     r.string(v3)?; // cself name
     let return_separator = r.u8()?;
-    if return_separator == SEPARATOR_RETURN {
+    let return_self_index = if return_separator == SEPARATOR_RETURN {
         r.string(v3)?; // return name
-        r.u32()?; // return value id
+        let value = r.i32()?;
         require_separator(r, SEPARATOR_RETURN, "return end", id)?;
-    } else if return_separator != SEPARATOR_CSELF {
+        value
+    } else if return_separator == SEPARATOR_CSELF {
+        -1
+    } else {
         return Err(FormatError(format!(
             "common event {id} has invalid return separator 0x{return_separator:02x}"
         )));
-    }
-    Ok(())
+    };
+    Ok(EventMetadata { numeric_arg_defaults, return_self_index })
 }
 
 fn require_separator(
@@ -353,19 +391,23 @@ mod tests {
         bytes.push(0x12);
         bytes.extend_from_slice(&1_600_000i32.to_le_bytes());
         bytes.extend_from_slice(&1i32.to_le_bytes());
-        bytes.extend_from_slice(&[1, 1]);
+        bytes.extend_from_slice(&[2, 1]);
         bytes.extend_from_slice(&1u32.to_le_bytes());
         bytes.push(0); // title
         bytes.extend_from_slice(&0u32.to_le_bytes()); // commands
         for _ in 0..2 { bytes.extend_from_slice(&1u32.to_le_bytes()); bytes.push(0); }
         bytes.push(SEPARATOR_ARGS);
-        metadata(&mut bytes, false);
+        metadata(&mut bytes, false, &[10, 20], Some(5));
         let event = read_event_v35(&mut BoundedReader::new(&bytes), true).unwrap();
         assert_eq!(event.run_condition, 2);
         assert_eq!(event.condition_raw, 0x12);
         assert!(event.condition_block.is_empty());
         assert_eq!(event.condition_variable, Some(1_600_000));
         assert_eq!(event.condition_value, Some(1));
+        assert_eq!(event.number_arg_count, 2);
+        assert_eq!(event.string_arg_count, 1);
+        assert_eq!(event.numeric_arg_defaults, vec![10, 20]);
+        assert_eq!(event.return_self_index, 5);
     }
 
     #[test]
@@ -375,12 +417,18 @@ mod tests {
         bytes[20] = 0x52; // not-equal operator, conditional parallel mode
         bytes[21..25].copy_from_slice(&2_000_010i32.to_le_bytes());
         bytes[25..29].copy_from_slice(&(-3i32).to_le_bytes());
+        bytes[29] = 2;
+        bytes[30] = 1;
         let parsed = CommonEventDat::parse(&bytes).unwrap();
         let event = &parsed.events[0];
         assert_eq!(event.run_condition, 2);
         assert_eq!(event.condition_raw, 0x52);
         assert_eq!(event.condition_variable, Some(2_000_010));
         assert_eq!(event.condition_value, Some(-3));
+        assert_eq!(event.number_arg_count, 2);
+        assert_eq!(event.string_arg_count, 1);
+        assert_eq!(event.numeric_arg_defaults, vec![10, 20]);
+        assert_eq!(event.return_self_index, 10);
         assert!(event.condition_block.is_empty());
     }
 
@@ -409,18 +457,21 @@ mod tests {
             v.extend_from_slice(&1u32.to_le_bytes()); // memo
             v.push(0);
             v.push(SEPARATOR_ARGS);
-            metadata(&mut v, true);
+            metadata(&mut v, true, &[10, 20], Some(10));
         }
         v.push(0x8F);
         v
     }
 
-    fn metadata(v: &mut Vec<u8>, legacy: bool) {
+    fn metadata(v: &mut Vec<u8>, legacy: bool, defaults: &[i32], return_index: Option<i32>) {
         v.extend_from_slice(&0u32.to_le_bytes()); // string array
         v.extend_from_slice(&0u32.to_le_bytes()); // mode pages
         v.extend_from_slice(&0u32.to_le_bytes()); // option strings
         v.extend_from_slice(&0u32.to_le_bytes()); // option values
-        v.extend_from_slice(&0u32.to_le_bytes()); // i32 array
+        v.extend_from_slice(&(defaults.len() as u32).to_le_bytes());
+        for value in defaults {
+            v.extend_from_slice(&value.to_le_bytes());
+        }
         v.push(SEPARATOR_COLOR);
         v.extend_from_slice(&0u32.to_le_bytes()); // colour
         for _ in 0..CSELF_SLOTS {
@@ -433,12 +484,20 @@ mod tests {
             v.push(SEPARATOR_RETURN);
             v.extend_from_slice(&1u32.to_le_bytes()); // return name
             v.push(0);
-            v.extend_from_slice(&0u32.to_le_bytes()); // return value id
+            v.extend_from_slice(&return_index.unwrap_or(-1).to_le_bytes());
             v.push(SEPARATOR_RETURN);
         } else {
             v.extend_from_slice(&1u32.to_le_bytes()); // cself name
             v.push(0);
-            v.push(0x91); // return separator: cself marker means "no return value"
+            if let Some(index) = return_index {
+                v.push(SEPARATOR_RETURN);
+                v.extend_from_slice(&1u32.to_le_bytes());
+                v.push(0);
+                v.extend_from_slice(&index.to_le_bytes());
+                v.push(SEPARATOR_RETURN);
+            } else {
+                v.push(0x91);
+            }
         }
     }
 

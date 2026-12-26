@@ -36,6 +36,18 @@ data class GameDat(
 
     companion object {
         fun parse(data: ByteArray): GameDat {
+            var lastError: WolfFormatException? = null
+            for (candidate in ProProtection.candidates(data, ProFileKind.GameDat)) {
+                try {
+                    return parsePlain(candidate.data)
+                } catch (error: WolfFormatException) {
+                    lastError = error
+                }
+            }
+            throw lastError ?: WolfFormatException("No unprotected candidate")
+        }
+
+        private fun parsePlain(data: ByteArray): GameDat {
             val data = WolfContainer.stripNoticePrefix(data)
             if (data.size > BoundedReader.Limits.DEFAULT.maxFileBytes) {
                 throw WolfFormatException("Game.dat exceeds size limit")

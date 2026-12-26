@@ -13,6 +13,9 @@ import io.github.gdlbo.makerplay.wolfformat.EventCommand
  * fade-in length (looping channels), [delayFrames] the wait before an SE
  * starts, [startMs] the playback offset and [loopPointMs] the loop
  * restart offset. A filename request carries [resourceId] -1.
+ * [process] is 0 for playback, 1 for preload into the sound cache and
+ * 3 for freeing the cached entry; preload/free never start or stop a
+ * voice, and a stop-form operand under them names no resource.
  */
 data class WolfSoundRequest(
     val channel: Int,
@@ -25,11 +28,17 @@ data class WolfSoundRequest(
     val startMs: Int = 0,
     val loopPointMs: Int = 0,
     val delayFrames: Int = 0,
+    val process: Int = PROCESS_PLAY,
 ) {
     val isStop: Boolean get() = resourceId == STOP_RESOURCE_ID
+    val isPreload: Boolean get() = process == PROCESS_PRELOAD
+    val isFreeMemory: Boolean get() = process == PROCESS_FREE_MEMORY
 
     companion object {
         const val STOP_RESOURCE_ID = 0xFFFF
+        const val PROCESS_PLAY = 0
+        const val PROCESS_PRELOAD = 1
+        const val PROCESS_FREE_MEMORY = 3
     }
 }
 
@@ -62,8 +71,8 @@ object WolfSoundCommand {
 
     /**
      * Resolves opcode 140 exactly as the Rust resolver does. The options
-     * word packs process type (bits 0..3; only 0, playback, is
-     * implemented), channel (bits 4..7: 0 BGM, 1 BGS, 2 SE), a signed
+     * word packs process type (bits 0..3; 0 playback, 1 preload,
+     * 3 free memory), channel (bits 4..7: 0 BGM, 1 BGS, 2 SE), a signed
      * system-database entry (bits 8..23; -1 stops) and the source type
      * (bits 24..31: 0 database entry, 1 variable naming an entry, 2
      * filename in the first string, empty meaning stop). The remaining
@@ -88,8 +97,8 @@ object WolfSoundCommand {
         val options = command.params.getOrNull(0)
             ?: throw IllegalArgumentException("sound command has no options")
         val process = options and 0xF
-        require(process == 0) {
-            "sound process type $process (preload/free memory) is not implemented"
+        require(process == 0 || process == 1 || process == 3) {
+            "sound process type $process is not implemented"
         }
         val channel = (options ushr 4) and 0xF
         require(channel <= 2) { "unsupported sound channel $channel" }
@@ -111,6 +120,7 @@ object WolfSoundCommand {
             frequencyPercent = 100,
             fadeFrames = fadeOrDelay,
             looping = false,
+            process = process,
         )
         fun play(
             resourceId: Int,
@@ -129,6 +139,7 @@ object WolfSoundCommand {
             startMs = startMs,
             loopPointMs = if (channel < 2) loopPoint else 0,
             delayFrames = if (channel == 2) fadeOrDelay else 0,
+            process = process,
         )
         fun dataPath(name: String): String =
             if (name.startsWith("Data/", ignoreCase = true)) name else "Data/$name"
@@ -199,4 +210,43 @@ object WolfSoundCommand {
         command: EventCommand,
         database: WolfDatabase?,
     ): Result<WolfSoundRequest> = resolve(command, database, { 0 }, { it })
+}
+
+/**
+ * Bytes held for opcode 140 preload requests, keyed by the resolved
+ * data path. Bounded by total bytes; the least recently used entry
+ * goes first. A free-memory request removes its entry.
+ */
+class WolfSoundPreloadCache(
+    private val maxBytes: Long = 64L * 1024 * 1024,
+) {
+    private val entries = LinkedHashMap<String, ByteArray>(16, 0.75f, true)
+    private var totalBytes = 0L
+
+    @Synchronized
+    fun put(path: String, bytes: ByteArray) {
+        entries.remove(path)?.let { totalBytes -= it.size }
+        if (bytes.size > maxBytes) return
+        entries[path] = bytes
+        totalBytes += bytes.size
+        val iterator = entries.entries.iterator()
+        while (totalBytes > maxBytes && iterator.hasNext()) {
+            totalBytes -= iterator.next().value.size
+            iterator.remove()
+        }
+    }
+
+    @Synchronized
+    fun get(path: String): ByteArray? = entries[path]
+
+    @Synchronized
+    fun remove(path: String) {
+        entries.remove(path)?.let { totalBytes -= it.size }
+    }
+
+    @Synchronized
+    fun clear() {
+        entries.clear()
+        totalBytes = 0L
+    }
 }

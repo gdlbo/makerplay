@@ -363,8 +363,11 @@ object WolfSaveFormat {
         writeS32(out, ((p.heroPixelX - p.heroPixelX.toInt()) * 1000).toInt())
         writeS32(out, ((p.heroPixelY - p.heroPixelY.toInt()) * 1000).toInt())
         writeS32(out, p.heroOpacity)
+        // Bit 3 stays the any-axis lock older readers understand; bits
+        // 4/5 carry the per-axis locks.
         writeU32(out, listOf(p.heroSlipThrough, p.heroAboveHero, p.heroFixedDirection,
-            p.scrollLocked).foldIndexed(0) { i, acc, flag -> if (flag) acc or (1 shl i) else acc }.toLong())
+            p.scrollLocked, p.scrollLockedX, p.scrollLockedY)
+            .foldIndexed(0) { i, acc, flag -> if (flag) acc or (1 shl i) else acc }.toLong())
         writeS32(out, p.scrollPixelX)
         writeS32(out, p.scrollPixelY)
         writeU32(out, p.events.size.toLong())
@@ -377,7 +380,9 @@ object WolfSaveFormat {
             writeString(out, event.facing)
             writeS32(out, event.opacity)
             writeU32(out, listOf(event.slipThrough, event.aboveHero, event.fixedDirection,
-                event.customRouteDone).foldIndexed(0) { i, acc, flag ->
+                event.customRouteDone, event.departed, event.idleAnimation,
+                !event.moveAnimation, event.squareHitbox, event.halfTileMovement)
+                .foldIndexed(0) { i, acc, flag ->
                 if (flag) acc or (1 shl i) else acc }.toLong())
             writeS32(out, event.cooldown)
         }
@@ -419,6 +424,11 @@ object WolfSaveFormat {
                 fixedDirection = eventFlags and 4 != 0,
                 cooldown = cooldown,
                 customRouteDone = eventFlags and 8 != 0,
+                departed = eventFlags and 16 != 0,
+                idleAnimation = eventFlags and 32 != 0,
+                moveAnimation = eventFlags and 64 == 0,
+                squareHitbox = eventFlags and 128 != 0,
+                halfTileMovement = eventFlags and 256 != 0,
             )
         }
         val autorunCount = reader.readCount("save autorun").coerceAtMost(100_000)
@@ -432,6 +442,9 @@ object WolfSaveFormat {
             heroAboveHero = flags and 2 != 0,
             heroFixedDirection = flags and 4 != 0,
             scrollLocked = flags and 8 != 0,
+            // Saves written before per-axis locks carry only bit 3.
+            scrollLockedX = if (flags and 0x30 != 0) flags and 16 != 0 else flags and 8 != 0,
+            scrollLockedY = if (flags and 0x30 != 0) flags and 32 != 0 else flags and 8 != 0,
             scrollPixelX = scrollX,
             scrollPixelY = scrollY,
             events = events,

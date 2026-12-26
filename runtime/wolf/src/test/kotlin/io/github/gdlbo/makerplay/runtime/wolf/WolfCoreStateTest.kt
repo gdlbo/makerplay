@@ -218,6 +218,36 @@ class WolfCoreStateTest {
     }
 
     @Test
+    fun saveLoadUiPagesSlotsAndMarksOfficial() {
+        val slots = (1..20).map { slot ->
+            WolfSaveSlotInfo(
+                slot = slot,
+                occupied = slot == 15,
+                mapPath = "Data/MapData/town.mps",
+                tileX = 1,
+                tileY = 2,
+                official = slot == 15,
+            )
+        }
+        val ui = WolfSaveLoadUi(slots)
+        ui.onKey(WolfInputState.KEY_DOWN)
+        ui.onKey(WolfInputState.KEY_CONFIRM)
+        // Load starts on the first occupied slot, on its page.
+        assertEquals(10, ui.lines().size)
+        assertTrue(ui.lines().first().contains("11:"))
+        assertTrue(ui.lines().any { it.contains("> 15: town (1,2) [official]") })
+        ui.onKey(WolfInputState.KEY_LEFT)
+        assertTrue(ui.lines().first().contains("1:"))
+        ui.onKey(WolfInputState.KEY_RIGHT)
+        assertTrue(ui.lines().first().contains("11:"))
+        val result = ui.onKey(WolfInputState.KEY_CONFIRM)
+        assertEquals(
+            WolfSaveLoadUi.Result.Confirmed(WolfSaveLoadUi.Action.LOAD, 15),
+            result,
+        )
+    }
+
+    @Test
     fun saveLoadUiConfirmSaveSlot() {
         val ui = WolfSaveLoadUi(listOf(WolfSaveSlotInfo(1, occupied = false)))
         ui.onKey(WolfInputState.KEY_CONFIRM) // Save

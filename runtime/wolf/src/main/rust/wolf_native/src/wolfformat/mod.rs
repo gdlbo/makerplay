@@ -16,6 +16,7 @@ pub mod archive_crypt;
 pub mod bounded;
 pub mod dxpress;
 pub mod probe;
+pub mod pro_protection;
 pub mod common_event;
 pub mod container;
 pub mod database;
@@ -26,6 +27,7 @@ pub mod lz4;
 pub mod map;
 pub mod maptree;
 pub mod tileset;
+pub mod wolfx;
 
 pub use bounded::{BoundedReader, FormatError, Limits};
 pub use container::WolfContainer;

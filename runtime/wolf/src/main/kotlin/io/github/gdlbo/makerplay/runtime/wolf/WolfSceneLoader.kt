@@ -148,6 +148,12 @@ object WolfSceneLoader {
         val facing: WolfGameEngine.Direction,
         val moving: Boolean,
         val walkFrames: Long,
+        val opacity: Int = 255,
+        val colourOffset: Triple<Int, Int, Int> = Triple(0, 0, 0),
+        val patternColumn: Int? = null,
+        val idleAnimation: Boolean = false,
+        val moveAnimation: Boolean = true,
+        val aboveHero: Boolean = false,
     )
 
     /**
@@ -196,6 +202,7 @@ object WolfSceneLoader {
         heroMoving: Boolean = false,
         heroWalkFrames: Long = 0L,
         heroOpacity: Int = 255,
+        heroColourOffset: Triple<Int, Int, Int> = Triple(0, 0, 0),
         tickCount: Long = 0L,
         pictures: List<WolfPictureState.Picture> = emptyList(),
         messageText: String? = null,
@@ -214,13 +221,48 @@ object WolfSceneLoader {
         onPictureBounds: ((Int, Int, Int, Int, Int) -> Unit)? = null,
         /** Party leader graphic override (270); null keeps the project hero. */
         heroGraphic: String? = null,
+        heroPatternColumn: Int? = null,
+        heroIdleAnimation: Boolean = false,
+        heroMoveAnimation: Boolean = true,
+        heroAboveHero: Boolean = false,
         /** Party followers trailing the hero; drawn in the entity Y-sort. */
         followers: List<FollowerSprite> = emptyList(),
         /** Chip Management overrides (240/241/242) for this map. */
         chipState: WolfChipState? = null,
         /** Map zoom (effect 290); applies to map/entity layers only. */
         mapZoom: MapZoom = MapZoom.IDENTITY,
+        frozenBase: StaticFrame? = null,
     ): StaticFrame {
+        if (frozenBase != null) {
+            val bitmap = Bitmap.createBitmap(
+                frozenBase.width, frozenBase.height, Bitmap.Config.ARGB_8888,
+            )
+            try {
+                bitmap.setPixels(
+                    argbFromRgba(frozenBase.rgba), 0, frozenBase.width,
+                    0, 0, frozenBase.width, frozenBase.height,
+                )
+                val canvas = Canvas(bitmap)
+                drawPictures(
+                    canvas, source, frozenBase.width, frozenBase.height,
+                    pictures.filter { it.slot >= 0 }, onPictureBounds,
+                )
+                drawMessageOverlay(
+                    canvas, frozenBase.width, frozenBase.height,
+                    messageText, choiceOptions, selectedChoice,
+                )
+                val pixels = IntArray(frozenBase.width * frozenBase.height)
+                bitmap.getPixels(
+                    pixels, 0, frozenBase.width, 0, 0,
+                    frozenBase.width, frozenBase.height,
+                )
+                return StaticFrame(
+                    rgbaFromArgb(pixels), frozenBase.width, frozenBase.height,
+                )
+            } finally {
+                bitmap.recycle()
+            }
+        }
         val tileset = tilesets.tilesets.getOrNull(chipState?.chipsetOverride ?: map.tilesetId)
             ?: throw WolfFormatException("Map references unknown tileset ${map.tilesetId}")
 
@@ -391,9 +433,11 @@ object WolfSceneLoader {
             ) {
                 continue
             }
-            val ySort = state.pixelY + tileSize
-            if (page.graphicFile.isNotBlank()) {
-                val rel = page.graphicFile.removePrefix("/")
+            val ySort = state.pixelY + tileSize +
+                if (state.aboveHero) 1_000_000.0 else 0.0
+            val graphicFile = state.graphicFile ?: page.graphicFile
+            if (graphicFile.isNotBlank()) {
+                val rel = graphicFile.removePrefix("/")
                 val direct = "Data/$rel"
                 val chipPath = if (source.has(direct)) direct else "Data/CharaChip/$rel"
                 val row = when (state.facing) {
@@ -402,10 +446,12 @@ object WolfSceneLoader {
                     WolfGameEngine.Direction.RIGHT -> 2
                     WolfGameEngine.Direction.UP -> 3
                 }
-                val col = if (state.moving) {
-                    charaWalkColumn(project.charaPatterns, state.walkFrames)
-                } else {
-                    page.graphicCol
+                val col = when {
+                    state.moving && state.moveAnimation ->
+                        charaWalkColumn(project.charaPatterns, state.walkFrames)
+                    !state.moving && state.idleAnimation ->
+                        charaWalkColumn(project.charaPatterns, state.walkFrames)
+                    else -> state.patternColumn ?: page.graphicCol
                 }
                 entities.add(EntityDraw(ySort) {
                     drawCharaChip(
@@ -418,13 +464,14 @@ object WolfSceneLoader {
                         row = row,
                         col = col,
                         opacity = state.opacity,
+                        colourOffset = state.colourOffset,
                         displayType = 0,
                         charaDirections = project.charaDirections,
                         charaPatterns = project.charaPatterns,
                         filterBitmap = mapZoom.isIdentity,
                     )
                 })
-            } else if (page.graphicChipId >= 100000) {
+            } else if (state.graphicFile == null && page.graphicChipId >= 100000) {
                 entities.add(EntityDraw(ySort) {
                     val prevAlpha = paint.alpha
                     paint.alpha = state.opacity.coerceIn(0, 255)
@@ -436,7 +483,7 @@ object WolfSceneLoader {
                     )
                     paint.alpha = prevAlpha
                 })
-            } else if (page.graphicChipId > 0) {
+            } else if (state.graphicFile == null && page.graphicChipId > 0) {
                 val raw = page.graphicChipId
                 val chipX = (raw % columns) * srcTileSize
                 val chipY = (raw / columns) * srcTileSize
@@ -463,6 +510,7 @@ object WolfSceneLoader {
         // the party stacks on one tile.
         if (heroTile != null) {
             for (follower in followers.asReversed()) {
+                if (follower.graphic.isBlank()) continue
                 val fx = follower.pixelX.toInt() - camX
                 val fy = follower.pixelY.toInt() - camY
                 if (fx + tileSize * 2 < viewLeft || fy + tileSize * 2 < viewTop ||
@@ -479,12 +527,17 @@ object WolfSceneLoader {
                     WolfGameEngine.Direction.RIGHT -> 2
                     WolfGameEngine.Direction.UP -> 3
                 }
-                val col = if (follower.moving) {
-                    charaWalkColumn(project.charaPatterns, follower.walkFrames)
-                } else {
-                    charaStandColumn(project.charaPatterns)
+                val col = when {
+                    follower.moving && follower.moveAnimation ->
+                        charaWalkColumn(project.charaPatterns, follower.walkFrames)
+                    !follower.moving && follower.idleAnimation ->
+                        charaWalkColumn(project.charaPatterns, follower.walkFrames)
+                    else -> follower.patternColumn ?: charaStandColumn(project.charaPatterns)
                 }
-                entities.add(EntityDraw(follower.pixelY + tileSize) {
+                entities.add(EntityDraw(
+                    follower.pixelY + tileSize +
+                        if (follower.aboveHero) 1_000_000.0 else 0.0,
+                ) {
                     drawCharaChip(
                         source = source,
                         path = chipPath,
@@ -494,7 +547,8 @@ object WolfSceneLoader {
                         tileSize = tileSize,
                         row = row,
                         col = col,
-                        opacity = heroOpacity,
+                        opacity = follower.opacity,
+                        colourOffset = follower.colourOffset,
                         displayType = 0,
                         charaDirections = project.charaDirections,
                         charaPatterns = project.charaPatterns,
@@ -505,7 +559,7 @@ object WolfSceneLoader {
         }
 
         // 2c. Hero Character Sprite
-        if (heroTile != null) {
+        if (heroTile != null && heroGraphic?.isBlank() != true) {
             val heroFile = heroGraphic?.takeIf { it.isNotBlank() } ?: startingHeroGraphic(project)
             val px = heroPx - camX
             val py = heroPy - camY
@@ -515,13 +569,18 @@ object WolfSceneLoader {
                 WolfGameEngine.Direction.RIGHT -> 2
                 WolfGameEngine.Direction.UP -> 3
             }
-            val walkCycle = if (heroMoving) {
-                charaWalkColumn(project.charaPatterns, heroWalkFrames)
-            } else {
-                charaStandColumn(project.charaPatterns)
+            val walkCycle = when {
+                heroMoving && heroMoveAnimation ->
+                    charaWalkColumn(project.charaPatterns, heroWalkFrames)
+                !heroMoving && heroIdleAnimation ->
+                    charaWalkColumn(project.charaPatterns, heroWalkFrames)
+                else -> heroPatternColumn ?: charaStandColumn(project.charaPatterns)
             }
 
-            entities.add(EntityDraw(heroPy.toDouble() + tileSize) {
+            entities.add(EntityDraw(
+                heroPy.toDouble() + tileSize +
+                    if (heroAboveHero) 1_000_000.0 else 0.0,
+            ) {
                 val drewChip = heroFile != null && runCatching {
                     drawCharaChip(
                         source = source,
@@ -538,6 +597,7 @@ object WolfSceneLoader {
                         row = dirRow,
                         col = walkCycle,
                         opacity = heroOpacity,
+                        colourOffset = heroColourOffset,
                         displayType = 0,
                         charaDirections = project.charaDirections,
                         charaPatterns = project.charaPatterns,
@@ -632,15 +692,42 @@ object WolfSceneLoader {
             paint.isFilterBitmap = true
         }
 
+        drawPictures(canvas, source, width, height, pictures, onPictureBounds)
+
+        drawMessageOverlay(canvas, width, height, messageText, choiceOptions, selectedChoice)
+
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        bitmap.recycle()
+        return StaticFrame(rgbaFromArgb(pixels), width, height)
+    }
+
+    private fun drawPictures(
+        canvas: Canvas,
+        source: GameDataSource,
+        width: Int,
+        height: Int,
+        pictures: List<WolfPictureState.Picture>,
+        onPictureBounds: ((Int, Int, Int, Int, Int) -> Unit)?,
+    ) {
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
         // ----------------------------------------------------
         // Pass 4: Picture Overlays (Slots 1..1000)
         // ----------------------------------------------------
         val pictureState = WolfPictureState()
+        // Map capture is the scene before foreground pictures; full
+        // capture reuses the last presented frame when the caller has
+        // one, else the same pre-picture scene.
+        val mapCapture = if (pictures.any { WolfPictureState.isScreenshot(it.fileName) }) {
+            runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+        } else {
+            null
+        }
         var picturesDrawn = 0
         var picturesSkipped = 0
         for (picture in pictures) {
             if (picture.isText) {
-                drawTextPicture(canvas, picture, width, height)
+                drawTextPicture(canvas, picture, width, height, mapCapture)
                 picturesDrawn++
                 continue
             }
@@ -658,20 +745,40 @@ object WolfSceneLoader {
                 picturesSkipped++
                 continue
             }
+            val cutLeft = if (picture.cutLeft >= 0) {
+                picture.cutLeft.coerceIn(0, decoded.width)
+            } else {
+                0
+            }
+            val cutTop = if (picture.cutTop >= 0) {
+                picture.cutTop.coerceIn(0, decoded.height)
+            } else {
+                0
+            }
+            val cutRight = if (picture.cutRight > cutLeft) {
+                picture.cutRight.coerceIn(cutLeft, decoded.width)
+            } else {
+                decoded.width
+            }
+            val cutBottom = if (picture.cutBottom > cutTop) {
+                picture.cutBottom.coerceIn(cutTop, decoded.height)
+            } else {
+                decoded.height
+            }
             val cols = picture.divisionWidth.coerceAtLeast(1)
             val rows = picture.divisionHeight.coerceAtLeast(1)
-            val cellW = (decoded.width / cols).coerceAtLeast(1)
-            val cellH = (decoded.height / rows).coerceAtLeast(1)
+            val cellW = ((cutRight - cutLeft) / cols).coerceAtLeast(1)
+            val cellH = ((cutBottom - cutTop) / rows).coerceAtLeast(1)
             val cells = cols * rows
             val pattern = picture.pattern.coerceIn(0, cells - 1)
-            val srcX = (pattern % cols) * cellW
-            val srcY = (pattern / cols) * cellH
+            val srcX = cutLeft + (pattern % cols) * cellW
+            val srcY = cutTop + (pattern / cols) * cellH
             // Zoom and rotation. The manual's rule that separate X/Y zoom is
             // ignored once the picture is rotated is applied by effectiveZoom().
             val transform = PictureTransform.fromCommand(
-                zoomPercent = picture.zoom,
+                zoomPercent = picture.drawZoomX,
                 angleTenths = picture.angleTenths,
-                zoomYPercent = picture.zoomY,
+                zoomYPercent = picture.drawZoomY,
             )
             val (zoomX, zoomY) = transform.effectiveZoom()
             val dstW = (cellW * zoomX) / 100
@@ -681,8 +788,8 @@ object WolfSceneLoader {
             // wrongly; PictureAnchor covers all seven documented modes and is
             // tested against the deployment's own recorded rectangles.
             val (originX, originY) = PicturePlacement.topLeft(
-                x = picture.x,
-                y = picture.y,
+                x = picture.drawX,
+                y = picture.drawY,
                 width = dstW,
                 height = dstH,
                 anchor = PictureAnchor.fromCode(picture.anchor),
@@ -736,9 +843,15 @@ object WolfSceneLoader {
             // neutral, and the engine converts each with `(v - 100) * 2.55` before
             // adding it to the channel (sub_990570), so the offset must be the
             // converted delta, not the raw parameter.
-            val tintR = PictureBlend.engineColourChannel(picture.colourR)
-            val tintG = PictureBlend.engineColourChannel(picture.colourG)
-            val tintB = PictureBlend.engineColourChannel(picture.colourB)
+            val tintR = PictureBlend.engineColourChannel(
+                picture.colourR + picture.effectColourR,
+            )
+            val tintG = PictureBlend.engineColourChannel(
+                picture.colourG + picture.effectColourG,
+            )
+            val tintB = PictureBlend.engineColourChannel(
+                picture.colourB + picture.effectColourB,
+            )
             if (tintR != 0 || tintG != 0 || tintB != 0) {
                 val matrix = android.graphics.ColorMatrix().apply {
                     set(floatArrayOf(
@@ -807,12 +920,6 @@ object WolfSceneLoader {
             )
         }
 
-        drawMessageOverlay(canvas, width, height, messageText, choiceOptions, selectedChoice)
-
-        val pixels = IntArray(width * height)
-        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-        bitmap.recycle()
-        return StaticFrame(rgbaFromArgb(pixels), width, height)
     }
 
     /**
@@ -1026,6 +1133,7 @@ object WolfSceneLoader {
         row: Int = 0,
         col: Int = 0,
         opacity: Int = 255,
+        colourOffset: Triple<Int, Int, Int> = Triple(0, 0, 0),
         displayType: Int = 0,
         charaDirections: Int = 4,
         charaPatterns: Int = 3,
@@ -1047,6 +1155,18 @@ object WolfSceneLoader {
                 2 -> xfermode = PorterDuffXfermode(PorterDuff.Mode.ADD)
                 else -> Unit
             }
+            if (colourOffset != Triple(0, 0, 0)) {
+                colorFilter = android.graphics.ColorMatrixColorFilter(
+                    android.graphics.ColorMatrix(
+                        floatArrayOf(
+                            1f, 0f, 0f, 0f, colourOffset.first.toFloat(),
+                            0f, 1f, 0f, 0f, colourOffset.second.toFloat(),
+                            0f, 0f, 1f, 0f, colourOffset.third.toFloat(),
+                            0f, 0f, 0f, 1f, 0f,
+                        ),
+                    ),
+                )
+            }
         }
 
         val dstW = tileSize
@@ -1064,23 +1184,169 @@ object WolfSceneLoader {
         )
     }
 
+    private fun drawShapePicture(
+        canvas: Canvas,
+        picture: WolfPictureState.Picture,
+        shape: String,
+        width: Int,
+        height: Int,
+    ) {
+        val rawW = picture.fillWidth ?: width
+        val rawH = picture.fillHeight ?: height
+        val boxW = (kotlin.math.abs(rawW).coerceIn(1, 4096) * picture.drawZoomX / 100)
+            .coerceAtLeast(1)
+        val boxH = (kotlin.math.abs(rawH).coerceIn(1, 4096) * picture.drawZoomY / 100)
+            .coerceAtLeast(1)
+        val (originX, originY) = PicturePlacement.topLeft(
+            x = picture.drawX, y = picture.drawY,
+            width = boxW, height = boxH,
+            anchor = PictureAnchor.fromCode(picture.anchor),
+        )
+        val left = originX.toFloat()
+        val top = originY.toFloat()
+        val right = left + boxW
+        val bottom = top + boxH
+        val frame = shape.endsWith("-frame")
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = picture.fillColor ?: 0xFF000000.toInt()
+            alpha = picture.opacity.coerceIn(0, 255)
+            style = if (frame || shape.startsWith("line:")) {
+                Paint.Style.STROKE
+            } else {
+                Paint.Style.FILL
+            }
+            strokeWidth = when {
+                shape.startsWith("line:") ->
+                    (shape.substringAfter(':').toIntOrNull() ?: 1).toFloat()
+                frame -> 1f
+                else -> 0f
+            }
+        }
+        if (shape.startsWith("grad")) {
+            val values = shape.split(':').drop(1).mapNotNull { it.toIntOrNull() }
+            if (values.size == 6) {
+                val corrected = { base: Int, percent: Int, effect: Int ->
+                    (base + PictureBlend.engineColourChannel(percent + effect))
+                        .coerceIn(0, 255)
+                }
+                val from = (0xFF shl 24) or
+                    (corrected(values[0], picture.colourR, picture.effectColourR) shl 16) or
+                    (corrected(values[1], picture.colourG, picture.effectColourG) shl 8) or
+                    corrected(values[2], picture.colourB, picture.effectColourB)
+                val to = (0xFF shl 24) or
+                    (corrected(values[3], picture.colourR, picture.effectColourR) shl 16) or
+                    (corrected(values[4], picture.colourG, picture.effectColourG) shl 8) or
+                    corrected(values[5], picture.colourB, picture.effectColourB)
+                paint.shader = if (shape.startsWith("grady")) {
+                    android.graphics.LinearGradient(
+                        left, top, left, bottom, from, to,
+                        android.graphics.Shader.TileMode.CLAMP,
+                    )
+                } else {
+                    android.graphics.LinearGradient(
+                        left, top, right, top, from, to,
+                        android.graphics.Shader.TileMode.CLAMP,
+                    )
+                }
+                paint.style = Paint.Style.FILL
+            }
+        }
+        canvas.save()
+        if (picture.angleTenths % 3600 != 0) {
+            canvas.rotate(
+                picture.angleTenths / 10f,
+                picture.drawX.toFloat(), picture.drawY.toFloat(),
+            )
+        }
+        when {
+            shape.startsWith("square") || shape.startsWith("grad") ->
+                canvas.drawRect(left, top, right, bottom, paint)
+            shape.startsWith("circle") ->
+                canvas.drawOval(left, top, right, bottom, paint)
+            shape.startsWith("line:") -> {
+                val flip = (rawW < 0) != (rawH < 0)
+                if (flip) {
+                    canvas.drawLine(left, bottom - 1, right - 1, top, paint)
+                } else {
+                    canvas.drawLine(left, top, right - 1, bottom - 1, paint)
+                }
+            }
+            shape.startsWith("tri-") -> {
+                val path = android.graphics.Path()
+                when {
+                    shape.startsWith("tri-down") -> {
+                        path.moveTo(left, top)
+                        path.lineTo(right, top)
+                        path.lineTo((left + right) / 2, bottom)
+                    }
+                    shape.startsWith("tri-left") -> {
+                        path.moveTo(right, top)
+                        path.lineTo(right, bottom)
+                        path.lineTo(left, (top + bottom) / 2)
+                    }
+                    shape.startsWith("tri-right") -> {
+                        path.moveTo(left, top)
+                        path.lineTo(left, bottom)
+                        path.lineTo(right, (top + bottom) / 2)
+                    }
+                    else -> {
+                        path.moveTo((left + right) / 2, top)
+                        path.lineTo(left, bottom)
+                        path.lineTo(right, bottom)
+                    }
+                }
+                path.close()
+                canvas.drawPath(path, paint)
+            }
+        }
+        canvas.restore()
+    }
+
     private fun drawTextPicture(
         canvas: Canvas,
         picture: WolfPictureState.Picture,
         width: Int,
         height: Int,
+        capture: Bitmap? = null,
     ) {
-        if (WolfPictureState.isSquarePrimitive(picture.fileName)) {
-            val fillW = (picture.fillWidth ?: width).coerceIn(1, width * 2)
-            val fillH = (picture.fillHeight ?: height).coerceIn(1, height * 2)
-            val color = picture.fillColor ?: 0xFF000000.toInt()
-            val rectPaint = Paint().apply {
-                this.color = color
+        if (WolfPictureState.isScreenshot(picture.fileName)) {
+            val bitmap = capture ?: return
+            val cols = picture.divisionWidth.coerceAtLeast(1)
+            val rows = picture.divisionHeight.coerceAtLeast(1)
+            val cellW = (bitmap.width / cols).coerceAtLeast(1)
+            val cellH = (bitmap.height / rows).coerceAtLeast(1)
+            val pattern = picture.pattern.coerceIn(0, cols * rows - 1)
+            val srcX = (pattern % cols) * cellW
+            val srcY = (pattern / cols) * cellH
+            val dstW = cellW * picture.drawZoomX / 100
+            val dstH = cellH * picture.drawZoomY / 100
+            val (originX, originY) = PicturePlacement.topLeft(
+                x = picture.drawX, y = picture.drawY,
+                width = dstW, height = dstH,
+                anchor = PictureAnchor.fromCode(picture.anchor),
+            )
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
                 alpha = picture.opacity.coerceIn(0, 255)
             }
-            val left = picture.x.toFloat()
-            val top = picture.y.toFloat()
-            canvas.drawRect(left, top, left + fillW, top + fillH, rectPaint)
+            canvas.save()
+            if (picture.angleTenths % 3600 != 0) {
+                canvas.rotate(
+                    picture.angleTenths / 10f,
+                    picture.drawX.toFloat(), picture.drawY.toFloat(),
+                )
+            }
+            canvas.drawBitmap(
+                bitmap,
+                Rect(srcX, srcY, srcX + cellW, srcY + cellH),
+                Rect(originX, originY, originX + dstW, originY + dstH),
+                paint,
+            )
+            canvas.restore()
+            return
+        }
+        val shape = WolfPictureState.parseShape(picture.fileName)
+        if (shape != null) {
+            drawShapePicture(canvas, picture, shape, width, height)
             return
         }
         val cleaned = WolfText.stripPresentationMarkup(picture.fileName)

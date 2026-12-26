@@ -22,6 +22,11 @@ data class CommonEventDat(
         val conditionOperator: Int = 1,
         val title: String,
         val commands: List<EventCommand>,
+        val numberArgCount: Int = 0,
+        val stringArgCount: Int = 0,
+        val numericArgDefaults: List<Int> = emptyList(),
+        /** CSelf slot returned to the caller, or -1 when nothing is returned. */
+        val returnSelfIndex: Int = -1,
     )
 
     companion object {
@@ -32,6 +37,18 @@ data class CommonEventDat(
         private const val SEPARATOR_RETURN = 0x92
 
         fun parse(data: ByteArray): CommonEventDat {
+            var lastError: WolfFormatException? = null
+            for (candidate in ProProtection.candidates(data, ProFileKind.CommonEvent)) {
+                try {
+                    return parsePlain(candidate.data)
+                } catch (error: WolfFormatException) {
+                    lastError = error
+                }
+            }
+            throw lastError ?: WolfFormatException("No unprotected candidate")
+        }
+
+        private fun parsePlain(data: ByteArray): CommonEventDat {
             val data = WolfContainer.stripNoticePrefix(data)
             val reader = BoundedReader(data)
             val v3 = WolfContainer.readStandardDatHeader(reader, tagName = 'C')
@@ -79,6 +96,7 @@ data class CommonEventDat(
                 return readEventMetadata(
                     reader, v3, id, runCondition, (conditionBits ushr 4) and 0xF,
                     conditionVariable, conditionValue, title, commands,
+                    argumentNumberCount, argumentStringCount,
                 )
             }
             // One byte of 4-bit fields: operator in the high nibble, run
@@ -110,7 +128,7 @@ data class CommonEventDat(
             repeat(optionStringPageCount) { readStringArray(reader, v3) }
             val optionValuePageCount = reader.readCount("option value page")
             repeat(optionValuePageCount) { readU4Array(reader) }
-            readS4Array(reader) // argument number default values
+            val numericArgDefaults = readS4Array(reader)
 
             requireSeparator(reader, SEPARATOR_COLOR, "color", id)
             reader.readU4() // color
@@ -119,7 +137,7 @@ data class CommonEventDat(
             reader.skip(5, "common event unknown tail")
             requireSeparator(reader, SEPARATOR_RETURN, "return", id)
             reader.readString(v3) // return name
-            reader.readU4() // return value id
+            val returnSelfIndex = reader.readS4()
             requireSeparator(reader, SEPARATOR_RETURN, "return end", id)
 
             return CommonEvent(
@@ -130,6 +148,10 @@ data class CommonEventDat(
                 conditionOperator = (conditionBits ushr 4) and 0xF,
                 title = title,
                 commands = commands,
+                numberArgCount = argumentNumberCount,
+                stringArgCount = argumentStringCount,
+                numericArgDefaults = numericArgDefaults,
+                returnSelfIndex = returnSelfIndex,
             )
         }
 
@@ -143,6 +165,8 @@ data class CommonEventDat(
             conditionValue: Int,
             title: String,
             commands: List<EventCommand>,
+            numberArgCount: Int,
+            stringArgCount: Int,
         ): CommonEvent {
             readStringArray(reader, v3)
             val modePageCount = reader.readCount("special specification mode page")
@@ -151,23 +175,27 @@ data class CommonEventDat(
             repeat(optionStringPageCount) { readStringArray(reader, v3) }
             val optionValuePageCount = reader.readCount("option value page")
             repeat(optionValuePageCount) { readU4Array(reader) }
-            readS4Array(reader)
+            val numericArgDefaults = readS4Array(reader)
             requireSeparator(reader, SEPARATOR_COLOR, "color", id)
             reader.readU4()
             repeat(100) { reader.readString(v3) }
             requireSeparator(reader, SEPARATOR_CSELF, "cself", id)
             reader.readString(v3)
             val returnSeparator = reader.readU1()
-            if (returnSeparator == SEPARATOR_RETURN) {
+            val returnSelfIndex = if (returnSeparator == SEPARATOR_RETURN) {
                 reader.readString(v3)
-                reader.readU4()
+                val value = reader.readS4()
                 requireSeparator(reader, SEPARATOR_RETURN, "return end", id)
-            } else if (returnSeparator != SEPARATOR_CSELF) {
+                value
+            } else if (returnSeparator == SEPARATOR_CSELF) {
+                -1
+            } else {
                 throw WolfFormatException("Common event $id has invalid return separator")
             }
             return CommonEvent(
                 id, runCondition, conditionVariable, conditionValue,
                 conditionOperator, title, commands,
+                numberArgCount, stringArgCount, numericArgDefaults, returnSelfIndex,
             )
         }
 

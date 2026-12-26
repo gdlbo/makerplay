@@ -302,6 +302,22 @@ pub struct AudioMixer {
 }
 impl AudioMixer {
     pub fn play(&mut self, root: &std::path::Path, request: &crate::sound_command::SoundRequest) -> Result<(), String> {
+        // Preload decodes into the cache without a voice; free drops the
+        // cached decode. Neither touches playing voices, and a stop-form
+        // operand names no resource to preload or free.
+        match request.process {
+            1 => {
+                if request.resource_id != 0xFFFF {
+                    self.decode(root, &request.data_path)?;
+                }
+                return Ok(());
+            }
+            3 => {
+                self.cache.retain(|(path, _)| path != &request.data_path);
+                return Ok(());
+            }
+            _ => {}
+        }
         if request.resource_id == 0xFFFF {
             if request.fade_frames <= 0 {
                 self.voices.retain(|voice| voice.channel != request.channel);
@@ -675,7 +691,7 @@ mod tests {
         wav.extend_from_slice(&[0; 8]);
         std::fs::write(root.join("Data/BGM/theme.wav"), &wav).unwrap();
         let request = crate::sound_command::SoundRequest {
-            channel: 0, resource_id: 1, data_path: "Data/BGM/theme.wav".into(),
+            process: 0, channel: 0, resource_id: 1, data_path: "Data/BGM/theme.wav".into(),
             volume_percent: 100, frequency_percent: 100, fade_frames: 0, looping: true,
             start_ms: 0, loop_point_ms: 0, delay_frames: 0,
         };
@@ -695,7 +711,7 @@ mod tests {
         assert_eq!(mixer.voices.len(), 1, "failed replacement keeps the old BGM");
         // Fade-out stop removes the voice after the fade.
         let stop = crate::sound_command::SoundRequest {
-            channel: 0, resource_id: 0xFFFF, data_path: String::new(),
+            process: 0, channel: 0, resource_id: 0xFFFF, data_path: String::new(),
             volume_percent: 100, frequency_percent: 100, fade_frames: 2, looping: false,
             start_ms: 0, loop_point_ms: 0, delay_frames: 0,
         };
@@ -706,6 +722,43 @@ mod tests {
         assert_eq!(mixer.voices.len(), 0);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn preload_caches_without_a_voice_and_free_evicts() {
+        let root = std::env::temp_dir().join(format!("wolf-audio-preload-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Data/BGM")).unwrap();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&44u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&8u32.to_le_bytes());
+        wav.extend_from_slice(&[0; 8]);
+        std::fs::write(root.join("Data/BGM/theme.wav"), &wav).unwrap();
+        let request = |process: i32| crate::sound_command::SoundRequest {
+            process, channel: 0, resource_id: 1, data_path: "Data/BGM/theme.wav".into(),
+            volume_percent: 100, frequency_percent: 100, fade_frames: 0, looping: true,
+            start_ms: 0, loop_point_ms: 0, delay_frames: 0,
+        };
+        let mut mixer = AudioMixer::default();
+        mixer.play(&root, &request(1)).unwrap();
+        assert_eq!(mixer.voices.len(), 0, "preload must not start a voice");
+        assert_eq!(mixer.cache.len(), 1);
+        // Playback reuses the preloaded decode; free then evicts the cache
+        // entry without stopping the playing voice.
+        mixer.play(&root, &request(0)).unwrap();
+        assert_eq!(mixer.voices.len(), 1);
+        mixer.play(&root, &request(3)).unwrap();
+        assert_eq!(mixer.cache.len(), 0);
+        assert_eq!(mixer.voices.len(), 1, "free must not stop playback");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn audio_candidates_try_named_file_then_siblings() {
         let candidates = audio_candidates("Data/BGM/theme.ogg");
@@ -752,7 +805,7 @@ mod tests {
         wma.extend_from_slice(&[0; 64]);
         std::fs::write(root.join("Data/BGM/theme.wma"), &wma).unwrap();
         let request = |path: &str| crate::sound_command::SoundRequest {
-            channel: 0, resource_id: 1, data_path: path.into(),
+            process: 0, channel: 0, resource_id: 1, data_path: path.into(),
             volume_percent: 100, frequency_percent: 100, fade_frames: 0, looping: true,
             start_ms: 0, loop_point_ms: 0, delay_frames: 0,
         };

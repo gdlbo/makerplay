@@ -80,11 +80,64 @@ class WolfPictureState {
         val patternCycleRoundTrip: Boolean = false,
         val patternCycleTimer: Int = 0,
         val patternCycleDuration: Int = 1,
+        val patternCycleOnce: Boolean = false,
+        val patternCycleRestore: Int = 0,
+        /** Effect 290 draw shift, independent of the picture position. */
+        val shiftX: Int = 0,
+        val shiftY: Int = 0,
+        val shakeFrames: Int = 0,
+        val shakeDx: Int = 0,
+        val shakeDy: Int = 0,
+        /** Effect 290 auto zoom: percent swing over duration frames. */
+        val autoZoomDx: Int = 0,
+        val autoZoomDy: Int = 0,
+        val autoZoomDuration: Int = 0,
+        val autoZoomPhase: Int = 0,
+        /** Current flash/flicker colour offset in percent units. */
+        val effectColourR: Int = 0,
+        val effectColourG: Int = 0,
+        val effectColourB: Int = 0,
+        val flashR: Int = 0,
+        val flashG: Int = 0,
+        val flashB: Int = 0,
+        val flashFrames: Int = 0,
+        val flashTotal: Int = 0,
+        val pulseR: Int = 0,
+        val pulseG: Int = 0,
+        val pulseB: Int = 0,
+        val pulseDuration: Int = 0,
+        val pulsePhase: Int = 0,
+        val pulseSaw: Boolean = false,
+        /** Capture revision for <SCREENSHOT>/<MAP_SCREENSHOT> shows. */
+        val captureRevision: Long = 0,
+        /** <CUT=...> crop bounds; -1 means no crop. */
+        val cutLeft: Int = -1,
+        val cutTop: Int = -1,
+        val cutRight: Int = -1,
+        val cutBottom: Int = -1,
     ) {
+        /** Draw position including effect shift and shake. */
+        val drawX: Int get() = x + shiftX +
+            if (shakeFrames > 0) shakeDx * if (shakeFrames % 2 == 0) 1 else -1 else 0
+        val drawY: Int get() = y + shiftY +
+            if (shakeFrames > 0) shakeDy * if (shakeFrames % 2 == 0) 1 else -1 else 0
+        val drawZoomX: Int get() = zoom + autoZoomOffset(autoZoomDx)
+        val drawZoomY: Int get() = zoomY + autoZoomOffset(autoZoomDy)
+        private fun autoZoomOffset(swing: Int): Int {
+            if (autoZoomDuration <= 0 || swing == 0) return 0
+            val triangle = if (autoZoomPhase < autoZoomDuration) {
+                autoZoomPhase
+            } else {
+                autoZoomDuration * 2 - autoZoomPhase
+            }
+            return swing * triangle / autoZoomDuration
+        }
+
         val centerOrigin: Boolean get() = anchor == 1
     }
 
     private val slots = LinkedHashMap<Int, Picture>()
+    private var captureRevision = 0L
     private var revision = 0L
     private val pathCache = object : LinkedHashMap<String, String?>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String?>): Boolean =
@@ -170,65 +223,74 @@ class WolfPictureState {
      * opening fades that start at opacity 0 still reveal their layers.
      */
     fun applyEffect(command: EventCommand): Boolean {
-        // 290: [options, processTime, slotFrom, slotTo, a, b, c]
-        // options low nibble = target (0 picture); bits 4-7 = effect type.
+        // 290: [options, duration, slotFrom, slotTo, a, b, c]
+        // options low nibble = target (0 picture); bits 4-7 = effect type:
+        // 0 flash, 1 colour correction add, 2 draw shift, 3 shake,
+        // 4 zoom about a centre, 5/6 flicker, 7 auto zoom,
+        // 8/9/10 pattern switch once/loop/round-trip, 11 clear all.
         val options = command.params.getOrNull(0) ?: return false
         val target = options and 0x0F
-        if (target != 0) return false // character/map effects handled elsewhere
+        if (target != 0) return false
         val effectType = (options ushr 4) and 0x0F
         val a = command.params.getOrNull(2) ?: return false
         val b = command.params.getOrNull(3) ?: a
         val from = minOf(a, b)
         val to = maxOf(a, b)
-        if (to < from || to - from > 1_000) return false
+        if (to - from > 1_000) return false
+        val duration = command.params.getOrNull(1)?.coerceAtLeast(0) ?: 0
         val p4 = command.params.getOrNull(4) ?: 0
         val p5 = command.params.getOrNull(5) ?: 0
+        val p6 = command.params.getOrNull(6) ?: 0
         var changed = false
         for (slot in from..to) {
             val existing = slots[slot] ?: continue
             val updated = when (effectType) {
-                // Flash, color-correction, shake, and flicker are transient;
-                // they have no stable slot state in this renderer.
-                2 -> existing.copy(x = existing.x + p4, y = existing.y + p5)
-                4 -> existing.copy(zoom = p4.takeIf { it in 1..400 } ?: existing.zoom)
-                // Type 5 is the color/tone effect used by the example games
-                // (params 100,100,100 at full strength). The last component is opacity.
-                5 -> {
-                    val opacity = command.params.getOrNull(6)?.takeIf { it in 0..255 }
-                        ?: ((p4.coerceIn(0, 100) * 255) / 100)
-                    val frames = command.params.getOrNull(1)?.coerceAtLeast(0) ?: 0
-                    existing.copy(
-                        opacity = if (frames == 0) opacity else existing.opacity,
-                        effectFrames = frames,
-                        tweenOpacityFrom = existing.opacity,
-                        tweenOpacityTo = opacity,
-                        tweenZoomFrom = existing.zoom,
-                        tweenZoomTo = existing.zoom,
-                        tweenFramesLeft = frames,
-                        tweenFramesTotal = frames,
-                    )
+                0 -> existing.copy(
+                    flashR = p4, flashG = p5, flashB = p6,
+                    flashFrames = duration.coerceAtLeast(1),
+                    flashTotal = duration.coerceAtLeast(1),
+                    effectColourR = p4, effectColourG = p5, effectColourB = p6,
+                )
+                1 -> existing.copy(
+                    colourR = (existing.colourR + p4).coerceIn(0, 200),
+                    colourG = (existing.colourG + p5).coerceIn(0, 200),
+                    colourB = (existing.colourB + p6).coerceIn(0, 200),
+                )
+                2 -> existing.copy(shiftX = p4, shiftY = p5)
+                3 -> existing.copy(
+                    shakeFrames = duration.coerceAtLeast(1),
+                    shakeDx = p4, shakeDy = p5,
+                )
+                4 -> {
+                    val (cx, cy, rate) = if (command.params.size >= 7) {
+                        Triple(p4, p5, p6)
+                    } else {
+                        Triple(0, 0, p4)
+                    }
+                    if (rate <= 0) {
+                        existing
+                    } else {
+                        val old = existing.zoom.coerceAtLeast(1)
+                        existing.copy(
+                            x = cx + (existing.x - cx) * rate / old,
+                            y = cy + (existing.y - cy) * rate / old,
+                            zoom = rate, zoomY = rate,
+                        )
+                    }
                 }
-                // Dragon Blood type 7: duration in params[1], zoom delta in params[4].
-                7 -> {
-                    val frames = command.params.getOrNull(1)?.coerceAtLeast(0) ?: 0
-                    val delta = p4.takeIf { it in 1..400 } ?: 10
-                    val target = (existing.zoom + delta).coerceAtMost(400)
-                    existing.copy(
-                        zoom = if (frames == 0) target else existing.zoom,
-                        effectFrames = frames,
-                        tweenOpacityFrom = existing.opacity,
-                        tweenOpacityTo = existing.opacity,
-                        tweenZoomFrom = existing.zoom,
-                        tweenZoomTo = target,
-                        tweenFramesLeft = frames,
-                        tweenFramesTotal = frames,
-                    )
-                }
-                // Pattern switch: values are the start/end pattern
-                // numbers (1-based); duration is frames per pattern.
-                // Type 8 runs once, 9 loops, 10 round-trips.
+                5, 6 -> existing.copy(
+                    pulseR = p4, pulseG = p5, pulseB = p6,
+                    pulseDuration = duration,
+                    pulsePhase = 0,
+                    pulseSaw = effectType == 6,
+                    effectColourR = p4, effectColourG = p5, effectColourB = p6,
+                )
+                7 -> existing.copy(
+                    autoZoomDx = p4, autoZoomDy = p5,
+                    autoZoomDuration = duration, autoZoomPhase = 0,
+                )
                 8, 9, 10 -> {
-                    val frames = (command.params.getOrNull(1) ?: 1).coerceAtLeast(1)
+                    val frames = duration.coerceAtLeast(1)
                     val cells = (existing.divisionWidth * existing.divisionHeight)
                         .coerceAtLeast(1)
                     val start = (p4 - 1).coerceIn(0, cells - 1)
@@ -240,7 +302,8 @@ class WolfPictureState {
                     val sameCycle = existing.patternCycleStart == start &&
                         existing.patternCycleEnd == end &&
                         existing.patternCycleDuration == frames &&
-                        existing.patternCycleRoundTrip == (effectType == 10)
+                        existing.patternCycleRoundTrip == (effectType == 10) &&
+                        existing.patternCycleOnce == (effectType == 8)
                     if (sameCycle) {
                         existing
                     } else {
@@ -254,12 +317,23 @@ class WolfPictureState {
                             patternCycleEnd = end,
                             patternCycleDirection = 1,
                             patternCycleRoundTrip = effectType == 10,
+                            patternCycleOnce = effectType == 8,
+                            patternCycleRestore = existing.pattern,
                             patternCycleTimer = 0,
                             patternCycleDuration = frames,
-                            tweenPatternStep = if (effectType == 8) 0 else 1,
+                            tweenPatternStep = 1,
                         )
                     }
                 }
+                11 -> existing.copy(
+                    shiftX = 0, shiftY = 0,
+                    shakeFrames = 0,
+                    autoZoomDx = 0, autoZoomDy = 0, autoZoomDuration = 0,
+                    flashFrames = 0, pulseDuration = 0,
+                    effectColourR = 0, effectColourG = 0, effectColourB = 0,
+                    patternCycleStart = -1, patternCycleEnd = -1,
+                    tweenPatternStep = 0,
+                )
                 else -> existing
             }
             if (updated != existing) {
@@ -272,9 +346,11 @@ class WolfPictureState {
     }
 
     /** Steps opcode-290 tweens one frame. A zero-length effect has already snapped. */
-    fun advanceEffects() {
+    fun advanceEffects(nonnegativeOnly: Boolean = false) {
         var changed = false
-        for ((slot, picture) in slots) {
+        for ((slot, original) in slots) {
+            if (nonnegativeOnly && slot < 0) continue
+            var picture = original
             // 発動ディレイ: a delayed tween counts down before it starts, so the
             // picture holds its starting values until the delay expires.
             if (picture.delayFrames > 0) {
@@ -282,65 +358,112 @@ class WolfPictureState {
                 changed = true
                 continue
             }
+            if (picture.shakeFrames > 0) {
+                picture = picture.copy(shakeFrames = picture.shakeFrames - 1)
+            }
+            if (picture.autoZoomDuration > 0 && (picture.autoZoomDx != 0 || picture.autoZoomDy != 0)) {
+                picture = picture.copy(
+                    autoZoomPhase = (picture.autoZoomPhase + 1) % (picture.autoZoomDuration * 2),
+                )
+            }
+            if (picture.flashFrames > 0) {
+                val left = picture.flashFrames - 1
+                val total = picture.flashTotal.coerceAtLeast(1)
+                picture = picture.copy(
+                    flashFrames = left,
+                    effectColourR = picture.flashR * left / total,
+                    effectColourG = picture.flashG * left / total,
+                    effectColourB = picture.flashB * left / total,
+                )
+            } else if (picture.pulseDuration > 0 &&
+                (picture.pulseR != 0 || picture.pulseG != 0 || picture.pulseB != 0)
+            ) {
+                val duration = picture.pulseDuration
+                val phase = if (picture.pulseSaw) {
+                    (picture.pulsePhase + 1) % duration
+                } else {
+                    (picture.pulsePhase + 1) % (duration * 2)
+                }
+                // Flicker A alternates, B decays and repeats; the Rust
+                // ColourPulse uses the same phase shapes.
+                val strength = if (picture.pulseSaw) {
+                    (duration - phase).toDouble() / duration
+                } else if (phase < duration) {
+                    (duration - phase).toDouble() / duration
+                } else {
+                    (phase - duration).toDouble() / duration
+                }
+                picture = picture.copy(
+                    pulsePhase = phase,
+                    effectColourR = (picture.pulseR * strength).toInt(),
+                    effectColourG = (picture.pulseG * strength).toInt(),
+                    effectColourB = (picture.pulseB * strength).toInt(),
+                )
+            }
             if (picture.patternCycleStart >= 0 && picture.tweenPatternStep != 0) {
                 val timer = picture.patternCycleTimer + 1
-                if (timer < picture.patternCycleDuration.coerceAtLeast(1)) {
-                    slots[slot] = picture.copy(patternCycleTimer = timer)
+                picture = if (timer < picture.patternCycleDuration.coerceAtLeast(1)) {
+                    picture.copy(patternCycleTimer = timer)
                 } else {
                     var direction = picture.patternCycleDirection
                     var pattern = picture.pattern + direction
+                    var onceDone = false
                     if (pattern > picture.patternCycleEnd) {
-                        if (picture.patternCycleRoundTrip) {
-                            direction = -1
-                            pattern = (picture.patternCycleEnd - 1)
-                                .coerceAtLeast(picture.patternCycleStart)
-                        } else {
-                            pattern = picture.patternCycleStart
+                        when {
+                            picture.patternCycleOnce -> {
+                                pattern = picture.patternCycleRestore
+                                onceDone = true
+                            }
+                            picture.patternCycleRoundTrip -> {
+                                direction = -1
+                                pattern = (picture.patternCycleEnd - 1)
+                                    .coerceAtLeast(picture.patternCycleStart)
+                            }
+                            else -> pattern = picture.patternCycleStart
                         }
                     } else if (pattern < picture.patternCycleStart) {
                         direction = 1
                         pattern = (picture.patternCycleStart + 1)
                             .coerceAtMost(picture.patternCycleEnd)
                     }
-                    slots[slot] = picture.copy(
+                    picture.copy(
                         pattern = pattern,
                         patternCycleDirection = direction,
                         patternCycleTimer = 0,
+                        patternCycleStart = if (onceDone) -1 else picture.patternCycleStart,
+                        patternCycleEnd = if (onceDone) -1 else picture.patternCycleEnd,
+                        tweenPatternStep = if (onceDone) 0 else picture.tweenPatternStep,
                     )
                 }
+            }
+            if (picture.tweenFramesLeft > 0 && picture.tweenFramesTotal > 0) {
+                val left = picture.tweenFramesLeft - 1
+                val done = picture.tweenFramesTotal - left
+                val opacity = if (left == 0) {
+                    picture.tweenOpacityTo
+                } else {
+                    picture.tweenOpacityFrom +
+                        (picture.tweenOpacityTo - picture.tweenOpacityFrom) * done /
+                        picture.tweenFramesTotal
+                }
+                val zoom = if (left == 0) {
+                    picture.tweenZoomTo
+                } else {
+                    picture.tweenZoomFrom +
+                        (picture.tweenZoomTo - picture.tweenZoomFrom) * done /
+                        picture.tweenFramesTotal
+                }
+                picture = picture.copy(
+                    opacity = opacity,
+                    zoom = zoom,
+                    tweenFramesLeft = left,
+                    effectFrames = left,
+                )
+            }
+            if (picture != original) {
+                slots[slot] = picture
                 changed = true
-                continue
             }
-            if (picture.tweenFramesLeft <= 0 || picture.tweenFramesTotal <= 0) continue
-            val left = picture.tweenFramesLeft - 1
-            val done = picture.tweenFramesTotal - left
-            val opacity = if (left == 0) {
-                picture.tweenOpacityTo
-            } else {
-                picture.tweenOpacityFrom +
-                    (picture.tweenOpacityTo - picture.tweenOpacityFrom) * done / picture.tweenFramesTotal
-            }
-            val zoom = if (left == 0) {
-                picture.tweenZoomTo
-            } else {
-                picture.tweenZoomFrom +
-                    (picture.tweenZoomTo - picture.tweenZoomFrom) * done / picture.tweenFramesTotal
-            }
-            val cells = (picture.divisionWidth * picture.divisionHeight).coerceAtLeast(1)
-            val pattern = if (picture.tweenPatternStep == 0) {
-                picture.pattern
-            } else {
-                (picture.pattern + picture.tweenPatternStep) % cells
-            }
-            slots[slot] = picture.copy(
-                opacity = opacity,
-                zoom = zoom,
-                pattern = pattern,
-                tweenFramesLeft = left,
-                effectFrames = left,
-                tweenPatternStep = if (left == 0) 0 else picture.tweenPatternStep,
-            )
-            changed = true
         }
         if (changed) revision++
     }
@@ -402,6 +525,52 @@ class WolfPictureState {
                 revision++
                 true
             }
+            fileName != null && (parseShape(fileName) != null || isScreenshot(fileName)) -> {
+                val x = command.params.getOrNull(7) ?: command.params.getOrNull(2) ?: 0
+                val y = command.params.getOrNull(8) ?: command.params.getOrNull(3) ?: 0
+                val colour = { index: Int ->
+                    command.params.getOrNull(index)?.takeIf { it != -1_000_000 }
+                        ?: PictureBlend.COLOUR_NEUTRAL
+                }
+                val channel = { value: Int ->
+                    (255 + PictureBlend.engineColourChannel(value)).coerceIn(0, 255)
+                }
+                if (isScreenshot(fileName)) captureRevision++
+                slots[slot] = Picture(
+                    slot = slot,
+                    fileName = fileName,
+                    x = x,
+                    y = y,
+                    anchor = (packed ushr 12) and 0xF,
+                    opacity = normalizeOpacity(command.params.getOrNull(6), 255),
+                    divisionWidth = if (isScreenshot(fileName)) {
+                        command.params.getOrNull(3)?.coerceIn(1, 64) ?: 1
+                    } else {
+                        1
+                    },
+                    divisionHeight = if (isScreenshot(fileName)) {
+                        command.params.getOrNull(4)?.coerceIn(1, 64) ?: 1
+                    } else {
+                        1
+                    },
+                    pattern = command.params.getOrNull(5)?.coerceAtLeast(1)?.minus(1) ?: 0,
+                    zoom = command.params.getOrNull(9)?.takeIf { it in 0..1000 } ?: 100,
+                    angleTenths = command.params.getOrNull(10) ?: 0,
+                    colourR = colour(15), colourG = colour(16), colourB = colour(17),
+                    blendMode = PictureOptions.decode(packed).blendMode,
+                    displayType = documentedDisplayType(packed),
+                    isText = true,
+                    fillWidth = command.params.getOrNull(3)?.takeIf { it != 0 }
+                        ?.coerceIn(-4096, 4096),
+                    fillHeight = command.params.getOrNull(4)?.takeIf { it != 0 }
+                        ?.coerceIn(-4096, 4096),
+                    fillColor = (0xFF shl 24) or (channel(colour(15)) shl 16) or
+                        (channel(colour(16)) shl 8) or channel(colour(17)),
+                    captureRevision = captureRevision,
+                )
+                revision++
+                true
+            }
             isText && fileName != null -> {
                 val x = command.params.getOrNull(7) ?: command.params.getOrNull(2) ?: 0
                 val y = command.params.getOrNull(8) ?: command.params.getOrNull(3) ?: 0
@@ -433,16 +602,21 @@ class WolfPictureState {
                 true
             }
             fileName != null -> {
+                val cut = parseCut(fileName)
                 val x = command.params.getOrNull(7) ?: command.params.getOrNull(2) ?: 0
                 val y = command.params.getOrNull(8) ?: command.params.getOrNull(3) ?: 0
                 val opacity = normalizeOpacity(command.params.getOrNull(6), 255)
                 slots[slot] = Picture(
                     slot = slot,
-                    fileName = fileName,
+                    fileName = cut?.getOrNull(4) as? String ?: fileName,
                     x = x,
                     y = y,
                     anchor = (packed ushr 12) and 0xF,
                     opacity = opacity,
+                    cutLeft = cut?.getOrNull(0) as? Int ?: -1,
+                    cutTop = cut?.getOrNull(1) as? Int ?: -1,
+                    cutRight = cut?.getOrNull(2) as? Int ?: -1,
+                    cutBottom = cut?.getOrNull(3) as? Int ?: -1,
                     divisionWidth = command.params.getOrNull(3)?.coerceIn(1, 64) ?: 1,
                     divisionHeight = command.params.getOrNull(4)?.coerceIn(1, 64) ?: 1,
                     // Engine sub_9988E0 indexes its frame table with pattern - 1.
@@ -579,7 +753,82 @@ class WolfPictureState {
         }
 
         internal fun isSquarePrimitive(fileName: String): Boolean =
-            fileName.equals("<SQUARE>", ignoreCase = true) ||
-                fileName.equals("SQUARE", ignoreCase = true)
+            parseShape(fileName)?.startsWith("square") == true
+
+        internal fun isScreenshot(fileName: String): Boolean =
+            fileName.equals("<SCREENSHOT>", ignoreCase = true) ||
+                fileName.equals("<MAP_SCREENSHOT>", ignoreCase = true)
+
+        internal fun isMapScreenshot(fileName: String): Boolean =
+            fileName.equals("<MAP_SCREENSHOT>", ignoreCase = true)
+
+        /**
+         * Built-in shape pictures, as the canonical descriptor shared with
+         * the Rust compositor (`square`, `tri-up-frame`, `line:3`,
+         * `gradx:255:255:255:0:0:0`), or null for a file/text picture.
+         */
+        internal fun parseShape(fileName: String): String? {
+            var text = fileName.trim().uppercase()
+            var frame = false
+            for (suffix in listOf("<FRAME>", "FRAME")) {
+                if (text.endsWith(suffix)) {
+                    frame = true
+                    text = text.removeSuffix(suffix).trim()
+                    break
+                }
+            }
+            if (!text.startsWith("<") || !text.endsWith(">")) return null
+            val inner = text.substring(1, text.length - 1)
+            fun digitColour(digits: String): List<Int>? {
+                if (digits.length != 3 || !digits.all { it.isDigit() }) return null
+                return digits.map { (it - '0') * 255 / 9 }
+            }
+            val frameSuffix = if (frame) "-frame" else ""
+            return when {
+                inner == "SQUARE" -> "square$frameSuffix"
+                inner == "CIRCLE" -> "circle$frameSuffix"
+                inner in listOf("TRI-UP", "TRI-DOWN", "TRI-LEFT", "TRI-RIGHT") ->
+                    inner.lowercase() + frameSuffix
+                !frame && inner == "LINE" -> "line:1"
+                !frame && inner.startsWith("LINE-") -> {
+                    val thickness = inner.substring(5).toIntOrNull() ?: return null
+                    if (thickness in 1..256) "line:$thickness" else null
+                }
+                !frame && (inner.startsWith("GRADX-") || inner.startsWith("GRADY-")) -> {
+                    val parts = inner.substring(6).split("-")
+                    if (parts.size != 2) return null
+                    val from = digitColour(parts[0]) ?: return null
+                    val to = digitColour(parts[1]) ?: return null
+                    val axis = if (inner.startsWith("GRADY")) "grady" else "gradx"
+                    axis + ":" + (from + to).joinToString(":")
+                }
+                else -> null
+            }
+        }
+
+        /** `<CUT=X10-150-Y40-300>path` crop prefix: [left, top, right, bottom, path]. */
+        internal fun parseCut(fileName: String): List<Any>? {
+            if (!fileName.startsWith("<CUT", ignoreCase = true)) return null
+            val close = fileName.indexOf('>')
+            if (close < 0) return null
+            val spec = fileName.substring(4, close).trimStart('=', '/')
+            val path = fileName.substring(close + 1)
+            if (path.isBlank()) return null
+            fun range(marker: Char): Pair<Int, Int>? {
+                val at = spec.uppercase().indexOf(marker)
+                if (at < 0) return null
+                val tail = spec.substring(at + 1)
+                val dash = tail.indexOf('-')
+                if (dash < 0) return null
+                val first = tail.substring(0, dash).trim().toIntOrNull() ?: return null
+                val second = tail.substring(dash + 1).takeWhile { it.isDigit() }
+                    .toIntOrNull() ?: return null
+                return first to second
+            }
+            val (left, right) = range('X') ?: return null
+            val (top, bottom) = range('Y') ?: return null
+            if (right <= left || bottom <= top || left < 0 || top < 0) return null
+            return listOf(left, top, right, bottom, path)
+        }
     }
 }

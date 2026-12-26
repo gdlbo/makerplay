@@ -27,7 +27,7 @@ object WolfOfficialSave {
         val nameBytes = plain.copyOfRange(nameStart, nameStart + length)
         val versionOffset = nameStart + length
         val version = u16(plain, versionOffset)
-        val name = nameBytes.takeWhile { it != 0.toByte() }.toByteArray().toString(Charsets.UTF_8)
+        val name = decodeText(nameBytes.takeWhile { it != 0.toByte() }.toByteArray())
         return Header(name, version, bodyOffset = versionOffset + 2)
     }
 
@@ -52,6 +52,84 @@ object WolfOfficialSave {
     }
 
     data class Header(val gameName: String, val version: Int, val bodyOffset: Int)
+
+    /**
+     * Save strings are UTF-8 in v3 data and Shift-JIS in v2 data. Strict
+     * UTF-8 first; a Shift-JIS path with Japanese folder names is not valid
+     * UTF-8, so it falls through instead of mojibake.
+     */
+    fun decodeText(bytes: ByteArray): String {
+        val utf8 = runCatching {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+        }.getOrNull()
+        if (utf8 != null) return utf8
+        return runCatching { bytes.toString(charset("Shift_JIS")) }
+            .getOrDefault(bytes.toString(Charsets.UTF_8))
+    }
+
+    /** File names a numbered official slot ships under, most common first. */
+    fun slotCandidates(slot: Int): List<String> {
+        if (slot < 1) return emptyList()
+        val padded = "%02d".format(slot)
+        return listOf(
+            "Save/SaveData$padded.sav",
+            "Data/Save/SaveData$padded.sav",
+            "SaveData$padded.sav",
+            "Save/SaveData$slot.sav",
+            "Save/Save$padded.sav",
+            "Save/SaveData$padded",
+            "Save/Save$padded",
+        ).distinct()
+    }
+
+    private val AUDIO_EXTENSIONS = setOf(
+        "ogg", "mp3", "wav", "mid", "midi", "flac", "m4a", "aac", "wma", "opus", "aiff", "aif",
+    )
+
+    /** Audio paths among part-2 scene strings, in file order. */
+    fun audioPaths(sceneStrings: List<String>): List<String> =
+        sceneStrings.map { it.replace('\\', '/').trim() }
+            .filter { path ->
+                path.substringAfterLast('.', "").lowercase() in AUDIO_EXTENSIONS &&
+                    path.none { it.code < 32 }
+            }
+            .distinct()
+
+    /**
+     * Chip cells where the saved grid differs from the map's own layers.
+     * Null when the grid does not line up with the map at all: a different
+     * cell encoding would differ everywhere, and applying that as overwrites
+     * would repaint the whole map with garbage. A grid that mostly matches
+     * is the same encoding with real chip changes on top.
+     */
+    fun chipOverwrites(
+        grid: Grid,
+        mapLayers: List<IntArray>,
+        mapWidth: Int,
+        mapHeight: Int,
+    ): Map<Triple<Int, Int, Int>, Int>? {
+        if (grid.columns != mapWidth || grid.rows != mapHeight) return null
+        if (mapLayers.size < 3 || grid.cells.size != 3 * mapWidth * mapHeight) return null
+        var equal = 0
+        val cells = HashMap<Triple<Int, Int, Int>, Int>()
+        for (layer in 0 until 3) {
+            val original = mapLayers[layer]
+            if (original.size < mapWidth * mapHeight) return null
+            for (index in 0 until mapWidth * mapHeight) {
+                val saved = grid.cells[layer * mapWidth * mapHeight + index]
+                if (saved == original[index]) {
+                    equal++
+                } else {
+                    cells[Triple(layer, index % mapWidth, index / mapWidth)] = saved
+                }
+            }
+        }
+        if (equal * 2 < grid.cells.size) return null
+        return cells
+    }
 
     /**
      * Length-prefixed UTF-8 paths stored in the save body.
@@ -82,6 +160,111 @@ object WolfOfficialSave {
             offset++
         }
         return found
+    }
+
+    /** One character record: map event (part 1) or hero/party member (part 4). */
+    data class CharacterRecord(
+        val id: Int,
+        val rawX: Int,
+        val rawY: Int,
+        val graphic: String,
+        /** Self-variable values stored on the record, in file order. */
+        val values: List<Int>,
+        val texts: List<String>,
+    ) {
+        val tileX: Int get() = rawX / 2
+        val tileY: Int get() = rawY / 2
+    }
+
+    /** Part-1 tile grid: three layers of columns*rows raw chip words. */
+    data class Grid(val columns: Int, val rows: Int, val cells: List<Int>)
+
+    /**
+     * Everything one pass over an official save could recover. Sections are
+     * walked in file order and a section that fails keeps whatever it had
+     * already collected; later sections cannot be located after a failure
+     * (the format has no section markers), so they stay empty and [errors]
+     * names where the walk stopped. [complete] is true only when every
+     * section parsed.
+     */
+    data class PartialSave(
+        val header: Header,
+        val mapId: Int? = null,
+        val grid: Grid? = null,
+        val mapCharacters: List<CharacterRecord> = emptyList(),
+        val sceneStrings: List<String> = emptyList(),
+        val normalVariables: Map<Int, Int> = emptyMap(),
+        val stringVariables: Map<Int, String> = emptyMap(),
+        /** Part-3 integer rows after the first, unmapped (reserve/system banks). */
+        val extraIntRows: List<List<Int>> = emptyList(),
+        val hero: CharacterRecord? = null,
+        val partyCharacters: List<CharacterRecord> = emptyList(),
+        val part4Values: List<Int> = emptyList(),
+        val pictures: List<SavedPicture> = emptyList(),
+        val userRows: List<List<SavedDatabaseRow>> = emptyList(),
+        val errors: List<String> = emptyList(),
+        val complete: Boolean = false,
+    ) {
+        val audioPaths: List<String> get() = audioPaths(sceneStrings)
+    }
+
+    fun parsePartial(plain: ByteArray): PartialSave {
+        val header = header(plain)
+        val errors = mutableListOf<String>()
+        if (header.version > HIGHEST_SUPPORTED_VERSION) {
+            errors += "version 0x${header.version.toString(16)} is newer than " +
+                "0x${HIGHEST_SUPPORTED_VERSION.toString(16)}; layout may differ"
+        }
+        val cursor = Cursor(plain, header.bodyOffset)
+        cursor.collectPart1 = true
+        cursor.collectCharacters = true
+        cursor.collectAllStrings = true
+        cursor.collectPart3 = true
+        cursor.collectPart4 = true
+        cursor.collectPart5Pictures = true
+        cursor.collectUserRows = true
+
+        fun section(name: String, walk: () -> Unit): Boolean =
+            runCatching(walk).onFailure { errors += "$name: ${it.message}" }.isSuccess
+
+        var complete = section("part1") { walkPart1(cursor, header.version) }
+        val sceneStart = cursor.allStrings.size
+        if (complete) complete = section("part2") { cursor.part2(header.version) }
+        val sceneStrings = cursor.allStrings.drop(sceneStart)
+        if (complete) complete = section("part3") { cursor.part3() }
+        if (complete) complete = section("part4") { cursor.part4(header.version) }
+        if (complete) complete = section("part5") { cursor.part5(header.version) }
+        if (complete) {
+            complete = section("database") {
+                cursor.variableDatabase()
+                cursor.part7()
+            }
+        }
+        val intRows = cursor.part3IntRows
+        val normal = intRows.firstOrNull()
+            ?.takeIf { it.size == 800 }
+            ?.mapIndexedNotNull { index, value -> if (value != 0) index to value else null }
+            ?.toMap()
+            ?: emptyMap()
+        return PartialSave(
+            header = header,
+            mapId = cursor.mapId,
+            grid = cursor.grid,
+            mapCharacters = cursor.characters.toList(),
+            sceneStrings = sceneStrings,
+            normalVariables = normal,
+            stringVariables = cursor.part3Texts
+                .mapIndexedNotNull { index, text -> if (text.isNotEmpty()) index to text else null }
+                .toMap(),
+            extraIntRows = intRows.drop(1),
+            hero = cursor.heroRecord,
+            partyCharacters = cursor.partyRecords.toList(),
+            part4Values = cursor.part4ValuesList,
+            pictures = cursor.part5Pictures.toList(),
+            userRows = cursor.userRows.toList(),
+            errors = errors,
+            complete = complete,
+        )
     }
 
     /** First fixed fields of WolfSave `SavePart1_1::Parse`, before the nested parts. */
@@ -145,17 +328,18 @@ object WolfOfficialSave {
         target.putAll(saved)
     }
 
+    /** Same replacement for string variables; self/system string keys stay. */
+    fun mergeStringVariables(target: MutableMap<Int, String>, saved: Map<Int, String>) {
+        target.keys.filter { it >= 0 }.toList().forEach { target.remove(it) }
+        target.putAll(saved)
+    }
+
     /** Integer list after the part-4 character records. Sister slots are 100 wide, not 150. */
     fun part4Values(plain: ByteArray, header: Header): List<Int> {
         val cursor = Cursor(plain, savePart3End(plain, header))
-        cursor.part1Record(header.version)
-        val records = cursor.u32()
-        require(records in 0..100_000) { "Official Wolf save part4 records are $records" }
-        repeat(records.toInt()) { cursor.part1Record(header.version) }
-        cursor.u8(); cursor.u8()
-        val count = cursor.u32().toInt()
-        require(count in 0..10_000) { "Official Wolf save part4 values are $count" }
-        return List(count) { cursor.s32() }
+        cursor.collectPart4 = true
+        cursor.part4(header.version)
+        return cursor.part4ValuesList
     }
 
     /** A part-5 picture. Sister backgrounds use negative slots; standing pictures use 90 and up. */
@@ -169,6 +353,8 @@ object WolfOfficialSave {
         val pattern: Int,
         val opacity: Int,
         val isText: Boolean,
+        /** Raw words after opacity (zoom/angle/colour family, unmapped). */
+        val extraWords: List<Int> = emptyList(),
     )
 
     /** Non-empty part-5 pictures. Sister slot 1 starts with the sunset CG at (0, 0). */
@@ -187,10 +373,6 @@ object WolfOfficialSave {
         return cursor.part5Names
     }
 
-    /**
-     * MakerPlay snapshot for [mapPath]. Variables stay empty: the save's 30 types
-     * are `CDataBase`, not the system variable table.
-     */
     /** `SysDatabase` type 0 entry [mapId], as a `Data/MapData/...` path. Not `Map001.mps`. */
     fun databaseMapPath(database: io.github.gdlbo.makerplay.wolfformat.DataBaseDat, mapId: Int): String? {
         if (mapId < 0) return null
@@ -205,10 +387,17 @@ object WolfOfficialSave {
         plain: ByteArray,
         database: io.github.gdlbo.makerplay.wolfformat.DataBaseDat,
     ): WolfSaveFormat.GameState? {
-        val header = header(plain)
-        val mapId = Cursor(plain, header.bodyOffset).s32()
-        val path = databaseMapPath(database, mapId) ?: return null
-        return resumeState(plain, header, path).copy(variables = normalVariables(plain, header))
+        val parsed = parsePartial(plain)
+        val path = parsed.mapId?.let { databaseMapPath(database, it) } ?: return null
+        val hero = parsed.hero ?: return null
+        return WolfSaveFormat.GameState(
+            title = parsed.header.gameName,
+            mapPath = path,
+            tileX = hero.tileX,
+            tileY = hero.tileY,
+            variables = parsed.normalVariables,
+            strings = parsed.stringVariables,
+        )
     }
 
     /**
@@ -217,26 +406,13 @@ object WolfOfficialSave {
      */
     fun normalVariables(plain: ByteArray, header: Header): Map<Int, Int> {
         val cursor = Cursor(plain, savePart2End(plain, header))
-        cursor.u32()
-        val groups = cursor.s32()
-        if (groups < 0) return emptyMap()
-        repeat(groups) {
-            val inner = cursor.s32()
-            if (inner < 0) return emptyMap()
-            repeat(inner) {
-                val width = cursor.u8()
-                repeat(width) { cursor.u32() }
-            }
-        }
-        if (cursor.u32() == 0L) return emptyMap()
-        val width = cursor.s32()
-        if (width != 800) return emptyMap()
-        val values = LinkedHashMap<Int, Int>()
-        repeat(width) { index ->
-            val value = cursor.s32()
-            if (value != 0) values[index] = value
-        }
-        return values
+        cursor.collectPart3 = true
+        cursor.part3()
+        val row = cursor.part3IntRows.firstOrNull()?.takeIf { it.size == 800 }
+            ?: return emptyMap()
+        return row.mapIndexedNotNull { index, value ->
+            if (value != 0) index to value else null
+        }.toMap()
     }
 
     fun resumeState(plain: ByteArray, header: Header, mapPath: String): WolfSaveFormat.GameState {
@@ -256,7 +432,7 @@ object WolfOfficialSave {
         val cursor = Cursor(plain, header.bodyOffset)
         cursor.collectCharacters = true
         walkPart1(cursor, header.version)
-        return cursor.characters
+        return cursor.characters.map { Triple(it.id, it.rawX, it.rawY) }
     }
 
     /** Width, height, and first cell of the part-1 tile grid. Sister slots are 64 by 36. */
@@ -280,7 +456,8 @@ object WolfOfficialSave {
     }
 
     private fun walkPart1(cursor: Cursor, version: Int) {
-        cursor.u32(); cursor.u32(); cursor.u32()
+        cursor.mapId = cursor.s32()
+        cursor.u32(); cursor.u32()
         if (version >= 0x69) {
             val columns = cursor.u32()
             val rows = cursor.u32()
@@ -289,7 +466,14 @@ object WolfOfficialSave {
                 cursor.rewind(4)
                 val cells = 3L * columns * rows
                 require(cells in 0..5_000_000) { "Official Wolf save grid is $cells" }
-                repeat(cells.toInt()) { cursor.u32() }
+                if (cursor.collectPart1) {
+                    cursor.grid = Grid(
+                        columns.toInt(), rows.toInt(),
+                        List(cells.toInt()) { cursor.s32() },
+                    )
+                } else {
+                    repeat(cells.toInt()) { cursor.u32() }
+                }
             }
         }
         cursor.mem(4)
@@ -374,7 +558,19 @@ object WolfOfficialSave {
         var collectStrings: Boolean = false
         val strings = mutableListOf<String>()
         var collectCharacters: Boolean = false
-        val characters = mutableListOf<Triple<Int, Int, Int>>()
+        val characters = mutableListOf<CharacterRecord>()
+        var collectPart1: Boolean = false
+        var mapId: Int? = null
+        var grid: Grid? = null
+        var collectAllStrings: Boolean = false
+        val allStrings = mutableListOf<String>()
+        var collectPart3: Boolean = false
+        val part3IntRows = mutableListOf<List<Int>>()
+        val part3Texts = mutableListOf<String>()
+        var collectPart4: Boolean = false
+        var heroRecord: CharacterRecord? = null
+        val partyRecords = mutableListOf<CharacterRecord>()
+        var part4ValuesList: List<Int> = emptyList()
         var collectUserRows: Boolean = false
         val userRows = mutableListOf<List<SavedDatabaseRow>>()
         var collectPart5Names: Boolean = false
@@ -411,8 +607,9 @@ object WolfOfficialSave {
                 plain.copyOfRange(offset, offset + size.toInt())
             }
             val end = blob.indexOf(0)
-            val text = (if (end >= 0) blob.copyOfRange(0, end) else blob).toString(Charsets.UTF_8)
+            val text = decodeText(if (end >= 0) blob.copyOfRange(0, end) else blob)
             if (collectStrings && size in 2..200 && ('/' in text || '.' in text)) strings += text
+            if (collectAllStrings) allStrings += text
             offset += size.toInt()
             return text
         }
@@ -429,33 +626,41 @@ object WolfOfficialSave {
             require(count in 0..0x10000) { "Official Wolf save list is $count" }
             repeat(count.toInt()) { part111() }
         }
-        fun part1Record(version: Int) {
+        fun part1Record(version: Int): CharacterRecord {
             val id = s32()
             val rawX = s32()
             val rawY = s32()
             u32()
-            if (collectCharacters) characters += Triple(id, rawX, rawY)
-            u8(); u32(); mem(2)
+            u8(); u32()
+            val graphic = mem(2)
             repeat(4) { u16() }
             u8(); u8()
             part11(); part11()
             repeat(6) { u16() }
             u8(); u8(); u8()
-            val values = u32()
-            require(values in 0..1_000_000) { "Official Wolf save value list is $values" }
-            repeat(values.toInt()) { u32() }
+            val valueCount = u32()
+            require(valueCount in 0..1_000_000) {
+                "Official Wolf save value list is $valueCount"
+            }
+            val values = List(valueCount.toInt()) { s32() }
             if (version >= 0x70) { u8(); u8() }
             if (version >= 0x73) repeat(4) { u32() }
             if (version >= 0x78) u32()
             if (version >= 0x85) repeat(3) { u32() }
+            var texts: List<String> = emptyList()
             if (version >= 0x8A) {
-                val texts = u16()
-                require(texts in 0..100_000) { "Official Wolf save text list is $texts" }
-                repeat(texts) { mem(2) }
+                val textCount = u16()
+                require(textCount in 0..100_000) {
+                    "Official Wolf save text list is $textCount"
+                }
+                texts = List(textCount) { mem(2) }
                 u32(); u8(); u32(); u32()
             }
             if (version >= 0x8B) u32()
             if (version >= 0x8C) u32()
+            val record = CharacterRecord(id, rawX, rawY, graphic, values, texts)
+            if (collectCharacters) characters += record
+            return record
         }
 
         fun part2(version: Int) {
@@ -529,12 +734,17 @@ object WolfOfficialSave {
             repeat(count.toInt()) {
                 val inner = s32()
                 require(inner >= 0) { "Official Wolf save part3 row is $inner" }
-                repeat(inner) { u32() }
+                require(inner <= 1_000_000) { "Official Wolf save part3 row is $inner" }
+                val row = List(inner) { s32() }
+                if (collectPart3) part3IntRows += row
             }
             val texts = s32()
             if (texts < 0) return
             require(texts <= 100_000) { "Official Wolf save part3 texts are $texts" }
-            repeat(texts) { mem(4) }
+            repeat(texts) {
+                val text = mem(4)
+                if (collectPart3) part3Texts += text
+            }
             val rows = u32()
             require(rows <= 10_000) { "Official Wolf save part3 rows are $rows" }
             repeat(rows.toInt()) {
@@ -551,14 +761,27 @@ object WolfOfficialSave {
         }
 
         fun part4(version: Int) {
-            part1Record(version)
-            val records = u32()
-            require(records in 0..100_000) { "Official Wolf save part4 records are $records" }
-            repeat(records.toInt()) { part1Record(version) }
+            val wasCollecting = collectCharacters
+            collectCharacters = false
+            try {
+                val hero = part1Record(version)
+                if (collectPart4) heroRecord = hero
+                val records = u32()
+                require(records in 0..100_000) {
+                    "Official Wolf save part4 records are $records"
+                }
+                repeat(records.toInt()) {
+                    val record = part1Record(version)
+                    if (collectPart4) partyRecords += record
+                }
+            } finally {
+                collectCharacters = wasCollecting
+            }
             u8(); u8()
             val values = u32()
             require(values in 0..1_000_000) { "Official Wolf save part4 values are $values" }
-            repeat(values.toInt()) { u32() }
+            val valueList = List(values.toInt()) { s32() }
+            if (collectPart4) part4ValuesList = valueList
             if (version >= 0x8A) {
                 val wide = u32()
                 require(wide in 0..1_000_000) { "Official Wolf save part4 wide values are $wide" }
@@ -587,37 +810,50 @@ object WolfOfficialSave {
             val divisionHeight = s32()
             val pattern = s32()
             val opacity = s32()
-            repeat(12) { u32() }
+            val extra = mutableListOf<Int>()
+            fun word() {
+                val value = s32()
+                if (collectPart5Pictures) extra += value
+            }
+            repeat(12) { word() }
+            if (version >= 0x69) repeat(18) { word() }
+            if (version >= 0x6B) u8()
+            if (version >= 0x72) {
+                u8(); u8(); repeat(8) { word() }
+            }
+            if (version >= 0x73) {
+                repeat(4) { word() }
+                if (version >= 0x74) repeat(5) { word() }
+                if (version >= 0x75) repeat(6) { word() }
+                repeat(6) { word() }
+            }
+            if (version >= 0x76) repeat(3) { word() }
+            if (version >= 0x81) {
+                repeat(21) { word() }
+                if (version >= 0x87) repeat(5) { word() }
+                if (version >= 0x89) {
+                    val groups = u32()
+                    require(groups in 0..100_000) {
+                        "Official Wolf save part5 groups are $groups"
+                    }
+                    repeat(groups.toInt()) {
+                        val inner = u32()
+                        require(inner in 0..100_000) {
+                            "Official Wolf save part5 inner is $inner"
+                        }
+                        repeat(inner.toInt()) { word() }
+                    }
+                    repeat(7) { word() }
+                }
+            }
+            // Append only once the whole record parsed: a truncated tail
+            // record must not replace a good picture with half-read fields.
             if (collectPart5Pictures && picture.isNotEmpty()) {
                 val isText = '/' !in picture && '.' !in picture
                 part5Pictures += SavedPicture(
-                    slot, picture, x, y, divisionWidth, divisionHeight, pattern, opacity, isText,
+                    slot, picture, x, y, divisionWidth, divisionHeight,
+                    pattern, opacity, isText, extra,
                 )
-            }
-            if (version >= 0x69) repeat(18) { u32() }
-            if (version >= 0x6B) u8()
-            if (version >= 0x72) {
-                u8(); u8(); repeat(8) { u32() }
-            }
-            if (version >= 0x73) {
-                repeat(4) { u32() }
-                if (version >= 0x74) repeat(5) { u32() }
-                if (version >= 0x75) repeat(6) { u32() }
-                repeat(6) { u32() }
-            }
-            if (version >= 0x76) repeat(3) { u32() }
-            if (version < 0x81) return
-            repeat(21) { u32() }
-            if (version >= 0x87) repeat(5) { u32() }
-            if (version >= 0x89) {
-                val groups = u32()
-                require(groups in 0..100_000) { "Official Wolf save part5 groups are $groups" }
-                repeat(groups.toInt()) {
-                    val inner = u32()
-                    require(inner in 0..100_000) { "Official Wolf save part5 inner is $inner" }
-                    repeat(inner.toInt()) { u32() }
-                }
-                repeat(7) { u32() }
             }
         }
 
@@ -643,7 +879,8 @@ object WolfOfficialSave {
             require(rows in 0..1_000_000) { "Official Wolf save rows are $rows" }
             val numbers = config.count { it < 2000L }
             val strings = config.count { it >= 2000L }
-            val typeRows = ArrayList<SavedDatabaseRow>(rows.toInt())
+            val typeRows = ArrayList<SavedDatabaseRow>(rows.toInt().coerceAtMost(1024))
+            if (collectUserRows) userRows += typeRows
             repeat(rows.toInt()) {
                 val nums = IntArray(numbers)
                 repeat(numbers) { index ->
@@ -654,7 +891,6 @@ object WolfOfficialSave {
                 val texts = List(strings) { mem(4) }
                 if (collectUserRows) typeRows += SavedDatabaseRow(nums, texts)
             }
-            if (collectUserRows) userRows += typeRows
         }
 
         fun part7() {

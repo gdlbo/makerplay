@@ -111,6 +111,9 @@ pub struct PictureSpec {
     pub colour: (i32, i32, i32),
     /// 4 = easy window (9-slice); other values draw normally.
     pub display_type: i32,
+    /// Effect 290 draw shift, independent of the picture position.
+    pub shift_x: i32,
+    pub shift_y: i32,
 }
 
 impl PictureSpec {
@@ -127,6 +130,8 @@ impl PictureSpec {
             pattern: 0,
             colour: (COLOUR_NEUTRAL, COLOUR_NEUTRAL, COLOUR_NEUTRAL),
             display_type: if (0..=4).contains(&low) { low } else { 0 },
+            shift_x: 0,
+            shift_y: 0,
         }
     }
 
@@ -226,7 +231,7 @@ impl PictureSpec {
     }
 
     pub fn to_draw(&self) -> PictureDraw {
-        let mut draw = PictureDraw::new(self.slot, self.x, self.y);
+        let mut draw = PictureDraw::new(self.slot, self.x + self.shift_x, self.y + self.shift_y);
         draw.anchor = self.anchor();
         draw.blend = if self.blend() == BLEND_SAME { BLEND_NORMAL } else { self.blend() };
         draw.opacity = self.opacity.clamp(0, 255);
@@ -798,9 +803,312 @@ pub fn draw_pictures(frame: &mut Image, sheets: &[(PictureDraw, Image)]) {
     }
 }
 
+
+/// Built-in shape pictures named in the picture string instead of a file:
+/// `<SQUARE>`, `<TRI-UP>` (also DOWN/LEFT/RIGHT), `<CIRCLE>`, `<LINE>` /
+/// `<LINE-nn>` (nn = thickness), `<GRADX-999-000>` / `<GRADY-...>`
+/// gradients, each of the first three optionally followed by `FRAME` or
+/// `<FRAME>` for an outline. Solid shapes rasterise white; the picture
+/// colour correction tints them (100,100,100 stays white, 0,0,0 is black).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shape {
+    Square { frame: bool },
+    Triangle { direction: u8, frame: bool },
+    Circle { frame: bool },
+    Line { thickness: i32 },
+    Gradient { vertical: bool, from: [u8; 3], to: [u8; 3] },
+}
+
+impl Shape {
+    pub fn parse(name: &str) -> Option<Shape> {
+        let mut text = name.trim().to_ascii_uppercase();
+        let mut frame = false;
+        for suffix in ["<FRAME>", "FRAME"] {
+            if let Some(rest) = text.strip_suffix(suffix) {
+                frame = true;
+                text = rest.trim().to_string();
+                break;
+            }
+        }
+        let inner = text.strip_prefix('<')?.strip_suffix('>')?;
+        let digit_colour = |digits: &str| -> Option<[u8; 3]> {
+            let bytes = digits.as_bytes();
+            if bytes.len() != 3 || !bytes.iter().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some([bytes[0], bytes[1], bytes[2]].map(|b| ((b - b'0') as u32 * 255 / 9) as u8))
+        };
+        match inner {
+            "SQUARE" => Some(Shape::Square { frame }),
+            "CIRCLE" => Some(Shape::Circle { frame }),
+            "TRI-UP" => Some(Shape::Triangle { direction: 8, frame }),
+            "TRI-DOWN" => Some(Shape::Triangle { direction: 2, frame }),
+            "TRI-LEFT" => Some(Shape::Triangle { direction: 4, frame }),
+            "TRI-RIGHT" => Some(Shape::Triangle { direction: 6, frame }),
+            "LINE" if !frame => Some(Shape::Line { thickness: 1 }),
+            _ if !frame && inner.starts_with("LINE-") => {
+                let thickness: i32 = inner[5..].parse().ok()?;
+                (1..=256).contains(&thickness).then_some(Shape::Line { thickness })
+            }
+            _ if !frame && (inner.starts_with("GRADX-") || inner.starts_with("GRADY-")) => {
+                let mut parts = inner[6..].split('-');
+                let from = digit_colour(parts.next()?)?;
+                let to = digit_colour(parts.next()?)?;
+                if parts.next().is_some() {
+                    return None;
+                }
+                Some(Shape::Gradient { vertical: inner.starts_with("GRADY"), from, to })
+            }
+            _ => None,
+        }
+    }
+
+    /// Canonical `@shape:` descriptor shared with the Kotlin compositor.
+    pub fn descriptor(&self) -> String {
+        match self {
+            Shape::Square { frame } => format!("square{}", if *frame { "-frame" } else { "" }),
+            Shape::Circle { frame } => format!("circle{}", if *frame { "-frame" } else { "" }),
+            Shape::Triangle { direction, frame } => {
+                let dir = match direction { 2 => "down", 4 => "left", 6 => "right", _ => "up" };
+                format!("tri-{dir}{}", if *frame { "-frame" } else { "" })
+            }
+            Shape::Line { thickness } => format!("line:{thickness}"),
+            Shape::Gradient { vertical, from, to } => format!(
+                "grad{}:{}:{}:{}:{}:{}:{}",
+                if *vertical { "y" } else { "x" },
+                from[0], from[1], from[2], to[0], to[1], to[2]
+            ),
+        }
+    }
+
+    pub fn from_descriptor(text: &str) -> Option<Shape> {
+        let (kind, rest) = match text.split_once(':') {
+            Some((kind, rest)) => (kind, Some(rest)),
+            None => (text, None),
+        };
+        match kind {
+            "square" => Some(Shape::Square { frame: false }),
+            "square-frame" => Some(Shape::Square { frame: true }),
+            "circle" => Some(Shape::Circle { frame: false }),
+            "circle-frame" => Some(Shape::Circle { frame: true }),
+            "tri-up" | "tri-down" | "tri-left" | "tri-right" => Some(Shape::Triangle {
+                direction: match kind { "tri-down" => 2, "tri-left" => 4, "tri-right" => 6, _ => 8 },
+                frame: false,
+            }),
+            "tri-up-frame" | "tri-down-frame" | "tri-left-frame" | "tri-right-frame" => {
+                Some(Shape::Triangle {
+                    direction: match kind {
+                        "tri-down-frame" => 2,
+                        "tri-left-frame" => 4,
+                        "tri-right-frame" => 6,
+                        _ => 8,
+                    },
+                    frame: true,
+                })
+            }
+            "line" => {
+                let thickness: i32 = rest?.parse().ok()?;
+                (1..=256).contains(&thickness).then_some(Shape::Line { thickness })
+            }
+            "gradx" | "grady" => {
+                let values: Vec<u8> = rest?.split(':').map(|v| v.parse().ok()).collect::<Option<_>>()?;
+                if values.len() != 6 {
+                    return None;
+                }
+                Some(Shape::Gradient {
+                    vertical: kind == "grady",
+                    from: [values[0], values[1], values[2]],
+                    to: [values[3], values[4], values[5]],
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Rasterises at `width`x`height`. A negative width or height flips the
+    /// line diagonal; other shapes use the absolute size.
+    pub fn rasterise(&self, width: i32, height: i32) -> Option<Image> {
+        let w = width.unsigned_abs();
+        let h = height.unsigned_abs();
+        if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) {
+            return None;
+        }
+        let mut image = Image::new(w, h);
+        let white = [255u8, 255, 255, 255];
+        let put = |image: &mut Image, x: i32, y: i32, colour: [u8; 4]| {
+            if x >= 0 && y >= 0 && (x as u32) < image.width && (y as u32) < image.height {
+                let i = ((y as u32 * image.width + x as u32) * 4) as usize;
+                image.rgba[i..i + 4].copy_from_slice(&colour);
+            }
+        };
+        match self {
+            Shape::Square { frame } => {
+                for y in 0..h as i32 {
+                    for x in 0..w as i32 {
+                        if !frame || x == 0 || y == 0 || x == w as i32 - 1 || y == h as i32 - 1 {
+                            put(&mut image, x, y, white);
+                        }
+                    }
+                }
+            }
+            Shape::Circle { frame } => {
+                let (cx, cy) = ((w as f64 - 1.0) / 2.0, (h as f64 - 1.0) / 2.0);
+                let (rx, ry) = ((w as f64) / 2.0, (h as f64) / 2.0);
+                for y in 0..h as i32 {
+                    for x in 0..w as i32 {
+                        let d = ((x as f64 - cx) / rx).powi(2) + ((y as f64 - cy) / ry).powi(2);
+                        let inside = d <= 1.0;
+                        let edge = {
+                            let inner = ((x as f64 - cx) / (rx - 1.0).max(0.5)).powi(2)
+                                + ((y as f64 - cy) / (ry - 1.0).max(0.5)).powi(2);
+                            inside && inner > 1.0
+                        };
+                        if inside && (!frame || edge) {
+                            put(&mut image, x, y, white);
+                        }
+                    }
+                }
+            }
+            Shape::Triangle { direction, frame } => {
+                let (wf, hf) = (w as f64 - 1.0, h as f64 - 1.0);
+                let points = match direction {
+                    2 => [(0.0, 0.0), (wf, 0.0), (wf / 2.0, hf)],
+                    4 => [(wf, 0.0), (wf, hf), (0.0, hf / 2.0)],
+                    6 => [(0.0, 0.0), (0.0, hf), (wf, hf / 2.0)],
+                    _ => [(wf / 2.0, 0.0), (0.0, hf), (wf, hf)],
+                };
+                let sign = |a: (f64, f64), b: (f64, f64), p: (f64, f64)| {
+                    (p.0 - b.0) * (a.1 - b.1) - (a.0 - b.0) * (p.1 - b.1)
+                };
+                let inside = |x: i32, y: i32| {
+                    let p = (x as f64, y as f64);
+                    let d1 = sign(points[0], points[1], p);
+                    let d2 = sign(points[1], points[2], p);
+                    let d3 = sign(points[2], points[0], p);
+                    !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
+                };
+                for y in 0..h as i32 {
+                    for x in 0..w as i32 {
+                        if !inside(x, y) {
+                            continue;
+                        }
+                        let edge = !inside(x - 1, y) || !inside(x + 1, y)
+                            || !inside(x, y - 1) || !inside(x, y + 1);
+                        if !frame || edge {
+                            put(&mut image, x, y, white);
+                        }
+                    }
+                }
+            }
+            Shape::Line { thickness } => {
+                // From the picture position to position + size: the diagonal
+                // of the box, flipped when exactly one size is negative.
+                let flip = (width < 0) != (height < 0);
+                let (x0, y0, x1, y1) = if flip {
+                    (0, h as i32 - 1, w as i32 - 1, 0)
+                } else {
+                    (0, 0, w as i32 - 1, h as i32 - 1)
+                };
+                let steps = (w.max(h) as i32 * 2).max(1);
+                let radius = thickness / 2;
+                for step in 0..=steps {
+                    let x = x0 + (x1 - x0) * step / steps;
+                    let y = y0 + (y1 - y0) * step / steps;
+                    for dy in -radius..=(thickness - 1 - radius) {
+                        for dx in -radius..=(thickness - 1 - radius) {
+                            put(&mut image, x + dx, y + dy, white);
+                        }
+                    }
+                }
+            }
+            Shape::Gradient { vertical, from, to } => {
+                for y in 0..h as i32 {
+                    for x in 0..w as i32 {
+                        let (pos, span) = if *vertical { (y, h as i32 - 1) } else { (x, w as i32 - 1) };
+                        let colour = [0, 1, 2].map(|c| {
+                            if span <= 0 {
+                                from[c]
+                            } else {
+                                (from[c] as i32 + (to[c] as i32 - from[c] as i32) * pos / span) as u8
+                            }
+                        });
+                        put(&mut image, x, y, [colour[0], colour[1], colour[2], 255]);
+                    }
+                }
+            }
+        }
+        Some(image)
+    }
+}
+
+/// `<CUT=X10-150-Y40-300>path` and `<CUT/X10-150/Y40-300>path` crop
+/// prefixes. Returns (left, top, right, bottom, path); right/bottom are
+/// exclusive pixel bounds as written.
+pub fn parse_cut(name: &str) -> Option<(i32, i32, i32, i32, String)> {
+    let rest = name.strip_prefix("<CUT")?;
+    let (spec, path) = rest.split_once('>')?;
+    if path.trim().is_empty() {
+        return None;
+    }
+    let spec = spec.trim_start_matches(['=', '/']);
+    let parse_range = |marker: char| -> Option<(i32, i32)> {
+        let at = spec.to_ascii_uppercase().find(marker)?;
+        let tail = &spec[at + 1..];
+        let (first, tail) = tail.split_once('-')?;
+        let second: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+        Some((first.trim().parse().ok()?, second.parse().ok()?))
+    };
+    let x_range = parse_range('X');
+    let y_range = parse_range('Y');
+    let (left, right) = x_range?;
+    let (top, bottom) = y_range?;
+    if right <= left || bottom <= top || left < 0 || top < 0 {
+        return None;
+    }
+    Some((left, top, right, bottom, path.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shape_names_parse_and_rasterise() {
+        assert_eq!(Shape::parse("<SQUARE>FRAME"), Some(Shape::Square { frame: true }));
+        assert_eq!(Shape::parse("<TRI-UP><FRAME>"),
+            Some(Shape::Triangle { direction: 8, frame: true }));
+        assert_eq!(Shape::parse("<LINE-3>"), Some(Shape::Line { thickness: 3 }));
+        assert_eq!(Shape::parse("<CIRCLE>"), Some(Shape::Circle { frame: false }));
+        let grad = Shape::parse("<GRADX-900-009>").unwrap();
+        let image = grad.rasterise(3, 1).unwrap();
+        assert_eq!(image.pixel(0, 0), [255, 0, 0, 255]);
+        assert_eq!(image.pixel(2, 0), [0, 0, 255, 255]);
+        assert_eq!(Shape::from_descriptor(&grad.descriptor()), Some(grad));
+        let frame = Shape::Square { frame: true }.rasterise(4, 4).unwrap();
+        assert_eq!(frame.pixel(0, 0)[3], 255);
+        assert_eq!(frame.pixel(1, 1)[3], 0);
+        let tri = Shape::Triangle { direction: 8, frame: false }.rasterise(5, 5).unwrap();
+        assert_eq!(tri.pixel(2, 0)[3], 255);
+        assert_eq!(tri.pixel(0, 0)[3], 0);
+        let line = Shape::Line { thickness: 1 }.rasterise(4, -4).unwrap();
+        assert_eq!(line.pixel(0, 3)[3], 255);
+        assert_eq!(line.pixel(3, 0)[3], 255);
+        assert!(Shape::parse("<LINE-0>").is_none());
+        assert!(Shape::parse("window.png").is_none());
+    }
+
+    #[test]
+    fn cut_prefix_parses_both_forms() {
+        assert_eq!(
+            parse_cut("<CUT=X10-150-Y40-300>Picture/a.jpg"),
+            Some((10, 40, 150, 300, "Picture/a.jpg".to_string())),
+        );
+        assert_eq!(
+            parse_cut("<CUT/X40-140/Y50-150>Picture/Face1.png"),
+            Some((40, 50, 140, 150, "Picture/Face1.png".to_string())),
+        );
+        assert!(parse_cut("<CUT=X10-5-Y40-300>a.png").is_none());
+    }
+
     #[test]
     fn effect_colour_combines_with_base_before_clamping_and_preserves_alpha() {
         let mut picture=PictureDraw::new(1,0,0);

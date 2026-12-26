@@ -27,6 +27,13 @@ pub fn resolve_dir(root: &Path, name: &str) -> Option<std::path::PathBuf> {
     path.is_dir().then_some(path)
 }
 
+/// The deployment's `Data` folder under whatever case it ships with.
+/// Falls back to the canonical spelling when absent, so error paths and
+/// write targets keep a stable name.
+pub fn data_dir(root: &Path) -> std::path::PathBuf {
+    resolve_dir(root, "Data").unwrap_or_else(|| root.join("Data"))
+}
+
 fn resolve(root: &Path, name: &str) -> Result<Option<std::path::PathBuf>, String> {
     let Some(path) = resolve_any(root, name)? else {
         return Ok(None);

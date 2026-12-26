@@ -1,18 +1,26 @@
 //! Picture effect 5/6 colour pulse, sub_9A45F0, sub_997E20, sub_9988E0.
 #[derive(Clone,Debug)]
-pub struct ColourPulse { packed: [i32;3], duration:i32, phase:i64, saw:bool }
+pub struct ColourPulse { packed: [i32;3], duration:i32, phase:i64, saw:bool, once:bool }
 impl ColourPulse {
  pub fn new(raw:[i32;3],duration:i32,saw:bool)->Self {
-  Self {packed:raw.map(|v|(v/2+100).clamp(0,200)),duration:duration.max(0),phase:0,saw}
+  Self {packed:raw.map(|v|(v/2+100).clamp(0,200)),duration:duration.max(0),phase:0,saw,once:false}
  }
+ /// One-shot flash: decays to neutral over `duration` and stays there.
+ pub fn flash(raw:[i32;3],duration:i32)->Self {
+  let mut pulse=Self::new(raw,duration.max(1),true);
+  pulse.once=true;
+  pulse
+ }
+ pub fn is_done(&self)->bool { self.once && self.phase>=i64::from(self.duration) }
  pub fn tick(&mut self) {
-  if self.duration>0 {
+  if self.duration>0 && !self.is_done() {
    let period=i64::from(self.duration)*if self.saw {1}else{2};
    self.phase=(self.phase+1)%period;
+   if self.once && self.phase==0 { self.phase=i64::from(self.duration); }
   }
  }
  pub fn offsets(&self)->[i32;3] {
-  if self.duration<=0 {return [0;3];}
+  if self.duration<=0 || self.is_done() {return [0;3];}
   let strength=if self.saw {i64::from(self.duration)-self.phase}else{(self.phase-i64::from(self.duration)).abs()};
   self.packed.map(|v| ((v-100) as f64*2.55*2.0*strength as f64/f64::from(self.duration)) as i32)
  }

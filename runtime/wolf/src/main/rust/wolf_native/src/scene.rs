@@ -363,6 +363,24 @@ pub fn draw_chara_chip_cols(
     opacity: i32,
     cols: u32,
 ) {
+    draw_chara_chip_tinted(frame, sheet, anchor_x, anchor_y, tile_size, row, col, opacity, cols, [0; 3])
+}
+
+/// Same, with a per-channel colour offset added before blending
+/// (effect 290 character flash/flicker).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_chara_chip_tinted(
+    frame: &mut Image,
+    sheet: &Image,
+    anchor_x: i32,
+    anchor_y: i32,
+    tile_size: u32,
+    row: u32,
+    col: u32,
+    opacity: i32,
+    cols: u32,
+    colour_offset: [i32; 3],
+) {
     let cols = cols.max(1);
     let rows = 4u32;
     let cell_w = (sheet.width / cols).max(1);
@@ -393,7 +411,13 @@ pub fn draw_chara_chip_cols(
                 continue;
             }
             let sx = src_x + col * cell_w / dst_w;
-            let src = sheet.pixel(sx, sy);
+            let raw = sheet.pixel(sx, sy);
+            let src = [
+                (raw[0] as i32 + colour_offset[0]).clamp(0, 255) as u8,
+                (raw[1] as i32 + colour_offset[1]).clamp(0, 255) as u8,
+                (raw[2] as i32 + colour_offset[2]).clamp(0, 255) as u8,
+                raw[3],
+            ];
             let a = src[3] as u32 * opacity / 255;
             if a == 0 {
                 continue;

@@ -629,6 +629,46 @@ class WolfGameEngineTest {
     }
 
     @Test
+    fun scrollAxisLocksHoldOneAxisAndResetReleasesBoth() {
+        // 40x40 tiles at 40px, 800x600 screen: hero at (600, 400) puts
+        // the follow camera at (220, 120), screen position (380, 280).
+        val engine = WolfGameEngine(
+            project(), map(width = 40, height = 40, layer0 = flatMapLayer(40, 40) { 0 }),
+            initialX = 15, initialY = 10,
+        )
+        assertEquals(380, engine.characterField(-2, 6))
+        assertEquals(280, engine.characterField(-2, 7))
+        engine.lockScrollX()
+        assertTrue(engine.isScrollLockedX())
+        assertFalse(engine.isScrollLockedY())
+        assertEquals(220 to 0, engine.cameraOffset())
+        // Moving right/down: X camera stays, Y camera follows.
+        assertTrue(engine.shiftCharacter(-2, 80, 80))
+        assertEquals(460, engine.characterField(-2, 6))
+        assertEquals(280, engine.characterField(-2, 7))
+        // Locking Y anchors it at the current follow camera (200).
+        engine.lockScrollY()
+        assertTrue(engine.shiftCharacter(-2, 80, 80))
+        assertEquals(540, engine.characterField(-2, 6))
+        assertEquals(360, engine.characterField(-2, 7))
+        // Unlock releases both axes back to hero-follow.
+        engine.unlockScroll()
+        assertFalse(engine.isScrollLocked())
+        assertEquals(380, engine.characterField(-2, 6))
+        assertEquals(280, engine.characterField(-2, 7))
+        // MoveScreen locks both, shifts and clamps to the map edge.
+        engine.scrollBy(10_000, -10_000)
+        assertTrue(engine.isScrollLockedX() && engine.isScrollLockedY())
+        assertEquals(800 to 0, engine.cameraOffset())
+        val snapshot = engine.placementSnapshot()
+        assertTrue(snapshot.scrollLockedX && snapshot.scrollLockedY)
+        engine.unlockScroll()
+        engine.restorePlacement(snapshot.copy(scrollLockedY = false))
+        assertTrue(engine.isScrollLockedX())
+        assertFalse(engine.isScrollLockedY())
+    }
+
+    @Test
     fun chipCommandsChangeWalkabilityAndRevertOnMapChange() {
         val open = passability()
         val blocked = passability("up", "down", "left", "right")
@@ -660,5 +700,191 @@ class WolfGameEngineTest {
         engine.replaceMap(map(layer0 = flatMapLayer { 0 }), tileX = 1, tileY = 1)
         assertTrue(engine.walkable(2, 1, WolfGameEngine.Direction.RIGHT))
         assertTrue(engine.chipState.overwritten.isEmpty())
+    }
+
+    @Test
+    fun routeInstantStepsUseCallbacksAndResolveVariablesAtExecution() {
+        val engine = followerEngine()
+        val variables = mutableMapOf(
+            2_000_001 to 7,
+            2_000_002 to 128,
+            2_000_003 to 1,
+        )
+        val sounds = mutableListOf<Int>()
+        engine.routeVariableReader = { raw -> variables[raw] ?: 0 }
+        engine.routeVariableWriter = { raw, value -> variables[raw] = value }
+        engine.routeGraphicResolver = { entry -> "graphic-$entry.png" }
+        engine.routeSoundPlayer = { entry -> sounds += entry }
+        engine.queueHeroRoute(
+            steps = listOf(
+                routeStep(44, 2_000_001),
+                routeStep(46, 3),
+                routeStep(28, 2_000_005, 2_000_003),
+                routeStep(45, 2_000_002),
+                routeStep(52),
+                routeStep(35),
+                routeStep(36),
+                routeStep(38),
+                routeStep(40),
+            ),
+            waitUntilDone = true,
+            skipImpossible = true,
+        )
+        variables[2_000_001] = 9
+        variables[2_000_002] = 64
+        variables[2_000_003] = 2
+        engine.advanceRouteAndEffects()
+
+        assertEquals("graphic-9.png", engine.heroGraphicFile)
+        assertEquals(listOf(3), sounds)
+        assertEquals(2, variables[2_000_005])
+        assertEquals(64, engine.characterField(-2, 18))
+        assertEquals(0, engine.heroPatternColumn)
+        assertFalse(engine.heroMoveAnimation)
+        assertTrue(engine.heroAboveHero)
+        assertTrue(engine.routesIdle())
+    }
+
+    @Test
+    fun routeWaitAndFrequencyPauseGateTileSteps() {
+        val engine = followerEngine()
+        engine.queueHeroRoute(
+            steps = listOf(
+                routeStep(47, 2),
+                routeStep(30, 6),
+                routeStep(2),
+                routeStep(2),
+            ),
+            waitUntilDone = true,
+            skipImpossible = true,
+            moveSpeedSetting = 8,
+        )
+        repeat(2) { engine.advanceRouteAndEffects() }
+        assertEquals(40.0, engine.playerPixelX, 0.001)
+        repeat(30) { engine.advanceRouteAndEffects() }
+        assertEquals(80.0, engine.playerPixelX, 0.001)
+        assertFalse(engine.routesIdle())
+        repeat(40) { engine.advanceRouteAndEffects() }
+        assertEquals(120.0, engine.playerPixelX, 0.001)
+        assertTrue(engine.routesIdle())
+    }
+
+    @Test
+    fun followerRouteDetachesThenCatchesUpWhenHeroMoves() {
+        val engine = followerEngine()
+        assertTrue(
+            engine.queueFollowerRoute(
+                index = 0,
+                steps = listOf(routeStep(2)),
+                skipImpossible = true,
+                moveSpeedSetting = 8,
+            ),
+        )
+        assertFalse(engine.routesIdle())
+        repeat(25) { engine.advanceRouteAndEffects() }
+        assertEquals(80.0, engine.followerStates(1)[0].pixelX, 0.001)
+        assertTrue(engine.routesIdle())
+
+        repeat(10) { engine.advanceRouteAndEffects() }
+        assertEquals(80.0, engine.followerStates(1)[0].pixelX, 0.001)
+
+        engine.setInput(setOf(WolfGameEngine.Direction.RIGHT), false)
+        repeat(120) { engine.tick() }
+        assertEquals(160.0, engine.playerPixelX, 0.001)
+        assertEquals(120.0, engine.followerStates(1)[0].pixelX, 0.001)
+    }
+
+    @Test
+    fun followerAnimationFrequencyCanFreezeIdleAnimation() {
+        val engine = followerEngine()
+        assertTrue(
+            engine.queueFollowerRoute(
+                index = 0,
+                steps = listOf(routeStep(32), routeStep(31, 0)),
+                skipImpossible = true,
+            ),
+        )
+        repeat(5) { engine.advanceRouteAndEffects() }
+        assertEquals(0L, engine.followerStates(1)[0].walkFrames)
+        assertTrue(engine.followerStates(1)[0].idleAnimation)
+        assertEquals(0, engine.followerStates(1)[0].animationFrequency)
+
+        assertTrue(
+            engine.queueFollowerRoute(
+                index = 0,
+                steps = listOf(routeStep(31, 2)),
+                skipImpossible = true,
+            ),
+        )
+        repeat(3) { engine.advanceRouteAndEffects() }
+        assertTrue(engine.followerStates(1)[0].walkFrames > 0)
+    }
+
+    @Test
+    fun approachWarpForwardAndTurnTowardStepsMoveActors() {
+        val npc = event(3, 3, 1, listOf(page(0, graphicFile = "npc.png")))
+        val engine = WolfGameEngine(
+            project(),
+            map(width = 10, height = 10, layer0 = flatMapLayer(10, 10) { 0 }, events = listOf(npc)),
+            initialX = 1,
+            initialY = 1,
+        )
+        assertTrue(engine.queueEventRoute(3, listOf(routeStep(26)), skipImpossible = true))
+        engine.advanceRouteAndEffects()
+        assertEquals(WolfGameEngine.Direction.LEFT, engine.eventStates().single().facing)
+
+        assertTrue(
+            engine.queueEventRoute(
+                3,
+                listOf(routeStep(54, 1, 1)),
+                skipImpossible = true,
+                moveSpeedSetting = 8,
+            ),
+        )
+        repeat(25) { engine.advanceRouteAndEffects() }
+        assertEquals(80.0, engine.eventStates().single().pixelX, 0.001)
+
+        assertTrue(
+            engine.queueEventRoute(3, listOf(routeStep(60, 3, 3)), skipImpossible = true),
+        )
+        engine.advanceRouteAndEffects()
+        assertEquals(120.0, engine.eventStates().single().pixelX, 0.001)
+        assertEquals(120.0, engine.eventStates().single().pixelY, 0.001)
+
+        engine.queueHeroRoute(
+            steps = listOf(routeStep(10), routeStep(22)),
+            waitUntilDone = true,
+            skipImpossible = true,
+            moveSpeedSetting = 8,
+        )
+        repeat(25) { engine.advanceRouteAndEffects() }
+        assertEquals(80.0, engine.playerPixelX, 0.001)
+    }
+
+    @Test
+    fun crossMapEventTeleportParksPlacementUntilMapLoads() {
+        val npc = event(3, 2, 1, listOf(page(0, graphicFile = "npc.png")))
+        val first = map(
+            width = 10,
+            height = 10,
+            layer0 = flatMapLayer(10, 10) { 0 },
+            events = listOf(npc),
+        )
+        val engine = WolfGameEngine(project(), first, initialX = 1, initialY = 1)
+        engine.currentMapKey = "first"
+        assertTrue(engine.teleportEventToMap(3, "second", 3, 2))
+        assertTrue(engine.eventStates().isEmpty())
+        assertEquals(40.0, engine.playerPixelX, 0.001)
+
+        val second = map(
+            width = 10,
+            height = 10,
+            layer0 = flatMapLayer(10, 10) { 0 },
+            events = listOf(npc),
+        )
+        engine.replaceMap(second, tileX = 1, tileY = 1, mapKey = "second")
+        val state = engine.eventStates().single()
+        assertEquals(120.0, state.pixelX, 0.001)
+        assertEquals(80.0, state.pixelY, 0.001)
     }
 }

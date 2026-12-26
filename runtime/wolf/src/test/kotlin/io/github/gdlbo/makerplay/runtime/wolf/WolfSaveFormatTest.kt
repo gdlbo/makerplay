@@ -80,6 +80,7 @@ class WolfSaveFormatTest {
             placement = WolfGameEngine.PlacementSnapshot(
                 heroPixelX = 123.5, heroPixelY = 64.25, heroOpacity = 90,
                 heroSlipThrough = true, scrollLocked = true,
+                scrollLockedX = true, scrollLockedY = false,
                 scrollPixelX = 32, scrollPixelY = 16,
                 events = listOf(
                     WolfGameEngine.EventPlacement(

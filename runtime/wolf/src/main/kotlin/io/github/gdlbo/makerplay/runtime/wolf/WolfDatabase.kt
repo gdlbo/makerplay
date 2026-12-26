@@ -795,7 +795,9 @@ class WolfDatabase private constructor(
             val projectPath = projectCandidates.firstOrNull { source.has(it) }
             val dat = runCatching { DataBaseDat.parse(source.read(datPath)) }.getOrNull() ?: return null
             val project = projectPath?.let {
-                runCatching { DataBaseProject.parse(source.read(it), v3 = dat.v3) }.getOrNull()
+                runCatching {
+                    DataBaseProject.parseWithSeed(source.read(it), dat.v3, dat.projectSeed)
+                }.getOrNull()
             }
             val types = ArrayList<TypeState>(dat.types.size)
             for (i in dat.types.indices) {

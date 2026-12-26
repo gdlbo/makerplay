@@ -17,7 +17,10 @@ cargo run --release -- <game-dir> --frames 900 --auto-ok-every 45
 `<game-dir>` is the folder with `Data/` (or `Data.wolf` / `Game.wolf`,
 which are extracted under `--out`), or a parent folder with the game
 one level down. The game folder is never written to; saves and fields
-go to `<out>/saves` unless `--save-root` says otherwise.
+go to `<out>/saves` unless `--save-root` says otherwise. Numbered and
+named saves snapshot the session there, the save/load selection opens
+in-game, and a shipped official `SaveDataNN.sav` loads partially when
+no snapshot exists for the slot.
 
 ## Options
 

@@ -21,7 +21,7 @@ when only `.wolf` files are present.
 | 2.x | Supported | Legacy DX3-DX6 and classic DX8 archives | Shift-JIS strings, database footers `0xC1` (2.10) and `0xC2` |
 | 3.x (before 3.5) | Supported | Classic, modern (3.31+) and ChaCha2 archives | UTF-8 strings, database footers `0xC3`/`0xC4` |
 | 3.5 | Supported | Classic, modern and ChaCha2 archives | LZ4-packed bodies are unpacked: databases (revision `0xC4`), `CommonEvent.dat` (revision `0xCC`/`0x93`), and `.mps` maps (revision `0x65` and up), including the extra per-command metadata |
-| Pro | Partial | Archive layer supported | Loose data goes through the same v2/v3 parsers, and `Game.dat` parsing tolerates the extra Pro fields before the string table. Pro archives (legacy, ChaCha2 and 3.x key-archive variants) are read when the key archive ships beside the data archives; files additionally protected inside a Pro archive are not unprotected, and `SysDataBaseBasic.dat` bodies are validated for framing only, not decoded |
+| Pro | Partial | Archive layer supported | Loose data goes through the same v2/v3 parsers, and `Game.dat` parsing tolerates the extra Pro fields before the string table. Pro archives (legacy, ChaCha2 and 3.x key-archive variants) are read when the key archive ships beside the data archives. BasicData files with Pro inner protection (the Pro 3.1, 3.3 and 3.5 generations) are unprotected before parsing, including the matching `.project` sidecar decoding where the generation carries a project seed. `SysDataBaseBasic.dat` bodies are decoded, but no runtime consumer uses them yet |
 
 Archive support covers the DxLib DXArchive families described below:
 legacy DX3-DX6, classic DX8, the "modern" 3.31/3.50 encryption, ChaCha2,
@@ -39,8 +39,10 @@ read; there is no way to recover such a key from the archives alone.
   media folders. Detection requires `CommonEvent.dat` or `MapTree.dat` next
   to `Game.dat`; `Game.exe` is optional and is never executed.
 - Files nested under an extra `Data/` level are also resolved. Archive
-  entries are matched case-insensitively; loose files are probed by exact
-  candidate paths, so a loose deployment with wrongly-cased names can miss
+  entries and loose files are both matched case-insensitively, component
+  by component, so a loose deployment with wrongly-cased folder or file
+  names (`data/basicdata/game.dat`) still resolves; an exact-case match
+  always wins
 - A game packed into a single EVB-style executable is expanded at import
   time (stored and aPLib-compressed entries); the extracted loose files are
   what gets imported.
@@ -82,6 +84,11 @@ Format layer (`core/wolfformat`, mirrored in Rust under
 - `Game.dat` project settings: title, serial, encryption key string,
   resolution, tile size, frame rate, hero graphic and move speed
 - `CommonEvent.dat`, including v3.5 records and run conditions
+- Pro inner protection on `Game.dat`, `CommonEvent.dat`, the databases
+  and `TileSetData.dat` (Pro 3.1, 3.3 and 3.5 generations), the older
+  v2 body-XOR loose-file encryption, and `.wolfx` encrypted media
+  (decrypted when the game registers a key, with the empty key as a
+  fallback)
 - `DataBase.dat` / `CDataBase.dat` / `SysDatabase.dat` databases and their
   `.project` sidecars, plus the generic record-archive layout used by
   `MapTree.dat` and `SysDatabase.dat`
@@ -97,13 +104,24 @@ Format layer (`core/wolfformat`, mirrored in Rust under
 Runtime (`runtime/wolf`):
 
 - Event interpreter, pictures, and screen effects; rendering goes through
-  SDL3/GLES
+  SDL3/GLES. Built-in shape pictures (`<SQUARE>`, `<TRI-UP>` and the other
+  triangle directions, `<CIRCLE>`, `<LINE>`/`<LINE-nn>`,
+  `<GRADX-...>`/`<GRADY-...>` gradients, `FRAME` outlines),
+  `<SCREENSHOT>`/`<MAP_SCREENSHOT>` captures and `<CUT=...>` crop
+  prefixes render in both compositors, as do the picture effects
+  (flash, colour correction, draw shift, shake, zoom, flicker, auto
+  zoom, pattern switch, clear-all) and character flash/flicker colour
 - Maps: all tile layers render (layer 1 star/triangle chips and layers
   above draw over sprites), autotiles animate, and passability is resolved
   across layers (upper layers, down-arrow deferral, counter and
   quarter-tile chips). NPCs move autonomously (custom route, random,
-  toward hero), opcode 201 routes target the hero or map events, and
-  solid NPCs block movement
+  toward hero), opcode 201 routes target the hero, party followers or map
+  events, and solid NPCs block movement. Route steps cover movement and
+  turning in eight directions, approach/away, forward/backward, jumps,
+  waits, speed, move/animation frequency, graphic, opacity, sound and
+  variable changes, animation/direction/slip-through/frontmost toggles,
+  half/full-tile steps, pattern changes and instant position warps.
+  Teleporting an event to another map parks it there until that map loads
 - BGM/SE playback loose or inside `.wolf` archives, including the sound
   command's resource form (per-channel stop, and the volume and frequency
   stored in the system database), decoded in the runtime: Ogg/Vorbis,
@@ -150,17 +168,41 @@ Runtime (`runtime/wolf`):
   transparency, following on/off, warp to hero and walk-animation sync),
   map chip settings/switching/overwriting for the current map, input ban
   and automatic input, return to title and game end. Auto-start and
-  parallel common events honour their run-condition operator
+  parallel common events honour their run-condition operator, including
+  conditions on the owning event's own CSelf slots; an auto-start event
+  fires once per activation and re-arms when its condition goes false
+- Common-event calls by ID (210), reserved for after the current event
+  (211), and by name (300, including names built from escape tags and
+  later duplicates winning): numeric and string arguments land in the
+  callee's CSelf slots, numeric defaults fill arguments the caller did
+  not supply, and the declared return slot is written back to the
+  caller's destination. A variable target can select a common event or
+  a current-map event, and relative calls resolve against the running
+  common event. Message, choice and string-assignment text expands
+  `\v[]`, `\cself[]` (including nested tags) and `\s[]` against the
+  running event's own banks
+- StopNonPic/ResumeNonPic (177/178) freeze every layer except pictures
+  numbered 0 and above, which keep moving and animating; the
+  move-during-event commands (230/231) allow or forbid autonomous
+  map-event movement while an event is being processed
 - MakerPlay's own saves in a `MakerPlaySaves/` folder inside the game root
   (so direct installs write into the original folder), including facing,
   party and the saved-members stash, chip overrides, banned inputs,
   shown pictures (a video picture is not restarted on load), screen
   tone, hero/scroll/event placement, database mutations and XY arrays,
   and the looping BGM/BGS tracks with their playback positions; the
-  in-game save/load command opens a slot selection. Shipped official
-  `Save/SaveDataNN.sav` files are loaded partially when no MakerPlay save
-  exists — map, position, variables and pictures come back, but not every
-  piece of state, so treat it as a starting point, not full compatibility
+  in-game save/load command opens a paged slot selection that also lists
+  shipped official saves. Official `SaveDataNN.sav` files (including the
+  `Data/Save/` and extensionless spellings some games ship) are loaded
+  partially when no MakerPlay save exists: every section that parses is
+  applied — map and hero/party/event placement, chip overwrites, normal
+  and string variables, variable-database rows, shown pictures and the
+  saved BGM track — and a section that fails does not block the rest.
+  Named save fields (`Save/System.sav` settings and unlock flags) read
+  and write single numeric and string variables without touching the
+  game's own files, and a shipped official file answers field reads
+  before MakerPlay has written its own record. Name-entry forms open a
+  text dialog on Android
 - A subset of the cheat module: teleport by map ID, set variables,
   no-clip, save/recall position
 
@@ -168,8 +210,8 @@ Runtime (`runtime/wolf`):
 
 - Archives protected by a key that is not a standard family key, the
   `Game.dat` encryption key, or derivable from a sibling Pro key archive
-  cannot be read; neither can files with separate Pro inner protection
-  stored inside an otherwise readable Pro archive
+  cannot be read. Pro inner protection is unprotected for the known
+  generations; a future generation would need its own decoding
 - Video pictures use platform codecs only: there is no bundled
   Theora/H.264/MPEG decoder. Picture blend modes/rotation do not apply
   to the video overlay, only
@@ -177,17 +219,32 @@ Runtime (`runtime/wolf`):
   speed/seek/volume controls are not wired up (their command encoding is
   not yet decoded)
 - WOLF 1.x games are not recognised
-- `SysDataBaseBasic.dat` record bodies are not decoded (no runtime consumer
-  needs them)
-- Pro-specific event commands are not implemented; parsing Pro data does
-  not mean Pro features work
-- Party-member (follower) move routes and teleporting an event to another
-  map are not implemented; some move-route steps (graphic/sound/variable
-  changes) are skipped because their step codes are not verified, and
-  move-frequency pauses are approximated. Common-event string arguments and
-  return values are not passed through, and the StopNonPic/ResumeNonPic and
-  move-during-event commands are accepted but have no effect yet
-- Official save loading is partial, as described above
+- `SysDataBaseBasic.dat` record bodies are decoded, but nothing in the
+  runtime consumes them yet
+- Pro-specific event commands (opcode 1000) are mostly not implemented:
+  setting a `.wolfx` decryption key works, and encrypted pictures
+  decrypt with it; screenshot, file copy/delete/folder creation,
+  restart, force-interrupt, vibration and processing-stop wait are
+  reported as unsupported because their subcommand encodings are not
+  confirmed. Parsing Pro data does not mean every Pro feature works
+- Some move-route step codes are inferred from shipped game data and the
+  editor's action groups rather than verified against the original
+  engine, so individual steps (notably pattern selection and the
+  approach/warp position forms) may differ in edge cases; unknown steps
+  are skipped, diagonal facing is drawn with the nearest cardinal row,
+  the square-hitbox toggle does not change the tile-based collision
+  model, and move-frequency pauses are approximated. A map event
+  selected through the variable form of 210/211 runs after the current
+  event finishes rather than nested inside it, and a reserved (211)
+  map-event call is queued the same way. The frozen StopNonPic base is
+  captured on the first composed frame after the command, so one frame
+  of movement can be included
+- Official save loading is partial, as described above: unmapped raw
+  fields (picture zoom/angle/colour, reserve/system variable banks,
+  event self variables, party flags, screen tone) are not restored, the
+  BGM track is the first audio path the save records, and newer save
+  layouts beyond the decoded version range are attempted section by
+  section rather than guaranteed
 - Screen tone and transition timing/parameter layouts are inferred, not
   verified against a real game: mask reveal order (dark first) and the
   procedural patterns used when a transition entry has no loadable image

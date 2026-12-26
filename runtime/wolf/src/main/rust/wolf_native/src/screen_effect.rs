@@ -349,6 +349,22 @@ impl ScreenEffects {
         self.tone != Tone::NEUTRAL || self.transition_frames_left > 0
     }
 
+    /// Restores a saved tone and drops any in-flight transition.
+    pub fn restore_tone(&mut self, tone: Tone) {
+        self.tone = tone;
+        self.tone_from = tone;
+        self.tone_to = tone;
+        self.tone_frames_left = 0;
+        self.tone_frames_total = 0;
+        self.flash_frames_left = 0;
+        self.snapshot = None;
+        self.mask = None;
+        self.prepared = false;
+        self.transition_frames_left = 0;
+        self.transition_frames_total = 0;
+        self.version += 1;
+    }
+
     /// Applies one 151/160/161/162 command. `capture` is the frame
     /// currently on screen, used only by 161; `mask` is the host's
     /// resolution of the 160 mask id, used only by 160. False for other

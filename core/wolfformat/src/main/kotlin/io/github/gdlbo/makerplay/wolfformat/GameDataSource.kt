@@ -23,6 +23,46 @@ interface GameDataSource : AutoCloseable {
     }
 }
 
+/**
+ * Case-insensitive resolution of loose deployment paths.
+ *
+ * Deployments are authored on Windows, where `Data/BasicData/Game.dat` and
+ * `data/basicdata/game.dat` are the same file; a case-sensitive filesystem
+ * must not split them. Each component matches exactly first, then by
+ * case-insensitive name, with ties broken by sorted name so the result is
+ * deterministic. Absolute paths, drive prefixes and `..` components never
+ * resolve.
+ */
+object LooseGamePaths {
+    fun resolve(root: File, relativePath: String): File? {
+        val normalized = relativePath.replace('\\', '/')
+        if (normalized.isEmpty() || normalized.contains(':') || normalized.contains('\u0000')) {
+            return null
+        }
+        var current = root
+        for (part in normalized.split('/')) {
+            if (part.isEmpty() || part == ".") continue
+            if (part == "..") return null
+            val direct = current.resolve(part)
+            if (direct.exists()) {
+                current = direct
+                continue
+            }
+            val entries = current.listFiles() ?: return null
+            val found = entries
+                .filter { it.name.equals(part, ignoreCase = true) }
+                .sortedBy { it.name }
+                .firstOrNull() ?: return null
+            current = found
+        }
+        return current.takeIf { it != root }
+    }
+
+    /** Resolves [relativePath], then the same path nested under `Data/`. */
+    fun resolveWithDataFallback(root: File, relativePath: String): File? =
+        resolve(root, relativePath) ?: resolve(root, "Data/$relativePath")
+}
+
 /** Plain-directory source; the layout used by unencrypted deployments. */
 class DirectoryGameDataSource(private val gameRoot: File) : GameDataSource {
     init {
@@ -32,19 +72,13 @@ class DirectoryGameDataSource(private val gameRoot: File) : GameDataSource {
     }
 
     private fun resolveWithinRoot(relativePath: String): File {
-        val candidates = listOf(
-            gameRoot.resolve(relativePath),
-            // Some layouts nest everything under Data/.
-            gameRoot.resolve("Data").resolve(relativePath),
-        )
-        for (candidate in candidates) {
-            val canonical = candidate.canonicalFile
-            if (!canonical.toPath().startsWith(gameRoot.canonicalFile.toPath())) {
-                throw WolfFormatException("Resolved path escapes game root: $relativePath")
-            }
-            if (canonical.exists()) return canonical
+        val resolved = LooseGamePaths.resolveWithDataFallback(gameRoot, relativePath)
+            ?: throw WolfFormatException("Missing game data file: $relativePath")
+        val canonical = resolved.canonicalFile
+        if (!canonical.toPath().startsWith(gameRoot.canonicalFile.toPath())) {
+            throw WolfFormatException("Resolved path escapes game root: $relativePath")
         }
-        throw WolfFormatException("Missing game data file: $relativePath")
+        return canonical
     }
 
     override fun read(relativePath: String): ByteArray {

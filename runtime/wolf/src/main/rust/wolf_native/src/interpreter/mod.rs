@@ -47,6 +47,12 @@ fn contains(list: &[i32], value: i32) -> bool {
     list.contains(&value)
 }
 
+/// String-variable reference. CSelf slots (1.6M) hold numbers and strings
+/// in the same range, so they do not decide the 221/222 form.
+fn is_string_ref(raw: i32) -> bool {
+    (3_000_000..=3_999_999).contains(&raw)
+}
+
 /// A blocking state the host must resolve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Blocking {
@@ -56,6 +62,8 @@ pub enum Blocking {
     Wait { remaining_ticks: i32, deadline_ms: u64 },
     KeyWait(EventCommand),
     MoveWait(EventCommand),
+    /// 122 name entry waiting for `submit_string_input`.
+    StringInput { max_length: i32, current: String, target_key: i32 },
 }
 
 /// Presentation and environment hooks. Every method has a default so a test host
@@ -92,6 +100,9 @@ pub trait Host {
     }
     fn on_write_save_number(&mut self, _name: &str, _field: i32, _value: i32) -> bool { false }
     fn on_read_save_number(&mut self, _name: &str, _field: i32) -> i32 { 0 }
+    /// Field form with a string-variable destination/value.
+    fn on_write_save_string(&mut self, _name: &str, _field: i32, _value: &str) -> bool { false }
+    fn on_read_save_string(&mut self, _name: &str, _field: i32) -> String { String::new() }
     fn on_save_file(&mut self, _name: &str) -> bool {
         false
     }
@@ -105,11 +116,15 @@ pub trait Host {
     /// Clears a one-shot key latch after a waiting InputKey accepts it.
     fn on_key_consumed(&mut self) {}
     /// 122 user-input form: text for the string variable, at most
-    /// `max_length` characters. Hosts without a keyboard keep the current
-    /// value, or a placeholder name when it is empty, so name-entry
-    /// scripts can proceed.
-    fn on_string_input(&mut self, _max_length: i32, current: &str) -> String {
-        if current.trim().is_empty() { "Hero".to_string() } else { current.to_string() }
+    /// `max_length` characters. `None` blocks the event until the host
+    /// calls `submit_string_input`. Hosts without a keyboard answer at
+    /// once with the current value, or a placeholder name when empty.
+    fn on_string_input(&mut self, _max_length: i32, current: &str) -> Option<String> {
+        Some(if current.trim().is_empty() {
+            "Hero".to_string()
+        } else {
+            current.to_string()
+        })
     }
     fn on_auto_input(&mut self, _command: &EventCommand) {}
     fn on_ban_input(&mut self, _banned: bool) {}
@@ -127,12 +142,26 @@ pub trait Host {
     fn on_move_finished(&mut self) -> bool {
         true
     }
+    /// 177/178: freeze or resume every layer except pictures numbered >= 0.
+    fn on_stop_non_picture(&mut self, _stopped: bool) {}
+    /// 230/231: allow or forbid autonomous map-event movement while an
+    /// event is being processed.
+    fn on_move_during_event(&mut self, _enabled: bool) {}
+    /// A map event selected through the variable form of 210/211. The host
+    /// owns current-map pages, so it decides whether the target can run.
+    fn on_call_map_event(&mut self, _event_id: i32, _reserve: bool) -> bool {
+        false
+    }
     fn on_database(&mut self, _command: &EventCommand) {}
     fn on_party(&mut self, _command: &EventCommand) {}
     fn on_map_effect(&mut self, _command: &EventCommand) {}
     fn on_scroll(&mut self, _command: &EventCommand) {}
     fn on_effect(&mut self, _command: &EventCommand) {}
     fn on_chip_change(&mut self, _command: &EventCommand) {}
+    /// 1000 ProFeature; params[0] selects the function. Subcommand 7
+    /// (set a `.wolfx` decryption key) is also recorded by the
+    /// interpreter itself in `wolfx_keys`.
+    fn on_pro_feature(&mut self, _command: &EventCommand) {}
     fn on_return_to_title(&mut self) {}
     fn on_end_game(&mut self) {}
     /// Cursor position in virtual pixel space, or `None` when no pointer exists.
@@ -180,8 +209,36 @@ struct Frame {
     /// Map-event pages and extracted case bodies: BreakEvent ends the whole run.
     /// Called common events break back to their caller instead.
     root: bool,
+    common_event_id: Option<i32>,
     saved_self: Option<HashMap<i32, i32>>,
     saved_self_strings: Option<HashMap<i32, String>>,
+    return_destination: Option<i32>,
+    return_self_index: i32,
+}
+
+impl Frame {
+    fn new(commands: Vec<EventCommand>, root: bool, common_event_id: Option<i32>) -> Self {
+        Self {
+            commands,
+            pc: 0,
+            root,
+            common_event_id,
+            saved_self: None,
+            saved_self_strings: None,
+            return_destination: None,
+            return_self_index: -1,
+        }
+    }
+}
+
+/// A 211 reservation waiting for the foreground event slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReservedCommonEvent {
+    pub id: i32,
+    pub self_variables: HashMap<i32, i32>,
+    pub self_strings: HashMap<i32, String>,
+    pub return_destination: Option<i32>,
+    pub return_self_index: i32,
 }
 
 /// Active loop: where to jump back to and how many iterations remain.
@@ -194,6 +251,23 @@ struct LoopMarker {
     remaining: Option<i32>,
     /// Loop2 condition params, re-evaluated at the 498 marker.
     condition_params: Option<Vec<i32>>,
+}
+
+enum CommonEventTarget {
+    Common(i32),
+    MapEvent(i32),
+}
+
+enum ReturnValue {
+    Number(i32, i32),
+    String(i32, String),
+}
+
+struct CommonEventCall {
+    numeric_args: Vec<i32>,
+    string_args: Vec<String>,
+    return_destination: Option<i32>,
+    return_self_index: i32,
 }
 
 /// The event interpreter.
@@ -229,6 +303,10 @@ pub struct Interpreter {
     /// Database banks and XY arrays. Absent until the engine loads them, in
     /// which case database commands are reported to the host instead.
     database: Option<database::Database>,
+    /// `.wolfx` decryption keys set by ProFeature subcommand 7.
+    pub wolfx_keys: crate::wolfformat::wolfx::WolfxKeys,
+    reserved_common_events: std::collections::VecDeque<ReservedCommonEvent>,
+    parallel_context: bool,
 }
 
 impl Interpreter {
@@ -258,6 +336,9 @@ impl Interpreter {
             pending_choice_cancel_choice: -1,
             pending_choice_extra: 0,
             database: None,
+            wolfx_keys: Default::default(),
+            reserved_common_events: std::collections::VecDeque::new(),
+            parallel_context: false,
         }
     }
 
@@ -272,12 +353,8 @@ impl Interpreter {
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let common = crate::wolfformat::common_event::CommonEventDat::parse(&bytes)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        let by_id = common.events.iter().map(|event| (event.id, event.commands.clone())).collect();
-        let by_name = common.events.iter().map(|event| (event.title.clone(), event.commands.clone())).collect();
         self.set_database(database);
-        self.set_common_events(by_id);
-        self.set_common_events_by_name(by_name);
-        self.common_event_definitions = common.events;
+        self.set_common_event_definitions(common.events);
         Ok(())
     }
 
@@ -293,12 +370,53 @@ impl Interpreter {
         self.database.as_ref()
     }
 
+    pub fn database_mut(&mut self) -> Option<&mut database::Database> {
+        self.database.as_mut()
+    }
+
     pub fn set_common_events(&mut self, by_id: HashMap<i32, Vec<EventCommand>>) {
         self.common_events = by_id;
     }
 
     pub fn set_common_events_by_name(&mut self, by_name: HashMap<String, Vec<EventCommand>>) {
         self.common_events_by_name = by_name;
+    }
+
+    pub fn set_common_event_definitions(
+        &mut self,
+        definitions: Vec<crate::wolfformat::common_event::CommonEvent>,
+    ) {
+        self.common_events.clear();
+        self.common_events_by_name.clear();
+        for event in &definitions {
+            self.common_events.insert(event.id, event.commands.clone());
+            if !event.title.is_empty() {
+                // Duplicate names resolve to the later definition.
+                self.common_events_by_name
+                    .insert(event.title.clone(), event.commands.clone());
+            }
+        }
+        self.common_event_definitions = definitions;
+    }
+
+    pub fn set_parallel_context(&mut self, parallel: bool) {
+        self.parallel_context = parallel;
+    }
+
+    pub fn is_parallel_context(&self) -> bool {
+        self.parallel_context
+    }
+
+    pub fn take_reserved_common_events(&mut self) -> Vec<ReservedCommonEvent> {
+        self.reserved_common_events.drain(..).collect()
+    }
+
+    pub fn has_reserved_common_events(&self) -> bool {
+        !self.reserved_common_events.is_empty()
+    }
+
+    pub fn current_common_event_id(&self) -> Option<i32> {
+        self.frames.iter().rev().find_map(|frame| frame.common_event_id)
     }
 
     /// Creates an independent common-event stack with the same callable events.
@@ -308,6 +426,8 @@ impl Interpreter {
         runner.random_state = self.random_state;
         runner.common_events = self.common_events.clone();
         runner.common_events_by_name = self.common_events_by_name.clone();
+        runner.common_event_definitions = self.common_event_definitions.clone();
+        runner.parallel_context = true;
         runner
     }
 
@@ -321,8 +441,10 @@ impl Interpreter {
         runner.variables.extend(std::mem::take(&mut self.variables));
         runner.strings.extend(std::mem::take(&mut self.strings));
         std::mem::swap(&mut self.database, &mut runner.database);
+        std::mem::swap(&mut self.wolfx_keys, &mut runner.wolfx_keys);
         runner.tick(host, budget);
         std::mem::swap(&mut self.database, &mut runner.database);
+        std::mem::swap(&mut self.wolfx_keys, &mut runner.wolfx_keys);
         let child_self = runner.snapshot_self_vars();
         let child_strings = runner.snapshot_self_strings();
         runner.clear_self_vars();
@@ -342,14 +464,47 @@ impl Interpreter {
         self.blocking = None;
         self.finished = commands.is_empty();
         if !commands.is_empty() {
-            self.frames.push(Frame {
-                commands,
-                pc: 0,
-                root: true,
-                saved_self: None,
-                saved_self_strings: None,
-            });
+            self.frames.push(Frame::new(commands, true, None));
         }
+    }
+
+    pub fn start_common_event(&mut self, id: i32) -> bool {
+        let Some(body) = self.common_events.get(&id).cloned() else {
+            return false;
+        };
+        self.start_common_event_commands(id, body);
+        true
+    }
+
+    pub fn start_common_event_commands(&mut self, id: i32, body: Vec<EventCommand>) {
+        self.frames.clear();
+        self.loops.clear();
+        self.blocking = None;
+        self.finished = body.is_empty() && self.reserved_common_events.is_empty();
+        if !body.is_empty() {
+            self.frames.push(Frame::new(body, true, Some(id)));
+        }
+    }
+
+    pub fn start_reserved_common_event(&mut self, reserved: ReservedCommonEvent) -> bool {
+        let Some(body) = self.common_events.get(&reserved.id).cloned() else {
+            return false;
+        };
+        self.clear_self_vars();
+        self.clear_self_strings();
+        self.variables.extend(reserved.self_variables);
+        self.strings.extend(reserved.self_strings);
+        self.frames.clear();
+        self.loops.clear();
+        self.blocking = None;
+        self.finished = body.is_empty() && self.reserved_common_events.is_empty();
+        if !body.is_empty() {
+            let mut frame = Frame::new(body, true, Some(reserved.id));
+            frame.return_destination = reserved.return_destination;
+            frame.return_self_index = reserved.return_self_index;
+            self.frames.push(frame);
+        }
+        true
     }
 
     /// Advances one logical frame: runs commands until a blocking state is
@@ -357,7 +512,9 @@ impl Interpreter {
     pub fn tick(&mut self, host: &mut dyn Host, max_commands: usize) {
         self.command_budget = max_commands.max(1);
         if self.finished {
-            return;
+            if self.parallel_context || !self.start_next_reserved_common_event() {
+                return;
+            }
         }
         if let Some(current) = self.blocking.clone() {
             match current {
@@ -405,7 +562,9 @@ impl Interpreter {
                         return;
                     }
                 }
-                Blocking::Message(_) | Blocking::Choices(_) => return,
+                Blocking::Message(_)
+                | Blocking::Choices(_)
+                | Blocking::StringInput { .. } => return,
             }
         }
         if self.blocking.is_some() {
@@ -417,6 +576,24 @@ impl Interpreter {
     /// Convenience wrapper using the default per-tick budget.
     pub fn tick_default(&mut self, host: &mut dyn Host) {
         self.tick(host, MAX_COMMANDS_PER_TICK);
+    }
+
+    /// Answers a blocked 122 name-entry form and resumes the event.
+    pub fn submit_string_input(&mut self, value: &str) {
+        let Some(Blocking::StringInput {
+            max_length,
+            target_key,
+            ..
+        }) = self.blocking.take()
+        else {
+            return;
+        };
+        let value = if max_length > 0 {
+            value.chars().take(max_length as usize).collect()
+        } else {
+            value.to_string()
+        };
+        self.strings.insert(target_key, value);
     }
 
     /// Dismisses the current message window.
@@ -443,7 +620,41 @@ impl Interpreter {
         self.frames.clear();
         self.loops.clear();
         self.blocking = None;
+        self.reserved_common_events.clear();
         self.finished = true;
+    }
+
+    fn start_next_reserved_common_event(&mut self) -> bool {
+        let Some(reserved) = self.reserved_common_events.pop_front() else {
+            return false;
+        };
+        let Some(body) = self.common_events.get(&reserved.id).cloned() else {
+            return self.start_next_reserved_common_event();
+        };
+        self.clear_self_vars();
+        self.clear_self_strings();
+        self.variables.extend(reserved.self_variables);
+        self.strings.extend(reserved.self_strings);
+        self.frames.clear();
+        self.loops.clear();
+        self.blocking = None;
+        self.finished = body.is_empty();
+        if !body.is_empty() {
+            let mut frame = Frame::new(body, true, Some(reserved.id));
+            frame.return_destination = reserved.return_destination;
+            frame.return_self_index = reserved.return_self_index;
+            self.frames.push(frame);
+        }
+        true
+    }
+
+    fn finish_current_run(&mut self) {
+        self.frames.clear();
+        self.loops.clear();
+        self.blocking = None;
+        if self.parallel_context || !self.start_next_reserved_common_event() {
+            self.finished = true;
+        }
     }
 
     /// Inclusive random in either order; identical LCG to Kotlin.
@@ -560,13 +771,8 @@ impl Interpreter {
 
     fn push_choice_body(&mut self, body: Vec<EventCommand>, resumed_from_pc: i32) {
         if !body.is_empty() {
-            self.frames.push(Frame {
-                commands: body,
-                pc: 0,
-                root: false,
-                saved_self: None,
-                saved_self_strings: None,
-            });
+            let common_event_id = self.current_common_event_id();
+            self.frames.push(Frame::new(body, false, common_event_id));
         } else if resumed_from_pc >= 0 {
             if let Some(frame) = self.frames.last_mut() {
                 frame.pc = resumed_from_pc as usize;
@@ -598,8 +804,11 @@ impl Interpreter {
         let mut executed = 0usize;
         while !self.finished && self.blocking.is_none() {
             if self.frames.is_empty() {
-                self.finished = true;
-                return;
+                if self.parallel_context || !self.start_next_reserved_common_event() {
+                    self.finished = true;
+                    return;
+                }
+                continue;
             }
             let frame_index = self.frames.len() - 1;
             let next = {
@@ -687,7 +896,8 @@ impl Interpreter {
                 self.stop_run();
             }
             176 => self.begin_loop2(command),
-            177 | 178 => {} // StopNonPic / ResumeNonPic
+            177 => host.on_stop_non_picture(true),
+            178 => host.on_stop_non_picture(false),
             179 => {
                 let count = self.loop_count(command);
                 self.begin_loop(command, Some(count))
@@ -698,27 +908,20 @@ impl Interpreter {
                 if let Some(target) = resolved.params.first_mut() {
                     if is_variable_ref(*target) { *target = self.var_value(*target); }
                 }
-                if let Some(route) = resolved.route.as_mut() {
-                    for step in &mut route.steps {
-                        if step.step_type == 45 {
-                            if let Some(value) = step.args_u4.first_mut() {
-                                if is_variable_ref(*value) { *value = self.var_value(*value); }
-                            }
-                        }
-                    }
-                }
                 host.on_move(&resolved);
             }
             202 => self.blocking = Some(Blocking::MoveWait(command.clone())),
             212 => {} // label marker, resolved by 213 scans
             213 => self.jump_to_label(command),
-            210 | 211 => self.call_common_event_by_id(command),
+            210 => self.call_common_event_by_id(host, command, false),
+            211 => self.call_common_event_by_id(host, command, true),
             220 => {
                 host.on_save_load();
             }
             221 => self.load_or_probe(host, command),
             222 => self.save_or_marker(host, command),
-            230 | 231 => {} // move-during-event flag: engine-level default
+            230 => host.on_move_during_event(true),
+            231 => host.on_move_during_event(false),
             240 | 241 | 242 => host.on_chip_change(command),
             250 | 251 | 252 | 255 | 256 | 257 => {
                 // With a database loaded these execute here; without one they go
@@ -753,7 +956,7 @@ impl Interpreter {
                 let resolved = self.resolve_command_refs(command);
                 host.on_effect(&resolved)
             }
-            300 => self.call_common_event_by_name(command),
+            300 => self.call_common_event_by_name(host, command),
             401 | 402 => {
                 let enter = if self.last_branch_was_choice {
                     command.params.first().copied().unwrap_or(-1) == self.last_choice_index
@@ -777,16 +980,32 @@ impl Interpreter {
             }
             498 => self.loop_end(),
             499 => {}   // branch end: natural flow
-            1000 => {}  // ProFeature
+            1000 => {
+                // ProFeature: only subcommand 7 (set a `.wolfx`
+                // decryption key, strings[0] path/folder, strings[1]
+                // key) has a confirmed encoding; the rest go to the
+                // host, which reports what it cannot do.
+                if command.params.first() == Some(&7) {
+                    let path = command.strings.first().cloned().unwrap_or_default();
+                    let key = command.strings.get(1).cloned().unwrap_or_default();
+                    self.wolfx_keys.set(&path, &key);
+                }
+                host.on_pro_feature(command);
+            }
             _ => host.on_unhandled(command),
         }
     }
 
     // --- messages, choices, input -------------------------------------------
 
+    fn expand_text(&mut self, host: &mut dyn Host, text: &str) -> String {
+        let local = interpolate(text, &self.variables, &self.strings);
+        host.expand_text(&local)
+    }
+
     fn show_message(&mut self, host: &mut dyn Host, command: &EventCommand) {
         let joined = command.strings.join("\n");
-        let expanded = host.expand_text(&joined);
+        let expanded = self.expand_text(host, &joined);
         let text = if expanded.trim().is_empty() {
             "…".to_string()
         } else {
@@ -819,7 +1038,7 @@ impl Interpreter {
         let mut options: Vec<String> = Vec::new();
         let mut positions: Vec<i32> = Vec::new();
         for (index, text) in raw.iter().enumerate() {
-            let expanded = host.expand_text(text);
+            let expanded = self.expand_text(host, text);
             if !expanded.trim().is_empty() {
                 options.push(expanded);
                 positions.push(index as i32);
@@ -1071,15 +1290,25 @@ impl Interpreter {
         if options & 0x0F == 3 && command.strings.iter().all(|s| s.is_empty()) {
             let max_length = command.params.get(2).copied().unwrap_or(0);
             let current = self.strings.get(&target).cloned().unwrap_or_default();
-            let mut value = host.on_string_input(max_length, &current);
-            if max_length > 0 {
-                value = value.chars().take(max_length as usize).collect();
+            match host.on_string_input(max_length, &current) {
+                Some(mut value) => {
+                    if max_length > 0 {
+                        value = value.chars().take(max_length as usize).collect();
+                    }
+                    self.strings.insert(target, value);
+                }
+                None => {
+                    self.blocking = Some(Blocking::StringInput {
+                        max_length,
+                        current,
+                        target_key: target,
+                    });
+                }
             }
-            self.strings.insert(target, value);
             return;
         }
         let raw = command.strings.first().cloned().unwrap_or_default();
-        let expanded = host.expand_text(&raw);
+        let expanded = self.expand_text(host, &raw);
         if let Some(rest) = expanded.strip_prefix("<<GET_FILE_EXIST>>") {
             let file = rest.trim();
             let value = if host.on_file_exists(file) { "1" } else { "0" };
@@ -1161,13 +1390,8 @@ impl Interpreter {
                 // Case bodies are nested frames; root=true would make 172
                 // BreakEvent wipe the whole interpreter.
                 if !body.is_empty() {
-                    self.frames.push(Frame {
-                        commands: body,
-                        pc: 0,
-                        root: false,
-                        saved_self: None,
-                        saved_self_strings: None,
-                    });
+                    let common_event_id = self.current_common_event_id();
+                    self.frames.push(Frame::new(body, false, common_event_id));
                 }
                 return;
             }
@@ -1231,13 +1455,8 @@ impl Interpreter {
                     frame.pc = resume;
                 }
                 if !body.is_empty() {
-                    self.frames.push(Frame {
-                        commands: body,
-                        pc: 0,
-                        root: false,
-                        saved_self: None,
-                        saved_self_strings: None,
-                    });
+                    let common_event_id = self.current_common_event_id();
+                    self.frames.push(Frame::new(body, false, common_event_id));
                 }
                 return;
             }
@@ -1381,13 +1600,21 @@ impl Interpreter {
     fn break_event(&mut self, command_type: i32) {
         let Some(frame) = self.frames.last() else { return };
         if frame.root || command_type == 173 {
-            self.frames.clear();
-            self.loops.clear();
-            self.finished = true;
+            // A called common event below a case sub-frame still owes its
+            // caller a return value when 173 ends the whole expansion.
+            while self.frames.len() > 1 {
+                self.pop_frame();
+            }
+            if let Some(frame) = self.frames.last() {
+                if frame.return_destination.is_some() {
+                    self.pop_frame();
+                }
+            }
+            self.finish_current_run();
         } else {
             self.pop_frame();
             if self.frames.is_empty() {
-                self.finished = true;
+                self.finish_current_run();
             }
         }
     }
@@ -1496,67 +1723,196 @@ impl Interpreter {
 
     // --- common events ------------------------------------------------------
 
-    fn call_common_event_by_id(&mut self, command: &EventCommand) {
+    fn call_common_event_by_id(&mut self, host: &mut dyn Host, command: &EventCommand, reserve: bool) {
         let Some(raw_id) = command.params.first().copied() else {
             return;
         };
-        // v3.5 namespaced indexed CE references: 600100 -> id 100 and
-        // 500005 -> id 5 (init/party CE calls).
-        let id = match raw_id {
-            600_000..=699_999 => raw_id - 600_000,
-            500_000..=599_999 => raw_id - 500_000,
-            _ => raw_id,
-        };
-        let Some(body) = self.common_events.get(&id).cloned() else {
+        let Some(target) = self.resolve_common_event_target(raw_id) else {
             return;
         };
-        let args = self.numeric_call_args(&command.params, 1);
-        self.push_common_event_frame(body, &args);
+        match target {
+            CommonEventTarget::Common(id) => {
+                if reserve {
+                    self.reserve_common_event(id, command);
+                } else {
+                    self.call_common_event(id, command);
+                }
+            }
+            CommonEventTarget::MapEvent(id) => {
+                host.on_call_map_event(id, reserve);
+            }
+        }
     }
 
-    fn call_common_event_by_name(&mut self, command: &EventCommand) {
-        let Some(name) = command.strings.first().cloned() else {
+    fn resolve_common_event_target(&mut self, raw: i32) -> Option<CommonEventTarget> {
+        if raw >= 1_000_000 {
+            let value = self.var_value(raw);
+            return Some(if value >= 500_000 {
+                CommonEventTarget::Common(value - 500_000)
+            } else {
+                CommonEventTarget::MapEvent(value)
+            });
+        }
+        if (500_000..600_000).contains(&raw) {
+            return Some(CommonEventTarget::Common(raw - 500_000));
+        }
+        if (600_050..=600_150).contains(&raw) {
+            if let Some(current) = self.current_common_event_id() {
+                return Some(CommonEventTarget::Common(current + raw - 600_100));
+            }
+            // Fixtures without a current common event historically used
+            // 600015 as an absolute reference to event 15.
+            return Some(CommonEventTarget::Common(raw - 600_000));
+        }
+        if (600_000..700_000).contains(&raw) {
+            return Some(CommonEventTarget::Common(raw - 600_000));
+        }
+        Some(CommonEventTarget::Common(raw))
+    }
+
+    fn reserve_common_event(&mut self, id: i32, command: &EventCommand) {
+        if !self.common_events.contains_key(&id) {
+            return;
+        }
+        let definition = self
+            .common_event_definitions
+            .iter()
+            .rev()
+            .find(|event| event.id == id)
+            .cloned();
+        let call = self.decode_common_event_call(command, definition.as_ref());
+        let mut self_variables = self.snapshot_self_vars();
+        let mut self_strings = self.snapshot_self_strings();
+        for (i, value) in call.numeric_args.iter().enumerate() {
+            self_variables.insert(decode_variable_ref(1_600_000 + i as i32), *value);
+        }
+        for (i, value) in call.string_args.iter().enumerate() {
+            self_strings.insert(decode_string_ref(1_600_005 + i as i32), value.clone());
+        }
+        self.reserved_common_events.push_back(ReservedCommonEvent {
+            id,
+            self_variables,
+            self_strings,
+            return_destination: call.return_destination,
+            return_self_index: call.return_self_index,
+        });
+    }
+
+    fn call_common_event_by_name(&mut self, _host: &mut dyn Host, command: &EventCommand) {
+        let Some(raw_name) = command.strings.first().cloned() else {
             return;
         };
+        let name = interpolate(&raw_name, &self.variables, &self.strings);
+        let definition_id = self
+            .common_event_definitions
+            .iter()
+            .rev()
+            .find(|event| event.title == name)
+            .map(|event| event.id);
+        if let Some(id) = definition_id {
+            self.call_common_event(id, command);
+            return;
+        }
         let Some(body) = self.common_events_by_name.get(&name).cloned() else {
             return;
         };
-        // 300: [flags, argCount, arg0..] — wolfrpg-map-parser number_arguments.
-        let args = self.numeric_call_args(&command.params, 1);
-        // Optional return variable sits immediately after the numeric args.
-        // Title scripts test it after New Game; clear so a stale menu value
-        // cannot force an immediate return-to-title.
-        let return_ref = command.params.get(2 + args.len()).copied();
-        if let Some(r) = return_ref {
-            if is_variable_ref(r) {
-                self.variables.insert(decode_variable_ref(r), 0);
+        let call = self.decode_common_event_call(command, None);
+        self.push_common_event_frame(None, body, call);
+    }
+
+    fn call_common_event(&mut self, id: i32, command: &EventCommand) {
+        let Some(body) = self.common_events.get(&id).cloned() else {
+            return;
+        };
+        let definition = self
+            .common_event_definitions
+            .iter()
+            .rev()
+            .find(|event| event.id == id)
+            .cloned();
+        let call = self.decode_common_event_call(command, definition.as_ref());
+        self.push_common_event_frame(Some(id), body, call);
+    }
+
+    fn decode_common_event_call(
+        &mut self,
+        command: &EventCommand,
+        definition: Option<&crate::wolfformat::common_event::CommonEvent>,
+    ) -> CommonEventCall {
+        let word = command.params.get(1).copied().unwrap_or(0);
+        let numeric_count = (word & 0x0F).clamp(0, 5) as usize;
+        let string_count = ((word >> 4) & 0x0F).clamp(0, 5) as usize;
+        let mut cursor = 2usize;
+        let mut numeric_args = Vec::new();
+        for _ in 0..numeric_count {
+            let Some(raw) = command.params.get(cursor).copied() else { break };
+            cursor += 1;
+            numeric_args.push(self.operand_value(raw));
+        }
+        if let Some(definition) = definition {
+            let wanted = definition.number_arg_count.clamp(0, 5) as usize;
+            while numeric_args.len() < wanted {
+                let index = numeric_args.len();
+                numeric_args.push(
+                    definition
+                        .numeric_arg_defaults
+                        .get(index)
+                        .copied()
+                        .unwrap_or(0),
+                );
             }
         }
-        self.push_common_event_frame(body, &args);
-    }
-
-    fn numeric_call_args(&mut self, params: &[i32], arg_count_index: usize) -> Vec<i32> {
-        // wolfrpg-map-parser ArgumentCount: low nibble = number args, high =
-        // string args. Some dumps pack extra option bits into the same word.
-        let Some(raw) = params.get(arg_count_index).copied() else {
-            return Vec::new();
+        let mut string_args = Vec::new();
+        for index in 0..string_count {
+            let Some(raw) = command.params.get(cursor).copied() else { break };
+            cursor += 1;
+            string_args.push(self.string_call_arg(command, raw, index));
+        }
+        let return_self_index = definition.map_or(-1, |event| event.return_self_index);
+        let has_return_destination = word & 0x0100_0000 != 0
+            || (return_self_index >= 0 && cursor < command.params.len())
+            || (definition.is_none() && cursor < command.params.len());
+        let return_destination = if has_return_destination {
+            command.params.get(cursor).copied()
+        } else {
+            None
         };
-        let count = (raw & 0x0F).max(0) as usize;
-        if count == 0 {
-            return Vec::new();
+        CommonEventCall {
+            numeric_args,
+            string_args,
+            return_destination,
+            return_self_index,
         }
-        let start = arg_count_index + 1;
-        if start >= params.len() {
-            return Vec::new();
-        }
-        let n = count.min(params.len() - start);
-        (0..n).map(|i| self.operand_value(params[start + i])).collect()
     }
 
-    /// Common-event CSelf (1.6M) vars are per-event in the editor runtime:
-    /// snapshot the caller bank, clear for the callee, apply call args into
-    /// CSelf0..N, and restore the caller bank on pop.
-    fn push_common_event_frame(&mut self, body: Vec<EventCommand>, args: &[i32]) {
+    fn string_call_arg(&mut self, command: &EventCommand, raw: i32, index: usize) -> String {
+        if raw >= 1_000_000 {
+            if let Some(value) = self.strings.get(&decode_string_ref(raw)) {
+                return value.clone();
+            }
+            if let Some(value) = self.strings.get(&decode_variable_ref(raw)) {
+                return value.clone();
+            }
+            if let Some(value) = self.strings.get(&raw) {
+                return value.clone();
+            }
+            return String::new();
+        }
+        // A literal string argument, when present, follows the event name
+        // in a 300 command. Reference arguments are the form real games use.
+        command
+            .strings
+            .get(index + 1)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn push_common_event_frame(
+        &mut self,
+        id: Option<i32>,
+        body: Vec<EventCommand>,
+        call: CommonEventCall,
+    ) {
         if self.frames.len() >= MAX_FRAMES {
             return;
         }
@@ -1564,17 +1920,20 @@ impl Interpreter {
         let saved_strings = self.snapshot_self_strings();
         self.clear_self_vars();
         self.clear_self_strings();
-        for (i, value) in args.iter().enumerate() {
-            let key = decode_variable_ref(1_600_000 + i as i32);
-            self.variables.insert(key, *value);
+        for (i, value) in call.numeric_args.iter().enumerate() {
+            self.variables
+                .insert(decode_variable_ref(1_600_000 + i as i32), *value);
         }
-        self.frames.push(Frame {
-            commands: body,
-            pc: 0,
-            root: false,
-            saved_self: Some(saved),
-            saved_self_strings: Some(saved_strings),
-        });
+        for (i, value) in call.string_args.iter().enumerate() {
+            self.strings
+                .insert(decode_string_ref(1_600_005 + i as i32), value.clone());
+        }
+        let mut frame = Frame::new(body, false, id);
+        frame.saved_self = Some(saved);
+        frame.saved_self_strings = Some(saved_strings);
+        frame.return_destination = call.return_destination;
+        frame.return_self_index = call.return_self_index;
+        self.frames.push(frame);
     }
 
     fn pop_frame(&mut self) {
@@ -1583,6 +1942,23 @@ impl Interpreter {
         };
         let popped_index = self.frames.len();
         self.loops.retain(|m| m.frame_index < popped_index);
+        let return_value = frame.return_destination.map(|destination| {
+            if (5..=9).contains(&frame.return_self_index) {
+                let key = decode_string_ref(1_600_000 + frame.return_self_index);
+                ReturnValue::String(
+                    destination,
+                    self.strings.get(&key).cloned().unwrap_or_default(),
+                )
+            } else if frame.return_self_index >= 0 {
+                let key = decode_variable_ref(1_600_000 + frame.return_self_index);
+                ReturnValue::Number(
+                    destination,
+                    self.variables.get(&key).copied().unwrap_or(0),
+                )
+            } else {
+                ReturnValue::Number(destination, 0)
+            }
+        });
         if let Some(saved) = frame.saved_self {
             self.clear_self_vars();
             self.variables.extend(saved);
@@ -1590,6 +1966,23 @@ impl Interpreter {
         if let Some(saved) = frame.saved_self_strings {
             self.clear_self_strings();
             self.strings.extend(saved);
+        }
+        match return_value {
+            Some(ReturnValue::Number(destination, value)) => {
+                if destination >= 1_000_000_000 {
+                    if let Some(database) = self.database.as_mut() {
+                        database.write_ref(destination, value);
+                    }
+                } else {
+                    self.variables
+                        .insert(decode_variable_ref(destination), value);
+                }
+            }
+            Some(ReturnValue::String(destination, value)) => {
+                self.strings
+                    .insert(decode_string_ref(destination), value);
+            }
+            None => {}
         }
     }
 
@@ -1643,8 +2036,17 @@ impl Interpreter {
                 .unwrap_or_default();
             if let Some(raw_field)=command.params.get(2).copied() {
                 let field=if command.params.get(3).is_some_and(|flags|flags&1!=0) {self.var_value(raw_field)} else {raw_field};
-                let value=host.on_read_save_number(&name,field);
-                self.variables.insert(decode_variable_ref(dest),value);
+                if is_string_ref(dest) || is_string_ref(field) {
+                    let value = if name.trim().is_empty() {
+                        String::new()
+                    } else {
+                        host.on_read_save_string(&name, field)
+                    };
+                    self.strings.insert(decode_string_ref(dest), value);
+                } else {
+                    let value=host.on_read_save_number(&name,field);
+                    self.variables.insert(decode_variable_ref(dest),value);
+                }
             } else {
                 let exists = !name.trim().is_empty() && host.on_file_exists(&name);
                 self.variables.insert(decode_variable_ref(dest), if exists { 1 } else { 0 });
@@ -1667,8 +2069,18 @@ impl Interpreter {
             if !name.trim().is_empty() {
                 if let Some(raw_field)=command.params.get(2).copied() {
                     let field=if command.params.get(3).is_some_and(|flags|flags&1!=0) {self.var_value(raw_field)} else {raw_field};
-                    let value=self.var_value(command.params[0]);
-                    host.on_write_save_number(&name,field,value);
+                    let value_ref = command.params[0];
+                    if is_string_ref(value_ref) || is_string_ref(field) {
+                        let value = self
+                            .strings
+                            .get(&decode_string_ref(value_ref))
+                            .cloned()
+                            .unwrap_or_default();
+                        host.on_write_save_string(&name, field, &value);
+                    } else {
+                        let value=self.var_value(value_ref);
+                        host.on_write_save_number(&name,field,value);
+                    }
                 } else {host.on_save_file(&name);}
             }
         }

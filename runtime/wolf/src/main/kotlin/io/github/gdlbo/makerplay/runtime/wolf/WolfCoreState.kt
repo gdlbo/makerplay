@@ -521,6 +521,8 @@ data class WolfSaveSlotInfo(
     val mapPath: String = "",
     val tileX: Int = 0,
     val tileY: Int = 0,
+    /** Occupied by a shipped official save rather than a MakerPlay snapshot. */
+    val official: Boolean = false,
 )
 
 /**
@@ -552,15 +554,28 @@ class WolfSaveLoadUi(val slots: List<WolfSaveSlotInfo>) {
         Mode.CHOOSE_ACTION -> listOf("Save", "Load").mapIndexed { i, label ->
             if (i == cursor) "> $label" else "  $label"
         }
-        Mode.CHOOSE_SLOT -> slots.mapIndexed { i, info ->
-            val marker = if (i == cursor) ">" else " "
-            val detail = if (info.occupied) {
-                val map = info.mapPath.substringAfterLast('/').substringBeforeLast('.')
-                "$map (${info.tileX},${info.tileY})"
-            } else {
-                "----"
-            }
-            "$marker ${info.slot}: $detail"
+        Mode.CHOOSE_SLOT -> {
+            // One page of slots at a time: twenty rows overflow the message
+            // window and push the cursor off screen.
+            val pageStart = (cursor / PAGE_SIZE) * PAGE_SIZE
+            slots.subList(pageStart, minOf(pageStart + PAGE_SIZE, slots.size))
+                .mapIndexed { offset, info ->
+                    val i = pageStart + offset
+                    val marker = if (i == cursor) ">" else " "
+                    val detail = if (info.occupied) {
+                        val map = info.mapPath.substringAfterLast('/')
+                            .substringBeforeLast('.')
+                        val where = if (map.isBlank()) "" else "$map (${info.tileX},${info.tileY})"
+                        if (info.official) {
+                            if (where.isBlank()) "official save" else "$where [official]"
+                        } else {
+                            where
+                        }
+                    } else {
+                        "----"
+                    }
+                    "$marker ${info.slot}: $detail"
+                }
         }
     }
 
@@ -568,12 +583,28 @@ class WolfSaveLoadUi(val slots: List<WolfSaveSlotInfo>) {
     fun onKey(key: Int): Result {
         val rowCount = if (mode == Mode.CHOOSE_ACTION) 2 else slots.size
         return when (key) {
-            WolfInputState.KEY_UP, WolfInputState.KEY_LEFT -> {
+            WolfInputState.KEY_UP -> {
                 if (rowCount > 0) cursor = (cursor - 1 + rowCount) % rowCount
                 Result.None
             }
-            WolfInputState.KEY_DOWN, WolfInputState.KEY_RIGHT -> {
+            WolfInputState.KEY_DOWN -> {
                 if (rowCount > 0) cursor = (cursor + 1) % rowCount
+                Result.None
+            }
+            WolfInputState.KEY_LEFT -> {
+                if (mode == Mode.CHOOSE_SLOT && rowCount > 0) {
+                    cursor = (cursor - PAGE_SIZE).coerceAtLeast(0)
+                } else if (rowCount > 0) {
+                    cursor = (cursor - 1 + rowCount) % rowCount
+                }
+                Result.None
+            }
+            WolfInputState.KEY_RIGHT -> {
+                if (mode == Mode.CHOOSE_SLOT && rowCount > 0) {
+                    cursor = (cursor + PAGE_SIZE).coerceAtMost(rowCount - 1)
+                } else if (rowCount > 0) {
+                    cursor = (cursor + 1) % rowCount
+                }
                 Result.None
             }
             WolfInputState.KEY_CANCEL -> {
@@ -594,12 +625,21 @@ class WolfSaveLoadUi(val slots: List<WolfSaveSlotInfo>) {
         if (mode == Mode.CHOOSE_ACTION) {
             action = if (cursor == 0) Action.SAVE else Action.LOAD
             mode = Mode.CHOOSE_SLOT
-            cursor = 0
+            // Loading starts on the first occupied slot, saving on slot 1.
+            cursor = if (action == Action.LOAD) {
+                slots.indexOfFirst { it.occupied }.coerceAtLeast(0)
+            } else {
+                0
+            }
             return Result.None
         }
         val info = slots.getOrNull(cursor) ?: return Result.None
         // Loading an empty slot is not a choice; stay in the list.
         if (action == Action.LOAD && !info.occupied) return Result.None
         return Result.Confirmed(action, info.slot)
+    }
+
+    companion object {
+        const val PAGE_SIZE = 10
     }
 }

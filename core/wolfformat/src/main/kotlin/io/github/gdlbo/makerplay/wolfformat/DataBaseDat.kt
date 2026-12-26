@@ -10,6 +10,11 @@ package io.github.gdlbo.makerplay.wolfformat
 data class DataBaseDat(
     val v3: Boolean,
     val types: List<DbType>,
+    /**
+     * XOR seed for the matching `.project` sidecar when this file was
+     * Pro-protected; null for plain files.
+     */
+    val projectSeed: Int? = null,
 ) {
     data class DbType(
         val dataIdMethod: Int,
@@ -46,6 +51,18 @@ data class DataBaseDat(
         const val STRING_START = 2_000
 
         fun parse(data: ByteArray): DataBaseDat {
+            var lastError: WolfFormatException? = null
+            for (candidate in ProProtection.candidates(data, ProFileKind.DataBase)) {
+                try {
+                    return parsePlain(candidate.data).copy(projectSeed = candidate.projectSeed)
+                } catch (error: WolfFormatException) {
+                    lastError = error
+                }
+            }
+            throw lastError ?: WolfFormatException("No unprotected candidate")
+        }
+
+        private fun parsePlain(data: ByteArray): DataBaseDat {
             val data = WolfContainer.stripNoticePrefix(data)
             // v3.5 databases (revision 0xC4 at offset 10) LZ4-pack the body
             // from offset 11 onward, keeping the standard header prefix.
@@ -88,6 +105,26 @@ data class DataBaseDat(
             } else {
                 null
             }
+            return readTypeBody(reader, v3, dataIdMethod, dataIdString, propertyCount)
+        }
+
+        /**
+         * Type body without the sub-header: positions, then entries. This is
+         * the whole record in `SysDataBaseBasic.dat`, which carries no type
+         * header, data-id method or type string.
+         */
+        internal fun readBareType(reader: BoundedReader, v3: Boolean): DbType {
+            val propertyCount = reader.readCount("property position")
+            return readTypeBody(reader, v3, 0, null, propertyCount)
+        }
+
+        private fun readTypeBody(
+            reader: BoundedReader,
+            v3: Boolean,
+            dataIdMethod: Int,
+            dataIdString: String?,
+            propertyCount: Int,
+        ): DbType {
             if (propertyCount > BoundedReader.Limits.DEFAULT.maxStringBytes / 4) {
                 throw WolfFormatException("Property count too large")
             }

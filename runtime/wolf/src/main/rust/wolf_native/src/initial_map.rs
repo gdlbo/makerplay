@@ -358,12 +358,12 @@ mod tests {
             vec![INT_START, INT_START + 1, INT_START + 2],
             vec![DbEntry { numbers: vec![1, 3, 4], strings: vec![] }],
         ));
-        let db = DataBaseDat { v3: true, types };
+        let db = DataBaseDat { v3: true, types, project_seed: None };
         assert_eq!(starting_position(&db), Some(StartPosition {
             map_id: 1, map_name: "Field".to_string(), x: 3, y: 4,
         }));
         // No position list at all.
-        let empty = DataBaseDat { v3: true, types: vec![] };
+        let empty = DataBaseDat { v3: true, types: vec![], project_seed: None };
         assert_eq!(starting_position(&empty), None);
     }
 

@@ -27,6 +27,23 @@ pub struct GameDat {
 
 impl GameDat {
     pub fn parse(data: &[u8]) -> Result<Self> {
+        let candidates = super::pro_protection::unprotect_candidates(
+            data,
+            super::pro_protection::ProFileKind::GameDat,
+        )?;
+        let mut last_error = None;
+        for candidate in &candidates {
+            match Self::parse_plain(&candidate.data) {
+                Ok(parsed) => return Ok(parsed),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            super::bounded::FormatError("no unprotected candidate".into())
+        }))
+    }
+
+    fn parse_plain(data: &[u8]) -> Result<Self> {
         let data = WolfContainer::strip_notice_prefix(data);
         if !WolfContainer::is_wolf_dat(data) {
             return Err(FormatError("not a WOLF data file".into()));

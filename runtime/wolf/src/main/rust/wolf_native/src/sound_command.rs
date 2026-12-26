@@ -23,6 +23,9 @@ use crate::wolfformat::event_command::EventCommand;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundRequest {
+    /// Process type: 0 playback, 1 preload into the decode cache,
+    /// 3 free the cached decode. Preload/free never start or stop a voice.
+    pub process: i32,
     pub channel: i32,
     /// Database entry, `0xFFFF` for a stop, -1 for a filename request.
     pub resource_id: i32,
@@ -41,8 +44,9 @@ pub struct SoundRequest {
 }
 
 impl SoundRequest {
-    fn stop(channel: i32, fade_frames: i32) -> Self {
+    fn stop(process: i32, channel: i32, fade_frames: i32) -> Self {
         Self {
+            process,
             channel,
             resource_id: 0xFFFF,
             data_path: String::new(),
@@ -78,10 +82,8 @@ pub fn resolve(
     }
     let options = *command.params.first().ok_or("sound command has no options")?;
     let process = options & 0xF;
-    if process != 0 {
-        return Err(format!(
-            "sound process type {process} (preload/free memory) is not implemented"
-        ));
+    if !matches!(process, 0 | 1 | 3) {
+        return Err(format!("sound process type {process} is not implemented"));
     }
     let channel = (options >> 4) & 0xF;
     if channel > 2 {
@@ -108,6 +110,7 @@ pub fn resolve(
                 frequency_percent: i32|
      -> SoundRequest {
         SoundRequest {
+            process,
             channel,
             resource_id,
             data_path,
@@ -150,7 +153,7 @@ pub fn resolve(
                 .map(|value| value.max(0))
                 .unwrap_or(loop_point_ms);
             if name.is_empty() {
-                return Ok(SoundRequest::stop(channel, fade_or_delay));
+                return Ok(SoundRequest::stop(process, channel, fade_or_delay));
             }
             let name = name.trim_start_matches('/');
             let data_path = if name.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("Data/")) {
@@ -172,7 +175,7 @@ pub fn resolve(
                 entry
             };
             if entry == -1 {
-                return Ok(SoundRequest::stop(channel, fade_or_delay));
+                return Ok(SoundRequest::stop(process, channel, fade_or_delay));
             }
             if source == 0xFF {
                 return Err(format!("unsupported sound source type {source}"));
@@ -398,12 +401,35 @@ mod tests {
     #[test]
     fn unsupported_forms_fail_explicitly() {
         let db = database();
-        // Preload process type, unknown source, channel past SE.
-        assert!(resolve_resource(&command(vec![0x21, 0], vec![]), &db).is_err());
+        // Unknown process type, unknown source, channel past SE.
+        assert!(resolve_resource(&command(vec![0x22, 0], vec![]), &db).is_err());
         assert!(resolve_resource(&command(vec![0x0300_0020, 0], vec![]), &db).is_err());
         assert!(resolve_resource(&command(vec![0x30, 0], vec![]), &db).is_err());
         assert!(resolve_resource(&command(vec![], vec![]), &db).is_err());
         assert!(resolve_resource(&command(vec![0x20, 0, 0, 0, 0, 0, 0, 0, 0], vec![]), &db).is_err());
+    }
+
+    #[test]
+    fn preload_and_free_resolve_like_playback() {
+        let db = database();
+        // SE entry 1 with process 1 (preload) and 3 (free memory).
+        let preload = resolve_resource(&command(vec![0x121, 0], vec![]), &db).unwrap();
+        assert_eq!((preload.process, preload.channel, preload.data_path.as_str()),
+            (1, 2, "Data/SE/hit.ogg"));
+        let free = resolve_resource(&command(vec![0x123, 0], vec![]), &db).unwrap();
+        assert_eq!((free.process, free.data_path.as_str()), (3, "Data/SE/hit.ogg"));
+        // Filename form keeps its process; an empty name is a no-resource
+        // request, not a channel stop, under preload/free.
+        let named = resolve(
+            &command(vec![33554432 + 3, 0, 0, 0, 30, 100, 0, 0], vec!["BGM/theme.ogg"]),
+            None, &|_| 0, &|name| name.into(),
+        ).unwrap();
+        assert_eq!((named.process, named.data_path.as_str()), (3, "Data/BGM/theme.ogg"));
+        let empty = resolve(
+            &command(vec![33554432 + 1, 0], vec![""]),
+            None, &|_| 0, &|name| name.into(),
+        ).unwrap();
+        assert_eq!((empty.process, empty.resource_id), (1, 0xFFFF));
     }
 
     #[test]

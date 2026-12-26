@@ -21,6 +21,8 @@ pub mod game_session;
 pub mod picture;
 pub mod camera_lock;
 pub mod named_numbers;
+pub mod official_save;
+pub mod save_snapshot;
 pub mod picture_effect;
 pub mod png;
 pub mod scene;

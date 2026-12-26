@@ -8,7 +8,7 @@
 //! and is dropped when the active page changes or stops being parallel.
 use std::collections::HashMap;
 use crate::frame_host::LoopHost;
-use crate::interpreter::Interpreter;
+use crate::interpreter::{Interpreter, ReservedCommonEvent};
 use crate::wolfformat::map::MapEvent;
 
 #[derive(Default)]
@@ -16,6 +16,7 @@ pub struct MapRunners {
     map: String,
     runners: HashMap<i32, Interpreter>,
     active_pages: HashMap<i32, usize>,
+    reserved: Vec<ReservedCommonEvent>,
 }
 
 impl MapRunners {
@@ -26,6 +27,10 @@ impl MapRunners {
                 runner.is_finished()))).collect();
         rows.sort_by_key(|row| row.0);
         rows.into_iter().map(|row| row.1).collect::<Vec<_>>().join("\n")
+    }
+
+    pub fn take_reserved(&mut self) -> Vec<ReservedCommonEvent> {
+        std::mem::take(&mut self.reserved)
     }
 
     /// Ticks every active parallel page once. Returns a teleport request
@@ -75,6 +80,7 @@ impl MapRunners {
             }
             host.current_map_event = Some(event_id);
             main.tick_common_runner(runner, host, budget_per_event);
+            self.reserved.extend(runner.take_reserved_common_events());
             if let Some(request) = runner.take_teleport() {
                 teleport = Some(request);
             }

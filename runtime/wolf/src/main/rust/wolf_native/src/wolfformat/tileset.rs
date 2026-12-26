@@ -61,6 +61,23 @@ pub struct TileSetData {
 
 impl TileSetData {
     pub fn parse(data: &[u8]) -> Result<Self> {
+        let candidates = super::pro_protection::unprotect_candidates(
+            data,
+            super::pro_protection::ProFileKind::TileSetData,
+        )?;
+        let mut last_error = None;
+        for candidate in &candidates {
+            match Self::parse_plain(&candidate.data) {
+                Ok(parsed) => return Ok(parsed),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            super::bounded::FormatError("no unprotected candidate".into())
+        }))
+    }
+
+    fn parse_plain(data: &[u8]) -> Result<Self> {
         let mut r = BoundedReader::new(data);
         let v3 = WolfContainer::read_core(&mut r)?;
         let tag = r.bytes(3, "tileset file tag")?;
