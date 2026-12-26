@@ -951,6 +951,7 @@ object WolfSceneLoader {
         messageText: String?,
         choiceOptions: List<String>,
         selectedChoice: Int,
+        faceInset: Int = 0,
     ) {
         if (messageText.isNullOrEmpty() && choiceOptions.isEmpty()) return
         val bitmap = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
@@ -960,7 +961,7 @@ object WolfSceneLoader {
             )
             drawMessageOverlay(
                 Canvas(bitmap), frame.width, frame.height,
-                messageText, choiceOptions, selectedChoice,
+                messageText, choiceOptions, selectedChoice, faceInset,
             )
             val pixels = IntArray(frame.width * frame.height)
             bitmap.getPixels(pixels, 0, frame.width, 0, 0, frame.width, frame.height)
@@ -977,62 +978,102 @@ object WolfSceneLoader {
         messageText: String?,
         choiceOptions: List<String>,
         selectedChoice: Int,
+        faceInset: Int = 0,
     ) {
         // ----------------------------------------------------
         // Pass 5: In-Frame Dialogue & Choice Windows
         // ----------------------------------------------------
-        val shouldDrawChoiceBox = choiceOptions.isNotEmpty() && !choiceOptions.all {
+        val shouldDrawChoices = choiceOptions.isNotEmpty() && !choiceOptions.all {
             val t = it.trim()
             t.isEmpty() || t.matches(Regex("""^\d+$"""))
         }
-        if (shouldDrawChoiceBox) {
-            val boxPaint = Paint().apply { color = 0xEE101824.toInt() }
-            val borderPaint = Paint().apply {
-                color = 0xFFE8D080.toInt()
-                style = Paint.Style.STROKE
-                strokeWidth = 3f
-            }
-            val optPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0xFFFFFFFF.toInt()
-                textSize = 30f
-            }
-            val selPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0xFFFFE08A.toInt()
-                textSize = 30f
-            }
-            val lineH = 40f
-            val boxW = minOf(width * 0.72f, 560f)
-            val boxH = choiceOptions.size * lineH + 28f
-            val boxX = ((width - boxW) / 2f).coerceAtLeast(16f)
-            val boxY = (height - boxH - 64f).coerceAtLeast(16f)
-            canvas.drawRect(boxX, boxY, boxX + boxW, boxY + boxH, boxPaint)
-            canvas.drawRect(boxX, boxY, boxX + boxW, boxY + boxH, borderPaint)
-            choiceOptions.forEachIndexed { idx, option ->
-                val marker = if (idx == selectedChoice) "> " else "  "
-                val p = if (idx == selectedChoice) selPaint else optPaint
-                canvas.drawText(marker + option, boxX + 18f, boxY + 32f + idx * lineH, p)
-            }
+        if (messageText.isNullOrEmpty() && !shouldDrawChoices) return
+        // Geometry scales with the frame: fixed layout constants would
+        // cover half of a small screen.
+        val scale = (height / 960f).coerceIn(0.25f, 1f)
+        val margin = maxOf(6f, kotlin.math.round(24f * scale))
+        val pad = maxOf(6f, kotlin.math.round(16f * scale))
+        val inset = faceInset.coerceIn(0, width / 3).toFloat()
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFFFFFFF.toInt()
+            textSize = (height * 28f / 960f).coerceIn(12f, 28f)
         }
-
-        if (!messageText.isNullOrEmpty()) {
-            val boxPaint = Paint().apply { color = 0xB4000000.toInt() }
-            val msgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0xFFFFFFFF.toInt()
-                textSize = 26f
-            }
-            val cleanedText = WolfText.stripPresentationMarkup(messageText)
-            val lines = cleanedText.split("\n")
-            val lineH = 34f
-            val boxH = lines.size * lineH + 24f
-            canvas.drawRect(
-                0f, height - boxH,
-                width.toFloat(), height.toFloat(),
-                boxPaint,
+        val lineH = textPaint.fontSpacing
+        val boxW = width - margin * 2
+        val messageLines = if (messageText.isNullOrEmpty()) {
+            emptyList()
+        } else {
+            wrapOverlayText(
+                WolfText.stripPresentationMarkup(messageText),
+                textPaint,
+                boxW - pad * 2 - inset,
             )
-            lines.forEachIndexed { idx, line ->
-                canvas.drawText(line, 16f, height - boxH + 28f + idx * lineH, msgPaint)
+        }
+        val choiceLines = if (!shouldDrawChoices) {
+            emptyList()
+        } else {
+            choiceOptions.map { option ->
+                wrapOverlayText(
+                    WolfText.stripPresentationMarkup(option),
+                    textPaint,
+                    boxW - pad * 4,
+                )
             }
         }
+        val gap = if (messageLines.isNotEmpty() && choiceLines.isNotEmpty()) lineH / 2 else 0f
+        val contentH = (messageLines.size + choiceLines.sumOf { it.size }) * lineH + gap
+        // A quarter of the frame, growing upward when wrapped text or a
+        // long choice list needs more room than that.
+        val boxH = maxOf(height / 4f, contentH + pad * 2)
+            .coerceAtMost((height - margin * 2).coerceAtLeast(0f))
+        val boxY = height - boxH - margin
+        val boxPaint = Paint().apply { color = 0xD0101824.toInt() }
+        val borderPaint = Paint().apply {
+            color = 0xFFE8D080.toInt()
+            style = Paint.Style.STROKE
+            strokeWidth = maxOf(1f, 3f * scale)
+        }
+        canvas.drawRect(margin, boxY, margin + boxW, boxY + boxH, boxPaint)
+        canvas.drawRect(margin, boxY, margin + boxW, boxY + boxH, borderPaint)
+        var textY = boxY + maxOf(4f, kotlin.math.round(14f * scale)) + textPaint.textSize
+        for (line in messageLines) {
+            canvas.drawText(line, margin + pad + inset, textY, textPaint)
+            textY += lineH
+        }
+        if (messageLines.isNotEmpty() && choiceLines.isNotEmpty()) textY += gap
+        choiceLines.forEachIndexed { idx, lines ->
+            val selected = idx == selectedChoice
+            val paint = Paint(textPaint).apply {
+                color = if (selected) 0xFFFFE08A.toInt() else 0xFFDCDCE6.toInt()
+            }
+            // A caret marks the active row, as the original does.
+            if (selected) canvas.drawText(">", margin + pad, textY, paint)
+            for (line in lines) {
+                canvas.drawText(line, margin + pad * 3, textY, paint)
+                textY += lineH
+            }
+            textY += maxOf(2f, kotlin.math.round(6f * scale))
+        }
+    }
+
+    /** Wraps [text] to [maxWidth], keeping explicit line breaks. */
+    private fun wrapOverlayText(text: String, paint: Paint, maxWidth: Float): List<String> {
+        if (maxWidth <= 0f) return text.split("\n")
+        val out = ArrayList<String>()
+        for (paragraph in text.split("\n")) {
+            var rest = paragraph
+            while (rest.isNotEmpty() && paint.measureText(rest) > maxWidth) {
+                var count = paint.breakText(rest, true, maxWidth, null).coerceAtLeast(1)
+                if (count >= rest.length) break
+                // Prefer a word boundary in the latter half of the line.
+                val space = rest.lastIndexOf(' ', count - 1)
+                if (space > count / 2) count = space
+                out += rest.substring(0, count)
+                rest = rest.substring(count).trimStart(' ')
+            }
+            out += rest
+        }
+        return out
     }
 
     private fun drawAutotileCell(

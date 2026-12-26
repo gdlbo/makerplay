@@ -87,6 +87,13 @@ enum EntityKind {
 /// Draws the message box: a translucent panel with a light border.
 /// Removes Wolf inline text codes (`<C>`, `<R>`, ...) for plain rendering,
 /// mirroring Kotlin `WolfText`.
+fn parse_font_size_tag(text: &str) -> Option<f32> {
+    let start = text.find("\\f[")? + 3;
+    let end = text[start..].find(']')? + start;
+    let size: f32 = text[start..end].trim().parse().ok()?;
+    (6.0..=96.0).contains(&size).then_some(size)
+}
+
 fn strip_text_tags(text: &str) -> String {
     // Angle tags (`<C>`) and backslash directives (`\font[1]`, `\f[36]`,
     // `\self[1]`, `\c[..]`) are presentation markup, not literal text;
@@ -367,8 +374,20 @@ fn generated_picture(spec: &str, font: Option<&mut Font>) -> Result<Image, Strin
     let bytes = (0..hex.len()).step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
         .collect::<Result<Vec<_>, _>>().map_err(|_| "invalid text picture hex")?;
-    let text = strip_text_tags(&String::from_utf8(bytes).map_err(|_| "invalid text picture UTF-8")?);
+    let raw_text = String::from_utf8(bytes).map_err(|_| "invalid text picture UTF-8")?;
+    let text = strip_text_tags(&raw_text);
     let font = font.ok_or("no font available for text picture")?;
+    // \f[n] sets the text picture's font size in pixels.
+    let mut resized;
+    let font = match parse_font_size_tag(&raw_text)
+        .and_then(|size| font.resized(size))
+    {
+        Some(f) => {
+            resized = f;
+            &mut resized
+        }
+        None => font,
+    };
     let lines: Vec<_> = text.split('\n').collect();
     let width = lines.iter().map(|line| font.measure(line).ceil() as u32).max().unwrap_or(1).clamp(1, 4096);
     let height = (font.line_height() * lines.len() as f32).ceil().clamp(1.0, 4096.0) as u32;
@@ -647,21 +666,48 @@ impl GameSession {
                 .unwrap_or(false))
             .collect();
         font_paths.sort();
+        // OEM builds name the CJK font differently; take any system
+        // font whose name says CJK/JP before the Latin fallbacks.
+        let mut system_cjk: Vec<_> = std::fs::read_dir("/system/fonts")
+            .into_iter().flatten().filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                (name.contains("CJK") || name.contains("JP"))
+                    && (name.ends_with(".ttc") || name.ends_with(".ttf") || name.ends_with(".otf"))
+            })
+            .collect();
+        system_cjk.sort();
+        font_paths.extend(system_cjk);
         font_paths.extend([
             PathBuf::from("/system/fonts/NotoSansCJK-Regular.ttc"),
             PathBuf::from("/system/fonts/Roboto-Regular.ttf"),
             // Host fallbacks so headless runs render dialogue text instead
             // of an empty box when the game ships no font.
+            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
             PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
             PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
             PathBuf::from("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
         ]);
         let font_size = (session.project.screen_height as f32 * 28.0 / 960.0).clamp(12.0, 28.0);
+        // A Latin-only font parses fine but renders Japanese dialogue
+        // as blanks, so keep searching for CJK coverage and only fall
+        // back to the first parseable font when none covers it.
+        let mut fallback = None;
         for path in font_paths {
             if let Ok(font) = Font::load(&path, font_size) {
-                session.font = Some(font);
-                break;
+                if font.covers('あ') && font.covers('漢') {
+                    session.font = Some(font);
+                    fallback = None;
+                    break;
+                }
+                if fallback.is_none() {
+                    fallback = Some(font);
+                }
             }
+        }
+        if session.font.is_none() {
+            session.font = fallback;
         }
         if session.font.is_none() {
             session.last_error = "no usable deployment or system font for dialogue".to_string();
@@ -962,9 +1008,9 @@ impl GameSession {
                 (strip_data_prefix(&name).to_string(), None)
             };
             let Some(sheet) = self.cache.get(&data, &rel).cloned() else {
-                let error=format!("picture sheet {rel} could not be decoded");
-                self.last_error=error.clone();
-                return Err(error);
+                // A missing optional picture must not end the game.
+                self.last_error = format!("picture sheet {rel} could not be decoded");
+                continue;
             };
             let sheet = match cut {
                 Some((left, top, right, bottom)) => crop_image(&sheet, left, top, right, bottom),
@@ -2282,16 +2328,29 @@ impl GameSession {
             let pad = (16.0 * scale).round().max(6.0) as i32;
             let box_h = frame_h / 4;
             let box_y = frame_h - box_h - margin;
+            // A face graphic drawn by the game's own common event sits
+            // over the left of the window; inset the text past it
+            // instead of drawing over the portrait.
+            let face_inset = self
+                .pictures
+                .iter()
+                .zip(self.picture_sheets.iter())
+                .filter(|(draw, _)| draw.slot >= 10_000 && draw.x < frame_w / 2)
+                .filter_map(|(_, sheet)| sheet.as_ref())
+                .filter(|sheet| sheet.height as i32 > frame_h / 3)
+                .map(|sheet| (sheet.width as i32).min(frame_w / 3))
+                .max()
+                .unwrap_or(0);
             draw_message_box(image, margin, box_y, frame_w - margin * 2, box_h);
             if let Some(font) = self.font.as_mut() {
                 let mut text_y = box_y + (14.0 * scale).round().max(4.0) as i32;
                 if !self.message.is_empty() {
                     let style = TextStyle {
                         colour: [255, 255, 255, 255],
-                        wrap_width: Some((frame_w - margin * 2 - pad * 2) as f32),
+                        wrap_width: Some((frame_w - margin * 2 - pad * 2 - face_inset) as f32),
                         ..Default::default()
                     };
-                    text::draw_text(image, font, &strip_text_tags(&self.message), margin + pad, text_y, &style);
+                    text::draw_text(image, font, &strip_text_tags(&self.message), margin + pad + face_inset, text_y, &style);
                     // The message occupies the upper part of the box; choices list
                     // below it, which is how the original lays out a choice window.
                     text_y += (font.line_height() * 2.0) as i32;

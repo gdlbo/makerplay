@@ -821,8 +821,8 @@ class WolfRuntimeBackend(
                 // loads seed every subsequently created interpreter.
                 val machineVariables = HashMap<Int, Int>()
                 // Common 9M system vars used by fade squares for screen size.
-                machineVariables[-1_000_116] = project.screenWidth
-                machineVariables[-1_000_117] = project.screenHeight
+                machineVariables[WolfInterpreter.sysVarKey(116)] = project.screenWidth
+                machineVariables[WolfInterpreter.sysVarKey(117)] = project.screenHeight
                 val machineStrings = HashMap<Int, String>()
                 val machineCommonSelves =
                     HashMap<Int, Pair<MutableMap<Int, Int>, MutableMap<Int, String>>>()
@@ -833,7 +833,7 @@ class WolfRuntimeBackend(
                     val raw = ce.conditionVariableRaw
                     val key = when (raw) {
                         in 2_000_000..2_999_999 -> raw - 2_000_000
-                        in 9_000_000..9_999_999 -> -(raw - 9_000_000) - 1_000_000
+                        in 9_000_000..9_000_999 -> -2_000_000 - (raw - 9_000_000)
                         in 1_600_000..1_699_999 -> -1_000_000 - (raw - 1_600_000)
                         else -> raw
                     }
@@ -983,7 +983,7 @@ class WolfRuntimeBackend(
                 fun decodeNumberRef(raw: Int): Int = when (raw) {
                     in 2_000_000..2_999_999 -> raw - 2_000_000
                     in 8_000_000..8_999_999 -> -(raw - 8_000_000) - 1
-                    in 9_000_000..9_999_999 -> -(raw - 9_000_000) - 1_000_000
+                    in 9_000_000..9_000_999 -> -2_000_000 - (raw - 9_000_000)
                     in 1_600_000..1_699_999 -> -1_000_000 - (raw - 1_600_000)
                     else -> raw
                 }
@@ -2083,11 +2083,11 @@ class WolfRuntimeBackend(
                                     )
                                 }
                             }
-                            // System variables share the negative key bank
-                            // with CSelf slots in this runtime's decoding.
                             for ((number, value) in parsed.systemVariables) {
-                                machineVariables[-1_000_000 - number] = value
-                                interpreter?.variables?.put(-1_000_000 - number, value)
+                                machineVariables[WolfInterpreter.sysVarKey(number)] = value
+                                interpreter?.variables?.put(
+                                    WolfInterpreter.sysVarKey(number), value,
+                                )
                             }
                             machineCommonSelves.clear()
                             parsed.commonSelfInts.forEachIndexed { id, values ->
@@ -2245,18 +2245,24 @@ class WolfRuntimeBackend(
                             // CSelf string slots (1.6M) or low string-vars (3.0M);
                             // skip params[0] so packed options like 3149840 are
                             // not treated as string ids.
-                            val strRef = command.params.drop(1).firstOrNull {
-                                it in 1_600_000..1_699_999 || it in 3_000_000..3_000_999
-                            }
-                            if (strRef != null) {
-                                val path = readStringRef(strRef).ifBlank {
-                                    interpreter?.strings?.get(strRef)
-                                        ?: machineStrings[strRef]
-                                        ?: ""
+                            // Geometry operands are CSelf refs too, so
+                            // take the last ref that actually holds a
+                            // string, not the first ref in the word.
+                            val path = command.params.drop(1)
+                                .filter {
+                                    it in 1_600_000..1_699_999 ||
+                                        it in 3_000_000..3_000_999
                                 }
-                                if (path.isNotBlank()) {
-                                    resolved = command.copy(strings = listOf(path))
+                                .map { strRef ->
+                                    readStringRef(strRef).ifBlank {
+                                        interpreter?.strings?.get(strRef)
+                                            ?: machineStrings[strRef]
+                                            ?: ""
+                                    }
                                 }
+                                .lastOrNull { it.isNotBlank() }
+                            if (path != null) {
+                                resolved = command.copy(strings = listOf(path))
                             }
                         }
                         val expanded = if (resolved.strings.any { it.contains('\\') }) {
@@ -2610,8 +2616,8 @@ class WolfRuntimeBackend(
                         stopAllRunners()
                         saveLoadUi = null
                         machineVariables.clear()
-                        machineVariables[-1_000_116] = project.screenWidth
-                        machineVariables[-1_000_117] = project.screenHeight
+                        machineVariables[WolfInterpreter.sysVarKey(116)] = project.screenWidth
+                        machineVariables[WolfInterpreter.sysVarKey(117)] = project.screenHeight
                         machineStrings.clear()
                         machineCommonSelves.clear()
                         party.reset(project.startingHeroGraphic)
@@ -3071,6 +3077,14 @@ class WolfRuntimeBackend(
                     }
                     val uiOpen = saveLoadUi != null
                     val active = interpreter
+                    // Engine-maintained system variables scripts gate
+                    // on: Sys13 is 1 while a foreground event runs,
+                    // Sys35 while the hero moves between tiles.
+                    // Sys0/Sys12 are set by the message path.
+                    machineVariables[WolfInterpreter.sysVarKey(13)] =
+                        if (active != null && !active.finished) 1 else 0
+                    machineVariables[WolfInterpreter.sysVarKey(35)] =
+                        if (engine.heroMoving) 1 else 0
                     if (!uiOpen && active != null && !active.finished) {
                         // Advance routes before interpreter MoveWait polls idle state.
                         engine.advanceRouteAndEffects()
@@ -3816,8 +3830,22 @@ class WolfRuntimeBackend(
                                 // message/choice overlay on top so dialogue
                                 // is not dimmed or wiped with the scene.
                                 screenEffects.applyToFrame(frame.rgba, frame.width, frame.height)
+                                // A face graphic drawn by the game's own
+                                // common event sits over the left of the
+                                // window; inset the text past it instead
+                                // of drawing over the portrait.
+                                val faceInset = pictureBounds.entries
+                                    .filter { (slot, rect) ->
+                                        slot >= 10_000 &&
+                                            rect.left < frame.width / 2 &&
+                                            rect.height() > frame.height / 3
+                                    }
+                                    .maxOfOrNull { (_, rect) ->
+                                        minOf(rect.width(), frame.width / 3)
+                                    } ?: 0
                                 WolfSceneLoader.drawMessageOverlay(
-                                    frame, composeMsg, composeChoices, composeChoiceIndex,
+                                    frame, composeMsg, composeChoices,
+                                    composeChoiceIndex, faceInset,
                                 )
                                 lastPresentedFrame = frame
                                 lastFrame = frame

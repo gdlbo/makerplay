@@ -87,6 +87,16 @@ impl Font {
         self.size
     }
 
+    pub fn resized(&self, size: f32) -> Option<Self> {
+        Self::from_bytes(self.data.clone(), size).ok()
+    }
+
+    pub fn covers(&self, c: char) -> bool {
+        Face::parse(&self.data, 0)
+            .map(|face| face.glyph_index(c).is_some())
+            .unwrap_or(false)
+    }
+
     pub fn ascent(&self) -> f32 {
         self.ascent
     }

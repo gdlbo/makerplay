@@ -1801,3 +1801,85 @@ fn string_condition_runs_only_the_matched_case() {
     assert_eq!(i.strings.get(&1).map(String::as_str), Some("Hero"));
     assert_eq!(host.messages, vec!["accepted"]);
 }
+
+#[test]
+fn false_branch_with_nested_condition_does_not_swallow_later_branches() {
+    // Menu-draw shape: sequential single-case conditions on one CSelf,
+    // an early false branch containing a nested condition, and the
+    // matching branch last. Skipping must land on each next condition.
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.variables.insert(super::refs::self_var_key(0), 0);
+    let cond = |value: i32| cmd(111, vec![1, 1_600_000, value, 2], vec![], 0);
+    i.start(vec![
+        cond(-1),
+        cmd(401, vec![1], vec![], 0),
+        cmd(101, vec![], vec!["erase"], 1),
+        cmd(172, vec![], vec![], 1),
+        cmd(0, vec![], vec![], 1),
+        cmd(499, vec![], vec![], 0),
+        cond(1),
+        cmd(401, vec![1], vec![], 0),
+        cmd(111, vec![1, 1_600_001, -2, 2], vec![], 1),
+        cmd(401, vec![1], vec![], 1),
+        cmd(172, vec![], vec![], 2),
+        cmd(0, vec![], vec![], 2),
+        cmd(499, vec![], vec![], 1),
+        cmd(101, vec![], vec!["cursor"], 1),
+        cmd(172, vec![], vec![], 1),
+        cmd(0, vec![], vec![], 1),
+        cmd(499, vec![], vec![], 0),
+        cond(2),
+        cmd(401, vec![1], vec![], 0),
+        cmd(101, vec![], vec!["profile"], 1),
+        cmd(0, vec![], vec![], 1),
+        cmd(499, vec![], vec![], 0),
+        cond(0),
+        cmd(401, vec![1], vec![], 0),
+        cmd(101, vec![], vec!["draw"], 1),
+        cmd(0, vec![], vec![], 1),
+        cmd(499, vec![], vec![], 0),
+    ]);
+    run(&mut i, &mut host);
+    assert_eq!(host.messages, vec!["draw"]);
+}
+
+#[test]
+fn message_prefix_sets_system_face_and_window_variables() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.start(vec![s(101, &["@16\nhello"]), s(101, &["next"])]);
+    run(&mut i, &mut host);
+    assert_eq!(
+        i.variables.get(&super::refs::sys_var_key(0)),
+        Some(&16)
+    );
+    assert_eq!(
+        i.variables.get(&super::refs::sys_var_key(12)),
+        Some(&1)
+    );
+    i.advance();
+    assert_eq!(
+        i.variables.get(&super::refs::sys_var_key(12)),
+        Some(&0)
+    );
+}
+
+#[test]
+fn bare_176_continues_the_enclosing_loop() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.start(vec![
+        cmd(121, vec![1, 0, 0], vec![], 0),
+        m(170),
+        cmd(121, vec![1, 1, 0, 0x100], vec![], 1),
+        cmd(111, vec![1, 1, 3, 4], vec![], 1),
+        cmd(401, vec![1], vec![], 1),
+        m(176),
+        cmd(499, vec![], vec![], 1),
+        m(171),
+        m(498),
+    ]);
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&1), Some(&3));
+}

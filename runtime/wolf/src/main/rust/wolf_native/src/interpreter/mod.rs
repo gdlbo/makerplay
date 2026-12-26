@@ -25,6 +25,7 @@ mod tests;
 
 use refs::{
     decode_string_ref, decode_variable_ref, is_self_string_key, is_self_var_key, is_variable_ref,
+    sys_var_key,
 };
 use text::{interpolate, Strings, Variables};
 
@@ -37,11 +38,18 @@ const MAX_FRAMES: usize = 64;
 pub const DEFAULT_RANDOM_SEED: i32 = 123_456_789;
 
 /// Commands that open a skippable body closed by 499.
-const BRANCH_OPENERS: [i32; 9] = [111, 112, 170, 176, 179, 401, 402, 420, 421];
+const BRANCH_OPENERS: [i32; 8] = [111, 112, 170, 179, 401, 402, 420, 421];
 /// Case headers of a condition/choice branch.
 const CASE_HEADERS: [i32; 4] = [401, 402, 420, 421];
 /// Loop openers.
-const LOOP_OPENERS: [i32; 3] = [170, 176, 179];
+const LOOP_OPENERS: [i32; 2] = [170, 179];
+
+/// 176 with a condition word opens a loop; bare 176 is the basic
+/// system's continue-to-loop-top marker at the end of a branch.
+fn is_loop_opener(command: &crate::wolfformat::event_command::EventCommand) -> bool {
+    contains(&LOOP_OPENERS, command.command_type)
+        || (command.command_type == 176 && command.params.len() >= 3)
+}
 
 fn contains(list: &[i32], value: i32) -> bool {
     list.contains(&value)
@@ -614,6 +622,7 @@ impl Interpreter {
     pub fn advance(&mut self) {
         if matches!(self.blocking, Some(Blocking::Message(_))) {
             self.blocking = None;
+            self.set_message_window(None);
         }
     }
 
@@ -622,6 +631,7 @@ impl Interpreter {
         match self.blocking {
             Some(Blocking::Message(_)) => {
                 self.blocking = None;
+                self.set_message_window(None);
                 true
             }
             Some(Blocking::Choices(_)) => self.force_exit_choice(),
@@ -732,6 +742,7 @@ impl Interpreter {
             return false;
         }
         self.blocking = None;
+        self.set_message_window(None);
         self.last_choice_cancel = false;
         self.last_branch_was_choice = true;
         let bodies = self.extract_choice_bodies();
@@ -749,6 +760,7 @@ impl Interpreter {
             return false;
         }
         self.blocking = None;
+        self.set_message_window(None);
         self.last_choice_cancel = false;
         self.last_branch_was_choice = true;
         let bodies = self.extract_choice_bodies();
@@ -758,6 +770,7 @@ impl Interpreter {
 
     fn finish_choice(&mut self, position: i32, cancel: bool) {
         self.blocking = None;
+        self.set_message_window(None);
         self.last_choice_cancel = cancel;
         self.last_branch_was_choice = true;
         let bodies = self.extract_choice_bodies();
@@ -862,6 +875,7 @@ impl Interpreter {
                 // when this runner is not the one showing it.
                 if matches!(self.blocking, Some(Blocking::Message(_))) {
                     self.blocking = None;
+                    self.set_message_window(None);
                     host.on_message_closed();
                 } else if matches!(self.blocking, Some(Blocking::Choices(_))) {
                     if !self.force_exit_choice() {
@@ -909,7 +923,8 @@ impl Interpreter {
                 host.on_end_game();
                 self.stop_run();
             }
-            176 => self.begin_loop2(command),
+            176 if command.params.len() >= 3 => self.begin_loop2(command),
+            176 => self.continue_loop(),
             177 => host.on_stop_non_picture(true),
             178 => host.on_stop_non_picture(false),
             179 => {
@@ -979,7 +994,7 @@ impl Interpreter {
                     self.last_condition_satisfied
                 };
                 if !enter {
-                    self.skip_one_case();
+                    self.skip_case_body(command.branch_depth);
                 }
             }
             420 | 421 => {
@@ -989,7 +1004,7 @@ impl Interpreter {
                     !self.last_condition_satisfied
                 };
                 if !enter {
-                    self.skip_one_case();
+                    self.skip_case_body(command.branch_depth);
                 }
             }
             498 => self.loop_end(),
@@ -1002,12 +1017,63 @@ impl Interpreter {
     // --- messages, choices, input -------------------------------------------
 
     fn expand_text(&mut self, host: &mut dyn Host, text: &str) -> String {
-        let local = interpolate(text, &self.variables, &self.strings);
+        let mut local = interpolate(text, &self.variables, &self.strings);
+        // Database tags (\sdb[t:e:f] etc.) resolve against the live
+        // database; face scripts build picture paths from them.
+        for _ in 0..16 {
+            let next = self.expand_db_refs(&local);
+            let next = interpolate(&next, &self.variables, &self.strings);
+            if next == local {
+                break;
+            }
+            local = next;
+        }
         host.expand_text(&local)
+    }
+
+    fn expand_db_refs(&self, raw: &str) -> String {
+        let Some(database) = self.database.as_ref() else {
+            return raw.to_string();
+        };
+        let chars: Vec<char> = raw.chars().collect();
+        let mut out = String::with_capacity(raw.len());
+        let mut i = 0usize;
+        while i < chars.len() {
+            if chars[i] == '\\' {
+                if let Some((text, next)) = try_expand_db_ref(&chars, i, database) {
+                    out.push_str(&text);
+                    i = next;
+                    continue;
+                }
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        out
+    }
+
+    /// Engine-maintained message system variables: Sys0 carries the
+    /// `@NN` prefix of the current message (face/window scripts key off
+    /// it) and Sys12 is 1 while a message or choice window is up, which
+    /// is what the basic system's window common event waits on.
+    fn set_message_window(&mut self, text: Option<&str>) {
+        if let Some(text) = text {
+            let mut chars = text.trim_start().chars();
+            if chars.next() == Some('@') {
+                let digits: String = chars.take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(value) = digits.parse::<i32>() {
+                    self.variables.insert(sys_var_key(0), value);
+                }
+            }
+            self.variables.insert(sys_var_key(12), 1);
+        } else {
+            self.variables.insert(sys_var_key(12), 0);
+        }
     }
 
     fn show_message(&mut self, host: &mut dyn Host, command: &EventCommand) {
         let joined = command.strings.join("\n");
+        self.set_message_window(Some(&joined));
         let expanded = self.expand_text(host, &joined);
         let text = if expanded.trim().is_empty() {
             "…".to_string()
@@ -1052,6 +1118,7 @@ impl Interpreter {
             positions.push(0);
         }
         self.pending_choice_positions = positions;
+        self.set_message_window(Some(""));
         self.blocking = Some(Blocking::Choices(options.clone()));
         host.on_choices(&options);
     }
@@ -1081,21 +1148,29 @@ impl Interpreter {
         let expanded: Vec<String> = command
             .strings
             .iter()
-            .map(|s| interpolate(s, &self.variables, &self.strings))
+            .map(|s| self.expand_text(host, s))
             .collect();
         resolved.strings = expanded.clone();
 
         // File-from-string forms keep a CSelf/string id in the raw params; copy
         // that resolved filename into the command before the host applies it.
+        // Geometry operands are CSelf refs too, so take the last ref that
+        // actually holds a string, not the first ref in the word.
         if expanded.iter().all(|s| s.trim().is_empty()) {
-            let str_ref = command.params.iter().skip(1).find(|p| {
-                (1_600_000..=1_699_999).contains(*p) || (3_000_000..=3_000_999).contains(*p)
-            });
-            let path = str_ref
-                .map(|r| self.strings.get(&decode_string_ref(*r)).cloned().unwrap_or_default())
+            let path = command
+                .params
+                .iter()
+                .skip(1)
+                .filter(|p| {
+                    (1_600_000..=1_699_999).contains(*p)
+                        || (3_000_000..=3_000_999).contains(*p)
+                })
+                .filter_map(|r| self.strings.get(&decode_string_ref(*r)))
+                .find(|s| !s.trim().is_empty())
+                .cloned()
                 .unwrap_or_default();
             if !path.trim().is_empty() {
-                resolved.strings = vec![path];
+                resolved.strings = vec![self.expand_text(host, &path)];
             }
         }
         host.on_picture(&resolved);
@@ -1511,6 +1586,31 @@ impl Interpreter {
         });
     }
 
+    /// Bare 176: jump back to the innermost loop top, popping any
+    /// case/common-event sub-frames between here and that loop.
+    fn continue_loop(&mut self) {
+        let Some(marker) = self.loops.last().cloned() else {
+            return;
+        };
+        let target = marker.frame_index;
+        while self.frames.len() > target + 1 {
+            self.pop_frame();
+        }
+        if self.frames.len() != target + 1 {
+            return;
+        }
+        if let Some(remaining) = marker.remaining {
+            if remaining <= 1 {
+                self.break_loop();
+                return;
+            }
+            if let Some(last) = self.loops.last_mut() {
+                last.remaining = Some(remaining - 1);
+            }
+        }
+        self.frames[target].pc = marker.start_pc;
+    }
+
     fn begin_loop2(&mut self, command: &EventCommand) {
         let Some(frame_index) = self.frames.len().checked_sub(1) else {
             return;
@@ -1799,6 +1899,10 @@ impl Interpreter {
             CommonEventTarget::Common(id) => {
                 if reserve {
                     self.reserve_common_event(id, command);
+                    // The key that triggered a reserved event (menu open
+                    // on cancel) must not still be latched when that
+                    // event starts polling, or it closes itself.
+                    host.on_key_consumed();
                 } else {
                     self.call_common_event(id, command);
                 }
@@ -2256,7 +2360,20 @@ impl Interpreter {
         let Some(frame_index) = self.frames.len().checked_sub(1) else {
             return;
         };
+        let header_depth = self.frames[frame_index]
+            .commands
+            .get(self.frames[frame_index].pc)
+            .map(|c| c.branch_depth)
+            .unwrap_or(0);
         self.frames[frame_index].pc += 1; // consume the case header
+        self.skip_case_body(header_depth);
+    }
+
+    /// `pc` is just past a case header; consumes its body.
+    fn skip_case_body(&mut self, header_depth: u8) {
+        let Some(frame_index) = self.frames.len().checked_sub(1) else {
+            return;
+        };
         loop {
             let Some(command_type) = self.frames[frame_index]
                 .commands
@@ -2276,19 +2393,22 @@ impl Interpreter {
                     // A nested cluster whose last consumed command is the case's
                     // own shared terminator ends the enclosing case too when no
                     // further case header follows.
-                    let prev_type = self.frames[frame_index]
+                    let prev = self.frames[frame_index]
                         .pc
                         .checked_sub(1)
-                        .and_then(|i| self.frames[frame_index].commands.get(i))
-                        .map(|c| c.command_type);
+                        .and_then(|i| self.frames[frame_index].commands.get(i));
                     let next_type = self.frames[frame_index]
                         .commands
                         .get(self.frames[frame_index].pc)
                         .map(|c| c.command_type);
-                    if prev_type == Some(499)
-                        && next_type
-                            .map(|t| !contains(&CASE_HEADERS, t))
-                            .unwrap_or(false)
+                    // Only a terminator at this case's own depth is the
+                    // shared one; a deeper 499 closed the nested cluster
+                    // and this case body continues after it.
+                    if prev.is_some_and(|c| {
+                        c.command_type == 499 && c.branch_depth <= header_depth
+                    }) && next_type
+                        .map(|t| !contains(&CASE_HEADERS, t))
+                        .unwrap_or(false)
                     {
                         return;
                     }
@@ -2565,6 +2685,65 @@ impl<'a> database::VariableAccess for InterpreterVars<'a> {
 }
 
 /// WOLF comparison operator table.
+fn try_expand_db_ref(
+    chars: &[char],
+    start: usize,
+    database: &database::Database,
+) -> Option<(String, usize)> {
+    let mut j = start + 1;
+    while j < chars.len() && chars[j].is_ascii_alphabetic() {
+        j += 1;
+    }
+    let name: String = chars[start + 1..j]
+        .iter()
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let kind = match name.as_str() {
+        "cdb" => database::Kind::Changeable,
+        "udb" => database::Kind::User,
+        "sdb" => database::Kind::System,
+        _ => return None,
+    };
+    if j >= chars.len() || chars[j] != '[' {
+        return None;
+    }
+    let mut k = j + 1;
+    while k < chars.len() && chars[k] != ']' {
+        k += 1;
+    }
+    if k >= chars.len() {
+        return None;
+    }
+    let arg: String = chars[j + 1..k].iter().collect();
+    let parts: Vec<&str> = arg.split(':').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    let bank = database.bank(kind)?;
+    let type_idx = parts[0]
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .or_else(|| bank.type_index(parts[0].trim()))?;
+    let type_state = bank.type_at(type_idx)?;
+    let entry_idx = parts[1]
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .or_else(|| type_state.entry_index(parts[1].trim()))?;
+    let field_key = parts.get(2).map(|s| s.trim()).unwrap_or("0");
+    let field_idx = field_key
+        .parse::<usize>()
+        .ok()
+        .or_else(|| type_state.field_index(field_key))?;
+    let text = if type_state.is_string_field(field_idx) {
+        type_state.read_string(entry_idx, field_idx)
+    } else {
+        type_state.read_number(entry_idx, field_idx).to_string()
+    };
+    Some((text, k + 1))
+}
+
 pub fn compare(actual: i32, operator_code: i32, expected: i32) -> bool {
     match operator_code {
         0 => actual > expected,
@@ -2728,7 +2907,7 @@ fn case_body_end(commands: &[EventCommand], header_pc: usize) -> usize {
         }
         if command_type == 111 || command_type == 112 {
             pc = condition_cluster_end(commands, pc);
-        } else if contains(&LOOP_OPENERS, command_type) {
+        } else if is_loop_opener(&commands[pc]) {
             pc = loop_body_end(commands, pc);
         } else {
             pc += 1;
@@ -2755,7 +2934,7 @@ fn loop_body_end(commands: &[EventCommand], loop_pc: usize) -> usize {
     let mut depth = 1;
     while pc < commands.len() && depth > 0 {
         let command_type = commands[pc].command_type;
-        if contains(&LOOP_OPENERS, command_type) {
+        if is_loop_opener(&commands[pc]) {
             depth += 1;
             pc += 1;
         } else if command_type == 498 {

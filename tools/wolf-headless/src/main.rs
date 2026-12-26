@@ -575,6 +575,16 @@ fn run(opts: &Options) -> i32 {
         }
         // A click is a press; release it next frame so menus see an edge.
         let mut host = state.step_native(&[]);
+        let picture_trace: Vec<String> = host
+            .pictures
+            .iter()
+            .map(|spec| {
+                format!(
+                    "picture slot={} name={:?} at {},{}",
+                    spec.slot, spec.name, spec.x, spec.y
+                )
+            })
+            .collect();
         if let Some(session) = state.session.as_mut() {
             if let Some(message) = host.message.take() {
                 session.set_message(Some(message));
@@ -630,8 +640,8 @@ fn run(opts: &Options) -> i32 {
             for command in &host.sound_commands {
                 parts.push(format!("sound params={:?} strings={:?}", command.params, command.strings));
             }
-            for spec in &host.pictures {
-                parts.push(format!("picture slot={} name={:?} at {},{}", spec.slot, spec.name, spec.x, spec.y));
+            if host.pictures_changed {
+                parts.extend(picture_trace.iter().cloned());
             }
             if host.teleports > 0 {
                 parts.push(format!("teleports={}", host.teleports));

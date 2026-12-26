@@ -1342,12 +1342,10 @@ impl AppState {
         if let Some(database) = self.interpreter.database_mut() {
             database.apply_saved_user_rows(&parsed.user_rows);
         }
-        // System variables share the negative key bank with CSelf slots
-        // in this runtime's decoding.
         for (number, value) in &parsed.system_variables {
             self.interpreter
                 .variables
-                .insert(-1_000_000 - number, *value);
+                .insert(crate::interpreter::refs::sys_var_key(*number), *value);
         }
         self.interpreter.common_self_store.clear();
         for (id, values) in parsed.common_self_ints.iter().enumerate() {
@@ -2526,6 +2524,20 @@ impl AppState {
         host.picture_query_specs = self.picture_specs.clone();
         host.move_finished = self.routes_idle();
         self.fill_character_snapshot(&mut host);
+        // Engine-maintained system variables scripts gate on: Sys13 is
+        // 1 while a foreground event runs, Sys35 while the hero moves
+        // between tiles. Sys0/Sys12 are set by the message path.
+        {
+            use crate::interpreter::refs::sys_var_key;
+            let foreground = i32::from(!self.interpreter.is_finished());
+            let moving = self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.hero_is_moving());
+            let vars = &mut self.interpreter.variables;
+            vars.insert(sys_var_key(13), foreground);
+            vars.insert(sys_var_key(35), i32::from(moving));
+        }
         self.step(&[], &mut host);
         host.current_map_event = None;
         let session_replaced = self.apply_save_requests(&mut host);

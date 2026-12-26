@@ -116,7 +116,7 @@ class WolfInterpreterCorpusDifferentialTest {
         private fun decodeNum(raw: Int): Int = when (raw) {
             in 2_000_000..2_999_999 -> raw - 2_000_000
             in 8_000_000..8_999_999 -> -(raw - 8_000_000) - 1
-            in 9_000_000..9_999_999 -> -(raw - 9_000_000) - 1_000_000
+            in 9_000_000..9_000_999 -> -2_000_000 - (raw - 9_000_000)
             in 1_600_000..1_699_999 -> -1_000_000 - (raw - 1_600_000)
             else -> raw
         }

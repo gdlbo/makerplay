@@ -112,6 +112,16 @@ fn try_expand(
             let id = arg.trim().parse::<i32>().ok()?;
             strings.get(&id).cloned().unwrap_or_default()
         }
+        // System variables live in their own bank (see refs::sys_var_key);
+        // face scripts build database paths from \sys[0].
+        "sys" => {
+            let id = arg.trim().parse::<i32>().ok()?;
+            variables
+                .get(&super::refs::sys_var_key(id))
+                .copied()
+                .unwrap_or(0)
+                .to_string()
+        }
         // No database model yet; leave the tag intact.
         "cdb" | "udb" | "sdb" => return None,
         _ => return None,

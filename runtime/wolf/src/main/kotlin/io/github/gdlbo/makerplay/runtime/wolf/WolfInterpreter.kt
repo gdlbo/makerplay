@@ -297,7 +297,10 @@ class WolfInterpreter(
         const val MAX_WAIT_FRAMES = 36_000
 
         /** Commands that open a skippable body closed by 499. */
-        val BRANCH_OPENERS = setOf(111, 112, 170, 176, 179, 401, 402, 420, 421)
+        val BRANCH_OPENERS = setOf(111, 112, 170, 179, 401, 402, 420, 421)
+
+        /** Loop openers; 176 only with a condition word (see isLoopOpener). */
+        val LOOP_OPENERS = setOf(170, 179)
 
         /** Case headers of a condition/choice branch (401 family). */
         val CASE_HEADERS = setOf(401, 402, 420, 421)
@@ -309,6 +312,9 @@ class WolfInterpreter(
 
         /** Decoded keys for CSelf 1600000..1600099 (see decodeVariableRef). */
         val SELF_VAR_KEYS = (-1_000_000 downTo -1_000_099).toSet()
+
+        /** System variable keys (`Sys n`, raw `9_000_000 + n`): `-2_000_000 - n`. */
+        fun sysVarKey(n: Int): Int = -2_000_000 - n
     }
 
     private var pendingChoiceTargets: List<Pair<Int, Boolean>> = emptyList() // (jumpOffset, isCancel)
@@ -519,13 +525,17 @@ class WolfInterpreter(
 
     /** Dismisses the current message window. */
     fun advance() {
-        if (blocking is Blocking.Message) blocking = null
+        if (blocking is Blocking.Message) {
+            blocking = null
+            setMessageWindow(null)
+        }
     }
 
     /** Force-closes this runner's message/choice window (105 from parallel). */
     fun forceCloseWindow(): Boolean = when (blocking) {
         is Blocking.Message -> {
             blocking = null
+            setMessageWindow(null)
             true
         }
         is Blocking.Choices -> forceExitChoice()
@@ -590,6 +600,7 @@ class WolfInterpreter(
 
     private fun finishChoice(position: Int, cancel: Boolean) {
         blocking = null
+        setMessageWindow(null)
         lastChoiceCancel = cancel
         lastBranchWasChoice = true
         val bodies = extractChoiceBodies()
@@ -659,6 +670,7 @@ class WolfInterpreter(
                 // when this runner is not the one showing it.
                 if (blocking is Blocking.Message) {
                     blocking = null
+                    setMessageWindow(null)
                     host.onMessageClosed()
                 } else if (blocking is Blocking.Choices) {
                     if (!forceExitChoice()) host.onForceCloseMessage()
@@ -718,7 +730,7 @@ class WolfInterpreter(
                 host.onEndGame()
                 stopRun()
             }
-            176 -> beginLoop2(command)
+            176 -> if (command.params.size >= 3) beginLoop2(command) else continueLoop()
             177 -> host.onStopNonPicture(true)
             178 -> host.onStopNonPicture(false)
             179 -> beginLoop(command, remaining = loopCount(command))
@@ -834,11 +846,11 @@ class WolfInterpreter(
                 } else {
                     lastConditionSatisfied
                 }
-                if (!enter) skipOneCase(frames.last())
+                if (!enter) skipCaseBody(frames.last(), command.branchDepth)
             }
             420, 421 -> {
                 val enter = if (lastBranchWasChoice) lastChoiceCancel else !lastConditionSatisfied
-                if (!enter) skipOneCase(frames.last())
+                if (!enter) skipCaseBody(frames.last(), command.branchDepth)
             }
             498 -> loopEnd()
             499 -> Unit // branch end: natural flow
@@ -905,6 +917,34 @@ class WolfInterpreter(
         ) key else 0
     }
 
+    /**
+     * 176 with a condition word opens a loop; bare 176 is the basic
+     * system's continue-to-loop-top marker at the end of a branch.
+     */
+    private fun isLoopOpener(command: EventCommand): Boolean =
+        command.commandType in LOOP_OPENERS ||
+            (command.commandType == 176 && command.params.size >= 3)
+
+    /** Bare 176: jump back to the innermost loop top, popping any
+     *  case/common-event sub-frames between here and that loop. */
+    private fun continueLoop() {
+        val marker = loops.lastOrNull() ?: return
+        if (frames.none { it === marker.frame }) return
+        while (frames.isNotEmpty() && frames.last() !== marker.frame) {
+            popFrame()
+        }
+        if (frames.lastOrNull() !== marker.frame) return
+        val remaining = marker.remaining
+        if (remaining != null) {
+            if (remaining <= 1) {
+                breakLoop()
+                return
+            }
+            marker.remaining = remaining - 1
+        }
+        marker.frame.pc = marker.startPc
+    }
+
     private fun beginLoop(command: EventCommand, remaining: Int?) {
         val frame = frames.lastOrNull() ?: return
         if (remaining != null && remaining <= 0) {
@@ -913,7 +953,7 @@ class WolfInterpreter(
             while (frame.pc < frame.commands.size) {
                 val c = frame.commands[frame.pc]
                 frame.pc++
-                if (c.commandType in setOf(170, 176, 179)) pending++
+                if (isLoopOpener(c)) pending++
                 else if (c.commandType == 498) {
                     pending--
                     if (pending == 0) break
@@ -976,11 +1016,10 @@ class WolfInterpreter(
         // Skip forward past the matching loop-end marker (498), accounting for
         // nested loop constructs so an inner 498 cannot end an outer loop early.
         var pending = 1
-        val openers = setOf(170, 176, 179)
         while (frame.pc < frame.commands.size) {
             val command = frame.commands[frame.pc]
             frame.pc++
-            if (command.commandType in openers) pending++
+            if (isLoopOpener(command)) pending++
             else if (command.commandType == 498) {
                 pending--
                 if (pending == 0) break
@@ -1035,11 +1074,16 @@ class WolfInterpreter(
         // copy that resolved filename into the picture command before the host
         // applies it to WolfPictureState.
         if (expandedStrings.all { it.isBlank() }) {
-            val strRef = command.params.drop(1).firstOrNull {
-                it in 1_600_000..1_699_999 || it in 3_000_000..3_000_999
-            }
-            val path = strRef?.let { strings[decodeStringRef(it)].orEmpty() }
-            host.onPicture(if (path.isNullOrBlank()) withExpanded else withExpanded.copy(strings = listOf(path)))
+            // Geometry operands are CSelf refs too, so take the last ref
+            // that actually holds a string, not the first ref in the word.
+            val path = command.params.drop(1)
+                .filter { it in 1_600_000..1_699_999 || it in 3_000_000..3_000_999 }
+                .mapNotNull { strings[decodeStringRef(it)] }
+                .lastOrNull { it.isNotBlank() }
+            host.onPicture(
+                if (path == null) withExpanded
+                else withExpanded.copy(strings = listOf(expandText(path))),
+            )
         } else {
             host.onPicture(withExpanded)
         }
@@ -1048,8 +1092,30 @@ class WolfInterpreter(
     private fun expandText(text: String): String =
         host.expandText(WolfText.interpolate(text, variables, strings, host.database()))
 
+    /**
+     * Engine-maintained message system variables: Sys0 carries the `@NN`
+     * prefix of the current message (face/window scripts key off it) and
+     * Sys12 is 1 while a message or choice window is up, which is what
+     * the basic system's window common event waits on.
+     */
+    private fun setMessageWindow(text: String?) {
+        if (text != null) {
+            val trimmed = text.trimStart()
+            if (trimmed.startsWith('@')) {
+                trimmed.drop(1).takeWhile { it.isDigit() }.toIntOrNull()?.let {
+                    variables[sysVarKey(0)] = it
+                }
+            }
+            variables[sysVarKey(12)] = 1
+        } else {
+            variables[sysVarKey(12)] = 0
+        }
+    }
+
     private fun showMessage(command: EventCommand) {
-        val text = expandText(command.strings.joinToString("\n")).ifBlank { "…" }
+        val joined = command.strings.joinToString("\n")
+        setMessageWindow(joined)
+        val text = expandText(joined).ifBlank { "…" }
         blocking = Blocking.Message(text)
         host.onMessage(text)
     }
@@ -1075,6 +1141,7 @@ class WolfInterpreter(
         val visible = expanded.withIndex().filter { it.value.isNotBlank() }
         val options = if (visible.isEmpty()) listOf("…") else visible.map { it.value }
         val positions = if (visible.isEmpty()) listOf(0) else visible.map { it.index }
+        setMessageWindow("")
         blocking = Blocking.Choices(
             options = options,
             optionPositions = positions,
@@ -1146,7 +1213,8 @@ class WolfInterpreter(
                 when (commandType) {
                     102, 111, 112 -> clusterDepth++
                     499 -> if (clusterDepth > 0) clusterDepth--
-                    170, 176, 179 -> loopDepth++
+                    170, 179 -> loopDepth++
+                    176 -> if (isLoopOpener(frame.commands[frame.pc])) loopDepth++
                     498 -> if (loopDepth > 0) loopDepth--
                 }
                 frame.pc++
@@ -1244,7 +1312,12 @@ class WolfInterpreter(
                 499 -> return pc + 1
                 in CASE_HEADERS -> return pc
                 111, 112 -> pc = conditionClusterEnd(frame, pc)
-                170, 176, 179 -> pc = loopBodyEnd(frame, pc)
+                170, 179 -> pc = loopBodyEnd(frame, pc)
+                176 -> pc = if (isLoopOpener(frame.commands[pc])) {
+                    loopBodyEnd(frame, pc)
+                } else {
+                    pc + 1
+                }
                 else -> pc++
             }
         }
@@ -1269,8 +1342,12 @@ class WolfInterpreter(
         while (pc < frame.commands.size && depth > 0) {
             val type = frame.commands[pc].commandType
             when (type) {
-                170, 176, 179 -> {
+                170, 179 -> {
                     depth++
+                    pc++
+                }
+                176 -> {
+                    if (isLoopOpener(frame.commands[pc])) depth++
                     pc++
                 }
                 498 -> {
@@ -1549,17 +1626,20 @@ class WolfInterpreter(
 
     /**
      * WolfRPG variable references pack their namespace in the millions digit:
-     * 2000000-2999999 are normal variables, 9000000+ system variables (offset
-     * to negative ids). Reads of 8000000+X (random) and 3000000+X (string as
-     * number) are intercepted in [varValue] before decoding; a write to an
-     * 8M ref still lands in the negative bank below.
+     * 2000000-2999999 are normal variables, 9000000-9000999 system variables
+     * in their own bank below CSelf (menu scripts poll a key into CSelf13
+     * while gating on Sys13, so the banks must not collide). Higher 9M
+     * values are position-addressing refs, intercepted before here. Reads
+     * of 8000000+X (random) and 3000000+X (string as number) are
+     * intercepted in [varValue] before decoding; a write to an 8M ref
+     * still lands in the negative bank below.
      */
     private fun decodeVariableRef(raw: Int): Int = when (raw) {
         in 2_000_000..2_999_999 -> raw - 2_000_000
         in 8_000_000..8_999_999 -> -(raw - 8_000_000) - 1 // system vars: negative ids
-        in 9_000_000..9_999_999 -> -(raw - 9_000_000) - 1_000_000 // 9M system vars
-        // Game-state/UI system variables (1.6M range) used by menu scripts;
-        // mapped below zero so they never collide with normal variables.
+        in 9_000_000..9_000_999 -> sysVarKey(raw - 9_000_000)
+        // CSelf variables (1.6M range) used by menu scripts; mapped below
+        // zero so they never collide with normal variables.
         in 1_600_000..1_699_999 -> -1_000_000 - (raw - 1_600_000)
         else -> raw
     }
@@ -1687,8 +1767,15 @@ class WolfInterpreter(
         val rawId = command.params.firstOrNull() ?: return
         when (val target = resolveCommonEventTarget(rawId)) {
             is CommonEventTarget.Common -> {
-                if (reserve) reserveCommonEvent(target.id, command)
-                else callCommonEvent(target.id, command)
+                if (reserve) {
+                    reserveCommonEvent(target.id, command)
+                    // The key that triggered a reserved event (menu open
+                    // on cancel) must not still be latched when that
+                    // event starts polling, or it closes itself.
+                    host.onKeyConsumed()
+                } else {
+                    callCommonEvent(target.id, command)
+                }
             }
             is CommonEventTarget.MapEvent -> host.onCallMapEvent(target.id, reserve)
         }
@@ -2049,7 +2136,13 @@ class WolfInterpreter(
 
     /** frame.pc is at a case header; consumes the header and its body. */
     private fun skipOneCase(frame: Frame) {
+        val headerDepth = frame.commands.getOrNull(frame.pc)?.branchDepth ?: 0
         frame.pc++ // consume the case header
+        skipCaseBody(frame, headerDepth)
+    }
+
+    /** frame.pc is just past a case header; consumes its body. */
+    private fun skipCaseBody(frame: Frame, headerDepth: Int) {
         while (frame.pc < frame.commands.size) {
             val type = frame.commands[frame.pc].commandType
             when (type) {
@@ -2062,14 +2155,24 @@ class WolfInterpreter(
                     skipConditionCluster(frame)
                     // A nested cluster whose last consumed command is the case's
                     // own shared terminator (499) ends the enclosing case too
-                    // when no further case header follows.
-                    val prevType = frame.commands.getOrNull(frame.pc - 1)?.commandType
+                    // when no further case header follows. Only a terminator
+                    // at this case's own depth is the shared one; a deeper
+                    // 499 closed the nested cluster and this case body
+                    // continues after it.
+                    val prev = frame.commands.getOrNull(frame.pc - 1)
                     val nextType = frame.commands.getOrNull(frame.pc)?.commandType
-                    if (prevType == 499 && nextType != null && nextType !in CASE_HEADERS) return
+                    if (prev?.commandType == 499 && prev.branchDepth <= headerDepth &&
+                        nextType != null && nextType !in CASE_HEADERS
+                    ) return
                     continue
                 }
-                170, 176, 179 -> {
+                170, 179 -> {
                     skipLoopBody(frame)
+                    continue
+                }
+                176 -> {
+                    if (isLoopOpener(frame.commands[frame.pc])) skipLoopBody(frame)
+                    else frame.pc++
                     continue
                 }
                 else -> frame.pc++
@@ -2094,9 +2197,13 @@ class WolfInterpreter(
         while (frame.pc < frame.commands.size && depth > 0) {
             val type = frame.commands[frame.pc].commandType
             when (type) {
-                170, 176, 179 -> {
+                170, 179 -> {
                     frame.pc++
                     depth++
+                }
+                176 -> {
+                    if (isLoopOpener(frame.commands[frame.pc])) depth++
+                    frame.pc++
                 }
                 498 -> {
                     frame.pc++
