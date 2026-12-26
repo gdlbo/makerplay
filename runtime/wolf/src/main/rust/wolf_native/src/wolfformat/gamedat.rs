@@ -27,6 +27,7 @@ pub struct GameDat {
 
 impl GameDat {
     pub fn parse(data: &[u8]) -> Result<Self> {
+        let data = WolfContainer::strip_notice_prefix(data);
         if !WolfContainer::is_wolf_dat(data) {
             return Err(FormatError("not a WOLF data file".into()));
         }

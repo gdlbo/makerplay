@@ -87,6 +87,7 @@ impl CommonEvent {
 
 impl CommonEventDat {
     pub fn parse(data: &[u8]) -> Result<Self> {
+        let data = WolfContainer::strip_notice_prefix(data);
         let mut header = BoundedReader::new(data);
         let v3 = WolfContainer::read_core(&mut header)?;
         let tag = header.bytes(3, "common event tag")?;

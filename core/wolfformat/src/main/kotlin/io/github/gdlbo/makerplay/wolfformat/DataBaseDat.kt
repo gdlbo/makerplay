@@ -46,6 +46,7 @@ data class DataBaseDat(
         const val STRING_START = 2_000
 
         fun parse(data: ByteArray): DataBaseDat {
+            val data = WolfContainer.stripNoticePrefix(data)
             // v3.5 databases (revision 0xC4 at offset 10) LZ4-pack the body
             // from offset 11 onward, keeping the standard header prefix.
             val working = if (data.size > 10 && (data[10].toInt() and 0xFF) == 0xC4) {

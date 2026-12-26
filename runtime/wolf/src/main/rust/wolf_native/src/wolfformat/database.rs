@@ -43,6 +43,7 @@ pub struct DataBaseDat {
 
 impl DataBaseDat {
     pub fn parse(data: &[u8]) -> Result<Self> {
+        let data = WolfContainer::strip_notice_prefix(data);
         // v3.5 databases (revision 0xC4 at offset 10) LZ4-pack the body from
         // offset 11 onward, keeping the standard 11-byte header prefix.
         let working: Vec<u8> = if data.len() > 10 && data[10] == WolfContainer::FOOTER_V33 {

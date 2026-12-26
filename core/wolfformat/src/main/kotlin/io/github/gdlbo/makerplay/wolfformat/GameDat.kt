@@ -36,6 +36,7 @@ data class GameDat(
 
     companion object {
         fun parse(data: ByteArray): GameDat {
+            val data = WolfContainer.stripNoticePrefix(data)
             if (data.size > BoundedReader.Limits.DEFAULT.maxFileBytes) {
                 throw WolfFormatException("Game.dat exceeds size limit")
             }

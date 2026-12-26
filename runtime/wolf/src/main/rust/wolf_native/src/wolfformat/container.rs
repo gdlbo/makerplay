@@ -22,8 +22,19 @@ impl WolfContainer {
     /// TileSetData closes with its own constant.
     pub const FOOTER_TILESET: u8 = 0xCF;
 
+    /// Some Pro deployments prepend this notice to the script databases;
+    /// the real `.dat` follows it after a NUL byte.
+    const NOTICE_PREFIX: &[u8] =
+        b"Extracting data from encrypted files violates the guidelines.\0";
+
+    /// Drops the Pro notice prefix when present.
+    pub fn strip_notice_prefix(data: &[u8]) -> &[u8] {
+        data.strip_prefix(Self::NOTICE_PREFIX).unwrap_or(data)
+    }
+
     /// True when `data` starts with the WOLF core magic.
     pub fn is_wolf_dat(data: &[u8]) -> bool {
+        let data = Self::strip_notice_prefix(data);
         data.len() >= Self::CORE_MAGIC.len() && data[..6] == Self::CORE_MAGIC
     }
 
@@ -87,6 +98,17 @@ mod tests {
         assert!(WolfContainer::is_wolf_dat(&WolfContainer::CORE_MAGIC));
         assert!(!WolfContainer::is_wolf_dat(b"PK\x03\x04"));
         assert!(!WolfContainer::is_wolf_dat(b"\x00W"));
+    }
+
+    #[test]
+    fn strips_the_pro_notice_prefix() {
+        let mut data = WolfContainer::NOTICE_PREFIX.to_vec();
+        data.extend_from_slice(&header(true, 0xC4));
+        assert!(WolfContainer::is_wolf_dat(&data));
+        assert_eq!(
+            WolfContainer::strip_notice_prefix(&data),
+            header(true, 0xC4).as_slice()
+        );
     }
 
     #[test]

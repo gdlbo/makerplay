@@ -32,6 +32,7 @@ data class CommonEventDat(
         private const val SEPARATOR_RETURN = 0x92
 
         fun parse(data: ByteArray): CommonEventDat {
+            val data = WolfContainer.stripNoticePrefix(data)
             val reader = BoundedReader(data)
             val v3 = WolfContainer.readStandardDatHeader(reader, tagName = 'C')
             val v35 = (data[10].toInt() and 0xFF) == 0xCC || (data[10].toInt() and 0xFF) == 0x93
