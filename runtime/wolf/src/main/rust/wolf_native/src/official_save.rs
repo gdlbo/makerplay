@@ -315,7 +315,9 @@ pub fn parse_partial(plain: &[u8]) -> Result<PartialSave, String> {
     parsed.map_id = cursor.map_id;
     parsed.grid = cursor.grid.take();
     parsed.map_characters = std::mem::take(&mut cursor.characters);
-    if let Some(row) = cursor.part3_int_rows.first().filter(|row| row.len() == 800) {
+    // The first part-3 integer row is the normal-variable bank; its width
+    // follows the game's variable count, so do not gate on one game's 800.
+    if let Some(row) = cursor.part3_int_rows.first() {
         parsed.normal_variables = row
             .iter()
             .enumerate()
@@ -1008,6 +1010,7 @@ mod tests {
 
     struct Builder {
         out: Vec<u8>,
+        normal_width: i32,
     }
 
     impl Builder {
@@ -1194,8 +1197,8 @@ mod tests {
             self.u32(0);
             self.u32(0);
             self.u32(2);
-            self.u32(800);
-            for i in 0..800 {
+            self.u32(self.normal_width);
+            for i in 0..self.normal_width {
                 self.u32(if i == 4 { 42 } else { 0 });
             }
             self.u32(3);
@@ -1285,7 +1288,7 @@ mod tests {
     }
 
     fn sample() -> Vec<u8> {
-        Builder { out: Vec::new() }.build()
+        Builder { out: Vec::new(), normal_width: 800 }.build()
     }
 
     #[test]
@@ -1306,6 +1309,14 @@ mod tests {
             parsed.audio_paths(),
             vec!["Data/BGM/theme.ogg", "Data/BGS/rain.ogg"]
         );
+    }
+
+    #[test]
+    fn normal_variables_accept_any_bank_width() {
+        let plain = Builder { out: Vec::new(), normal_width: 1200 }.build();
+        let parsed = parse_partial(&plain).unwrap();
+        assert!(parsed.complete, "{:?}", parsed.errors);
+        assert_eq!(parsed.normal_variables.get(&4), Some(&42));
     }
 
     #[test]

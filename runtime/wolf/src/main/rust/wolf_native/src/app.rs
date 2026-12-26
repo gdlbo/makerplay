@@ -1295,8 +1295,13 @@ impl AppState {
         }
         self.banned_keys.clear();
         self.movement_banned_keys.clear();
-        self.picture_specs = parsed
-            .pictures
+        // Duplicate slots: the last record wins, as in the Kotlin runtime.
+        let mut saved_pictures: Vec<&crate::official_save::SavedPicture> = Vec::new();
+        for picture in &parsed.pictures {
+            saved_pictures.retain(|kept| kept.slot != picture.slot);
+            saved_pictures.push(picture);
+        }
+        self.picture_specs = saved_pictures
             .iter()
             .map(|picture| {
                 let mut spec = crate::picture::PictureSpec::new(
@@ -1379,7 +1384,20 @@ impl AppState {
             self.party_following = true;
         }
         self.restore_actor_placement();
-        let bgm = parsed.audio_paths().into_iter().next();
+        // First saved audio path that exists in the deployment wins; a
+        // stale first path must not silence a later, real BGM.
+        let bgm = parsed
+            .audio_paths()
+            .into_iter()
+            .find(|path| {
+                crate::deployment_files::file_exists(&root, path).unwrap_or(false)
+                    || crate::deployment_files::file_exists(
+                        &root,
+                        &format!("Data/{path}"),
+                    )
+                    .unwrap_or(false)
+            })
+            .or_else(|| parsed.audio_paths().into_iter().next());
         self.play_saved_bgm(bgm.as_deref());
         self.save_selection = None;
         Ok(true)

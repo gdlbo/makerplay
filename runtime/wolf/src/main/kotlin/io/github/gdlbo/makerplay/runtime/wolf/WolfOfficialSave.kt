@@ -86,7 +86,7 @@ object WolfOfficialSave {
     }
 
     private val AUDIO_EXTENSIONS = setOf(
-        "ogg", "mp3", "wav", "mid", "midi", "flac", "m4a", "aac", "wma", "opus", "aiff", "aif",
+        "ogg", "mp3", "wav", "mid", "midi", "flac", "m4a", "aac", "wma", "opus", "aiff", "aif", "oga",
     )
 
     /** Audio paths among part-2 scene strings, in file order. */
@@ -241,8 +241,9 @@ object WolfOfficialSave {
             }
         }
         val intRows = cursor.part3IntRows
+        // First part-3 integer row is the normal-variable bank; its width
+        // follows the game's variable count, not one game's 800.
         val normal = intRows.firstOrNull()
-            ?.takeIf { it.size == 800 }
             ?.mapIndexedNotNull { index, value -> if (value != 0) index to value else null }
             ?.toMap()
             ?: emptyMap()
@@ -401,14 +402,14 @@ object WolfOfficialSave {
     }
 
     /**
-     * First part-3 integer row when it is 800 wide, matching the normal-variable
-     * name table. Zeros are omitted; a missing key reads as 0.
+     * First part-3 integer row: the normal-variable bank, as wide as the
+     * game's variable count. Zeros are omitted; a missing key reads as 0.
      */
     fun normalVariables(plain: ByteArray, header: Header): Map<Int, Int> {
         val cursor = Cursor(plain, savePart2End(plain, header))
         cursor.collectPart3 = true
         cursor.part3()
-        val row = cursor.part3IntRows.firstOrNull()?.takeIf { it.size == 800 }
+        val row = cursor.part3IntRows.firstOrNull()
             ?: return emptyMap()
         return row.mapIndexedNotNull { index, value ->
             if (value != 0) index to value else null

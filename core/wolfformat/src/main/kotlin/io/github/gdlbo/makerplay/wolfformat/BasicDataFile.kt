@@ -23,9 +23,10 @@ package io.github.gdlbo.makerplay.wolfformat
  * (map settings, BGM/BGS/SE lists, variable-name tables, ...). Each record
  * is a database type body without the sub-header: property positions, then
  * entries of numbers followed by strings, exactly as in [DataBaseDat]. That
- * layout parses shipped files to the byte, footer included. Nothing in the
- * runtime consumes the values yet; they are decoded so the file is no longer
- * an opaque boundary.
+ * layout parses shipped files to the byte, footer included. The file is a
+ * fixed editor template with empty values; the original runtime never reads
+ * it, so neither does this one — it is decoded so the file is no longer an
+ * opaque boundary.
  */
 sealed class BasicDataFile {
     abstract val marker: Int

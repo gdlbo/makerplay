@@ -21,7 +21,7 @@ when only `.wolf` files are present.
 | 2.x | Supported | Legacy DX3-DX6 and classic DX8 archives | Shift-JIS strings, database footers `0xC1` (2.10) and `0xC2` |
 | 3.x (before 3.5) | Supported | Classic, modern (3.31+) and ChaCha2 archives | UTF-8 strings, database footers `0xC3`/`0xC4` |
 | 3.5 | Supported | Classic, modern and ChaCha2 archives | LZ4-packed bodies are unpacked: databases (revision `0xC4`), `CommonEvent.dat` (revision `0xCC`/`0x93`), and `.mps` maps (revision `0x65` and up), including the extra per-command metadata |
-| Pro | Partial | Archive layer supported | Loose data goes through the same v2/v3 parsers, and `Game.dat` parsing tolerates the extra Pro fields before the string table. Pro archives (legacy, ChaCha2 and 3.x key-archive variants) are read when the key archive ships beside the data archives. BasicData files with Pro inner protection (the Pro 3.1, 3.3 and 3.5 generations) are unprotected before parsing, including the matching `.project` sidecar decoding where the generation carries a project seed. `SysDataBaseBasic.dat` bodies are decoded, but no runtime consumer uses them yet |
+| Pro | Partial | Archive layer supported | Loose data goes through the same v2/v3 parsers, and `Game.dat` parsing tolerates the extra Pro fields before the string table. Pro archives (legacy, ChaCha2 and 3.x key-archive variants) are read when the key archive ships beside the data archives. BasicData files with Pro inner protection (the Pro 3.1, 3.3 and 3.5 generations) are unprotected before parsing, including the matching `.project` sidecar decoding where the generation carries a project seed. `SysDataBaseBasic.dat` is a fixed editor template the original runtime never reads, so it is decoded but deliberately unused |
 
 Archive support covers the DxLib DXArchive families described below:
 legacy DX3-DX6, classic DX8, the "modern" 3.31/3.50 encryption, ChaCha2,
@@ -231,8 +231,6 @@ below even when its files parse.
   speed/seek/volume controls are not wired up (their command encoding is
   not yet decoded)
 - WOLF 1.x games are not recognised
-- `SysDataBaseBasic.dat` record bodies are decoded, but nothing in the
-  runtime consumes them yet
 - Pro-specific event commands (opcode 1000) are mostly not implemented:
   setting a `.wolfx` decryption key works, and encrypted pictures
   decrypt with it; screenshot, file copy/delete/folder creation,
@@ -254,7 +252,8 @@ below even when its files parse.
 - Official save loading is partial, as described above: unmapped raw
   fields (picture zoom/angle/colour, reserve/system variable banks,
   event self variables, party flags, screen tone) are not restored, the
-  BGM track is the first audio path the save records, and newer save
+  BGM track is the first recorded audio path that exists in the
+  deployment, and newer save
   layouts beyond the decoded version range are attempted section by
   section rather than guaranteed
 - Screen tone and transition timing/parameter layouts are inferred, not
