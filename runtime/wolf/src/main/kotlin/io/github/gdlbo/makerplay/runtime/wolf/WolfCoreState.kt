@@ -322,16 +322,22 @@ class WolfChipState {
  */
 class WolfInputState {
 
-    /** Banned basic inputs, by WOLF key id (see backend key mapping). */
+    /** Basic inputs banned for key polling, by WOLF key id. */
     private val bannedKeys = mutableSetOf<Int>()
+
+    /** Basic inputs banned for hero movement only (126 mode 1). */
+    private val movementBannedKeys = mutableSetOf<Int>()
 
     /** True when every basic input is banned. */
     val allBanned: Boolean get() = bannedKeys.containsAll(BASIC_KEYS)
 
     fun isBanned(key: Int): Boolean = key in bannedKeys
 
+    fun isMovementBanned(key: Int): Boolean = key in movementBannedKeys || key in bannedKeys
+
     fun clear() {
         bannedKeys.clear()
+        movementBannedKeys.clear()
         autoKey = 0
         autoFrames = 0
     }
@@ -339,6 +345,8 @@ class WolfInputState {
     fun restore(banned: Collection<Int>) {
         bannedKeys.clear()
         bannedKeys += banned.filter { it in BASIC_KEYS }
+        movementBannedKeys.clear()
+        movementBannedKeys += bannedKeys
     }
 
     fun bannedSnapshot(): List<Int> = bannedKeys.sorted()
@@ -346,9 +354,9 @@ class WolfInputState {
     /**
      * Applies a 126 Input Toggle command.
      *
-     * Basic form: byte 0 selects which inputs the command addresses, byte 1
-     * is the enabled mask for them (bit set = input stays enabled), byte 3 is
-     * the input type. Device form (type != 0) addresses a whole device; with
+     * Basic form: byte 0 selects inputs, byte 1 is the mode (0 movement
+     * and key input OK, 1 movement NO / key input OK, 2 both NO), byte 3
+     * is the input type. Device form (type != 0) addresses a whole device; with
      * no separate pad/mouse player input here it maps onto all basic inputs
      * except a lone keyboard-key form, which bans just that key when it is a
      * basic key id.
@@ -359,31 +367,62 @@ class WolfInputState {
             // Legacy shape seen in fixtures: a bare nonzero flag bans all.
             bannedKeys.clear()
             bannedKeys += BASIC_KEYS
+            movementBannedKeys.clear()
+            movementBannedKeys += BASIC_KEYS
             return
         }
         if (command.params.size == 1 && word in 0..1) {
             bannedKeys.clear()
-            if (word != 0) bannedKeys += BASIC_KEYS
+            movementBannedKeys.clear()
+            if (word != 0) {
+                bannedKeys += BASIC_KEYS
+                movementBannedKeys += BASIC_KEYS
+            }
             return
         }
+        // Byte 0 selects inputs, byte 1 is the mode (0 movement+key OK,
+        // 1 movement NO / key OK, 2 movement+key NO), byte 3 the type.
         val addressed = word and 0xFF
-        val enabled = (word ushr 8) and 0xFF
+        val mode = (word ushr 8) and 0xFF
         val type = (word ushr 24) and 0xFF
         if (type != 0) {
-            // Device form: byte 1 == 0 means enable (parser Device.enable).
-            val enable = enabled == 0
+            // Device form: mode byte 0 means enable.
+            val enable = mode == 0
             val keyCode = command.params.getOrNull(1)
             if (addressed == DEVICE_KEYBOARD_KEY && keyCode != null && keyCode in BASIC_KEYS) {
-                if (enable) bannedKeys -= keyCode else bannedKeys += keyCode
+                if (enable) {
+                    bannedKeys -= keyCode
+                    movementBannedKeys -= keyCode
+                } else {
+                    bannedKeys += keyCode
+                    movementBannedKeys += keyCode
+                }
             } else {
                 bannedKeys.clear()
-                if (!enable) bannedKeys += BASIC_KEYS
+                movementBannedKeys.clear()
+                if (!enable) {
+                    bannedKeys += BASIC_KEYS
+                    movementBannedKeys += BASIC_KEYS
+                }
             }
             return
         }
         for ((bit, key) in BASIC_INPUT_BITS) {
             if (addressed and bit == 0) continue
-            if (enabled and bit != 0) bannedKeys -= key else bannedKeys += key
+            when (mode) {
+                0 -> {
+                    bannedKeys -= key
+                    movementBannedKeys -= key
+                }
+                1 -> {
+                    bannedKeys -= key
+                    movementBannedKeys += key
+                }
+                else -> {
+                    bannedKeys += key
+                    movementBannedKeys += key
+                }
+            }
         }
     }
 
@@ -449,19 +488,15 @@ class WolfInputState {
             KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_CONFIRM, KEY_CANCEL, KEY_SHIFT,
         )
 
-        /**
-         * Basic-input mask bits in editor order (directions, confirm, cancel,
-         * sub). The parser names the fields but the bit order is not pinned by
-         * a second source, so this stays a single table to correct.
-         */
+        /** Basic-input mask bits (125/126 byte 0), confirm/cancel/sub low. */
         val BASIC_INPUT_BITS: List<Pair<Int, Int>> = listOf(
-            0x01 to KEY_UP,
-            0x02 to KEY_DOWN,
-            0x04 to KEY_LEFT,
-            0x08 to KEY_RIGHT,
-            0x10 to KEY_CONFIRM,
-            0x20 to KEY_CANCEL,
-            0x40 to KEY_SHIFT,
+            0x01 to KEY_CONFIRM,
+            0x02 to KEY_CANCEL,
+            0x04 to KEY_SHIFT,
+            0x10 to KEY_DOWN,
+            0x20 to KEY_LEFT,
+            0x40 to KEY_RIGHT,
+            0x80 to KEY_UP,
         )
 
         private const val DEVICE_KEYBOARD_KEY = 0

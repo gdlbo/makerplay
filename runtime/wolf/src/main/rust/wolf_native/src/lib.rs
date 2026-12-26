@@ -4,6 +4,8 @@ mod session;
 pub mod app;
 pub mod event_scheduler;
 pub mod common_runners;
+pub mod map_runners;
+pub mod initial_map;
 pub mod move_route;
 pub mod screen_effect;
 pub mod map_shake;

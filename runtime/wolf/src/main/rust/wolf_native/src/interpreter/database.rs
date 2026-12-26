@@ -392,6 +392,38 @@ impl Database {
         self.bank(kind).map(|b| b.types.len()).unwrap_or(0)
     }
 
+    /// Reads a packed database operand: 1000000000 + type*1000000 +
+    /// entry*100 + field is the user DB, 1100000000 + ... the changeable
+    /// DB, 1300000000 + ... the system DB.
+    pub fn read_ref(&self, raw: i32) -> Option<i32> {
+        let (kind, rest) = decode_ref(raw)?;
+        let type_state = self.bank(kind)?.type_at((rest / 1_000_000) as usize)?;
+        Some(type_state.read_number(
+            ((rest / 100) % 10_000) as usize,
+            (rest % 100) as usize,
+        ))
+    }
+
+    /// Writes a packed database operand (see `read_ref`).
+    pub fn write_ref(&mut self, raw: i32, value: i32) -> bool {
+        let Some((kind, rest)) = decode_ref(raw) else {
+            return false;
+        };
+        let Some(type_state) = self
+            .bank_mut(kind)
+            .and_then(|bank| bank.type_at_mut((rest / 1_000_000) as usize))
+        else {
+            return false;
+        };
+        type_state.write_number(
+            ((rest / 100) % 10_000) as usize,
+            (rest % 100) as usize,
+            value,
+            0,
+        );
+        true
+    }
+
     /// Loads all three banks from a deployment's `BasicData` directory.
     ///
     /// A missing `.dat` leaves that bank absent rather than failing: the game
@@ -406,14 +438,22 @@ impl Database {
         Self::new(changeable, system, user)
     }
 
-    /// Strict deployment load for gameplay startup: missing/corrupt banks are errors.
+    /// Strict deployment load for gameplay startup: corrupt banks are
+    /// errors, but a missing bank is an empty one — older deployments
+    /// (Misao) ship no user database file at all.
     pub fn load_checked(data_dir: &std::path::Path) -> Result<Self, String> {
         let basic = crate::deployment_files::resolve_dir(data_dir, "BasicData")
             .unwrap_or_else(|| data_dir.join("BasicData"));
+        let bank = |stem: &str| -> Result<Bank, String> {
+            if crate::deployment_files::resolve_path(&basic, &format!("{stem}.dat")).is_none() {
+                return Ok(Bank::new(Vec::new()));
+            }
+            load_bank_checked(&basic, stem)
+        };
         Ok(Self::new(
-            Some(load_bank_checked(&basic, "CDataBase")?),
-            Some(load_bank_checked(&basic, "SysDatabase")?),
-            Some(load_bank_checked(&basic, "DataBase")?),
+            Some(bank("CDataBase")?),
+            Some(bank("SysDatabase")?),
+            Some(bank("DataBase")?),
         ))
     }
 
@@ -707,6 +747,16 @@ impl Database {
 }
 
 // --- helpers ---------------------------------------------------------------
+
+/// Packed database operand bands: user, changeable, system.
+fn decode_ref(raw: i32) -> Option<(Kind, i32)> {
+    match raw {
+        1_000_000_000..1_100_000_000 => Some((Kind::User, raw - 1_000_000_000)),
+        1_100_000_000..1_200_000_000 => Some((Kind::Changeable, raw - 1_100_000_000)),
+        1_300_000_000..1_400_000_000 => Some((Kind::System, raw - 1_300_000_000)),
+        _ => None,
+    }
+}
 
 fn load_bank(basic: &std::path::Path, stem: &str) -> Option<Bank> {
     load_bank_impl(basic, stem, false).ok()
@@ -1403,6 +1453,26 @@ mod tests {
             100,
             "the original data must survive a failed import"
         );
+    }
+
+    #[test]
+    fn packed_database_operands_read_and_write() {
+        // Changeable DB, type 3, entry 0, field 0: the Nasu fruit
+        // fall-speed operand form.
+        let mut db = Database::new(
+            Some(Bank::new(vec![
+                sample_type(),
+                sample_type(),
+                sample_type(),
+                sample_type(),
+            ])),
+            None,
+            None,
+        );
+        assert_eq!(db.read_ref(1_103_000_000), Some(100));
+        assert!(db.write_ref(1_103_000_000, 7));
+        assert_eq!(db.read_ref(1_103_000_000), Some(7));
+        assert_eq!(db.read_ref(1_203_000_000), None);
     }
 
     #[test]

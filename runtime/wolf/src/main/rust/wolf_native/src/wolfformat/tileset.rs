@@ -139,16 +139,11 @@ fn read_passability(r: &mut BoundedReader<'_>) -> Result<Passability> {
     })
 }
 
-/// Number of base-chip passability entries.
-///
-/// Entries are the base chips followed by one entry per autotile file plus
-/// the reserved blank slot, so the base count is
-/// `passability.len() - (auto_tile_files.len() + 1)`.
-pub fn base_tile_count(tileset: &Tileset) -> usize {
-    tileset
-        .tile_passability
-        .len()
-        .saturating_sub(tileset.auto_tile_files.len() + 1)
+/// Palette cells before the base chips: the blank cell plus one per
+/// autotile file. Tag/passability entries follow palette order, so an
+/// autotile slot indexes itself and a base chip indexes after these cells.
+pub fn autotile_cell_count(tileset: &Tileset) -> usize {
+    tileset.auto_tile_files.len() + 1
 }
 
 #[cfg(test)]
@@ -215,11 +210,11 @@ mod tests {
     }
 
     #[test]
-    fn base_tile_count_is_total_minus_autotile_slots() {
+    fn autotile_cells_precede_base_chips() {
         let data = tileset_data(0xD3, AUTOTILE_SLOTS_V3, 63);
         let parsed = TileSetData::parse(&data).unwrap();
-        // 63 entries, 31 autotile files + blank slot: 31 base chips.
-        assert_eq!(base_tile_count(&parsed.tilesets[0]), 31);
+        // 31 autotile files + the blank palette cell precede base chips.
+        assert_eq!(autotile_cell_count(&parsed.tilesets[0]), 32);
     }
 
     #[test]

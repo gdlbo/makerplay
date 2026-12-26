@@ -133,8 +133,7 @@ sealed class BasicDataFile {
             // ends 0xC0 behind a 0xC0 marker. Accept either, plus the shared
             // database footers, so both framings validate without special cases.
             if (footer != marker && footer != FOOTER_MAP_TREE &&
-                footer != WolfContainer.FOOTER_V2 &&
-                footer != WolfContainer.FOOTER_V30 && footer != WolfContainer.FOOTER_V33
+                footer !in WolfContainer.DATABASE_FOOTERS
             ) {
                 throw WolfFormatException(
                     "$what has unexpected footer 0x${footer.toString(16)} " +

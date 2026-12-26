@@ -82,6 +82,70 @@ enum EntityKind {
 }
 
 /// Draws the message box: a translucent panel with a light border.
+/// Removes Wolf inline text codes (`<C>`, `<R>`, ...) for plain rendering,
+/// mirroring Kotlin `WolfText`.
+fn strip_text_tags(text: &str) -> String {
+    // Angle tags (`<C>`) and backslash directives (`\font[1]`, `\f[36]`,
+    // `\self[1]`, `\c[..]`) are presentation markup, not literal text;
+    // mirrors Kotlin `WolfText.stripPresentationMarkup`.
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '<' => {
+                let mut closed = false;
+                for next in chars.by_ref() {
+                    if next == '>' {
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    break;
+                }
+            }
+            '\\' => {
+                // Directive name: letters/digits, then optional [..].
+                let mut name = String::new();
+                while let Some(&next) = chars.peek() {
+                    if next.is_ascii_alphanumeric() {
+                        name.push(next);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if name.eq_ignore_ascii_case("space") {
+                    out.push(' ');
+                }
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == ']' {
+                            break;
+                        }
+                    }
+                } else if name.is_empty() {
+                    // Lone directives like \> (instant text) vanish too.
+                    if matches!(chars.peek(), Some('>') | Some('<') | Some('^')) {
+                        chars.next();
+                    } else {
+                        out.push('\\');
+                    }
+                }
+            }
+            '@' if out.is_empty() || out.ends_with('\n') => {
+                // @1 style window-position prefix at line start.
+                while matches!(chars.peek(), Some(d) if d.is_ascii_digit()) {
+                    chars.next();
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out.trim().to_string()
+}
+
 fn draw_message_box(frame: &mut Image, x: i32, y: i32, w: i32, h: i32) {
     let fill = [16u8, 16, 32, 210];
     let border = [220u8, 220, 235, 235];
@@ -263,7 +327,7 @@ fn generated_picture(spec: &str, font: Option<&mut Font>) -> Result<Image, Strin
     let bytes = (0..hex.len()).step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
         .collect::<Result<Vec<_>, _>>().map_err(|_| "invalid text picture hex")?;
-    let text = String::from_utf8(bytes).map_err(|_| "invalid text picture UTF-8")?;
+    let text = strip_text_tags(&String::from_utf8(bytes).map_err(|_| "invalid text picture UTF-8")?);
     let font = font.ok_or("no font available for text picture")?;
     let lines: Vec<_> = text.split('\n').collect();
     let width = lines.iter().map(|line| font.measure(line).ceil() as u32).max().unwrap_or(1).clamp(1, 4096);
@@ -271,6 +335,18 @@ fn generated_picture(spec: &str, font: Option<&mut Font>) -> Result<Image, Strin
     let mut image = Image::new(width, height);
     text::draw_text(&mut image, font, &text, 0, 0, &TextStyle::default());
     Ok(image)
+}
+
+/// Editor chip number for a raw layer word: autotiles report their
+/// slot (1-based), base chips report the raw word, clear reports 0.
+pub fn chip_number(raw: i32) -> i32 {
+    if raw >= 100_000 {
+        raw / 100_000
+    } else if raw > 0 {
+        raw
+    } else {
+        0
+    }
 }
 
 fn strip_data_prefix(path: &str) -> &str {
@@ -339,12 +415,19 @@ pub struct GameSession {
     base: Image,
     autotiles: Vec<Option<Image>>,
     tileset_index: usize,
+    /// Chip Management (240/241/242) overrides for the current map.
+    chip_settings: std::collections::HashMap<i32, i32>,
+    chipset_override: Option<usize>,
+    overwritten_cells: std::collections::HashMap<(usize, i32, i32), i32>,
     /// Hero tile, used for the follow camera.
     hero: (i32, i32),
     /// Hero sub-tile pixel position; negative means "use the tile position".
     hero_pixel: (i32, i32),
     hero_row: u32,
     hero_col: u32,
+    /// Pixel target of an in-progress tile step, if walking.
+    hero_target: Option<(i32, i32)>,
+    hero_walk_frames: u32,
     /// Whether the hero sprite is composited.
     hero_opacity: u8,
     hero_visible: bool,
@@ -423,10 +506,15 @@ impl GameSession {
             base: Image::new(1, 1),
             autotiles: Vec::new(),
             tileset_index: usize::MAX,
+            chip_settings: std::collections::HashMap::new(),
+            chipset_override: None,
+            overwritten_cells: std::collections::HashMap::new(),
             hero: (0, 0),
             hero_pixel: (-1, -1),
             hero_row: 0,
             hero_col: 1,
+            hero_target: None,
+            hero_walk_frames: 0,
             hero_opacity: 255,
             hero_visible: true,
             frame_index: 0,
@@ -448,9 +536,15 @@ impl GameSession {
         font_paths.extend([
             PathBuf::from("/system/fonts/NotoSansCJK-Regular.ttc"),
             PathBuf::from("/system/fonts/Roboto-Regular.ttf"),
+            // Host fallbacks so headless runs render dialogue text instead
+            // of an empty box when the game ships no font.
+            PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+            PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
         ]);
+        let font_size = (session.project.screen_height as f32 * 28.0 / 960.0).clamp(12.0, 28.0);
         for path in font_paths {
-            if let Ok(font) = Font::load(&path, 28.0) {
+            if let Ok(font) = Font::load(&path, font_size) {
                 session.font = Some(font);
                 break;
             }
@@ -475,7 +569,9 @@ impl GameSession {
 
     /// Resolves the current map's tileset images.
     fn reload_tileset(&mut self) -> Result<(), String> {
-        let index = self.map.tileset_id.max(0) as usize;
+        let index = self
+            .chipset_override
+            .unwrap_or_else(|| self.map.tileset_id.max(0) as usize);
         let tileset = self
             .tilesets
             .tilesets
@@ -515,7 +611,14 @@ impl GameSession {
             .collect::<Vec<_>>();
         let destination = map_name_for_id(&names, map_id)
             .ok_or_else(|| format!("teleport destination map {map_id} not found"))?;
-        self.load_map(&destination)?;
+        self.teleport_to(&destination, x, y)
+    }
+
+    /// Teleports to a named map (database-resolved destination file).
+    pub fn teleport_to(&mut self, map_name: &str, x: i32, y: i32) -> Result<(), String> {
+        if self.map_name != map_name {
+            self.load_map(map_name)?;
+        }
         self.set_hero(x, y);
         Ok(())
     }
@@ -539,6 +642,11 @@ impl GameSession {
         let new_index = map.tileset_id.max(0) as usize;
         self.map = map;
         self.map_name = map_name.to_string();
+        // Chip overrides revert on map change.
+        self.chip_settings.clear();
+        self.chipset_override = None;
+        self.overwritten_cells.clear();
+        self.hero_target = None;
         self.events.clear();
         self.event_sheets.clear();
         self.followers.clear();
@@ -789,6 +897,7 @@ impl GameSession {
     /// tick=<n>              engine tick (autotile animation clock)
     /// hero=<x>,<y>[,<pixelX>,<pixelY>,<row>,<col>,<opacity>][/<visible>]
     /// cam=<dx>,<dy>         extra camera offset
+    /// mapzoom=<cx>,<cy>,<zoomPercent>  map zoom (effect 290)
     /// msg=<text>            message text (empty clears)
     /// choice=<sel>|<opt>...  choice window
     /// pic=<slot>|<file>|<x>|<y>|<option>[|<columns>|<rows>|<pattern>
@@ -855,6 +964,13 @@ impl GameSession {
                         if let (Ok(dx), Ok(dy)) = (dx.trim().parse(), dy.trim().parse()) {
                             cam = Some((dx, dy));
                         }
+                    }
+                }
+                "mapzoom" => {
+                    let parts: Vec<i32> = value.split(',')
+                        .map(|v| v.trim().parse().unwrap_or(0)).collect();
+                    if parts.len() >= 3 {
+                        self.set_map_transform([parts[0], parts[1], parts[2].max(1)]);
                     }
                 }
                 "msg" => message = Some(value.to_string()),
@@ -1014,8 +1130,354 @@ impl GameSession {
     pub fn set_hero(&mut self, tile_x: i32, tile_y: i32) {
         if self.hero != (tile_x, tile_y) {
             self.hero = (tile_x, tile_y);
+            self.hero_target = None;
+            self.hero_pixel = (-1, -1);
             self.invalidate();
         }
+    }
+
+    pub fn hero_tile(&self) -> (i32, i32) { self.hero }
+    pub fn tile_size(&self) -> i32 { self.project.tile_size.max(1) }
+    pub fn map_size(&self) -> (i32, i32) { (self.map.width, self.map.height) }
+    pub fn screen_size(&self) -> (i32, i32) {
+        (self.project.screen_width, self.project.screen_height)
+    }
+    /// Hero pixel position, resolving the tile fallback.
+    pub fn hero_pixel_pos(&self) -> (i32, i32) {
+        let tile = self.tile_size();
+        (
+            if self.hero_pixel.0 >= 0 { self.hero_pixel.0 } else { self.hero.0 * tile },
+            if self.hero_pixel.1 >= 0 { self.hero_pixel.1 } else { self.hero.1 * tile },
+        )
+    }
+    pub fn hero_opacity(&self) -> u8 { self.hero_opacity }
+    pub fn hero_row_col(&self) -> (u32, u32) { (self.hero_row, self.hero_col) }
+    pub fn set_hero_row(&mut self, row: u32) {
+        if self.hero_row != row {
+            self.hero_row = row;
+            self.invalidate();
+        }
+    }
+    /// Moves the hero to a pixel position (effect shift): the tile
+    /// follows the pixel, and any tile step in progress is dropped.
+    pub fn set_hero_pixel_pos(&mut self, pixel_x: i32, pixel_y: i32) {
+        let tile = self.tile_size();
+        self.hero_pixel = (pixel_x, pixel_y);
+        self.hero = (pixel_x.div_euclid(tile), pixel_y.div_euclid(tile));
+        self.hero_target = None;
+        self.invalidate();
+    }
+    /// Raw chip word on one layer, or -1 outside the map/layer.
+    pub fn chip_at(&self, layer: usize, tile_x: i32, tile_y: i32) -> i32 {
+        if tile_x < 0 || tile_y < 0 || tile_x >= self.map.width || tile_y >= self.map.height {
+            return -1;
+        }
+        if let Some(raw) = self.overwritten_cells.get(&(layer, tile_x, tile_y)) {
+            return *raw;
+        }
+        self.map
+            .layers
+            .get(layer)
+            .map(|plane| plane[(tile_y * self.map.width + tile_x) as usize])
+            .unwrap_or(-1)
+    }
+
+    /// Applies one Chip Management command (240 settings, 241 tileset
+    /// switch, 242 cell overwrite) with operands already resolved.
+    pub fn apply_chip_change(&mut self, command_type: i32, params: &[i32]) -> Result<(), String> {
+        match command_type {
+            240 => {
+                let chip = params.first().copied().unwrap_or(-1);
+                if chip < 0 {
+                    self.chip_settings.clear();
+                } else {
+                    self.chip_settings
+                        .insert(chip, params.get(1).copied().unwrap_or(0));
+                }
+            }
+            241 => {
+                let index = params.first().copied().unwrap_or(0);
+                self.chipset_override = if index >= 0 {
+                    Some(index as usize)
+                } else {
+                    None
+                };
+                self.reload_tileset()?;
+            }
+            242 => {
+                if params.len() < 6 {
+                    return Ok(());
+                }
+                let (layer, x, y) = (params[0], params[1], params[2]);
+                let width = params[3].clamp(0, 512);
+                let height = params[4].clamp(0, 512);
+                // Chip numbers 0..15 name autotile slots, stored as
+                // (slot + 1) * 100000; 16+ are base chips as-is.
+                let chip = if (0..=15).contains(&params[5]) {
+                    (params[5] + 1) * 100_000
+                } else {
+                    params[5]
+                };
+                if layer >= 0 {
+                    for dy in 0..height {
+                        for dx in 0..width {
+                            self.overwritten_cells
+                                .insert((layer as usize, x + dx, y + dy), chip);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.invalidate();
+        Ok(())
+    }
+    /// Tag number of a raw chip word; autotiles tag by slot.
+    fn tag_of_chip(&self, raw: i32) -> i32 {
+        if raw < 0 {
+            return 0;
+        }
+        let tileset = &self.tilesets.tilesets[self.tileset_index];
+        let index = if raw >= 100_000 {
+            (raw / 100_000) as usize
+        } else {
+            crate::wolfformat::tileset::autotile_cell_count(tileset) + raw as usize
+        };
+        tileset.tag_numbers.get(index).copied().unwrap_or(0) as i32
+    }
+    /// Tag on one layer (0-based), 0 for an empty/outside cell.
+    pub fn tile_tag_at(&self, layer: usize, tile_x: i32, tile_y: i32) -> i32 {
+        let raw = self.chip_at(layer, tile_x, tile_y);
+        if (layer > 0 && raw == 0) || (100_000..200_000).contains(&raw) {
+            return 0;
+        }
+        self.tag_of_chip(raw)
+    }
+    /// Uppermost tile tag: a tag-0 chip is transparent, so the first
+    /// non-zero tag from the top layer down decides.
+    pub fn uppermost_tile_tag(&self, tile_x: i32, tile_y: i32) -> i32 {
+        for layer in (0..self.map.layers.len()).rev() {
+            let tag = self.tile_tag_at(layer, tile_x, tile_y);
+            if tag != 0 {
+                return tag;
+            }
+        }
+        0
+    }
+    /// Uppermost chip number as the editor reports it: 0 clear,
+    /// 1-15 autotile slot, 16+ base chip.
+    pub fn uppermost_chip(&self, tile_x: i32, tile_y: i32) -> i32 {
+        for layer in (0..self.map.layers.len()).rev() {
+            let raw = self.chip_at(layer, tile_x, tile_y);
+            if (layer > 0 && raw == 0) || (100_000..200_000).contains(&raw) {
+                continue;
+            }
+            if raw < 0 {
+                continue;
+            }
+            return chip_number(raw);
+        }
+        0
+    }
+    /// True when no chip blocks the cell in any direction.
+    pub fn tile_passable(&self, tile_x: i32, tile_y: i32) -> bool {
+        if tile_x < 0 || tile_y < 0 || tile_x >= self.map.width || tile_y >= self.map.height {
+            return false;
+        }
+        match self.entry_at(tile_x, tile_y) {
+            None => true,
+            Some((entry, raw)) => {
+                if entry.counter_enabled {
+                    return false;
+                }
+                // 240 settings replace the direction bits wholesale.
+                let chip = if raw >= 100_000 { raw / 100_000 - 1 } else { raw };
+                if let Some(bits) = self.chip_settings.get(&chip) {
+                    return bits & 0x0F != 0x0F;
+                }
+                !(entry.upwards_not_passable
+                    && entry.downwards_not_passable
+                    && entry.leftwards_not_passable
+                    && entry.rightwards_not_passable)
+            }
+        }
+    }
+    /// Screen position of a map pixel under the follow camera, at the
+    /// project screen size. Map zoom is not folded in; the zoom-reflected
+    /// character fields use the same value as an approximation.
+    pub fn screen_pos(&self, pixel_x: i32, pixel_y: i32) -> (i32, i32) {
+        let (width, height) = self.screen_size();
+        let (hero_px, hero_py) = self.hero_pixel_pos();
+        let mut camera = crate::scene::Camera::follow_px(
+            &self.map,
+            hero_px,
+            hero_py,
+            self.tile_size(),
+            width,
+            height,
+        );
+        let (locked_x, locked_y) = self.camera_lock.peek(camera.x, camera.y);
+        camera.x = locked_x + self.camera_extra.0 + self.shake_extra.0;
+        camera.y = locked_y + self.camera_extra.1 + self.shake_extra.1;
+        (pixel_x - camera.x, pixel_y - camera.y)
+    }
+    /// Sets the hero sheet by Data-relative name (270 party graphic).
+    pub fn set_hero_graphic(&mut self, name: &str) -> Result<(), String> {
+        let data = self.root.join("Data");
+        let rel = strip_data_prefix(name).to_string();
+        let sheet = self
+            .cache
+            .get(&data, &rel)
+            .cloned()
+            .ok_or_else(|| format!("hero sheet {rel} could not be decoded"))?;
+        self.hero_sheet = Some(sheet);
+        self.invalidate();
+        Ok(())
+    }
+    /// Raw layer words and deciding passability raw at a cell, for tools.
+    pub fn cell_debug(&self, tile_x: i32, tile_y: i32) -> (Vec<i32>, Option<u16>) {
+        let chips = (0..self.map.layers.len())
+            .map(|layer| self.chip_at(layer, tile_x, tile_y))
+            .collect();
+        (chips, self.entry_at(tile_x, tile_y).map(|(e, _)| e.raw))
+    }
+    pub fn hero_facing_row(&self) -> u32 { self.hero_row }
+    pub fn hero_is_moving(&self) -> bool { self.hero_target.is_some() }
+
+    /// Passability entry deciding a cell, top layer first (Kotlin
+    /// `WolfGameEngine.entryAt`): empty upper cells and down-arrow chips
+    /// defer to the layer below.
+    fn entry_at(&self, tile_x: i32, tile_y: i32)
+        -> Option<(&crate::wolfformat::tileset::Passability, i32)>
+    {
+        if tile_x < 0 || tile_y < 0 || tile_x >= self.map.width || tile_y >= self.map.height {
+            return None;
+        }
+        let tileset = &self.tilesets.tilesets[self.tileset_index];
+        let autotile_cells = crate::wolfformat::tileset::autotile_cell_count(tileset);
+        for layer_index in (0..self.map.layers.len()).rev() {
+            let raw = self.chip_at(layer_index, tile_x, tile_y);
+            // Empty cells: chip 0 on upper layers, or the reserved
+            // blank autotile ID 1 (raw 100000..199999).
+            if (layer_index > 0 && raw == 0) || (100_000..200_000).contains(&raw) {
+                continue;
+            }
+            if raw < 0 {
+                continue;
+            }
+            let entry = if raw >= 100_000 {
+                tileset.tile_passability.get((raw / 100_000) as usize)
+            } else {
+                tileset.tile_passability.get(autotile_cells + raw as usize)
+            };
+            let Some(entry) = entry else { continue };
+            if entry.down_arrow && layer_index > 0 {
+                continue;
+            }
+            return Some((entry, raw));
+        }
+        None
+    }
+
+    /// Whether the hero may enter a cell travelling in `(dx, dy)`.
+    pub fn walkable(&self, tile_x: i32, tile_y: i32, dx: i32, dy: i32) -> bool {
+        if tile_x < 0 || tile_y < 0 || tile_x >= self.map.width || tile_y >= self.map.height {
+            return false;
+        }
+        let Some((entry, raw)) = self.entry_at(tile_x, tile_y) else { return true };
+        if entry.counter_enabled {
+            return false;
+        }
+        // 240 settings replace the direction bits wholesale. Chip
+        // numbers 0..15 name autotile slots; 16+ name base chips.
+        let chip = if raw >= 100_000 { raw / 100_000 - 1 } else { raw };
+        if let Some(bits) = self.chip_settings.get(&chip) {
+            return !match (dx, dy) {
+                (0, 1) => bits & 0x01 != 0,
+                (-1, 0) => bits & 0x02 != 0,
+                (1, 0) => bits & 0x04 != 0,
+                _ => bits & 0x08 != 0,
+            };
+        }
+        if entry.quarter_tile {
+            return match (dx, dy) {
+                (1, _) => entry.top_left_passable && entry.bottom_left_passable,
+                (-1, _) => entry.top_right_passable && entry.bottom_right_passable,
+                (_, 1) => entry.top_left_passable && entry.top_right_passable,
+                _ => entry.bottom_left_passable && entry.bottom_right_passable,
+            };
+        }
+        !match (dx, dy) {
+            (0, -1) => entry.upwards_not_passable,
+            (0, 1) => entry.downwards_not_passable,
+            (-1, 0) => entry.leftwards_not_passable,
+            _ => entry.rightwards_not_passable,
+        }
+    }
+
+    /// Starts a one-tile hero step. Returns the destination tile when the
+    /// step started, or the refused destination when blocked (solid event,
+    /// impassable chip, map edge) so callers can fire touch triggers.
+    pub fn try_move_hero(&mut self, dx: i32, dy: i32) -> Result<(i32, i32), (i32, i32)> {
+        self.hero_row = match (dx, dy) {
+            (-1, _) => 1,
+            (1, _) => 2,
+            (0, -1) => 3,
+            _ => 0,
+        };
+        if self.hero_target.is_some() {
+            return Ok(self.hero);
+        }
+        let dest = (self.hero.0 + dx, self.hero.1 + dy);
+        let solid_event = self.events.iter().any(|e| {
+            e.opacity > 0 && (e.tile_x, e.tile_y) == dest
+        });
+        if solid_event || !self.walkable(dest.0, dest.1, dx, dy) {
+            self.invalidate();
+            return Err(dest);
+        }
+        let tile = self.project.tile_size.max(1);
+        if self.hero_pixel.0 < 0 {
+            self.hero_pixel = (self.hero.0 * tile, self.hero.1 * tile);
+        }
+        self.hero = dest;
+        self.hero_target = Some((dest.0 * tile, dest.1 * tile));
+        self.invalidate();
+        Ok(dest)
+    }
+
+    fn tick_hero(&mut self) {
+        let Some(target) = self.hero_target else { return };
+        // Editor speed table: setting N = N * 0.25 px/frame at tile 16,
+        // scaled with tile size so a step takes the same frames at 32/40.
+        let tile = self.project.tile_size.max(1) as f32;
+        let speed = (self.project.hero_move_speed.max(1) as f32 * 0.25 * tile / 16.0).max(0.25);
+        let (mut px, mut py) = (self.hero_pixel.0 as f32, self.hero_pixel.1 as f32);
+        if self.hero_pixel.0 < 0 {
+            px = self.hero.0 as f32 * tile;
+            py = self.hero.1 as f32 * tile;
+        }
+        let step = |from: f32, to: i32| {
+            let to = to as f32;
+            if (to - from).abs() <= speed { to } else { from + speed * (to - from).signum() }
+        };
+        px = step(px, target.0);
+        py = step(py, target.1);
+        self.hero_pixel = (px.round() as i32, py.round() as i32);
+        self.hero_walk_frames = self.hero_walk_frames.wrapping_add(1);
+        // Walk cycle: pattern columns cycle while moving, stand at rest.
+        if self.project.chara_patterns == 5 {
+            let cycle = [2u32, 1, 0, 1, 2, 3, 4, 3];
+            self.hero_col = cycle[((self.hero_walk_frames / 6) % 8) as usize];
+        } else {
+            let cycle = [1u32, 0, 1, 2];
+            self.hero_col = cycle[((self.hero_walk_frames / 6) % 4) as usize];
+        }
+        if (px.round() as i32, py.round() as i32) == target {
+            self.hero_target = None;
+            self.hero_col = if self.project.chara_patterns == 5 { 2 } else { 1 };
+        }
+        self.invalidate();
     }
 
     /// Sub-tile hero position and sprite cell; negative pixels use the tile.
@@ -1030,7 +1492,13 @@ impl GameSession {
 
     /// Advances the autotile animation clock.
     pub fn tick(&mut self) {
+        self.tick_hero();
         self.frame_index = self.frame_index.wrapping_add(1);
+        // Autotile animation advances every 16 ticks; without this the
+        // cached frame freezes it at whatever phase it was composed in.
+        if self.frame_index % 16 == 0 {
+            self.invalidate();
+        }
         // Advance per-picture tweens, including 発動ディレイ. A picture that is
         // mid-tween must invalidate the cached frame so the fade is visible.
         let mut changed = false;
@@ -1203,7 +1671,7 @@ impl GameSession {
         for entity in entities {
             let px = entity.pixel_x - camera.x;
             let py = entity.pixel_y - camera.y;
-            scene::draw_chara_chip_with(
+            scene::draw_chara_chip_cols(
                 &mut image,
                 entity.sheet,
                 px,
@@ -1212,6 +1680,7 @@ impl GameSession {
                 entity.row,
                 entity.col,
                 entity.opacity,
+                scene::chara_columns(self.project.chara_directions, self.project.chara_patterns),
             );
         }
         scene::compose_overhead(&mut image, &tiles, &overhead, tile, self.frame_index / 16);
@@ -1252,21 +1721,23 @@ impl GameSession {
         let frame_w = image.width as i32;
         let frame_h = image.height as i32;
         if !self.message.is_empty() || !self.choices.is_empty() {
-            // A simple box at the bottom of the viewport, with the same margin
-            // the original uses for its 1280x960 layout.
-            let margin = 24i32;
-            let box_h = (frame_h / 4).max(120);
+            // Geometry scales with the frame: the 1280x960 layout constants
+            // would cover half of a 320x240 screen.
+            let scale = (frame_h as f32 / 960.0).clamp(0.25, 1.0);
+            let margin = (24.0 * scale).round().max(6.0) as i32;
+            let pad = (16.0 * scale).round().max(6.0) as i32;
+            let box_h = frame_h / 4;
             let box_y = frame_h - box_h - margin;
             draw_message_box(image, margin, box_y, frame_w - margin * 2, box_h);
             if let Some(font) = self.font.as_mut() {
-                let mut text_y = box_y + 14;
+                let mut text_y = box_y + (14.0 * scale).round().max(4.0) as i32;
                 if !self.message.is_empty() {
                     let style = TextStyle {
                         colour: [255, 255, 255, 255],
-                        wrap_width: Some((frame_w - margin * 2 - 32) as f32),
+                        wrap_width: Some((frame_w - margin * 2 - pad * 2) as f32),
                         ..Default::default()
                     };
-                    text::draw_text(image, font, &self.message, margin + 16, text_y, &style);
+                    text::draw_text(image, font, &strip_text_tags(&self.message), margin + pad, text_y, &style);
                     // The message occupies the upper part of the box; choices list
                     // below it, which is how the original lays out a choice window.
                     text_y += (font.line_height() * 2.0) as i32;
@@ -1281,15 +1752,15 @@ impl GameSession {
                             } else {
                                 [220, 220, 230, 255]
                             },
-                            wrap_width: Some((frame_w - margin * 2 - 64) as f32),
+                            wrap_width: Some((frame_w - margin * 2 - pad * 4) as f32),
                             ..Default::default()
                         };
                         // A caret marks the active row, as the original does.
                         if is_selected {
-                            text::draw_text(image, font, "▶", margin + 20, text_y, &style);
+                            text::draw_text(image, font, ">", margin + pad, text_y, &style);
                         }
-                        text::draw_text(image, font, choice, margin + 56, text_y, &style);
-                        text_y += font.line_height() as i32 + 6;
+                        text::draw_text(image, font, &strip_text_tags(choice), margin + pad * 3, text_y, &style);
+                        text_y += font.line_height() as i32 + (6.0 * scale).round().max(2.0) as i32;
                     }
                 }
             }

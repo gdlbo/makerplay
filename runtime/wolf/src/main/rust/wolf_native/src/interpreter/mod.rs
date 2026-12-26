@@ -71,6 +71,9 @@ pub trait Host {
     fn on_picture(&mut self, _command: &EventCommand) {}
     fn on_screen_effect(&mut self, _command: &EventCommand) {}
     fn on_teleport(&mut self, _map_id: i32, _tile_x: i32, _tile_y: i32) {}
+    /// 130 with an event target (-2 calling event, >= 0 event id;
+    /// note 130 swaps the hero/calling sentinels versus 124/201/290).
+    fn on_event_teleport(&mut self, _target: i32, _map_id: i32, _tile_x: i32, _tile_y: i32) {}
     fn on_save(&mut self, _slot: i32) -> bool {
         true
     }
@@ -101,6 +104,13 @@ pub trait Host {
     }
     /// Clears a one-shot key latch after a waiting InputKey accepts it.
     fn on_key_consumed(&mut self) {}
+    /// 122 user-input form: text for the string variable, at most
+    /// `max_length` characters. Hosts without a keyboard keep the current
+    /// value, or a placeholder name when it is empty, so name-entry
+    /// scripts can proceed.
+    fn on_string_input(&mut self, _max_length: i32, current: &str) -> String {
+        if current.trim().is_empty() { "Hero".to_string() } else { current.to_string() }
+    }
     fn on_auto_input(&mut self, _command: &EventCommand) {}
     fn on_ban_input(&mut self, _banned: bool) {}
     /// 126 with the full command; default collapses to the legacy flag form.
@@ -132,6 +142,31 @@ pub trait Host {
     /// Index (relative to `first_slot`) of the picture under the cursor, or -1.
     fn on_picture_at(&mut self, _x: i32, _y: i32, _first_slot: i32, _count: i32) -> i32 {
         -1
+    }
+    /// 124 character query: `target` is -2 hero, -1 the calling event,
+    /// -3..-7 party members, >= 0 a map event id. `None` answers 0.
+    fn on_character_query(&mut self, _target: i32, _field: i32) -> Option<i32> {
+        None
+    }
+    /// 124 position query at tile (`x`, `y`); `field` selects the tile
+    /// attribute (tag, chip, passability, event id). `None` answers 0.
+    fn on_position_query(&mut self, _field: i32, _x: i32, _y: i32) -> Option<i32> {
+        None
+    }
+    /// 124 picture query for one slot/field. `None` answers 0.
+    fn on_picture_query(&mut self, _slot: i32, _field: i32) -> Option<i32> {
+        None
+    }
+    /// 124 "other" query (map id/size, mouse, caller id). `None` answers 0.
+    fn on_other_query(&mut self, _field: i32) -> Option<i32> {
+        None
+    }
+    /// Keyboard-form 123 poll. Codes are 100 + DirectInput scancode
+    /// (Z = 144, Enter = 128). With `specific`, returns that code while
+    /// the key is down and 0 otherwise; without, the code of any held
+    /// keyboard key, or 0.
+    fn on_keyboard_poll(&mut self, _specific: Option<i32>) -> i32 {
+        0
     }
     /// Called for opcodes this interpreter does not implement yet.
     fn on_unhandled(&mut self, _command: &EventCommand) {}
@@ -351,7 +386,7 @@ impl Interpreter {
                     }
                 }
                 Blocking::KeyWait(command) => {
-                    let key = host.on_key_poll();
+                    let key = poll_input_key(host, &command);
                     if key != 0 {
                         if let Some(target) = command.params.first() {
                             let decoded = decode_variable_ref(*target);
@@ -796,7 +831,7 @@ impl Interpreter {
         // InputKey: params[0] = destination variable; the options word carries
         // wait_for_input in bit 7. Poll-only forms must not block when no key is
         // down — title anti-repeat common events spin on non-waiting 123.
-        let key = host.on_key_poll();
+        let key = poll_input_key(host, command);
         if let Some(target) = command.params.first() {
             let decoded = decode_variable_ref(*target);
             self.variables.insert(decoded, key);
@@ -862,6 +897,13 @@ impl Interpreter {
                 .unwrap_or_default();
             return string_to_number(&text);
         }
+        if raw >= 1_000_000_000 {
+            return self
+                .database
+                .as_ref()
+                .and_then(|db| db.read_ref(raw))
+                .unwrap_or(0);
+        }
         self.variables
             .get(&decode_variable_ref(raw))
             .copied()
@@ -905,7 +947,11 @@ impl Interpreter {
             6 => self.random_in_range(a, b),
             _ => a,
         };
-        let current = self.variables.get(&target).copied().unwrap_or(0);
+        let current = if target_raw >= 1_000_000_000 {
+            self.var_value(target_raw)
+        } else {
+            self.variables.get(&target).copied().unwrap_or(0)
+        };
         let result = match (packed >> 8) & 0x0F {
             0 => value,
             1 => current.wrapping_add(value),
@@ -933,43 +979,78 @@ impl Interpreter {
             11 => cos_x1000(value),
             _ => value,
         };
-        self.variables.insert(target, result);
+        if target_raw >= 1_000_000_000 {
+            if let Some(db) = self.database.as_mut() {
+                db.write_ref(target_raw, result);
+            }
+        } else {
+            self.variables.insert(target, result);
+        }
+    }
+
+    /// Operand that may also be a position-addressing reference:
+    /// 9100000+10*event+field, 9180000+10*member+field (member 0 is the
+    /// hero), 9190000+field for the calling event. Fields there are
+    /// 0/1 tile X/Y, 2/3 precise X/Y, 4 height, 5 shadow, 6 direction.
+    fn operand_value_host(&mut self, host: &mut dyn Host, raw: i32) -> i32 {
+        let (target, field) = match raw {
+            9_100_000..=9_179_999 => {
+                let rest = raw - 9_100_000;
+                (rest / 10, rest % 10)
+            }
+            9_180_000..=9_189_999 => {
+                let rest = raw - 9_180_000;
+                (-2 - rest / 10, rest % 10)
+            }
+            9_190_000..=9_199_999 => (-1, raw - 9_190_000),
+            _ => return self.operand_value(raw),
+        };
+        // Position-addressing field numbers differ from the 124 character
+        // fields for shadow (5 there, 8 here) and direction (6, here 5).
+        let character_field = match field {
+            5 => 8,
+            6 => 5,
+            other => other,
+        };
+        host.on_character_query(target, character_field).unwrap_or(0)
     }
 
     fn set_variable_ex(&mut self, host: &mut dyn Host, command: &EventCommand) {
-        // SetVariableEx shapes seen in real deployments (the 0x3000/0x4000 word
-        // picks the sub-query).
-        let p = &command.params;
-        if p.len() >= 3 && p[1] == 0x3000 {
-            let key_code = self.operand_value(p[2]);
-            let dest = decode_variable_ref(p[0]);
-            let down = if host.on_key_poll() == key_code { 1 } else { 0 };
-            self.variables.insert(dest, down);
-            return;
-        }
-        if p.len() >= 3 && p[1] == 0x4000 {
-            // WOLF's picture menus hit-test pictures against the mouse cursor;
-            // a host with no cursor can never satisfy them.
-            let dest = decode_variable_ref(p[0]);
-            let cursor = host.on_pointer_position();
-            let first_slot = self.operand_value(p[2]);
-            let count = if p.len() >= 4 {
-                self.operand_value(p[3])
-            } else {
-                1
-            };
-            let value = match cursor {
-                None => -1,
-                Some((x, y)) => host.on_picture_at(x, y, first_slot, count),
-            };
-            self.variables.insert(dest, value);
-            return;
-        }
-        if p.len() >= 2 {
-            let dest = decode_variable_ref(p[0]);
-            let value = self.operand_value(p[1]);
-            self.variables.insert(dest, value);
-        }
+        // Header word: byte 0 options, byte 1 packs the assignment
+        // operator in its low nibble and the query kind in its high
+        // nibble (1 character, 2 position, 3 other, 4 picture). The
+        // position kind keeps its field selector in byte 2.
+        let p = command.params.clone();
+        let Some(dest_raw) = p.first().copied() else { return };
+        let header = p.get(1).copied().unwrap_or(0);
+        let kind = (header >> 12) & 0x0F;
+        let value = match kind {
+            1 => {
+                let target = self.operand_value_host(host, p.get(2).copied().unwrap_or(0));
+                let field = p.get(3).copied().unwrap_or(0);
+                host.on_character_query(target, field).unwrap_or(0)
+            }
+            2 => {
+                let field = (header >> 16) & 0xFF;
+                let x = self.operand_value_host(host, p.get(2).copied().unwrap_or(0));
+                let y = self.operand_value_host(host, p.get(3).copied().unwrap_or(0));
+                host.on_position_query(field, x, y).unwrap_or(0)
+            }
+            3 => {
+                let field = p.get(2).copied().unwrap_or(0);
+                host.on_other_query(field).unwrap_or(0)
+            }
+            4 => {
+                let slot = self.operand_value_host(host, p.get(2).copied().unwrap_or(0));
+                let field = p.get(3).copied().unwrap_or(0);
+                host.on_picture_query(slot, field).unwrap_or(0)
+            }
+            _ => self.operand_value(header),
+        };
+        let dest = decode_variable_ref(dest_raw);
+        let current = self.variables.get(&dest).copied().unwrap_or(0);
+        let result = apply_assignment(current, value, (header >> 8) & 0x0F);
+        self.variables.insert(dest, result);
     }
 
     fn set_string(&mut self, host: &mut dyn Host, command: &EventCommand) {
@@ -977,6 +1058,19 @@ impl Interpreter {
             return;
         };
         let target = decode_string_ref(*target_raw);
+        // User-input form: options byte 0 low nibble 3, params[2] is the
+        // maximum length (Misao name entry: [3000001, 8195, 10]).
+        let options = command.params.get(1).copied().unwrap_or(0);
+        if options & 0x0F == 3 && command.strings.iter().all(|s| s.is_empty()) {
+            let max_length = command.params.get(2).copied().unwrap_or(0);
+            let current = self.strings.get(&target).cloned().unwrap_or_default();
+            let mut value = host.on_string_input(max_length, &current);
+            if max_length > 0 {
+                value = value.chars().take(max_length as usize).collect();
+            }
+            self.strings.insert(target, value);
+            return;
+        }
         let raw = command.strings.first().cloned().unwrap_or_default();
         let expanded = host.expand_text(&raw);
         if let Some(rest) = expanded.strip_prefix("<<GET_FILE_EXIST>>") {
@@ -1076,15 +1170,72 @@ impl Interpreter {
     }
 
     fn evaluate_string_condition(&mut self, command: &EventCommand) {
-        // Documented subset: compares the string bank against a literal; falls
-        // through to the else branch otherwise.
-        let key = command.params.first().copied().unwrap_or(0);
-        let expected = command.strings.first().cloned().unwrap_or_default();
-        let actual = self.strings.get(&key).cloned().unwrap_or_default();
-        self.last_condition_satisfied = actual == expected;
+        // params[0] low nibble is the case count, params[1..] the string
+        // refs, strings[i] the literal case i compares against (Misao name
+        // check: [3, s1, s1, s1] vs "", "Misao", "Onigawara").
+        let count = (command.params.first().copied().unwrap_or(0) & 0x0F).max(0) as usize;
+        let mut matched: Option<usize> = None;
+        for index in 0..count {
+            let Some(raw_ref) = command.params.get(1 + index).copied() else { break };
+            let expected = command.strings.get(index).cloned().unwrap_or_default();
+            let actual = self
+                .strings
+                .get(&decode_string_ref(raw_ref))
+                .cloned()
+                .unwrap_or_default();
+            if actual == expected {
+                matched = Some(index);
+                break;
+            }
+        }
+        self.last_condition_satisfied = matched.is_some();
         self.last_branch_was_choice = false;
-        if !self.last_condition_satisfied {
-            self.skip_current_branch();
+        let Some(matched) = matched else {
+            // Linear flow skips each 401 case and enters a 420 else.
+            let next_is_case = self
+                .frames
+                .last()
+                .and_then(|f| f.commands.get(f.pc))
+                .is_some_and(|c| contains(&CASE_HEADERS, c.command_type));
+            if !next_is_case {
+                self.skip_current_branch();
+            }
+            return;
+        };
+        if count <= 1 {
+            return; // single case: linear flow through its 401 header
+        }
+        // Run only the matched case body, like the numeric condition.
+        let Some(frame) = self.frames.last() else { return };
+        let header_pc = frame.pc;
+        let commands = frame.commands.clone();
+        let mut case_index = 0usize;
+        let mut cursor = header_pc;
+        while cursor < commands.len() {
+            if !contains(&CASE_HEADERS, commands[cursor].command_type) {
+                break;
+            }
+            let end_pc = case_body_end(&commands, cursor);
+            if case_index == matched {
+                let body: Vec<EventCommand> =
+                    commands[cursor..end_pc.min(commands.len())].to_vec();
+                let resume = branch_end_after(&commands, end_pc);
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.pc = resume;
+                }
+                if !body.is_empty() {
+                    self.frames.push(Frame {
+                        commands: body,
+                        pc: 0,
+                        root: false,
+                        saved_self: None,
+                        saved_self_strings: None,
+                    });
+                }
+                return;
+            }
+            case_index += 1;
+            cursor = end_pc;
         }
     }
 
@@ -1297,9 +1448,11 @@ impl Interpreter {
     }
 
     fn teleport(&mut self, host: &mut dyn Host, command: &EventCommand) {
-        // WOLF location-move command: {target, x, y, mapId, flags}. The target is
-        // -1 for the calling event and -2 for the protagonist. Map/position
-        // operands may be variable references.
+        // WOLF location-move command: {target, x, y, mapId, flags}. Target
+        // -1 is the protagonist (the sample title transfers with
+        // [-1, 15, 21, 1, 32]), -2 the calling event; mapId -1 stays on
+        // the current map. Operands may be variable references. Event
+        // teleports are not applied yet and must not move the hero.
         let p = &command.params;
         let (map_index, x_index, y_index) = if p.len() >= 4 {
             (3usize, 1usize, 2usize)
@@ -1318,11 +1471,14 @@ impl Interpreter {
         let map_id = self.operand_value(map_raw);
         let tile_x = self.operand_value(x_raw);
         let tile_y = self.operand_value(y_raw);
-        if map_id >= 0 {
+        let target = if p.len() >= 4 { self.operand_value(p[0]) } else { -1 };
+        if target == -1 && map_id >= -1 {
             // Notify the host immediately, as the original does, and also record
             // it so the engine can apply the transfer once the event ends.
             host.on_teleport(map_id, tile_x, tile_y);
             self.pending_teleport = Some((map_id, tile_x, tile_y));
+        } else if target == -2 || target >= 0 {
+            host.on_event_teleport(target, map_id, tile_x, tile_y);
         }
     }
 
@@ -1694,61 +1850,53 @@ impl Interpreter {
         let mut pc = self.frames[frame_index].pc;
 
         let mut specials: Vec<Vec<EventCommand>> = Vec::new();
-        let mut active_index: Option<i32> = None;
-        let mut is_cancel = false;
-        let mut segment: Vec<EventCommand> = Vec::new();
-        let mut nesting = 0usize;
 
-        while pc < commands.len() {
-            let command = &commands[pc];
-            if nesting == 0 {
-                let starts_case = contains(&CASE_HEADERS, command.command_type);
-                if !starts_case {
-                    break;
-                }
-                active_index = if command.command_type == 401 {
-                    command.params.first().copied()
-                } else {
-                    None
-                };
-                is_cancel = command.command_type != 401;
-                segment = Vec::new();
-                nesting = 1;
-                pc += 1;
-                continue;
-            }
-            // Sibling case headers end this body; they are not nested openers.
-            if nesting == 1 && contains(&CASE_HEADERS, command.command_type) {
-                if is_cancel {
-                    specials.push(segment.clone());
-                } else if let Some(index) = active_index {
-                    result.cases.insert(index, segment.clone());
-                }
-                segment.clear();
-                active_index = None;
-                is_cancel = false;
-                nesting = 0;
-                continue; // re-process this header in the nesting == 0 path
-            }
-            // Inside a case body.
+        // Cases are demarcated by sibling headers and one 499 closes the
+        // whole cluster. Inside a case, 102/111/112 open a nested cluster
+        // closed by its own 499 and loops are closed by 498; case headers
+        // open nothing. A header or 499 therefore ends the case only at
+        // zero depth on both counts.
+        while pc < commands.len() && contains(&CASE_HEADERS, commands[pc].command_type) {
+            let header = &commands[pc];
+            let active_index = if header.command_type == 401 {
+                header.params.first().copied()
+            } else {
+                None
+            };
+            let is_cancel = header.command_type != 401;
             pc += 1;
-            if command.command_type == 499 {
-                nesting -= 1;
-                if nesting == 0 {
-                    if is_cancel {
-                        specials.push(segment.clone());
-                    } else if let Some(index) = active_index {
-                        result.cases.insert(index, segment.clone());
+            let body_start = pc;
+            let mut body_end = commands.len();
+            let mut cluster_depth = 0usize;
+            let mut loop_depth = 0usize;
+            while pc < commands.len() {
+                let command_type = commands[pc].command_type;
+                if cluster_depth == 0 && loop_depth == 0 {
+                    if contains(&CASE_HEADERS, command_type) {
+                        body_end = pc;
+                        break;
                     }
-                    segment.clear();
-                    active_index = None;
-                    is_cancel = false;
-                    continue;
+                    if command_type == 499 {
+                        body_end = pc;
+                        pc += 1; // consume the cluster terminator
+                        break;
+                    }
                 }
-            } else if contains(&BRANCH_OPENERS, command.command_type) {
-                nesting += 1;
+                match command_type {
+                    102 | 111 | 112 => cluster_depth += 1,
+                    499 => cluster_depth = cluster_depth.saturating_sub(1),
+                    t if contains(&LOOP_OPENERS, t) => loop_depth += 1,
+                    498 => loop_depth = loop_depth.saturating_sub(1),
+                    _ => {}
+                }
+                pc += 1;
             }
-            segment.push(command.clone());
+            let segment = commands[body_start..body_end].to_vec();
+            if is_cancel {
+                specials.push(segment);
+            } else if let Some(index) = active_index {
+                result.cases.insert(index, segment);
+            }
         }
         // Special bodies follow the regular cases in editor order:
         // separate cancel, left key, right key, force-exit.
@@ -1895,15 +2043,95 @@ pub fn compare(actual: i32, operator_code: i32, expected: i32) -> bool {
 
 /// True when InputKey options request blocking until a key is pressed.
 fn input_key_waits(command: &EventCommand) -> bool {
+    // Byte 0 of the options word is BasicOptions/KeyOptions; bit 7 waits.
     let Some(options) = command.params.get(1).copied() else {
         return true;
     };
-    let bits = if (0..=255).contains(&options) {
-        options
-    } else {
-        (options >> 8) & 0xFF
+    (options & 0x80) != 0
+}
+
+/// Assignment operators shared by 121 and 124: 0 =, 1 +=, 2 -=, 3 *=,
+/// 4 /=, 5 %=, 6 lower bound, 7 upper bound, 8 absolute.
+fn apply_assignment(current: i32, value: i32, operator: i32) -> i32 {
+    match operator {
+        1 => current.wrapping_add(value),
+        2 => current.wrapping_sub(value),
+        3 => current.wrapping_mul(value),
+        4 => {
+            if value != 0 {
+                current.wrapping_div(value)
+            } else {
+                0
+            }
+        }
+        5 => {
+            if value != 0 {
+                current.wrapping_rem(value)
+            } else {
+                0
+            }
+        }
+        6 => current.max(value),
+        7 => current.min(value),
+        8 => value.wrapping_abs(),
+        _ => value,
+    }
+}
+
+/// Polls one 123 command. Byte 1 low nibble is the input kind
+/// (0 basic, 1 keyboard, 2 pad, 3 mouse); bit 4 of byte 1 restricts a
+/// keyboard/pad poll to the key code in params[2]. Pad codes share the
+/// keyboard space here: a pad button has no separate host source.
+fn poll_input_key(host: &mut dyn Host, command: &EventCommand) -> i32 {
+    let options = command.params.get(1).copied().unwrap_or(0);
+    let input_type = (options >> 8) & 0x0F;
+    if input_type == 1 || input_type == 2 {
+        let specific = if options & 0x1000 != 0 {
+            command.params.get(2).copied()
+        } else {
+            None
+        };
+        return host.on_keyboard_poll(specific);
+    }
+    filter_input_key(host.on_key_poll(), command)
+}
+
+/// Applies the 123 basic-form key selection: byte 0 low nibble picks the
+/// direction set, bits 4/5/6 add confirm/cancel/sub. A zero selection
+/// accepts any key (legacy fixtures); keyboard/pad/mouse forms pass the
+/// polled key through.
+fn filter_input_key(key: i32, command: &EventCommand) -> i32 {
+    if key == 0 {
+        return 0;
+    }
+    let options = command.params.get(1).copied().unwrap_or(0);
+    let input_type = (options >> 8) & 0x0F;
+    if input_type != 0 {
+        return key;
+    }
+    let selection = options & 0x7F;
+    if selection == 0 {
+        return key;
+    }
+    let directions: &[i32] = match options & 0x0F {
+        1 | 2 => &[2, 4, 6, 8],
+        3 => &[8],
+        4 => &[2],
+        5 => &[4],
+        6 => &[6],
+        7 => &[8, 2],
+        8 => &[4, 6],
+        _ => &[],
     };
-    (bits & 0x80) != 0
+    if directions.contains(&key)
+        || (options & 0x10 != 0 && key == 10)
+        || (options & 0x20 != 0 && key == 11)
+        || (options & 0x40 != 0 && key == 7)
+    {
+        key
+    } else {
+        0
+    }
 }
 
 /// Extracts the trailing `N` from `NAME{N}.sav`.
@@ -2026,4 +2254,78 @@ fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     let start = START.get_or_init(Instant::now);
     start.elapsed().as_millis() as u64
+}
+
+#[cfg(test)]
+mod choice_extraction_tests {
+    use super::*;
+
+    struct NullHost;
+    impl Host for NullHost {}
+
+    fn cmd(command_type: i32, params: &[i32], strings: &[&str]) -> EventCommand {
+        EventCommand {
+            param_count: params.len() as u8 + 1,
+            command_type,
+            params: params.to_vec(),
+            branch_depth: 0,
+            strings: strings.iter().map(|s| s.to_string()).collect(),
+            route: None,
+        }
+    }
+
+    /// Real editor shape (sample TitleMap/Chest): cases are demarcated by
+    /// sibling 401 headers and the whole choice cluster is closed by one
+    /// 499. The first case contains a nested condition cluster (111 with
+    /// its own 401 cases and 499) and a loop (179 .. 498), with more case
+    /// commands after both.
+    fn commands() -> Vec<EventCommand> {
+        vec![
+            cmd(121, &[3, 10, 0], &[]), // v3 = 10
+            cmd(102, &[], &["A", "B"]),
+            cmd(401, &[2], &[]), // case A
+            cmd(111, &[2, 3, 10, 2, 3, 0, 2], &[]), // if v3 == 10 / else-if v3 == 0
+            cmd(401, &[1], &[]),
+            cmd(121, &[10, 1, 0], &[]), // v10 = 1
+            cmd(401, &[2], &[]),
+            cmd(121, &[10, 2, 0], &[]), // v10 = 2
+            cmd(499, &[], &[]),         // nested cluster end
+            cmd(179, &[2], &[]),        // loop twice
+            cmd(121, &[11, 1, 0, 0x100], &[]), // v11 += 1
+            cmd(498, &[], &[]),         // loop end
+            cmd(121, &[12, 7, 0], &[]), // v12 = 7, still in case A
+            cmd(401, &[3], &[]),        // case B
+            cmd(121, &[12, 99, 0], &[]), // v12 = 99
+            cmd(499, &[], &[]),         // choice cluster end
+            cmd(121, &[13, 5, 0], &[]), // v13 = 5, after the choice
+        ]
+    }
+
+    #[test]
+    fn choice_case_with_nested_condition_and_loop_executes_and_resumes() {
+        let mut host = NullHost;
+
+        let mut i = Interpreter::new(60);
+        i.start(commands());
+        i.tick_default(&mut host);
+        assert!(matches!(i.blocking(), Some(Blocking::Choices(_))));
+        i.choose(0);
+        i.tick_default(&mut host);
+        assert_eq!(i.variables.get(&10), Some(&1), "nested condition body");
+        assert_eq!(i.variables.get(&11), Some(&2), "loop body ran twice");
+        assert_eq!(i.variables.get(&12), Some(&7), "case A tail, not case B");
+        assert_eq!(i.variables.get(&13), Some(&5), "resumed after choice");
+        assert!(i.is_finished());
+
+        // The sibling case after the nested bodies must be segmented too.
+        let mut i = Interpreter::new(60);
+        i.start(commands());
+        i.tick_default(&mut host);
+        i.choose(1);
+        i.tick_default(&mut host);
+        assert_eq!(i.variables.get(&10), None, "case A did not run");
+        assert_eq!(i.variables.get(&12), Some(&99), "case B body");
+        assert_eq!(i.variables.get(&13), Some(&5), "resumed after choice");
+        assert!(i.is_finished());
+    }
 }

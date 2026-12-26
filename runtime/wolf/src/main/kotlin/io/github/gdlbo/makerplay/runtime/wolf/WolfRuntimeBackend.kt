@@ -45,6 +45,7 @@ import io.github.gdlbo.makerplay.runtime.api.WolfNativeBridge
 import io.github.gdlbo.makerplay.wolfformat.EventCommand
 import io.github.gdlbo.makerplay.wolfformat.GameDataSource
 import io.github.gdlbo.makerplay.wolfformat.GameDat
+import io.github.gdlbo.makerplay.wolfformat.InitialMap
 import io.github.gdlbo.makerplay.wolfformat.WolfFormatException
 import io.github.gdlbo.makerplay.input.GameAction
 import io.github.gdlbo.makerplay.wolfformat.CommonEventDat
@@ -516,6 +517,8 @@ class WolfRuntimeBackend(
         selectedChoice: Int,
         width: Int,
         height: Int,
+        mapZoom: WolfSceneLoader.MapZoom = WolfSceneLoader.MapZoom.IDENTITY,
+        charaPatterns: Int = 3,
     ): WolfSceneLoader.StaticFrame? {
         val jni = nativeBridge as? WolfNativeJni ?: return null
         if (!jni.isAvailable) return null
@@ -535,6 +538,14 @@ class WolfRuntimeBackend(
                 .append(',').append(heroRow).append(',').append(heroCol)
                 .append(',').append(heroOpacity).append('\n')
             append("cam=").append(cameraExtra.first).append(',').append(cameraExtra.second).append('\n')
+            // mapzoom=<centerX>,<centerY>,<zoomPercent> (effect 290). The
+            // Rust apply_scene parser does not know this line yet and
+            // ignores unknown lines, so the caller keeps zoomed frames on
+            // the Kotlin compositor; the line is already in the spec for
+            // when the parser learns it.
+            append("mapzoom=").append(mapZoom.centerX).append(',')
+                .append(mapZoom.centerY).append(',')
+                .append(mapZoom.zoomPercent).append('\n')
             if (!message.isNullOrBlank()) {
                 append("msg=").append(message.replace('\n', ' ')).append('\n')
             }
@@ -593,7 +604,7 @@ class WolfRuntimeBackend(
                         WolfGameEngine.Direction.UP -> 3
                     }
                     val col = if (state.moving) {
-                        intArrayOf(1, 0, 1, 2)[((state.walkFrames / 6) % 4).toInt()]
+                        WolfSceneLoader.charaWalkColumn(charaPatterns, state.walkFrames)
                     } else {
                         page.graphicCol
                     }
@@ -616,9 +627,9 @@ class WolfRuntimeBackend(
                     WolfGameEngine.Direction.UP -> 3
                 }
                 val col = if (follower.moving) {
-                    intArrayOf(1, 0, 1, 2)[((follower.walkFrames / 6) % 4).toInt()]
+                    WolfSceneLoader.charaWalkColumn(charaPatterns, follower.walkFrames)
                 } else {
-                    1
+                    WolfSceneLoader.charaStandColumn(charaPatterns)
                 }
                 // fol=<file>|<pixelX>|<pixelY>|<row>|<col>|<opacity>
                 append("fol=").append(follower.graphic).append('|')
@@ -698,7 +709,9 @@ class WolfRuntimeBackend(
             latchedWolfKeyTtl.set(0)
             currentWolfKey.set(0)
             openDataSource(stored).use { source ->
-                val (initialPath, initialMap) = initialMapPath(source)
+                val initialStart = InitialMap.loadStart(source)
+                val initialPath = initialStart.candidate.path
+                val initialMap = initialStart.candidate.map
                 var mapPath = initialPath
                 val commonEvents = HashMap<Int, List<EventCommand>>()
                 val commonEventsByName = HashMap<String, List<EventCommand>>()
@@ -766,7 +779,9 @@ class WolfRuntimeBackend(
                 var choiceIndex = 0
                 var choiceArmed = false
                 var choicesOpenedAtMs = 0L
-                val startTile = titleMenuStartTile(initialMap)
+                // The editor starting position outranks the title-menu
+                // guess when the boot map is the position map.
+                val startTile = initialStart.hero ?: titleMenuStartTile(initialMap)
                 val engine = WolfGameEngine(
                     project, map, tilesets,
                     initialX = startTile?.first ?: 0,
@@ -780,6 +795,11 @@ class WolfRuntimeBackend(
                 // cleared on map replace: fade-to-black, teleport, fade-in
                 // is the standard sequence and the tone must survive it.
                 val screenEffects = WolfScreenEffectState()
+                // Map zoom (effect 290, options word 2). Like the Rust
+                // MapTransform it survives teleports -- scripts that zoom
+                // a map re-apply or reset it themselves -- and resets when
+                // the session restarts (return to title, load).
+                val mapZoom = WolfSceneLoader.MapZoomState()
                 // Resolved transition masks by id, misses included: parallel
                 // events re-select the same transition every frame.
                 val transitionMasks = HashMap<Int, WolfScreenEffectState.MaskSource?>()
@@ -1220,6 +1240,80 @@ class WolfRuntimeBackend(
                         }
                         return found
                     }
+                    override fun onCharacterQuery(target: Int, field: Int): Int? =
+                        engine.characterField(target, field)
+
+                    override fun onPositionQuery(field: Int, x: Int, y: Int): Int? =
+                        engine.positionField(field, x, y)
+
+                    override fun onPictureQuery(slot: Int, field: Int): Int? {
+                        val picture = pictures.all().firstOrNull { it.slot == slot }
+                        val bounds = pictureBounds[slot]
+                        return when (field) {
+                            0 -> picture?.x ?: 0
+                            1 -> picture?.y ?: 0
+                            2 -> bounds?.width() ?: 0
+                            3 -> bounds?.height() ?: 0
+                            4 -> (picture?.pattern ?: -1) + 1
+                            5 -> picture?.opacity ?: 0
+                            6 -> picture?.angleTenths ?: 0
+                            7 -> picture?.zoom ?: 0
+                            8 -> picture?.zoomY ?: 0
+                            9 -> {
+                                val cursor = onPointerPosition()
+                                if (cursor != null && bounds?.contains(
+                                        cursor.first, cursor.second,
+                                    ) == true
+                                ) 1 else 0
+                            }
+                            10 -> if (picture != null) 1 else 0
+                            else -> null
+                        }
+                    }
+
+                    override fun onOtherQuery(field: Int): Int? = when (field) {
+                        0 -> {
+                            val name = mapPath.substringAfterLast('/')
+                                .removeSuffix(".mps")
+                            Regex("""^Map0*(\d+)$""", RegexOption.IGNORE_CASE)
+                                .find(name)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: -1
+                        }
+                        7 -> if (onKeyPoll() == POINTER_KEY_LEFT) 1 else 0
+                        8 -> if (onKeyPoll() == 21) 1 else 0
+                        9 -> if (onKeyPoll() == 22) 1 else 0
+                        10 -> 0
+                        14 -> engine.currentEventId ?: -1
+                        15 -> engine.mapSize().first
+                        16 -> engine.mapSize().second
+                        20 -> onPointerPosition()?.first ?: 0
+                        21 -> onPointerPosition()?.second ?: 0
+                        else -> null
+                    }
+
+                    override fun onKeyboardPoll(specific: Int?): Int {
+                        // Basic confirm/cancel/sub/directions map to the
+                        // keyboard codes scripts poll (Z/X/Shift/arrows);
+                        // automatic input counts the same way.
+                        val basic = when {
+                            inputState.autoKey != 0 -> inputState.autoKey
+                            latchedWolfKey.get() != 0 -> latchedWolfKey.get()
+                            else -> currentWolfKey.get()
+                        }
+                        val code = when (basic) {
+                            WolfInputState.KEY_CONFIRM -> 144
+                            WolfInputState.KEY_CANCEL -> 145
+                            WolfInputState.KEY_SHIFT -> 142
+                            WolfInputState.KEY_MENU -> 115
+                            WolfInputState.KEY_UP -> 300
+                            WolfInputState.KEY_DOWN -> 308
+                            WolfInputState.KEY_LEFT -> 303
+                            WolfInputState.KEY_RIGHT -> 305
+                            else -> 0
+                        }
+                        if (code == 0 || inputState.isBanned(basic)) return 0
+                        return if (specific == null || specific == code) code else 0
+                    }
+
                     override fun onKeyConsumed() {
                         android.util.Log.i("WolfRuntime", "key consumed")
                         latchedWolfKey.set(0)
@@ -1239,11 +1333,12 @@ class WolfRuntimeBackend(
                         }
                     }
                     override fun onTeleportTarget(mapId: Int, tileX: Int, tileY: Int, target: Int) {
-                        if (target != -2) {
-                            // Event target: move the NPC inside the current map.
-                            // Moving an event to another map is not supported;
-                            // never move the hero in its place.
-                            val eventId = if (target == -1) engine.currentEventId else target
+                        if (target != -1) {
+                            // Event target (-2 calling event, >= 0 event id):
+                            // move the NPC inside the current map. Moving an
+                            // event to another map is not supported; never
+                            // move the hero in its place.
+                            val eventId = if (target == -2) engine.currentEventId else target
                             val destPath = resolveMapPath(source, mapId)
                             if (eventId != null && eventId >= 0 &&
                                 (destPath == null || destPath == mapPath)
@@ -1457,6 +1552,7 @@ class WolfRuntimeBackend(
                             // that issued the load does not resume.
                             stopAllRunners()
                             saveLoadUi = null
+                            mapZoom.reset()
                             if (source.has(state.mapPath)) {
                                 map = MapFile.parse(source.read(state.mapPath))
                                 mapPath = state.mapPath
@@ -1515,6 +1611,7 @@ class WolfRuntimeBackend(
                             // rather than leaking the previous session's.
                             party.reset(project.startingHeroGraphic)
                             inputState.clear()
+                            mapZoom.reset()
                             for (picture in savedPictures) {
                                 pictures.restoreSaved(picture)
                             }
@@ -1880,6 +1977,7 @@ class WolfRuntimeBackend(
                         party.reset(project.startingHeroGraphic)
                         inputState.clear()
                         pictures.clear()
+                        mapZoom.reset()
                         ui.video = null
                         database = null
                         map = initialMap
@@ -1946,22 +2044,59 @@ class WolfRuntimeBackend(
                         val targetKind = options and 0x0F
                         val effectType = (options ushr 4) and 0x0F
                         when {
+                            // Map zoom: [2, frames, 0, 0, centerX, centerY,
+                            // zoomPercent]. Scales the map/entity layers
+                            // around the centre over `frames` logical frames
+                            // (0 = immediate); pictures and the message box
+                            // stay unzoomed. Zoom below 100% works here
+                            // because the Kotlin compositor expands its
+                            // culling viewport; the Rust frame host rejects
+                            // it as unsupported.
+                            options == 2 && command.params.size >= 7 -> {
+                                mapZoom.configure(
+                                    centerX = command.params[4],
+                                    centerY = command.params[5],
+                                    zoomPercent = command.params[6],
+                                    frames = command.params[1],
+                                )
+                                android.util.Log.i(
+                                    "WolfRuntime",
+                                    "map zoom center=${command.params[4]},${command.params[5]} " +
+                                        "zoom=${command.params[6]}% frames=${command.params[1]}",
+                                )
+                            }
                             targetKind == 0 -> {
                                 pictures.applyEffect(command)
                                 syncVideoAfterEffect(command)
                             }
-                            // Character/map shake has the same visible result
-                            // at this renderer boundary when it targets the hero.
                             targetKind == 2 && effectType == 1 -> engine.startShake(
                                 power = kotlin.math.abs(command.params.getOrNull(4) ?: 0),
                                 durationFrames = command.params.getOrNull(1) ?: 0,
                             )
-                            targetKind == 1 && effectType == 1 &&
-                                (command.params.getOrNull(2) == -1 || command.params.getOrNull(2) == -2) ->
-                                engine.startShake(
-                                    power = kotlin.math.abs(command.params.getOrNull(4) ?: 0),
-                                    durationFrames = command.params.getOrNull(1) ?: 0,
-                                )
+                            // Character form: [options, duration, target,
+                            // range, v1, v2, v3]. Type 7 shifts by pixels
+                            // (velocity scripts re-issue it every frame),
+                            // 4 sets opacity, 1 shakes, 0 flashes, and
+                            // 2/3/11/12 are on/off toggles.
+                            targetKind == 1 -> {
+                                val target = command.params.getOrNull(2) ?: 0
+                                val duration = command.params.getOrNull(1) ?: 0
+                                val v1 = command.params.getOrNull(4) ?: 0
+                                val v2 = command.params.getOrNull(5) ?: 0
+                                when (effectType) {
+                                    0 -> engine.flashCharacter(target, duration)
+                                    1 -> engine.shakeCharacter(target, duration, v1, v2)
+                                    2, 3, 11, 12 ->
+                                        engine.setCharacterToggle(target, effectType, v1)
+                                    4 -> engine.setCharacterOpacity(target, v1)
+                                    7 -> engine.shiftCharacter(target, v1, v2)
+                                    else -> android.util.Log.i(
+                                        "WolfRuntime",
+                                        "character effect type=$effectType " +
+                                            "params=${command.params.take(7)} not implemented",
+                                    )
+                                }
+                            }
                         }
                         forceCompose = true
                     }
@@ -2010,69 +2145,51 @@ class WolfRuntimeBackend(
                                 }
                             }
                         }
-                        // Resource form first, as in the Rust runtime: the
-                        // options word picks channel and resource, the
-                        // system database entry carries file, volume and
-                        // frequency, and resource 0xFFFF stops the channel
-                        // with an optional fade. A stop needs no database.
-                        val options = command.params.getOrNull(0) ?: 1
-                        val resolved = WolfSoundCommand.resolveResource(
+                        // All opcode-140 forms resolve through
+                        // WolfSoundCommand, as in the Rust runtime:
+                        // database entry, variable-named entry, and
+                        // filename (empty stops the channel). Filename
+                        // and stop forms need no database.
+                        val options = command.params.getOrNull(0) ?: 0
+                        val sourceType = (options ushr 24) and 0xFF
+                        val resolved = WolfSoundCommand.resolve(
                             command,
-                            if (WolfSoundCommand.isStop(command) || options and 0xF != 0) {
+                            if (sourceType == 2 || WolfSoundCommand.isStop(command)) {
                                 null
                             } else {
                                 ensureDatabase()
                             },
+                            readNumber = { raw -> readNumberRef(raw) },
+                            expandFilename = { name -> expandText(name) },
                         )
                         val request = resolved.getOrNull()
-                        if (request != null) {
-                            if (request.isStop) {
-                                audio.stopChannel(request.channel, request.fadeFrames)
-                            } else {
-                                val dir = request.dataPath.substringBeforeLast('/', "")
-                                val name = request.dataPath.substringAfterLast('/')
-                                val path = resolveMedia(source, dir, name)
-                                    ?: request.dataPath
-                                android.util.Log.d(
-                                    "WolfRuntime",
-                                    "sound channel=${request.channel} " +
-                                        "resource=${request.resourceId} file=$path " +
-                                        "volume=${request.volumePercent} " +
-                                        "frequency=${request.frequencyPercent} " +
-                                        "fade=${request.fadeFrames}",
-                                )
-                                playRequest(request, path)
-                            }
-                            return
-                        }
-                        // File form: the first string names the media file
-                        // and the folder it lives in decides BGM vs SE.
-                        // Kept as a fallback for editor revisions whose
-                        // options word the resource form rejects.
-                        val raw = command.strings.firstOrNull()?.takeIf { it.isNotBlank() }
-                        if (raw == null) {
+                        if (request == null) {
                             android.util.Log.w(
                                 "WolfRuntime",
                                 "sound unsupported: ${resolved.exceptionOrNull()?.message} " +
-                                    "params=${command.params.toList()}",
+                                    "params=${command.params.toList()} " +
+                                    "strings=${command.strings}",
                             )
                             return
                         }
-                        android.util.Log.d("WolfRuntime", "sound raw=$raw")
-                        val mediaName = if (raw.contains('\\')) expandText(raw) else raw
-                        if (mediaName.contains('\\')) return
-                        val name = mediaName.substringAfterLast('/').removePrefix("/")
-                        val bgmPath = resolveMedia(source, "Data/BGM", name)
-                        val sePath = resolveMedia(source, "Data/SE", name)
-                        when {
-                            bgmPath != null -> playRequest(
-                                WolfSoundRequest(0, -1, bgmPath, 100, 100, 0, true),
-                                bgmPath,
+                        if (request.isStop) {
+                            audio.stopChannel(request.channel, request.fadeFrames)
+                        } else {
+                            val dir = request.dataPath.substringBeforeLast('/', "")
+                            val name = request.dataPath.substringAfterLast('/')
+                            val path = resolveMedia(source, dir, name)
+                                ?: request.dataPath
+                            android.util.Log.d(
+                                "WolfRuntime",
+                                "sound channel=${request.channel} " +
+                                    "resource=${request.resourceId} file=$path " +
+                                    "volume=${request.volumePercent} " +
+                                    "frequency=${request.frequencyPercent} " +
+                                    "fade=${request.fadeFrames} " +
+                                    "delay=${request.delayFrames} " +
+                                    "start=${request.startMs}",
                             )
-                            sePath != null -> playRequest(
-                                WolfSoundRequest(2, -1, sePath, 100, 100, 0, false),
-                                sePath,
-                            )
+                            playRequest(request, path)
                         }
                     }
 
@@ -2583,6 +2700,10 @@ class WolfRuntimeBackend(
                         screenEffects.tick()
                         forceCompose = true
                     }
+                    // Map zoom interpolates one step per logical frame,
+                    // including the frame that configured it (the Rust
+                    // host configures, then ticks, in the same step).
+                    if (mapZoom.tick()) forceCompose = true
                     // Recompose only when something visible changed: hero moved
                     // or an event switched the presented state.
                     // Hide the hero during autorun/action scripts, not parallel pages.
@@ -2653,7 +2774,7 @@ class WolfRuntimeBackend(
                     // recompose every 16 frames and stalled title/input on device.
                     val mapKey = Triple(mapPath, heroPos?.tileX to heroPos?.tileY, (heroPos?.offsetX to heroPos?.offsetY) to engine.facing) to
                         (msgText to (choiceOpts to choiceIndex)) to camKey to (npcKey to autotileKey) to followerKey
-                    val key = mapKey to pictures.version()
+                    val key = mapKey to pictures.version() to mapZoom.currentZoom
                     val nowMs = android.os.SystemClock.elapsedRealtime()
                     val wantsCompose = key != lastFrameKey || forceCompose
                     val blockingNow = active?.currentBlocking()
@@ -2727,6 +2848,7 @@ class WolfRuntimeBackend(
                         val composeHeroWalk = engine.heroWalkFrames
                         val composeHeroOpacity = if (composeHero == null) 0 else engine.heroOpacity
                         val composeScrollLocked = engine.isScrollLocked()
+                        val composeMapZoom = mapZoom.currentZoom
                         val composeStarted = nowMs
                         val loopNo = loopSerial
                         val generation = composeGeneration
@@ -2742,9 +2864,14 @@ class WolfRuntimeBackend(
                                 // The Rust compositor draws followers but
                                 // not a party leader override or chip
                                 // overrides, and always draws a hero; fall
-                                // back to Kotlin then.
+                                // back to Kotlin then. Map zoom also stays
+                                // on Kotlin: the Rust scene spec carries a
+                                // mapzoom line, but apply_scene does not
+                                // parse it yet, so a Rust frame would drop
+                                // the zoom entirely.
                                 val rustFrame = if (
                                     composeHero == null ||
+                                    !composeMapZoom.isIdentity ||
                                     (composePartyGraphic != null &&
                                         composePartyGraphic != project.startingHeroGraphic) ||
                                     composeChipState.chipSettings.isNotEmpty() ||
@@ -2766,9 +2893,11 @@ class WolfRuntimeBackend(
                                         WolfGameEngine.Direction.UP -> 3
                                     },
                                     heroCol = if (composeHeroMoving) {
-                                        intArrayOf(1, 0, 1, 2)[((composeHeroWalk / 6) % 4).toInt()]
+                                        WolfSceneLoader.charaWalkColumn(
+                                            project.charaPatterns, composeHeroWalk,
+                                        )
                                     } else {
-                                        1
+                                        WolfSceneLoader.charaStandColumn(project.charaPatterns)
                                     },
                                     heroOpacity = composeHeroOpacity,
                                     tickCount = composeTick,
@@ -2783,6 +2912,8 @@ class WolfRuntimeBackend(
                                     selectedChoice = 0,
                                     width = project.screenWidth,
                                     height = project.screenHeight,
+                                    mapZoom = composeMapZoom,
+                                    charaPatterns = project.charaPatterns,
                                 )
                                 if (rustFrame != null) {
                                     // Publish where Rust actually drew each picture, so
@@ -2832,6 +2963,7 @@ class WolfRuntimeBackend(
                                     heroGraphic = composePartyGraphic,
                                     followers = composeFollowers,
                                     chipState = composeChipState,
+                                    mapZoom = composeMapZoom,
                                     onPictureBounds = { slot, left, top, right, bottom ->
                                         pictureBounds[slot] = android.graphics.Rect(left, top, right, bottom)
                                         if (POINTER_DEBUG && slot in 0..40) {
@@ -2987,90 +3119,6 @@ class WolfRuntimeBackend(
             .firstOrNull()
             ?.let { "$dir/$it" }
 
-    /**
-     * Picks the first map file whose bytes actually parse. Some deployments
-     * ship special pseudo-maps (000title.mps) or format variants that the
-     * parser rejects; skipping them lets compatible maps still boot.
-     */
-    /** Picks the first map file whose bytes actually parse, returning the parsed map. */
-    private fun initialMapPath(source: GameDataSource): Pair<String, MapFile> {
-        val mapNames = source.list("Data/MapData")
-            .filter { it.endsWith(".mps", true) }
-        // Only the conventional boot alias is forced. "TitleMap.mps" can be a
-        // field-style menu map that is not the real opening script.
-        val candidates = mapNames
-            .filter { it.equals("000title.mps", true) }
-            .sorted()
-            .plus(mapNames.filterNot { it.equals("000title.mps", true) }.sorted())
-        val errors = mutableListOf<String>()
-        var fallback: Pair<String, MapFile>? = null
-        var bestAutorun: Pair<String, MapFile>? = null
-        var bestAutorunCommands = -1
-        for (name in candidates) {
-            val path = "Data/MapData/$name"
-            try {
-                val parsed = MapFile.parse(source.read(path))
-                if (name.equals("000title.mps", true)) {
-                    return path to parsed
-                }
-                // Prefer early non-stub autorun maps. Alphabetical order alone
-                // picks redirect stubs; global max-command picks mid-game maps.
-                val autoPages = parsed.events.flatMap { it.pages }.filter { it.triggerCondition == 1 }
-                if (autoPages.isEmpty()) {
-                    if (fallback == null) fallback = path to parsed
-                    continue
-                }
-                val autoCommands = autoPages.maxOf { it.commands.size }
-                val mapNum = Regex("""^Map0*(\d+)\.mps$""", RegexOption.IGNORE_CASE)
-                    .find(name)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                val callsTitleCe = autoPages.any { page ->
-                    page.commands.any { it.commandType == 300 || it.commandType == 210 }
-                }
-                val stub = autoPages.all { page ->
-                    val meaningful = page.commands.count { it.commandType != 0 && it.commandType != 103 }
-                    meaningful <= 3 && page.commands.any { it.commandType == 300 }
-                }
-                // Map001-style boots are often only "call title CE + erase".
-                if (stub && mapNum == 1 && callsTitleCe) {
-                    return path to parsed
-                }
-                if (stub) {
-                    if (fallback == null) fallback = path to parsed
-                    continue
-                }
-                // Compact "title" maps that only autorun a common-event menu
-                // (few events, moderate script) beat early numbered field maps.
-                // Large multi-event title maps are field menus — skip the boost.
-                val titleScript = name.contains("title", ignoreCase = true) &&
-                    parsed.events.size <= 3 &&
-                    autoCommands in 10..200 &&
-                    callsTitleCe
-                if (titleScript) {
-                    return path to parsed
-                }
-                // Prefer the earliest small-id opening map with real content over
-                // later maps that merely have longer autorun scripts.
-                val earlyOpening = mapNum != null && mapNum in 1..15 && autoCommands >= 10
-                if (earlyOpening) {
-                    val score = 10_000 - mapNum + autoCommands
-                    if (score > bestAutorunCommands) {
-                        bestAutorunCommands = score
-                        bestAutorun = path to parsed
-                    }
-                } else if (bestAutorun == null && autoCommands >= 10) {
-                    bestAutorunCommands = autoCommands
-                    bestAutorun = path to parsed
-                }
-                if (fallback == null) fallback = path to parsed
-            } catch (e: WolfFormatException) {
-                errors += "$name: ${e.message?.take(60)}"
-            }
-        }
-        return bestAutorun ?: fallback ?: throw WolfFormatException(
-            "No parseable map found under Data/MapData (${errors.size} tried)" +
-                if (errors.isNotEmpty()) ": ${errors.first()}" else "",
-        )
-    }
 
     private fun ensureNativeSession(
         session: PreparedSession,

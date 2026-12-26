@@ -12,6 +12,69 @@ pub enum PictureOp {
     Effect(EventCommand),
 }
 
+/// One character as 124 queries and 290 effects see it this frame.
+/// Keyed in the host by target: -2 hero, >= 0 map event id.
+#[derive(Debug, Clone, Default)]
+pub struct CharacterSnapshot {
+    pub pixel_x: i32,
+    pub pixel_y: i32,
+    /// Numpad direction (2/4/6/8).
+    pub direction: i32,
+    pub opacity: i32,
+    pub moving: bool,
+    pub active_page: i32,
+    pub run_condition: i32,
+    pub range_x: i32,
+    pub range_y: i32,
+    pub pattern: i32,
+}
+
+/// Tile grids a 124 position query reads, shared across frames until
+/// the map changes.
+#[derive(Debug, Clone, Default)]
+pub struct MapSnapshot {
+    pub tile_size: i32,
+    pub width: i32,
+    pub height: i32,
+    /// Camera top-left in map pixels, for screen coordinates.
+    pub camera: (i32, i32),
+    pub screen: (i32, i32),
+    /// Per-layer tag grids, row-major.
+    pub layer_tags: std::sync::Arc<Vec<Vec<i32>>>,
+    pub upper_tags: std::sync::Arc<Vec<i32>>,
+    /// Per-layer editor chip numbers, row-major.
+    pub layer_chips: std::sync::Arc<Vec<Vec<i32>>>,
+    pub upper_chips: std::sync::Arc<Vec<i32>>,
+    pub passable: std::sync::Arc<Vec<bool>>,
+    /// Tile -> event id standing there (smallest id wins).
+    pub event_at: std::collections::HashMap<(i32, i32), i32>,
+}
+
+impl MapSnapshot {
+    fn cell<T: Copy>(&self, grid: &[T], x: i32, y: i32) -> Option<T> {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return None;
+        }
+        grid.get((y * self.width + x) as usize).copied()
+    }
+}
+
+/// A 290 character effect for the app to apply after the frame step.
+/// The host snapshot is updated immediately, so a 124 later in the
+/// same frame already sees the shift/opacity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CharacterOp {
+    Shift { target: i32, dx: i32, dy: i32 },
+    Opacity { target: i32, value: i32 },
+    Shake { target: i32, duration: i32, dx: i32, dy: i32 },
+    /// Flicker/auto-flash and the newer animation toggles (types
+    /// 2/3/11/12): value is the on/off the script set.
+    Toggle { target: i32, kind: i32, value: i32 },
+    Flash { target: i32, duration: i32, rgb: [i32; 3] },
+    /// 130 event move within the current map, in pixels.
+    Teleport { target: i32, pixel_x: i32, pixel_y: i32 },
+}
+
 #[derive(Default)]
 pub struct LoopHost {
     pub message: Option<String>,
@@ -37,8 +100,11 @@ pub struct LoopHost {
     pub current_map_event: Option<i32>,
     pub bounds: Vec<(i32, i32, i32, i32, i32)>,
     pub key_consumed: bool,
-    /// Basic inputs banned by 126 during this frame step, by key id.
+    /// Basic inputs banned by 126 for key polling, by key id.
     pub banned_keys: Vec<i32>,
+    /// Basic inputs banned by 126 for hero movement only (mode 1:
+    /// movement NO, key input OK), by key id.
+    pub movement_banned_keys: Vec<i32>,
     /// Host-checking mode: record unsupported operations and keep running
     /// instead of failing the frame. The app leaves this off, so a gap in
     /// the native host stays loud there; tools/wolf-headless turns it on
@@ -47,17 +113,34 @@ pub struct LoopHost {
     pub unsupported_ops: Vec<String>,
     /// Virtual key synthesised by 125 during this frame step.
     pub auto_key: i32,
+    /// Queued answer for the next 122 user-input form.
+    pub text_input: Option<String>,
+    /// Characters by 124/290 target (-2 hero, >= 0 event id).
+    pub characters: std::collections::HashMap<i32, CharacterSnapshot>,
+    pub map_snapshot: Option<MapSnapshot>,
+    pub character_ops: Vec<CharacterOp>,
+    /// Held keyboard codes (100 + DirectInput scancode).
+    pub held_keyboard: Vec<i32>,
+    /// Picture specs at frame start, for 124 picture queries.
+    pub picture_query_specs: Vec<PictureSpec>,
+    /// Current map id for 124 "other" queries, -1 when unknown.
+    pub map_id: i32,
+    /// 270 party commands for the app to apply after the step.
+    pub party_commands: Vec<EventCommand>,
+    /// 240/241/242 chip commands for the app to apply after the step.
+    pub chip_commands: Vec<EventCommand>,
 }
 
-/// Basic-input mask bits in editor order; same table as the Kotlin host.
+/// Basic-input mask bits (125/126 byte 0): confirm, cancel, sub, then
+/// down/left/right/up in the high nibble. Same table as the Kotlin host.
 const BASIC_INPUT_BITS: [(i32, i32); 7] = [
-    (0x01, 8),  // up
-    (0x02, 2),  // down
-    (0x04, 4),  // left
-    (0x08, 6),  // right
-    (0x10, 10), // confirm
-    (0x20, 11), // cancel
-    (0x40, 7),  // shift
+    (0x01, 10), // confirm
+    (0x02, 11), // cancel
+    (0x04, 7),  // sub/shift
+    (0x10, 2),  // down
+    (0x20, 4),  // left
+    (0x40, 6),  // right
+    (0x80, 8),  // up
 ];
 
 impl LoopHost {
@@ -72,7 +155,88 @@ impl LoopHost {
         }
     }
     pub fn from_input(input: &InputState) -> Self {
-        Self { key: input.poll_key(), cursor: input.cursor(), ..Self::default() }
+        Self {
+            key: input.poll_key(),
+            cursor: input.cursor(),
+            held_keyboard: input.held_keyboard().to_vec(),
+            map_id: -1,
+            ..Self::default()
+        }
+    }
+
+    /// Resolves a 124/290 target to a snapshot key: -1 is the calling
+    /// event, -2 the hero, >= 0 an event id. Party targets (-3..-7)
+    /// have no snapshot in this host.
+    fn character_key(&self, target: i32) -> Option<i32> {
+        match target {
+            -2 => Some(-2),
+            -1 => self.current_map_event,
+            id if id >= 0 => Some(id),
+            _ => None,
+        }
+    }
+
+    /// 290 character form: [options, duration, target, range, v1, v2, v3].
+    /// Types: 0 flash, 1 shake, 2 flicker switch, 3 auto-flash switch,
+    /// 4 opacity, 7 position shift in pixels (applied at once; scripts
+    /// re-issue it every frame with velocity values), 11/12 animation
+    /// toggles. Shift/opacity update the snapshot immediately.
+    fn character_effect(&mut self, command: &EventCommand) {
+        let p = &command.params;
+        let kind = (p.first().copied().unwrap_or(0) >> 4) & 15;
+        let duration = p.get(1).copied().unwrap_or(0);
+        let target = p.get(2).copied().unwrap_or(0);
+        let value = |index: usize| p.get(index).copied().unwrap_or(0);
+        let Some(key) = self.character_key(target) else {
+            // A calling-event effect outside a map event has no sprite
+            // to move; party targets have no snapshot in this host.
+            if target == -1 {
+                self.no_target_routes += 1;
+            } else {
+                self.unsupported(&format!("character effect target {target} params={p:?}"));
+            }
+            return;
+        };
+        match kind {
+            0 => self.character_ops.push(CharacterOp::Flash {
+                target: key,
+                duration,
+                rgb: [value(4), value(5), value(6)],
+            }),
+            1 => self.character_ops.push(CharacterOp::Shake {
+                target: key,
+                duration,
+                dx: value(4),
+                dy: value(5),
+            }),
+            2 | 3 | 11 | 12 => self.character_ops.push(CharacterOp::Toggle {
+                target: key,
+                kind,
+                value: value(4),
+            }),
+            4 => {
+                let opacity = value(4).clamp(0, 255);
+                if let Some(character) = self.characters.get_mut(&key) {
+                    character.opacity = opacity;
+                }
+                self.character_ops.push(CharacterOp::Opacity { target: key, value: opacity });
+            }
+            7 => {
+                let (dx, dy) = (value(4), value(5));
+                if let Some(character) = self.characters.get_mut(&key) {
+                    character.pixel_x += dx;
+                    character.pixel_y += dy;
+                    character.moving = dx != 0 || dy != 0;
+                    if dx < 0 {
+                        character.direction = 4;
+                    } else if dx > 0 {
+                        character.direction = 6;
+                    }
+                }
+                self.character_ops.push(CharacterOp::Shift { target: key, dx, dy });
+            }
+            _ => self.unsupported(&format!("character effect type {kind} params={p:?}")),
+        }
     }
 }
 
@@ -101,7 +265,23 @@ impl Host for LoopHost {
             return;
         }
         let mut name = command.strings.first().filter(|s| !s.trim().is_empty()).cloned().unwrap_or_default();
-        if (option >> 4) & 15 == 2 && !name.is_empty() {
+        if name.eq_ignore_ascii_case("<SQUARE>") || name.eq_ignore_ascii_case("SQUARE") {
+            // Built-in filled rectangle: params[3]/[4] are its size and
+            // the last three params its RGB colour.
+            let p = &command.params;
+            let width = p.get(3).copied().unwrap_or(1).clamp(1, 4096);
+            let height = p.get(4).copied().unwrap_or(1).clamp(1, 4096);
+            let channel = |from_end: usize| {
+                p.len()
+                    .checked_sub(from_end)
+                    .and_then(|i| p.get(i))
+                    .copied()
+                    .unwrap_or(0)
+                    .clamp(0, 255) as u32
+            };
+            let argb = (0xFFu32 << 24) | (channel(3) << 16) | (channel(2) << 8) | channel(1);
+            name = format!("@fill:{width}:{height}:{}", argb as i32);
+        } else if (option >> 4) & 15 == 2 && !name.is_empty() {
             name=format!("@text:{}",name.as_bytes().iter().map(|byte|format!("{byte:02x}")).collect::<String>());
         }
         let spec = PictureSpec::from_params(&command.params, name);
@@ -109,6 +289,35 @@ impl Host for LoopHost {
         self.pictures.push(spec);
     }
     fn on_teleport(&mut self, _: i32, _: i32, _: i32) { self.teleports += 1; }
+    fn on_event_teleport(&mut self, target: i32, map_id: i32, tile_x: i32, tile_y: i32) {
+        // Only same-map event moves apply; a cross-map event move has
+        // nowhere to land in this host and must not move the hero.
+        if map_id >= 0 && self.map_id >= 0 && map_id != self.map_id {
+            self.unsupported(&format!("cross-map event teleport target {target} map {map_id}"));
+            return;
+        }
+        let key = if target == -2 {
+            self.current_map_event
+        } else {
+            Some(target)
+        };
+        let Some(key) = key else {
+            self.no_target_routes += 1;
+            return;
+        };
+        let tile = self.map_snapshot.as_ref().map(|m| m.tile_size).unwrap_or(16).max(1);
+        let (pixel_x, pixel_y) = (tile_x * tile, tile_y * tile);
+        if let Some(character) = self.characters.get_mut(&key) {
+            character.pixel_x = pixel_x;
+            character.pixel_y = pixel_y;
+        }
+        self.character_ops.push(CharacterOp::Teleport { target: key, pixel_x, pixel_y });
+    }
+    fn on_string_input(&mut self, _max_length: i32, current: &str) -> String {
+        self.text_input.take().unwrap_or_else(|| {
+            if current.trim().is_empty() { "Hero".to_string() } else { current.to_string() }
+        })
+    }
     fn on_key_poll(&mut self) -> i32 {
         if self.auto_key != 0 {
             self.auto_key
@@ -202,11 +411,9 @@ impl Host for LoopHost {
         };
     }
     fn on_ban_input(&mut self, banned: bool) {
-        self.banned_keys = if banned {
-            BASIC_INPUT_BITS.iter().map(|(_, key)| *key).collect()
-        } else {
-            Vec::new()
-        };
+        let all: Vec<i32> = BASIC_INPUT_BITS.iter().map(|(_, key)| *key).collect();
+        self.banned_keys = if banned { all.clone() } else { Vec::new() };
+        self.movement_banned_keys = if banned { all } else { Vec::new() };
     }
     fn on_ban_input_command(&mut self, command: &EventCommand) {
         let Some(word) = command.params.first().copied() else {
@@ -217,12 +424,14 @@ impl Host for LoopHost {
             self.on_ban_input(word != 0);
             return;
         }
+        // Byte 0 selects inputs, byte 1 is the mode (0 movement+key OK,
+        // 1 movement NO / key OK, 2 movement+key NO), byte 3 the type.
         let addressed = word & 0xFF;
-        let enabled = (word >> 8) & 0xFF;
+        let mode = (word >> 8) & 0xFF;
         let input_type = (word >> 24) & 0xFF;
         if input_type != 0 {
-            // Device form: enabled byte 0 means enable.
-            let enable = enabled == 0;
+            // Device form: mode byte 0 means enable.
+            let enable = mode == 0;
             let key_code = command.params.get(1).copied();
             if addressed == 0
                 && key_code.is_some_and(|code| BASIC_INPUT_BITS.iter().any(|(_, key)| *key == code))
@@ -230,8 +439,12 @@ impl Host for LoopHost {
                 let code = key_code.unwrap();
                 if enable {
                     self.banned_keys.retain(|key| *key != code);
-                } else if !self.banned_keys.contains(&code) {
-                    self.banned_keys.push(code);
+                    self.movement_banned_keys.retain(|key| *key != code);
+                } else {
+                    if !self.banned_keys.contains(&code) { self.banned_keys.push(code); }
+                    if !self.movement_banned_keys.contains(&code) {
+                        self.movement_banned_keys.push(code);
+                    }
                 }
             } else {
                 self.on_ban_input(!enable);
@@ -242,10 +455,23 @@ impl Host for LoopHost {
             if addressed & bit == 0 {
                 continue;
             }
-            if enabled & bit != 0 {
-                self.banned_keys.retain(|k| *k != key);
-            } else if !self.banned_keys.contains(&key) {
-                self.banned_keys.push(key);
+            match mode {
+                0 => {
+                    self.banned_keys.retain(|k| *k != key);
+                    self.movement_banned_keys.retain(|k| *k != key);
+                }
+                1 => {
+                    self.banned_keys.retain(|k| *k != key);
+                    if !self.movement_banned_keys.contains(&key) {
+                        self.movement_banned_keys.push(key);
+                    }
+                }
+                _ => {
+                    if !self.banned_keys.contains(&key) { self.banned_keys.push(key); }
+                    if !self.movement_banned_keys.contains(&key) {
+                        self.movement_banned_keys.push(key);
+                    }
+                }
             }
         }
     }
@@ -281,7 +507,145 @@ impl Host for LoopHost {
         }
     }
     fn on_database(&mut self, _: &EventCommand) { self.unsupported("database without loaded database"); }
-    fn on_party(&mut self, _: &EventCommand) { self.unsupported("party"); }
+    fn on_party(&mut self, command: &EventCommand) {
+        self.party_commands.push(command.clone());
+    }
+    fn on_keyboard_poll(&mut self, specific: Option<i32>) -> i32 {
+        // Automatic input presses a basic key; its keyboard equivalent
+        // (confirm = Z) counts for a keyboard-form poll.
+        let auto = crate::input::keyboard_code_for_basic(self.auto_key);
+        match specific {
+            Some(code) => {
+                if self.held_keyboard.contains(&code) || auto == Some(code) {
+                    code
+                } else {
+                    0
+                }
+            }
+            None => auto
+                .filter(|code| *code > 0)
+                .or_else(|| self.held_keyboard.first().copied())
+                .unwrap_or(0),
+        }
+    }
+    fn on_character_query(&mut self, target: i32, field: i32) -> Option<i32> {
+        let key = self.character_key(target)?;
+        let character = self.characters.get(&key)?;
+        let map = self.map_snapshot.as_ref();
+        let tile = map.map(|m| m.tile_size).unwrap_or(16).max(1);
+        let tile_x = character.pixel_x.div_euclid(tile);
+        let tile_y = character.pixel_y.div_euclid(tile);
+        let screen = map
+            .map(|m| (character.pixel_x - m.camera.0, character.pixel_y - m.camera.1))
+            .unwrap_or((character.pixel_x, character.pixel_y));
+        // Field list: 0/1 tile X/Y, 2/3 precise (half-tile) X/Y with
+        // precise Y counted from the tile's lower half, 4 height,
+        // 5 direction, 6/7 screen X/Y, 8 shadow, 9 tile tag,
+        // 10 event id, 11 on screen, 12 active page, 13 run
+        // condition, 14/15 range extension, 16 pattern, 17 moving,
+        // 28/29 screen X/Y with map zoom reflected (same value here:
+        // the compositor camera already carries the zoom centre).
+        Some(match field {
+            0 => tile_x,
+            1 => tile_y,
+            2 => character.pixel_x.div_euclid(tile / 2),
+            3 => (character.pixel_y * 2).div_euclid(tile) - 1,
+            4 => 0,
+            5 => character.direction,
+            6 | 28 => screen.0,
+            7 | 29 => screen.1,
+            8 => 0,
+            9 => map
+                .and_then(|m| m.cell(&m.upper_tags, tile_x, tile_y))
+                .unwrap_or(0),
+            10 => key,
+            11 => {
+                let (w, h) = map.map(|m| m.screen).unwrap_or((0, 0));
+                i32::from(screen.0 >= -tile && screen.1 >= -tile && screen.0 < w && screen.1 < h)
+            }
+            12 => character.active_page,
+            13 => character.run_condition,
+            14 => character.range_x,
+            15 => character.range_y,
+            16 => character.pattern,
+            17 => i32::from(character.moving),
+            18 => character.opacity,
+            _ => return None,
+        })
+    }
+    fn on_position_query(&mut self, field: i32, x: i32, y: i32) -> Option<i32> {
+        let map = self.map_snapshot.as_ref()?;
+        // 0 uppermost tag, 1 event id, 2 passable (tile), 3 passable
+        // (tile + event), 4 uppermost chip, 5/6/7 layer chip,
+        // 8/9/10 layer tag. Passable answers YES=0, NO=1.
+        Some(match field {
+            0 => map.cell(&map.upper_tags, x, y).unwrap_or(0),
+            1 => map.event_at.get(&(x, y)).copied().unwrap_or(-1),
+            2 => i32::from(!map.cell(&map.passable, x, y).unwrap_or(false)),
+            3 => i32::from(
+                !map.cell(&map.passable, x, y).unwrap_or(false)
+                    || map.event_at.contains_key(&(x, y)),
+            ),
+            4 => map.cell(&map.upper_chips, x, y).unwrap_or(0),
+            5..=7 => map
+                .layer_chips
+                .get((field - 5) as usize)
+                .and_then(|grid| map.cell(grid, x, y))
+                .unwrap_or(0),
+            8..=10 => map
+                .layer_tags
+                .get((field - 8) as usize)
+                .and_then(|grid| map.cell(grid, x, y))
+                .unwrap_or(0),
+            _ => return None,
+        })
+    }
+    fn on_picture_query(&mut self, slot: i32, field: i32) -> Option<i32> {
+        let spec = self.picture_query_specs.iter().find(|p| p.slot == slot);
+        let bounds = self.bounds.iter().find(|(s, ..)| *s == slot);
+        // 0/1 position, 2/3 size, 4 pattern, 5 opacity, 6 angle,
+        // 7/8 zoom, 9 cursor hover, 10 in use.
+        Some(match field {
+            0 => spec.map(|p| p.x).unwrap_or(0),
+            1 => spec.map(|p| p.y).unwrap_or(0),
+            2 => bounds.map(|(_, l, _, r, _)| r - l).unwrap_or(0),
+            3 => bounds.map(|(_, _, t, _, b)| b - t).unwrap_or(0),
+            4 => spec.map(|p| p.pattern + 1).unwrap_or(0),
+            5 => spec.map(|p| p.opacity).unwrap_or(0),
+            6 => spec.map(|p| p.angle_tenths).unwrap_or(0),
+            7 => spec.map(|p| p.zoom_x).unwrap_or(0),
+            8 => spec.map(|p| p.zoom_y).unwrap_or(0),
+            9 => {
+                let hover = match (self.cursor, bounds) {
+                    (Some((x, y)), Some((_, l, t, r, b))) => {
+                        x >= *l && x < *r && y >= *t && y < *b
+                    }
+                    _ => false,
+                };
+                i32::from(hover)
+            }
+            10 => i32::from(spec.is_some()),
+            _ => return None,
+        })
+    }
+    fn on_other_query(&mut self, field: i32) -> Option<i32> {
+        let map = self.map_snapshot.as_ref();
+        // 0 map id, 7/8/9 mouse buttons, 10 wheel, 14 caller event
+        // id, 15/16 map size, 20/21 mouse position.
+        Some(match field {
+            0 => self.map_id,
+            7 => i32::from(self.key == 20),
+            8 => i32::from(self.key == 21),
+            9 => i32::from(self.key == 22),
+            10 => 0,
+            14 => self.current_map_event.unwrap_or(-1),
+            15 => map.map(|m| m.width).unwrap_or(0),
+            16 => map.map(|m| m.height).unwrap_or(0),
+            20 => self.cursor.map(|(x, _)| x).unwrap_or(0),
+            21 => self.cursor.map(|(_, y)| y).unwrap_or(0),
+            _ => return None,
+        })
+    }
     fn on_map_effect(&mut self, command: &EventCommand) {
         if command.command_type == 280 && command.params.len() >= 2 {
             self.shake_commands.push((command.params[0], command.params[1]));
@@ -304,11 +668,25 @@ impl Host for LoopHost {
             }
         } else if command.params.first().is_some_and(|options| options & 15 == 0) {
             self.picture_ops.push(PictureOp::Effect(command.clone()));
+        } else if command.params.first().is_some_and(|options| options & 15 == 1) {
+            self.character_effect(command);
+        } else if command.params.first().is_some_and(|options| options & 15 == 2) {
+            // Map shake (type 1): values are power/interval/count.
+            let kind = (command.params[0] >> 4) & 15;
+            if kind == 1 {
+                let power = command.params.get(4).copied().unwrap_or(0).abs();
+                let duration = command.params.get(1).copied().unwrap_or(0);
+                self.shake_commands.push((power, duration));
+            } else {
+                self.unsupported(&format!("map effect params={:?}", command.params));
+            }
         } else {
             self.unsupported(&format!("effect opcode={} params={:?}", command.command_type, command.params));
         }
     }
-    fn on_chip_change(&mut self, _: &EventCommand) { self.unsupported("chip change"); }
+    fn on_chip_change(&mut self, command: &EventCommand) {
+        self.chip_commands.push(command.clone());
+    }
     fn on_return_to_title(&mut self) { self.unsupported("return to title"); }
     fn on_end_game(&mut self) { self.unsupported("end game"); }
     fn on_choices(&mut self, _: &[String]) {} // AppState publishes interpreter blocking state.
@@ -370,16 +748,27 @@ mod tests {
         assert_eq!(host.auto_key,0);
         assert!(host.error.is_none());
         // Basic mask form presses the first set basic input (confirm).
-        command.params=vec![0x10];
+        command.params=vec![0x01];
         host.on_auto_input(&command);
         assert_eq!(host.on_key_poll(),10);
         // Ban confirm: the physical key is gated, auto input still passes.
         host.auto_key=0;
         host.key=10;
         command.command_type=126;
-        command.params=vec![0x10];
+        command.params=vec![0x01 | (2 << 8)];
         host.on_ban_input_command(&command);
         assert_eq!(host.on_key_poll(),0);
+        // Nasu title form: directions selected, mode 1 (movement NO, key
+        // input OK) must leave confirm polling alive.
+        host.banned_keys.clear();
+        host.on_ban_input_command(&{
+            let mut c = command.clone();
+            c.params = vec![496];
+            c
+        });
+        assert_eq!(host.on_key_poll(),10);
+        assert!(host.movement_banned_keys.contains(&2));
+        assert!(host.movement_banned_keys.contains(&8));
     }
 
     #[test]
@@ -395,6 +784,16 @@ mod tests {
         let bytes=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16).unwrap()).collect::<Vec<_>>();
         assert_eq!(String::from_utf8(bytes).unwrap(),"PUSH　ANY KEY");
         assert_eq!((x,y,option),(640,500,0x1020));
+    }
+
+    #[test]
+    fn square_picture_becomes_a_filled_rectangle() {
+        let mut host=LoopHost::default();
+        let mut command=picture(-100000,"<SQUARE>",4400);
+        command.params=vec![4400,-100000,0,640,440,1,255,640,312,100,0,0,33554432,0,0,200,0,0];
+        host.on_picture(&command);
+        assert!(host.error.is_none(), "{:?}", host.error);
+        assert!(host.pictures[0].name.starts_with("@fill:640:440:"), "{}", host.pictures[0].name);
     }
 
     #[test]
@@ -568,6 +967,83 @@ use crate::wolfformat::event_command::EventCommand;
         assert!(host.key_consumed);
         assert_eq!(state.input.poll_key(), 0);
         assert!(state.interpreter.is_finished());
+    }
+
+    #[test]
+    fn character_queries_and_effects_share_pixel_positions() {
+        let mut host = LoopHost::default();
+        host.collect_unsupported = true;
+        host.characters.insert(-2, CharacterSnapshot {
+            pixel_x: 37, pixel_y: 50, direction: 6, opacity: 200,
+            moving: true, ..Default::default()
+        });
+        host.characters.insert(1, CharacterSnapshot {
+            pixel_x: 112, pixel_y: 0, direction: 2, opacity: 0,
+            ..Default::default()
+        });
+        let mut upper_tags = vec![0; 15 * 12];
+        upper_tags[3 * 15 + 2] = 7;
+        let mut layer_tags = vec![vec![0; 15 * 12]; 3];
+        layer_tags[1][3 * 15 + 2] = 2;
+        host.map_snapshot = Some(MapSnapshot {
+            tile_size: 16, width: 15, height: 12,
+            camera: (10, 5), screen: (1280, 720),
+            layer_tags: std::sync::Arc::new(layer_tags),
+            upper_tags: std::sync::Arc::new(upper_tags),
+            layer_chips: std::sync::Arc::new(vec![vec![0; 15 * 12]; 3]),
+            upper_chips: std::sync::Arc::new(vec![0; 15 * 12]),
+            passable: std::sync::Arc::new(vec![true; 15 * 12]),
+            event_at: [((7, 0), 1)].into_iter().collect(),
+        });
+        assert_eq!(host.on_character_query(-2, 0), Some(2));
+        assert_eq!(host.on_character_query(-2, 1), Some(3));
+        assert_eq!(host.on_character_query(-2, 2), Some(4));
+        assert_eq!(host.on_character_query(-2, 3), Some(5));
+        assert_eq!(host.on_character_query(-2, 6), Some(27));
+        assert_eq!(host.on_character_query(-2, 7), Some(45));
+        assert_eq!(host.on_character_query(-2, 9), Some(7));
+        assert_eq!(host.on_character_query(-2, 17), Some(1));
+        assert_eq!(host.on_character_query(-2, 28), Some(27));
+        assert_eq!(host.on_character_query(-2, 29), Some(45));
+        assert_eq!(host.on_position_query(9, 2, 3), Some(2));
+        assert_eq!(host.on_position_query(1, 7, 0), Some(1));
+        assert_eq!(host.on_position_query(2, 2, 3), Some(0));
+
+        let effect = |params: Vec<i32>| EventCommand {
+            command_type: 290, param_count: params.len() as u8 + 1,
+            params, branch_depth: 0, strings: vec![], route: None,
+        };
+        // Velocity shift issued every frame accumulates in pixels.
+        host.on_effect(&effect(vec![113, 0, -2, 0, -1, 5, 0]));
+        host.on_effect(&effect(vec![113, 0, -2, 0, -1, 5, 0]));
+        assert_eq!(host.on_character_query(-2, 0), Some(2));
+        assert_eq!(host.on_character_query(-2, 1), Some(3));
+        assert_eq!(host.characters[&-2].pixel_x, 35);
+        assert_eq!(host.characters[&-2].pixel_y, 60);
+        host.on_effect(&effect(vec![65, 0, 1, 0, 255, 0, 0]));
+        host.on_effect(&effect(vec![17, 2, 1, 0, 10, 3, 10]));
+        host.on_effect(&effect(vec![177, 0, -2, 0, 1, 0, 0]));
+        host.on_effect(&effect(vec![193, 0, -2, 0, 0, 0, 0]));
+        assert_eq!(host.characters[&1].opacity, 255);
+        assert!(host.error.is_none());
+        assert!(host.unsupported_ops.is_empty(), "{:?}", host.unsupported_ops);
+        assert_eq!(host.character_ops.len(), 6);
+    }
+
+    #[test]
+    fn picture_pattern_effect_cycles_between_start_and_end() {
+        let mut state = crate::app::AppState::new(320, 240);
+        state.interpreter.start(vec![picture(-100000, "sheet.png", 0)]);
+        state.step_native(&[]);
+        let effect = EventCommand { command_type: 290, param_count: 8,
+            params: vec![144, 1, -100000, -100000, 17, 32, 0, 0],
+            branch_depth: 0, strings: vec![], route: None };
+        state.interpreter.start(vec![effect]);
+        state.step_native(&[]);
+        state.step_native(&[]);
+        let host = state.step_native(&[]);
+        assert!(host.error.is_none(), "{:?}", host.error);
+        assert_eq!(host.pictures[0].pattern, 17);
     }
 
     #[test]

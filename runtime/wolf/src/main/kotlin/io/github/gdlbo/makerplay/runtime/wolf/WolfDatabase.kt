@@ -314,6 +314,31 @@ class WolfDatabase private constructor(
 
     fun bank(kind: Kind): Bank? = banks[kind.ordinal]
 
+    /**
+     * Packed database operand: 1000000000 + type*1000000 + entry*100 +
+     * field is the user DB, 1100000000 + ... the changeable DB,
+     * 1300000000 + ... the system DB.
+     */
+    fun readRef(raw: Int): Int? {
+        val (kind, rest) = decodeRef(raw) ?: return null
+        val type = bank(kind)?.typeAt(rest / 1_000_000) ?: return null
+        return type.readNumber((rest / 100) % 10_000, rest % 100)
+    }
+
+    fun writeRef(raw: Int, value: Int): Boolean {
+        val (kind, rest) = decodeRef(raw) ?: return false
+        val type = bank(kind)?.typeAt(rest / 1_000_000) ?: return false
+        type.writeNumber((rest / 100) % 10_000, rest % 100, value, 0)
+        return true
+    }
+
+    private fun decodeRef(raw: Int): Pair<Kind, Int>? = when (raw) {
+        in 1_000_000_000 until 1_100_000_000 -> Kind.USER to raw - 1_000_000_000
+        in 1_100_000_000 until 1_200_000_000 -> Kind.CHANGEABLE to raw - 1_100_000_000
+        in 1_300_000_000 until 1_400_000_000 -> Kind.SYSTEM to raw - 1_300_000_000
+        else -> null
+    }
+
     /** Copies saved `CDataBase` numbers and strings onto the bank with the same type count. */
     fun applySavedUserRows(rows: List<List<WolfOfficialSave.SavedDatabaseRow>>): Int {
         val bank = banks.firstOrNull { it != null && it.types.size == rows.size }

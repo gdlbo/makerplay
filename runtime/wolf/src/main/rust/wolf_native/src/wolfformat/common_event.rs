@@ -4,10 +4,12 @@
 //!
 //! Two framings exist. v3.5 files mark themselves with revision `0xCC` or `0x93`
 //! at offset 10 and then LZ4-pack everything after the 11-byte header; older
-//! files store the events inline. The v3.5 event record also has a different
-//! shape (an `0x8E` header byte and editor name/memo strings before metadata).
-//! Both revisions retain a one-byte condition word, two i32 operands and two
-//! argument-count bytes. Both are handled below.
+//! files store the events inline. Every record starts with an `0x8E` header
+//! byte; the revisions differ after the command list (v3.5 stores editor
+//! name/memo strings, older files a five-byte block and a memo) and in the
+//! metadata tail (older files close with a five-byte skip and a mandatory
+//! return-value block). Both revisions retain a one-byte condition word, two
+//! i32 operands and two argument-count bytes. Both are handled below.
 //!
 //! Note the tag is `'F' 'C' 0x00`, not the `'F' 'M'` used by the database
 //! family, so this file cannot use `WolfContainer::read_standard_dat_header`.
@@ -151,7 +153,7 @@ fn read_event_v35(r: &mut BoundedReader<'_>, v3: bool) -> Result<CommonEvent> {
     r.string(v3)?; // editor name
     r.string(v3)?; // memo
     require_separator(r, SEPARATOR_ARGS, "arguments", id)?;
-    read_event_metadata(r, v3, id)?;
+    read_event_metadata(r, v3, id, false)?;
     Ok(CommonEvent {
         id,
         run_condition: condition_raw & 0xF,
@@ -164,8 +166,12 @@ fn read_event_v35(r: &mut BoundedReader<'_>, v3: bool) -> Result<CommonEvent> {
     })
 }
 
-/// Pre-3.5 record: one byte of 4-bit fields, condition values, then the script.
+/// Pre-3.5 record: header byte, one byte of 4-bit fields, condition values,
+/// then the script. Mirrors the legacy branch of `CommonEventDat.kt`.
 fn read_event(r: &mut BoundedReader<'_>, v3: bool) -> Result<CommonEvent> {
+    if r.u8()? != EVENT_HEADER {
+        return Err(FormatError("common event missing header byte".into()));
+    }
     let id = r.i32()?;
     // Operator in the high nibble, run condition in the low nibble.
     let condition_raw = r.u8()? as i32;
@@ -190,7 +196,7 @@ fn read_event(r: &mut BoundedReader<'_>, v3: bool) -> Result<CommonEvent> {
     r.skip(5, "common event unknown block")?;
     r.string(v3)?; // memo
     require_separator(r, SEPARATOR_ARGS, "arguments", id)?;
-    read_event_metadata(r, v3, id)?;
+    read_event_metadata(r, v3, id, true)?;
 
     Ok(CommonEvent {
         id,
@@ -204,8 +210,11 @@ fn read_event(r: &mut BoundedReader<'_>, v3: bool) -> Result<CommonEvent> {
     })
 }
 
-/// The editor-only metadata tail shared by both framings.
-fn read_event_metadata(r: &mut BoundedReader<'_>, v3: bool, id: i32) -> Result<()> {
+/// The editor-only metadata tail. Shared up to the cself separator; the
+/// closing block differs: pre-3.5 files store a five-byte skip and then a
+/// mandatory return-value block, v3.5 a cself name string and an optional
+/// return-value block.
+fn read_event_metadata(r: &mut BoundedReader<'_>, v3: bool, id: i32, legacy: bool) -> Result<()> {
     read_string_array(r, v3)?; // argument names
     let mode_pages = r.count("special specification mode page")?;
     r.skip(mode_pages, "special specification mode")?;
@@ -225,6 +234,14 @@ fn read_event_metadata(r: &mut BoundedReader<'_>, v3: bool, id: i32) -> Result<(
         r.string(v3)?;
     }
     require_separator(r, SEPARATOR_CSELF, "cself", id)?;
+    if legacy {
+        r.skip(5, "common event unknown tail")?;
+        require_separator(r, SEPARATOR_RETURN, "return", id)?;
+        r.string(v3)?; // return name
+        r.u32()?; // return value id
+        require_separator(r, SEPARATOR_RETURN, "return end", id)?;
+        return Ok(());
+    }
     r.string(v3)?; // cself name
     let return_separator = r.u8()?;
     if return_separator == SEPARATOR_RETURN {
@@ -341,7 +358,7 @@ mod tests {
         bytes.extend_from_slice(&0u32.to_le_bytes()); // commands
         for _ in 0..2 { bytes.extend_from_slice(&1u32.to_le_bytes()); bytes.push(0); }
         bytes.push(SEPARATOR_ARGS);
-        metadata(&mut bytes);
+        metadata(&mut bytes, false);
         let event = read_event_v35(&mut BoundedReader::new(&bytes), true).unwrap();
         assert_eq!(event.run_condition, 2);
         assert_eq!(event.condition_raw, 0x12);
@@ -353,9 +370,10 @@ mod tests {
     #[test]
     fn retains_legacy_common_condition_operator_variable_and_signed_value() {
         let mut bytes = build_legacy(&[(7, "conditional")]);
-        bytes[19] = 0x52; // not-equal operator, conditional parallel mode
-        bytes[20..24].copy_from_slice(&2_000_010i32.to_le_bytes());
-        bytes[24..28].copy_from_slice(&(-3i32).to_le_bytes());
+        // 11-byte header + count + 0x8E record header + 4-byte id.
+        bytes[20] = 0x52; // not-equal operator, conditional parallel mode
+        bytes[21..25].copy_from_slice(&2_000_010i32.to_le_bytes());
+        bytes[25..29].copy_from_slice(&(-3i32).to_le_bytes());
         let parsed = CommonEventDat::parse(&bytes).unwrap();
         let event = &parsed.events[0];
         assert_eq!(event.run_condition, 2);
@@ -374,6 +392,7 @@ mod tests {
         v.push(0xCE); // a revision that is not v3.5
         v.extend_from_slice(&(events.len() as u32).to_le_bytes());
         for (id, title) in events {
+            v.push(EVENT_HEADER);
             v.extend_from_slice(&id.to_le_bytes());
             v.push(1); // run condition 1, operator 0
             v.extend_from_slice(&0u32.to_le_bytes());
@@ -389,13 +408,13 @@ mod tests {
             v.extend_from_slice(&1u32.to_le_bytes()); // memo
             v.push(0);
             v.push(SEPARATOR_ARGS);
-            metadata(&mut v);
+            metadata(&mut v, true);
         }
         v.push(0x8F);
         v
     }
 
-    fn metadata(v: &mut Vec<u8>) {
+    fn metadata(v: &mut Vec<u8>, legacy: bool) {
         v.extend_from_slice(&0u32.to_le_bytes()); // string array
         v.extend_from_slice(&0u32.to_le_bytes()); // mode pages
         v.extend_from_slice(&0u32.to_le_bytes()); // option strings
@@ -408,9 +427,18 @@ mod tests {
             v.push(0);
         }
         v.push(SEPARATOR_CSELF);
-        v.extend_from_slice(&1u32.to_le_bytes()); // cself name
-        v.push(0);
-        v.push(0x91); // return separator: cself marker means "no return value"
+        if legacy {
+            v.extend_from_slice(&[0; 5]); // unknown tail
+            v.push(SEPARATOR_RETURN);
+            v.extend_from_slice(&1u32.to_le_bytes()); // return name
+            v.push(0);
+            v.extend_from_slice(&0u32.to_le_bytes()); // return value id
+            v.push(SEPARATOR_RETURN);
+        } else {
+            v.extend_from_slice(&1u32.to_le_bytes()); // cself name
+            v.push(0);
+            v.push(0x91); // return separator: cself marker means "no return value"
+        }
     }
 
     #[test]
@@ -473,8 +501,16 @@ mod tests {
     fn rejects_an_invalid_run_condition() {
         let mut data = build_legacy(&[(1, "x")]);
         // The run-condition byte sits right after the 4-byte id of the first
-        // event, which follows the 11-byte header plus the count.
-        data[11 + 4 + 4] = 9;
+        // event, which follows the 11-byte header, the count and the 0x8E
+        // record header byte.
+        data[11 + 4 + 1 + 4] = 9;
+        assert!(CommonEventDat::parse(&data).is_err());
+    }
+
+    #[test]
+    fn rejects_a_legacy_event_without_the_header_byte() {
+        let mut data = build_legacy(&[(1, "x")]);
+        data[11 + 4] = 0; // first record header byte
         assert!(CommonEventDat::parse(&data).is_err());
     }
 }

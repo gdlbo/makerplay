@@ -51,7 +51,7 @@ impl<'a> SceneTileset<'a> {
 
     /// Passability entry for a raw layer word, base chip or autotile.
     pub fn passability(&self, raw: i32) -> Option<&crate::wolfformat::tileset::Passability> {
-        if raw <= 0 {
+        if raw < 0 {
             return None;
         }
         if raw < AUTOTILE_THRESHOLD {
@@ -145,6 +145,10 @@ fn draw_autotile(
     tile_size: u32,
     frame_index: u32,
 ) {
+    // Sheets hold one or more animation frames side by side; the caller's
+    // tick counter is unbounded, so wrap per sheet. Without this every
+    // single-frame autotile vanishes from tick 16 on.
+    let frame_index = frame_index % (sheet.width / tile_size.max(1)).max(1);
     let modes = [
         packed_modes / 1_000,
         (packed_modes / 100) % 10,
@@ -199,9 +203,11 @@ fn draw_cell(
         }
         return;
     }
-    if raw <= 0 {
+    if raw < 0 {
         return;
     }
+    // Chip 0 is a real ground tile (the sample game's grass), not empty;
+    // emptiness on upper layers is the reserved autotile above.
     let chip = raw as u32;
     // Source chip size comes from the sheet (8 columns); it may differ from
     // the map tile size, in which case the chip is scaled nearest-neighbour.
@@ -279,7 +285,7 @@ pub fn compose_ground(options: &ComposeOptions) -> (Image, Vec<OverheadCell>) {
         for y in 0..map.height {
             for x in 0..map.width {
                 let raw = layer[(y * map.width + x) as usize];
-                if raw == 0 {
+                if raw < 0 || (raw == 0 && layer_index > 0) {
                     continue;
                 }
                 let dst_x = x * tile as i32 - options.camera.x;
@@ -306,11 +312,17 @@ pub fn compose_ground(options: &ComposeOptions) -> (Image, Vec<OverheadCell>) {
     (frame, overhead)
 }
 
-/// Draws a chara chip (3x4 or 5x4 sheet) anchored at its feet.
-///
-/// Mirrors `WolfSceneLoader.drawCharaChip`: the sheet is 3 or 5 columns by 4 rows,
-/// the cell is `width/cols` by `height/rows`, and the sprite is drawn so its bottom
-/// edge sits at `anchor_y` scaled to one tile wide.
+/// Columns in a chara sheet for the project's layout settings: patterns
+/// (3 or 5) times direction blocks (4 directions = 1, 8 directions = 2,
+/// the diagonal block sits right of the cardinal one). The official
+/// sample is 8-direction/3-pattern, so its sheets are 6 columns wide;
+/// slicing them as 3 puts two characters in every cell.
+pub fn chara_columns(directions: i32, patterns: i32) -> u32 {
+    let patterns = if patterns == 5 { 5 } else { 3 };
+    patterns * if directions == 8 { 2 } else { 1 }
+}
+
+/// Draws a chara chip anchored at its feet, scaled to one tile wide.
 pub fn draw_chara_chip(
     frame: &mut Image,
     sheet: &Image,
@@ -334,34 +346,72 @@ pub fn draw_chara_chip_with(
     col: u32,
     opacity: i32,
 ) {
-    let cols = if sheet.width >= tile_size * 5 && sheet.width % 5 == 0 {
-        5
-    } else {
-        3
-    };
+    draw_chara_chip_cols(frame, sheet, anchor_x, anchor_y, tile_size, row, col, opacity, 3)
+}
+
+/// Same, with the sheet column count from the project layout settings
+/// (see [`chara_columns`]).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_chara_chip_cols(
+    frame: &mut Image,
+    sheet: &Image,
+    anchor_x: i32,
+    anchor_y: i32,
+    tile_size: u32,
+    row: u32,
+    col: u32,
+    opacity: i32,
+    cols: u32,
+) {
+    let cols = cols.max(1);
     let rows = 4u32;
     let cell_w = (sheet.width / cols).max(1);
     let cell_h = (sheet.height / rows).max(1);
     let src_x = col.min(cols - 1) * cell_w;
     let src_y = row.min(rows - 1) * cell_h;
-    // One tile wide, height scaled by the cell aspect ratio.
-    let dst_h = (cell_h * tile_size) / cell_w.max(1);
+    // One tile wide, height scaled by the cell aspect ratio, feet on the
+    // anchor. The cell must actually be scaled into that rect: blitting it
+    // at native size (the old behaviour) made sprites oversized and sunk
+    // below their tile whenever the sheet cell differed from the tile size.
+    let dst_w = tile_size.max(1);
+    let dst_h = ((cell_h * dst_w) / cell_w.max(1)).max(1);
     let dst_x = anchor_x;
     let dst_y = anchor_y - dst_h as i32;
-    if opacity >= 255 {
-        sheet.blit(frame, src_x, src_y, cell_w, cell_h, dst_x, dst_y, true);
-        return;
-    }
     if opacity <= 0 {
         return;
     }
-    // Scale alpha before compositing, so a translucent page graphic fades rather
-    // than disappearing.
-    let mut scaled = sheet.clone();
-    for pixel in scaled.rgba.chunks_exact_mut(4) {
-        pixel[3] = ((pixel[3] as i32 * opacity) / 255) as u8;
+    let opacity = opacity.min(255) as u32;
+    for row in 0..dst_h {
+        let ty = dst_y + row as i32;
+        if ty < 0 || ty >= frame.height as i32 {
+            continue;
+        }
+        let sy = src_y + row * cell_h / dst_h;
+        for col in 0..dst_w {
+            let tx = dst_x + col as i32;
+            if tx < 0 || tx >= frame.width as i32 {
+                continue;
+            }
+            let sx = src_x + col * cell_w / dst_w;
+            let src = sheet.pixel(sx, sy);
+            let a = src[3] as u32 * opacity / 255;
+            if a == 0 {
+                continue;
+            }
+            let di = ((ty as usize) * (frame.width as usize) + (tx as usize)) * 4;
+            if a == 255 {
+                frame.rgba[di..di + 4].copy_from_slice(&src);
+            } else {
+                let ia = 255 - a;
+                for c in 0..3 {
+                    frame.rgba[di + c] =
+                        ((src[c] as u32 * a + frame.rgba[di + c] as u32 * ia) / 255) as u8;
+                }
+                let da = frame.rgba[di + 3] as u32;
+                frame.rgba[di + 3] = (a + da * ia / 255).min(255) as u8;
+            }
+        }
     }
-    scaled.blit(frame, src_x, src_y, cell_w, cell_h, dst_x, dst_y, true);
 }
 
 /// A layer-1/2 chip deferred to the overhead pass.
@@ -643,6 +693,88 @@ mod tests {
             .count();
         eprintln!("DBG chara painted={painted}");
         assert!(painted > 0, "the chara chip blit wrote nothing");
+    }
+
+    #[test]
+    fn chip_zero_is_ground_on_layer_zero_and_empty_above() {
+        let ts = tileset(64, None);
+        // Chip 0 (sheet origin) opaque red; everything else transparent.
+        let mut base = Image::new(32, 32);
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let i = ((y * 32) + x) as usize * 4;
+                base.rgba[i] = 250;
+                base.rgba[i + 3] = 255;
+            }
+        }
+        let tiles = scene(&ts, base, Vec::new());
+        let mut map = empty_map(1, 1);
+        map.layers[0][0] = 0;
+        map.layers[1][0] = 0;
+        map.layers[2][0] = 0;
+        let frame = compose(&ComposeOptions {
+            map: &map,
+            tiles: &tiles,
+            tile_size: 4,
+            camera: Camera { x: 0, y: 0, width: 4, height: 4 },
+            frame_index: 0,
+        });
+        assert_eq!(frame.pixel(0, 0), [250, 0, 0, 255], "layer-0 chip 0 must draw");
+        assert!(tiles.passability(0).is_some(), "chip 0 has a passability entry");
+    }
+
+    #[test]
+    fn autotile_animation_frame_wraps_per_sheet() {
+        // Single-frame sheet (one tile wide): a large tick-derived frame
+        // index must wrap instead of sampling past the sheet and vanishing.
+        let sheet = solid_image(4, 20, [0, 200, 0, 255]);
+        let ts = tileset(8, None);
+        let tiles = scene(&ts, solid_image(8, 8, [0, 0, 0, 0]), vec![Some(sheet)]);
+        let mut map = empty_map(1, 1);
+        map.layers[0][0] = 204_444;
+        for frame_index in [0, 1, 7, 10_000] {
+            let frame = compose(&ComposeOptions {
+                map: &map,
+                tiles: &tiles,
+                tile_size: 4,
+                camera: Camera { x: 0, y: 0, width: 4, height: 4 },
+                frame_index,
+            });
+            assert_eq!(frame.pixel(0, 0), [0, 200, 0, 255], "frame_index {frame_index}");
+            assert_eq!(frame.pixel(3, 3), [0, 200, 0, 255], "frame_index {frame_index}");
+        }
+    }
+
+    #[test]
+    fn a_chara_chip_scales_into_one_tile_wide() {
+        // 3x4 sheet, cell 64x96, tile 40: drawn 40 wide, 60 tall, feet on
+        // the anchor — not blitted at native 64x96.
+        let sheet = solid_image(192, 384, [255, 0, 0, 255]);
+        let mut frame = Image::new(400, 400);
+        draw_chara_chip(&mut frame, &sheet, 100, 200, 40, 0, 1);
+        assert_eq!(frame.pixel(100, 140), [255, 0, 0, 255], "top of scaled sprite");
+        assert_eq!(frame.pixel(139, 199), [255, 0, 0, 255], "bottom-right inside");
+        assert_eq!(frame.pixel(140, 199), [0, 0, 0, 0], "not native width");
+        assert_eq!(frame.pixel(100, 200), [0, 0, 0, 0], "feet sit on the anchor");
+        assert_eq!(frame.pixel(100, 139), [0, 0, 0, 0], "not native height");
+    }
+
+    #[test]
+    fn chara_columns_follow_direction_and_pattern_settings() {
+        assert_eq!(chara_columns(4, 3), 3);
+        assert_eq!(chara_columns(4, 5), 5);
+        assert_eq!(chara_columns(8, 3), 6, "official sample layout");
+        assert_eq!(chara_columns(8, 5), 10);
+        // 6x4 sheet of 14x20 cells (84x80, the sample's civilian sheet):
+        // column 1 is one character, not two sliced together.
+        let mut sheet = Image::new(84, 80);
+        for y in 0..20 { for x in 14..28 {
+            let i = ((y * 84 + x) * 4) as usize;
+            sheet.rgba[i..i + 4].copy_from_slice(&[0, 255, 0, 255]);
+        }}
+        let mut frame = Image::new(64, 64);
+        draw_chara_chip_cols(&mut frame, &sheet, 0, 32, 16, 0, 1, 255, 6);
+        assert_eq!(frame.pixel(8, 20), [0, 255, 0, 255], "single character cell");
     }
 
     #[test]

@@ -73,6 +73,7 @@ impl DataBaseDat {
         WolfContainer::read_footer(
             &mut r,
             &[
+                WolfContainer::FOOTER_V210,
                 WolfContainer::FOOTER_V2,
                 WolfContainer::FOOTER_V30,
                 WolfContainer::FOOTER_V33,
@@ -207,6 +208,17 @@ mod tests {
         let parsed = DataBaseDat::parse(&data).unwrap();
         assert_eq!(parsed.types[0].data_id_string.as_deref(), Some("BTL_order"));
         assert_eq!(parsed.types[0].property_positions, vec![INT_START]);
+    }
+
+    #[test]
+    fn parses_an_editor_210_database() {
+        // Editor 2.10 stamps both the revision byte and the footer 0xC1.
+        let mut data = db(false, &[("t", vec![INT_START], 1)], WolfContainer::FOOTER_V210);
+        let last = data.len() - 1;
+        data[last] = WolfContainer::FOOTER_V210;
+        let parsed = DataBaseDat::parse(&data).unwrap();
+        assert!(!parsed.v3);
+        assert_eq!(parsed.types.len(), 1);
     }
 
     #[test]

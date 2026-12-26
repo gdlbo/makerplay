@@ -8,6 +8,7 @@ import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import io.github.gdlbo.makerplay.wolfformat.GameDataSource
 import io.github.gdlbo.makerplay.wolfformat.GameDat
+import io.github.gdlbo.makerplay.wolfformat.InitialMap
 import io.github.gdlbo.makerplay.wolfformat.MapFile
 import io.github.gdlbo.makerplay.wolfformat.TileSetData
 import io.github.gdlbo.makerplay.wolfformat.WolfFormatException
@@ -16,7 +17,8 @@ import io.github.gdlbo.makerplay.wolfformat.WolfFormatException
  * High-fidelity frame compositor for WOLF RPG:
  * - Decodes tilesets and character sheets without downsampling.
  * - Resolves 4-quadrant autotile mini-tile patterns (modes 0..9) with frame animation.
- * - Renders character sprites (CharaChip 3x4 / 5x4) with direction & walk cycle animation.
+ * - Renders character sprites (CharaChip patterns x direction blocks, 4 rows)
+ *   with direction & walk cycle animation.
  * - Renders active map events (NPCs, chests, doors, tile chips, charachips).
  * - Multi-layer rendering pipeline with Y-depth sorting and Star (*) overhead tiles.
  * - Picture overlays (slots 1..1000) with zoom, opacity, anchor points, blend modes.
@@ -25,6 +27,118 @@ import io.github.gdlbo.makerplay.wolfformat.WolfFormatException
 object WolfSceneLoader {
 
     data class StaticFrame(val rgba: ByteArray, val width: Int, val height: Int)
+
+    /**
+     * Map zoom from effect opcode 290 (`[2, frames, 0, 0, centerX, centerY,
+     * zoomPercent]`): the map and entity layers scale around
+     * ([centerX], [centerY]) in screen pixels, so a world point `p` lands
+     * at `center + (p - center) * zoomPercent / 100` per axis. Pictures and
+     * the message overlay are not zoomed.
+     */
+    data class MapZoom(val centerX: Int, val centerY: Int, val zoomPercent: Int) {
+        val isIdentity: Boolean get() = zoomPercent == 100
+
+        companion object {
+            val IDENTITY = MapZoom(0, 0, 100)
+        }
+    }
+
+    /**
+     * Interpolating map-zoom state, mirroring the Rust `MapTransform`:
+     * configuring from neutral zoom starts at 100% around the new centre,
+     * retargeting mid-zoom starts from the current values, and each [tick]
+     * steps linearly toward the target over the configured frame count.
+     */
+    class MapZoomState {
+        private var from = intArrayOf(0, 0, 100)
+        private var target = intArrayOf(0, 0, 100)
+        private var current = intArrayOf(0, 0, 100)
+        private var remaining = 0
+        private var total = 0
+
+        val isAnimating: Boolean get() = remaining > 0
+
+        /** The zoom to compose with right now. */
+        val currentZoom: MapZoom get() = MapZoom(current[0], current[1], current[2])
+
+        fun configure(centerX: Int, centerY: Int, zoomPercent: Int, frames: Int) {
+            from = if (current[2] == 100) {
+                intArrayOf(centerX, centerY, 100)
+            } else {
+                current.copyOf()
+            }
+            target = intArrayOf(centerX, centerY, zoomPercent.coerceAtLeast(1))
+            total = frames
+            remaining = frames
+            if (frames <= 0) current = target.copyOf()
+        }
+
+        /** Advances one logical frame; true when the visible zoom changed. */
+        fun tick(): Boolean {
+            val before = current.copyOf()
+            if (remaining > 0) remaining--
+            if (remaining <= 0) {
+                current = target.copyOf()
+            } else {
+                for (i in 0..2) {
+                    current[i] = (target[i] -
+                        remaining.toLong() * (target[i] - from[i]) / total.coerceAtLeast(1)
+                        ).toInt()
+                }
+            }
+            return !before.contentEquals(current)
+        }
+
+        fun reset() {
+            from = intArrayOf(0, 0, 100)
+            target = intArrayOf(0, 0, 100)
+            current = intArrayOf(0, 0, 100)
+            remaining = 0
+            total = 0
+        }
+    }
+
+    /**
+     * Columns in a chara sheet for the project's layout settings: patterns
+     * (3 or 5) times direction blocks (4 directions = 1 block, 8 directions
+     * = 2, the diagonal block right of the cardinal one), rows always 4.
+     * The official sample is 8-direction/3-pattern, so its sheets are 6
+     * columns wide; slicing them as 3 puts two characters in every cell.
+     *
+     * A file name ending in `T` (before the extension) adds one stop-frame
+     * column per direction block, `TX` adds three, after the walk patterns
+     * in each block.
+     */
+    internal fun charaColumns(directions: Int, patterns: Int, fileName: String = ""): Int {
+        val stem = fileName.substringAfterLast('/').substringBeforeLast('.')
+        val stopColumns = when {
+            stem.endsWith("TX", ignoreCase = true) -> 3
+            stem.endsWith("T", ignoreCase = true) -> 1
+            else -> 0
+        }
+        val blocks = if (directions == 8) 2 else 1
+        return (charaPatterns(patterns) + stopColumns) * blocks
+    }
+
+    /** Normalized animation-pattern count: 5 stays 5, anything else is 3. */
+    internal fun charaPatterns(patterns: Int): Int = if (patterns == 5) 5 else 3
+
+    /** Standing pattern column: the middle walk pattern (1 of 3, 2 of 5). */
+    internal fun charaStandColumn(patterns: Int): Int = charaPatterns(patterns) / 2
+
+    /**
+     * Walk-cycle pattern column for [walkFrames]. Both layouts swing
+     * pendulum-style through the standing pattern: 3 patterns cycle
+     * stand/left/stand/right, 5 patterns swing out to both extremes.
+     */
+    internal fun charaWalkColumn(patterns: Int, walkFrames: Long): Int {
+        val sequence = if (charaPatterns(patterns) == 5) {
+            intArrayOf(2, 1, 0, 1, 2, 3, 4, 3)
+        } else {
+            intArrayOf(1, 0, 1, 2)
+        }
+        return sequence[((walkFrames / 6) % sequence.size).toInt()]
+    }
 
     /** One party follower to draw, nearest the leader first. */
     data class FollowerSprite(
@@ -104,6 +218,8 @@ object WolfSceneLoader {
         followers: List<FollowerSprite> = emptyList(),
         /** Chip Management overrides (240/241/242) for this map. */
         chipState: WolfChipState? = null,
+        /** Map zoom (effect 290); applies to map/entity layers only. */
+        mapZoom: MapZoom = MapZoom.IDENTITY,
     ): StaticFrame {
         val tileset = tilesets.tilesets.getOrNull(chipState?.chipsetOverride ?: map.tilesetId)
             ?: throw WolfFormatException("Map references unknown tileset ${map.tilesetId}")
@@ -148,10 +264,21 @@ object WolfSceneLoader {
         val camX = (lockedCamX ?: followX) + cameraExtraX
         val camY = (lockedCamY ?: followY) + cameraExtraY
 
+        // Visible rectangle in unzoomed screen space. Zooming in shrinks
+        // it, zooming out grows it past the frame; culling against the
+        // plain frame would clip the expanded viewport the zoom reveals.
+        val zoomPercent = mapZoom.zoomPercent.coerceAtLeast(1)
+        fun viewEdge(center: Int, edge: Int): Int =
+            (center + (edge - center).toLong() * 100 / zoomPercent).toInt()
+        val viewLeft = if (mapZoom.isIdentity) 0 else viewEdge(mapZoom.centerX, 0) - 2
+        val viewTop = if (mapZoom.isIdentity) 0 else viewEdge(mapZoom.centerY, 0) - 2
+        val viewRight = if (mapZoom.isIdentity) width else viewEdge(mapZoom.centerX, width) + 2
+        val viewBottom = if (mapZoom.isIdentity) height else viewEdge(mapZoom.centerY, height) + 2
+
         val passabilityList = tileset.tilePassability
-        // Base-chip entries come first, then one entry per autotile slot plus
-        // the reserved blank slot (v2: 15 files, v3: 31 files).
-        val autotileBase = (passabilityList.size - (tileset.autoTileFiles.size + 1)).coerceAtLeast(0)
+        // Palette order: blank cell and autotile slots first (v2: 15 files,
+        // v3: 31 files), then the base chips.
+        val autotileCells = tileset.autoTileFiles.size + 1
         // 240 chip settings can move a chip above/below the hero (bit 16).
         fun starOf(raw: Int): Boolean? {
             val chipNumber = if (raw >= 100000) raw / 100000 - 1 else raw
@@ -159,6 +286,23 @@ object WolfSceneLoader {
         }
         val columns = 8
         val srcTileSize = (baseTileset.width / columns).coerceAtLeast(1)
+
+        // Map zoom (effect 290) scales the ground, entity and overhead
+        // passes around its centre; pictures and the message overlay draw
+        // after the restore, unzoomed. The area the zoom exposes outside
+        // the unzoomed frame is black, as in the Rust compositor.
+        if (!mapZoom.isIdentity) {
+            canvas.drawColor(0xFF000000.toInt())
+            // Nearest sampling under zoom, matching the Rust compositor's
+            // inverse-mapped pixels instead of a bilinear blur.
+            paint.isFilterBitmap = false
+            canvas.save()
+            val scale = zoomPercent / 100f
+            canvas.scale(
+                scale, scale,
+                mapZoom.centerX.toFloat(), mapZoom.centerY.toFloat(),
+            )
+        }
 
         // ----------------------------------------------------
         // Pass 1: ground layers 0 and 1 (star/triangle chips deferred).
@@ -169,20 +313,21 @@ object WolfSceneLoader {
             for (i in layer.indices) {
                 val raw = chipState?.chipAt(layerIndex, i % map.width, i / map.width, layer[i])
                     ?: layer[i]
-                if (raw == 0) continue
+                // Chip 0 is a real ground tile; only upper layers use it as empty.
+                if (raw < 0 || (raw == 0 && layerIndex > 0)) continue
                 val tileMapX = (i % map.width) * tileSize - camX
                 val tileMapY = (i / map.width) * tileSize - camY
-                if (tileMapX + tileSize < 0 || tileMapY + tileSize < 0 ||
-                    tileMapX >= width || tileMapY >= height
+                if (tileMapX + tileSize < viewLeft || tileMapY + tileSize < viewTop ||
+                    tileMapX >= viewRight || tileMapY >= viewBottom
                 ) {
                     continue
                 }
 
                 if (layerIndex > 0) {
                     val pass = if (raw < 100000) {
-                        passabilityList.getOrNull(raw)
+                        passabilityList.getOrNull(autotileCells + raw)
                     } else {
-                        passabilityList.getOrNull(autotileBase + (raw / 100000 - 1))
+                        passabilityList.getOrNull(raw / 100000)
                     }
                     if ((starOf(raw) ?: pass?.star) == true || pass?.triangle == true) continue
                 }
@@ -241,8 +386,8 @@ object WolfSceneLoader {
             val page = state.page
             val evX = state.pixelX.toInt() - camX
             val evY = state.pixelY.toInt() - camY
-            if (evX + tileSize * 2 < 0 || evY + tileSize * 2 < 0 ||
-                evX - tileSize >= width || evY - tileSize >= height
+            if (evX + tileSize * 2 < viewLeft || evY + tileSize * 2 < viewTop ||
+                evX - tileSize >= viewRight || evY - tileSize >= viewBottom
             ) {
                 continue
             }
@@ -257,9 +402,8 @@ object WolfSceneLoader {
                     WolfGameEngine.Direction.RIGHT -> 2
                     WolfGameEngine.Direction.UP -> 3
                 }
-                val stepSeq = intArrayOf(1, 0, 1, 2)
                 val col = if (state.moving) {
-                    stepSeq[((state.walkFrames / 6) % 4).toInt()]
+                    charaWalkColumn(project.charaPatterns, state.walkFrames)
                 } else {
                     page.graphicCol
                 }
@@ -275,6 +419,9 @@ object WolfSceneLoader {
                         col = col,
                         opacity = state.opacity,
                         displayType = 0,
+                        charaDirections = project.charaDirections,
+                        charaPatterns = project.charaPatterns,
+                        filterBitmap = mapZoom.isIdentity,
                     )
                 })
             } else if (page.graphicChipId >= 100000) {
@@ -318,8 +465,8 @@ object WolfSceneLoader {
             for (follower in followers.asReversed()) {
                 val fx = follower.pixelX.toInt() - camX
                 val fy = follower.pixelY.toInt() - camY
-                if (fx + tileSize * 2 < 0 || fy + tileSize * 2 < 0 ||
-                    fx - tileSize >= width || fy - tileSize >= height
+                if (fx + tileSize * 2 < viewLeft || fy + tileSize * 2 < viewTop ||
+                    fx - tileSize >= viewRight || fy - tileSize >= viewBottom
                 ) {
                     continue
                 }
@@ -332,11 +479,10 @@ object WolfSceneLoader {
                     WolfGameEngine.Direction.RIGHT -> 2
                     WolfGameEngine.Direction.UP -> 3
                 }
-                val stepSeq = intArrayOf(1, 0, 1, 2)
                 val col = if (follower.moving) {
-                    stepSeq[((follower.walkFrames / 6) % 4).toInt()]
+                    charaWalkColumn(project.charaPatterns, follower.walkFrames)
                 } else {
-                    1
+                    charaStandColumn(project.charaPatterns)
                 }
                 entities.add(EntityDraw(follower.pixelY + tileSize) {
                     drawCharaChip(
@@ -350,6 +496,9 @@ object WolfSceneLoader {
                         col = col,
                         opacity = heroOpacity,
                         displayType = 0,
+                        charaDirections = project.charaDirections,
+                        charaPatterns = project.charaPatterns,
+                        filterBitmap = mapZoom.isIdentity,
                     )
                 })
             }
@@ -366,11 +515,10 @@ object WolfSceneLoader {
                 WolfGameEngine.Direction.RIGHT -> 2
                 WolfGameEngine.Direction.UP -> 3
             }
-            val stepSeq = intArrayOf(1, 0, 1, 2)
             val walkCycle = if (heroMoving) {
-                stepSeq[((heroWalkFrames / 6) % 4).toInt()]
+                charaWalkColumn(project.charaPatterns, heroWalkFrames)
             } else {
-                1 // Standing frame
+                charaStandColumn(project.charaPatterns)
             }
 
             entities.add(EntityDraw(heroPy.toDouble() + tileSize) {
@@ -391,6 +539,9 @@ object WolfSceneLoader {
                         col = walkCycle,
                         opacity = heroOpacity,
                         displayType = 0,
+                        charaDirections = project.charaDirections,
+                        charaPatterns = project.charaPatterns,
+                        filterBitmap = mapZoom.isIdentity,
                     )
                     true
                 }.getOrDefault(false)
@@ -431,17 +582,17 @@ object WolfSceneLoader {
                 if (raw == 0) continue
                 if (!wholeLayer) {
                     val pass = if (raw < 100000) {
-                        passabilityList.getOrNull(raw)
+                        passabilityList.getOrNull(autotileCells + raw)
                     } else {
-                        passabilityList.getOrNull(autotileBase + (raw / 100000 - 1))
+                        passabilityList.getOrNull(raw / 100000)
                     }
                     if ((starOf(raw) ?: pass?.star) != true && pass?.triangle != true) continue
                 }
 
                 val tileMapX = (i % map.width) * tileSize - camX
                 val tileMapY = (i / map.width) * tileSize - camY
-                if (tileMapX + tileSize < 0 || tileMapY + tileSize < 0 ||
-                    tileMapX >= width || tileMapY >= height
+                if (tileMapX + tileSize < viewLeft || tileMapY + tileSize < viewTop ||
+                    tileMapX >= viewRight || tileMapY >= viewBottom
                 ) {
                     continue
                 }
@@ -472,6 +623,13 @@ object WolfSceneLoader {
                     }
                 }
             }
+        }
+
+        // End of the zoomed map/entity layers: pictures and the message
+        // overlay below draw in plain screen space.
+        if (!mapZoom.isIdentity) {
+            canvas.restore()
+            paint.isFilterBitmap = true
         }
 
         // ----------------------------------------------------
@@ -852,7 +1010,11 @@ object WolfSceneLoader {
     }
 
     /**
-     * Draws a character sprite from a CharaChip sheet (3x4 or 5x4 layout).
+     * Draws a character sprite from a CharaChip sheet. The sheet layout is
+     * patterns x direction blocks (see [charaColumns]): 3/5/6/10 columns
+     * plus any T/TX stop columns, always 4 rows. [col] is an absolute
+     * column, so an event graphic pointing into the diagonal block or a
+     * stop column keeps working.
      */
     private fun drawCharaChip(
         source: GameDataSource,
@@ -865,17 +1027,20 @@ object WolfSceneLoader {
         col: Int = 0,
         opacity: Int = 255,
         displayType: Int = 0,
+        charaDirections: Int = 4,
+        charaPatterns: Int = 3,
+        filterBitmap: Boolean = true,
     ) {
         val sheet = runCatching { cachedDecode(source, path) }.getOrNull() ?: return
-        val numCols = if (sheet.width >= tileSize * 5 && sheet.width % 5 == 0) 5 else 3
-        val numRows = if (sheet.height >= tileSize * 4 && sheet.height % 4 == 0) 4 else 4
+        val numCols = charaColumns(charaDirections, charaPatterns, path)
+        val numRows = 4
         val cellW = (sheet.width / numCols).coerceAtLeast(1)
         val cellH = (sheet.height / numRows).coerceAtLeast(1)
 
         val srcX = (col.coerceIn(0, numCols - 1)) * cellW
         val srcY = (row.coerceIn(0, numRows - 1)) * cellH
 
-        val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+        val paint = Paint(if (filterBitmap) Paint.FILTER_BITMAP_FLAG else 0).apply {
             alpha = opacity.coerceIn(0, 255)
             when (displayType) {
                 1 -> xfermode = PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
@@ -993,27 +1158,8 @@ object WolfSceneLoader {
     internal fun startingHeroGraphic(project: GameDat): String? =
         project.startingHeroGraphic.takeIf { it.isNotBlank() }
 
-    private fun loadInitialMap(source: GameDataSource): MapFile {
-        val errors = mutableListOf<String>()
-        val names = source.list("Data/MapData")
-            .filter { it.endsWith(".mps", true) }
-            .sorted()
-            .ifEmpty {
-                (1..20).map { "Map%03d.mps".format(it) }.filter { source.has("Data/MapData/$it") }
-            }
-        for (name in names) {
-            val bytes = runCatching { source.read("Data/MapData/$name") }.getOrNull() ?: continue
-            val map = runCatching { MapFile.parse(bytes) }.getOrElse {
-                errors += "$name: ${it.message?.take(60)}"
-                continue
-            }
-            return map
-        }
-        throw WolfFormatException(
-            "No parseable map under Data/MapData (${errors.size} tried)" +
-                if (errors.isNotEmpty()) ": ${errors.first()}" else "",
-        )
-    }
+    private fun loadInitialMap(source: GameDataSource): MapFile =
+        InitialMap.load(source).map
 
     private fun decodeBitmap(source: GameDataSource, path: String): Bitmap {
         val bytes = source.read(path)

@@ -124,6 +124,7 @@ struct RecordingHost {
     move_finished: bool,
     pointer: Option<(i32, i32)>,
     hovered: Vec<(i32, i32, i32, i32)>,
+    held_keyboard: Vec<i32>,
     picture_at_result: i32,
     file_exists: bool,
     save_files: Vec<String>,
@@ -232,6 +233,30 @@ impl Host for RecordingHost {
     fn on_picture_at(&mut self, x: i32, y: i32, first_slot: i32, count: i32) -> i32 {
         self.hovered.push((x, y, first_slot, count));
         self.picture_at_result
+    }
+    fn on_character_query(&mut self, target: i32, field: i32) -> Option<i32> {
+        Some(target * 100 + field)
+    }
+    fn on_position_query(&mut self, field: i32, x: i32, y: i32) -> Option<i32> {
+        Some(field * 1000 + x * 10 + y)
+    }
+    fn on_picture_query(&mut self, slot: i32, field: i32) -> Option<i32> {
+        Some(slot * 10 + field)
+    }
+    fn on_other_query(&mut self, field: i32) -> Option<i32> {
+        Some(1000 + field)
+    }
+    fn on_keyboard_poll(&mut self, specific: Option<i32>) -> i32 {
+        match specific {
+            Some(code) => {
+                if self.held_keyboard.contains(&code) {
+                    code
+                } else {
+                    0
+                }
+            }
+            None => self.held_keyboard.first().copied().unwrap_or(0),
+        }
     }
     fn on_unhandled(&mut self, command: &EventCommand) {
         self.unhandled.push(command.command_type);
@@ -486,7 +511,8 @@ fn string_condition_compares_stored_strings() {
     let mut i = interpreter();
     i.strings.insert(2, "モノクロ".to_string());
     i.start(vec![
-        cmd(112, vec![2], vec!["モノクロ"], 1),
+        cmd(112, vec![1, 3_000_002], vec!["モノクロ"], 1),
+        p(401, &[1]),
         cmd(101, vec![], vec!["MATCH"], 1),
         cmd(499, vec![], vec![], 1),
     ]);
@@ -891,11 +917,12 @@ fn jump_to_label_matches_by_string() {
 #[test]
 fn key_wait_poll_stores_the_pressed_key() {
     let mut host = RecordingHost::new();
-    host.key_poll_result = 5;
+    host.key_poll_result = 6;
     let mut i = interpreter();
+    // Options 1 = Dir4 selection; a confirm press must read as no key.
     i.start(vec![p(123, &[0, 1]), s(101, &["after key"])]);
     run(&mut i, &mut host);
-    assert_eq!(i.variables.get(&0), Some(&5));
+    assert_eq!(i.variables.get(&0), Some(&6));
     assert!(matches!(i.blocking(), Some(Blocking::Message(_))));
 }
 
@@ -918,7 +945,8 @@ fn pointer_button_code_is_visible_to_input_key() {
     let mut host = RecordingHost::new();
     host.key_poll_result = 20;
     let mut i = interpreter();
-    i.start(vec![p(123, &[5, 1])]);
+    // Mouse form: input type 3 in byte 1.
+    i.start(vec![p(123, &[5, 3 << 8])]);
     run(&mut i, &mut host);
     assert_eq!(i.variables.get(&5), Some(&20));
 }
@@ -1016,31 +1044,75 @@ fn set_variable_ex_uses_the_same_variable_bank() {
 }
 
 #[test]
-fn set_variable_ex_answers_key_down_queries() {
+fn set_variable_ex_character_query_reads_target_field() {
     let mut host = RecordingHost::new();
-    host.key_poll_result = 5;
     let mut i = interpreter();
-    i.start(vec![p(124, &[7, 0x3000, 5])]);
+    i.start(vec![
+        // Hero tile tag (field 9).
+        p(124, &[7, 4096, -2, 9]),
+        // Header 4352 = character query with += assignment.
+        p(124, &[8, 4352, -2, 2]),
+        // Current event screen X (field 6).
+        p(124, &[9, 4096, -1, 6]),
+    ]);
+    i.variables.insert(8, 10);
     run(&mut i, &mut host);
-    assert_eq!(i.variables.get(&7), Some(&1), "key 5 is down");
+    assert_eq!(i.variables.get(&7), Some(&-191));
+    assert_eq!(i.variables.get(&8), Some(&-188));
+    assert_eq!(i.variables.get(&9), Some(&-94));
 }
 
 #[test]
-fn picture_hit_test_reports_hovered_slot_or_minus_one() {
+fn set_variable_ex_position_query_reads_layer_tag_at_character_tile() {
     let mut host = RecordingHost::new();
     let mut i = interpreter();
-    // No cursor: -1.
-    i.start(vec![p(124, &[7, 0x4000, 1, 3])]);
+    i.start(vec![
+        // Layer 1 tag at this event's tile (9190000/9190001).
+        p(124, &[7, 532480, 9190000, 9190001]),
+        // Layer 2 tag at the hero tile (9180000/9180001).
+        p(124, &[8, 598016, 9180000, 9180001]),
+    ]);
     run(&mut i, &mut host);
-    assert_eq!(i.variables.get(&7), Some(&-1));
+    assert_eq!(i.variables.get(&7), Some(&6901));
+    assert_eq!(i.variables.get(&8), Some(&6801));
+}
 
-    let mut host2 = RecordingHost::new();
-    host2.pointer = Some((100, 200));
-    let mut i2 = interpreter();
-    i2.start(vec![p(124, &[7, 0x4000, 1, 3])]);
-    run(&mut i2, &mut host2);
-    assert_eq!(i2.variables.get(&7), Some(&2));
-    assert_eq!(host2.hovered, vec![(100, 200, 1, 3)]);
+#[test]
+fn set_variable_ex_other_and_picture_queries() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.start(vec![
+        // Other kind, field 0: current map id.
+        p(124, &[7, 0x3000, 0]),
+        // Picture kind: slot 1, field 3 (height).
+        p(124, &[8, 0x4000, 1, 3]),
+    ]);
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&7), Some(&1000));
+    assert_eq!(i.variables.get(&8), Some(&13));
+}
+
+#[test]
+fn input_key_keyboard_specific_and_basic_poll_forms() {
+    let mut host = RecordingHost::new();
+    host.held_keyboard = vec![144];
+    host.key_poll_result = 6;
+    let mut i = interpreter();
+    i.start(vec![
+        // Specific keyboard key 144 (Z) held.
+        p(123, &[7, 4352, 144]),
+        // Basic direction poll form.
+        p(123, &[8, 131073]),
+    ]);
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&7), Some(&144));
+    assert_eq!(i.variables.get(&8), Some(&6));
+
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.start(vec![p(123, &[7, 4352, 144])]);
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&7), Some(&0));
 }
 
 #[test]
@@ -1184,4 +1256,29 @@ fn force_close_message_clears_the_window() {
     i.advance();
     run(&mut i, &mut host);
     assert_eq!(i.variables.get(&1), Some(&7));
+}
+
+#[test]
+fn string_condition_runs_only_the_matched_case() {
+    // Misao name check shape: three cases against one string variable.
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.start(vec![
+        cmd(122, vec![3_000_001, 8195, 10], vec![], 0),
+        cmd(112, vec![3, 3_000_001, 3_000_001, 3_000_001], vec!["", "Misao", "Onigawara"], 0),
+        p(401, &[1]),
+        s(101, &["empty"]),
+        m(0),
+        p(401, &[2]),
+        s(101, &["forbidden"]),
+        m(0),
+        p(401, &[3]),
+        s(101, &["forbidden2"]),
+        m(0),
+        m(499),
+        s(101, &["accepted"]),
+    ]);
+    run(&mut i, &mut host);
+    assert_eq!(i.strings.get(&1).map(String::as_str), Some("Hero"));
+    assert_eq!(host.messages, vec!["accepted"]);
 }

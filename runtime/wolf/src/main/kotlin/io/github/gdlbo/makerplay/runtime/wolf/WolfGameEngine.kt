@@ -99,6 +99,13 @@ class WolfGameEngine(
         var moving = false
         var walkFrames = 0L
         var route: RoutePlayback? = null
+        /** 290 character-effect visual state. */
+        var shakeFrames = 0
+        var shakeDx = 0
+        var shakeDy = 0
+        var flashFrames = 0
+        var flickering = false
+        val effectToggles = HashMap<Int, Int>()
     }
 
     private class EventActor(val event: MapFile.MapEvent, val actor: Actor) {
@@ -257,7 +264,7 @@ class WolfGameEngine(
 
     /** Tile passability cache for the current map's tileset. */
     private var passability: List<TileSetData.Passability>? = null
-    private var baseTileCount: Int = 0
+    private var autotileCellCount: Int = 0
 
     /** Picture and bitmap caches owned outside the engine; set by the runtime host. */
     var onMapReplaced: () -> Unit = {}
@@ -269,17 +276,15 @@ class WolfGameEngine(
     }
 
     /**
-     * Base-chip passability count for the current tileset. Entries are the
-     * base sheet's tiles followed by one entry per autotile slot plus the
-     * reserved blank slot: v2 tilesets carry 15 autotile files (16 slots),
-     * v3 carry 31 (32 slots).
+     * Palette cells before the base chips (blank cell plus autotile slots:
+     * v2 carries 15 autotile files, v3 carries 31). Tag/passability entries
+     * follow palette order.
      */
     private fun refreshTilesetState() {
         val tileset = tilesets.tilesets
             .getOrNull(chipState.chipsetOverride ?: map.tilesetId)
         passability = tileset?.tilePassability
-        val autotileSlots = (tileset?.autoTileFiles?.size ?: 0) + 1
-        baseTileCount = ((passability?.size ?: 0) - autotileSlots).coerceAtLeast(0)
+        autotileCellCount = (tileset?.autoTileFiles?.size ?: 0) + 1
     }
 
     private fun resetEventActors() {
@@ -351,13 +356,20 @@ class WolfGameEngine(
 
     fun eventStates(): List<EventState> = eventActors.mapNotNull { ea ->
         val page = ea.page ?: return@mapNotNull null
+        val shakeSign = if (ea.actor.shakeFrames % 2 == 0) 1 else -1
         EventState(
             event = ea.event,
             page = page,
-            pixelX = ea.actor.pixelX,
-            pixelY = ea.actor.pixelY,
+            pixelX = ea.actor.pixelX +
+                if (ea.actor.shakeFrames > 0) ea.actor.shakeDx * shakeSign else 0,
+            pixelY = ea.actor.pixelY +
+                if (ea.actor.shakeFrames > 0) ea.actor.shakeDy * shakeSign else 0,
             facing = ea.actor.facing,
-            opacity = ea.actor.opacity,
+            opacity = when {
+                ea.actor.flashFrames > 0 -> 255
+                ea.actor.flickering && tickCount % 2L == 0L -> 0
+                else -> ea.actor.opacity
+            },
             moving = ea.actor.moving,
             walkFrames = ea.actor.walkFrames,
         )
@@ -515,6 +527,10 @@ class WolfGameEngine(
             }
         }
         if (shakeRemaining > 0) shakeRemaining--
+        for (actor in listOf(hero) + eventActors.map { it.actor }) {
+            if (actor.shakeFrames > 0) actor.shakeFrames--
+            if (actor.flashFrames > 0) actor.flashFrames--
+        }
         if (sampleTrail) sampleFollowerTrail()
         tickCount++
     }
@@ -599,6 +615,207 @@ class WolfGameEngine(
         ea.actor.pixelY = tileY.coerceIn(0, (map.height - 1).coerceAtLeast(0)) * ts
         ea.actor.route = null
         ea.actor.moving = false
+        return true
+    }
+
+    private fun actorForTarget(target: Int): Pair<Actor, EventActor?>? = when (target) {
+        -2 -> hero to null
+        -1 -> currentEventId?.let { id ->
+            eventActors.firstOrNull { it.event.eventId == id }?.let { it.actor to it }
+        }
+        in 0..Int.MAX_VALUE ->
+            eventActors.firstOrNull { it.event.eventId == target }?.let { it.actor to it }
+        else -> null
+    }
+
+    private fun rawChipAt(layer: Int, tileX: Int, tileY: Int): Int {
+        if (tileX !in 0 until map.width || tileY !in 0 until map.height) return -1
+        val plane = map.layers.getOrNull(layer) ?: return -1
+        return chipState.chipAt(layer, tileX, tileY, plane[tileY * map.width + tileX])
+    }
+
+    private fun isClearChip(layer: Int, raw: Int): Boolean =
+        // Autotile ID 1 is the reserved blank chip, whatever its pattern.
+        raw < 0 || (layer > 0 && raw == 0) || raw in 100000 until 200000
+
+    private fun chipNumberAt(layer: Int, tileX: Int, tileY: Int): Int {
+        val raw = rawChipAt(layer, tileX, tileY)
+        if (isClearChip(layer, raw)) return 0
+        return if (raw >= 100000) raw / 100000 else raw
+    }
+
+    private fun tagOfChip(raw: Int): Int {
+        if (raw < 0) return 0
+        val tileset = tilesets.tilesets
+            .getOrNull(chipState.chipsetOverride ?: map.tilesetId) ?: return 0
+        val index = if (raw >= 100000) raw / 100000 else autotileCellCount + raw
+        return tileset.tagNumbers.getOrNull(index) ?: 0
+    }
+
+    private fun layerTagAt(layer: Int, tileX: Int, tileY: Int): Int {
+        val raw = rawChipAt(layer, tileX, tileY)
+        return if (isClearChip(layer, raw)) 0 else tagOfChip(raw)
+    }
+
+    private fun uppermostLayer(tileX: Int, tileY: Int): Int? {
+        for (layer in map.layers.indices.reversed()) {
+            val raw = rawChipAt(layer, tileX, tileY)
+            if (raw >= 0 && !isClearChip(layer, raw)) return layer
+        }
+        return null
+    }
+
+    private fun cameraPixel(): Pair<Int, Int> {
+        if (scrollLocked) return scrollPixelX to scrollPixelY
+        val ts = project.tileSize.coerceAtLeast(1)
+        val mapPixelW = map.width * ts
+        val mapPixelH = map.height * ts
+        val screenW = project.screenWidth.takeIf { it > 0 } ?: mapPixelW
+        val screenH = project.screenHeight.takeIf { it > 0 } ?: mapPixelH
+        val x = (hero.pixelX.toInt() + ts / 2 - screenW / 2)
+            .coerceIn(0, (mapPixelW - screenW).coerceAtLeast(0))
+        val y = (hero.pixelY.toInt() + ts / 2 - screenH / 2)
+            .coerceIn(0, (mapPixelH - screenH).coerceAtLeast(0))
+        return x to y
+    }
+
+    /**
+     * 124 character field query. Fields: 0/1 tile X/Y, 2/3 precise
+     * (half-tile) X/Y, 4 height, 5 direction, 6/7 screen X/Y, 8 shadow,
+     * 9 tile tag, 10 event id, 11 on screen, 12 active page, 13 run
+     * condition, 14/15 range extension, 16 pattern, 17 moving,
+     * 28/29 screen X/Y with map zoom reflected (same value here).
+     */
+    fun characterField(target: Int, field: Int): Int? {
+        val (actor, eventActor) = actorForTarget(target) ?: return null
+        val tile = project.tileSize.coerceAtLeast(1)
+        val tileX = floor(actor.pixelX / tile).toInt()
+        val tileY = floor(actor.pixelY / tile).toInt()
+        val (cameraX, cameraY) = cameraPixel()
+        val screenX = actor.pixelX.toInt() - cameraX
+        val screenY = actor.pixelY.toInt() - cameraY
+        val page = eventActor?.page
+        return when (field) {
+            0 -> tileX
+            1 -> tileY
+            2 -> floor(actor.pixelX / (tile / 2.0)).toInt()
+            3 -> floor(actor.pixelY * 2 / tile).toInt() - 1
+            4 -> 0
+            5 -> when (actor.facing) {
+                Direction.DOWN -> 2
+                Direction.LEFT -> 4
+                Direction.RIGHT -> 6
+                Direction.UP -> 8
+            }
+            6, 28 -> screenX
+            7, 29 -> screenY
+            8 -> page?.shadowGraphicId ?: 0
+            // A tag-0 chip is transparent for the current-tile-tag query.
+            9 -> map.layers.indices.reversed()
+                .firstNotNullOfOrNull { layerTagAt(it, tileX, tileY).takeIf { tag -> tag != 0 } } ?: 0
+            10 -> eventActor?.event?.eventId ?: -2
+            11 -> if (screenX >= -tile && screenY >= -tile &&
+                screenX < project.screenWidth && screenY < project.screenHeight
+            ) 1 else 0
+            12 -> eventActor?.let { if (it.pageIndex >= 0) it.pageIndex + 1 else 0 } ?: 0
+            13 -> page?.triggerCondition ?: 0
+            14 -> page?.rangeExtensionX ?: 0
+            15 -> page?.rangeExtensionY ?: 0
+            16 -> page?.graphicCol ?: 0
+            17 -> if (actor.moving) 1 else 0
+            18 -> actor.opacity
+            else -> null
+        }
+    }
+
+    /**
+     * 124 position field query: 0 uppermost tag, 1 event id, 2 passable
+     * (tile), 3 passable (tile + event), 4 uppermost chip, 5/6/7 layer
+     * chip, 8/9/10 layer tag. Passable answers YES=0, NO=1.
+     */
+    fun positionField(field: Int, tileX: Int, tileY: Int): Int? {
+        val tilePassable = tileX in 0 until map.width && tileY in 0 until map.height &&
+            Direction.values().any { walkable(tileX, tileY, it) } &&
+            !isCounterTile(tileX, tileY)
+        return when (field) {
+            // A tag-0 chip is transparent for the uppermost-tag query.
+            0 -> map.layers.indices.reversed()
+                .firstNotNullOfOrNull { layerTagAt(it, tileX, tileY).takeIf { tag -> tag != 0 } } ?: 0
+            1 -> eventAt(tileX, tileY)?.eventId ?: -1
+            2 -> if (tilePassable) 0 else 1
+            3 -> if (tilePassable && eventAt(tileX, tileY) == null) 0 else 1
+            4 -> uppermostLayer(tileX, tileY)?.let { chipNumberAt(it, tileX, tileY) } ?: 0
+            in 5..7 -> chipNumberAt(field - 5, tileX, tileY)
+            in 8..10 -> layerTagAt(field - 8, tileX, tileY)
+            else -> null
+        }
+    }
+
+    fun mapSize(): Pair<Int, Int> = map.width to map.height
+
+    /**
+     * 290 character position shift (type 7): pixel offset applied at
+     * once; scripts re-issue it every frame with velocity values.
+     */
+    fun shiftCharacter(target: Int, dx: Int, dy: Int): Boolean {
+        val (actor, _) = actorForTarget(target) ?: return false
+        val tile = project.tileSize.coerceAtLeast(1)
+        // Hero shifts respect tile passability, so a scripted gravity
+        // velocity rests on the ground instead of sinking through it.
+        // Event shifts stay unclamped: scripts move them freely.
+        var nextX = actor.pixelX + dx
+        var nextY = actor.pixelY + dy
+        if (target == -2) {
+            if (dx != 0) {
+                val destTile = floor(nextX / tile).toInt()
+                val direction = if (dx < 0) Direction.LEFT else Direction.RIGHT
+                if (destTile != floor(actor.pixelX / tile).toInt() &&
+                    !walkable(destTile, floor(actor.pixelY / tile).toInt(), direction)
+                ) nextX = actor.pixelX
+            }
+            if (dy != 0) {
+                val destTile = floor(nextY / tile).toInt()
+                val direction = if (dy < 0) Direction.UP else Direction.DOWN
+                if (destTile != floor(actor.pixelY / tile).toInt() &&
+                    !walkable(floor(nextX / tile).toInt(), destTile, direction)
+                ) nextY = actor.pixelY
+            }
+        }
+        actor.pixelX = nextX
+            .coerceIn(0.0, ((map.width - 1).coerceAtLeast(0) * tile).toDouble())
+        actor.pixelY = nextY
+            .coerceIn(0.0, ((map.height - 1).coerceAtLeast(0) * tile).toDouble())
+        actor.moving = dx != 0 || dy != 0
+        if (dx < 0 && !actor.fixedDirection) actor.facing = Direction.LEFT
+        if (dx > 0 && !actor.fixedDirection) actor.facing = Direction.RIGHT
+        return true
+    }
+
+    fun setCharacterOpacity(target: Int, value: Int): Boolean {
+        val (actor, _) = actorForTarget(target) ?: return false
+        actor.opacity = value.coerceIn(0, 255)
+        return true
+    }
+
+    fun shakeCharacter(target: Int, duration: Int, dx: Int, dy: Int): Boolean {
+        val (actor, _) = actorForTarget(target) ?: return false
+        actor.shakeFrames = if (duration > 0) duration else 10
+        actor.shakeDx = dx
+        actor.shakeDy = dy
+        return true
+    }
+
+    fun flashCharacter(target: Int, duration: Int): Boolean {
+        val (actor, _) = actorForTarget(target) ?: return false
+        actor.flashFrames = if (duration > 0) duration else 6
+        return true
+    }
+
+    /** 290 toggles: flicker/auto-flash blink; animation toggles are stored. */
+    fun setCharacterToggle(target: Int, kind: Int, value: Int): Boolean {
+        val (actor, _) = actorForTarget(target) ?: return false
+        actor.effectToggles[kind] = value
+        if (kind == 2 || kind == 3) actor.flickering = value != 0
         return true
     }
 
@@ -1107,13 +1324,13 @@ class WolfGameEngine(
                 layerIndex, tileX, tileY,
                 map.layers[layerIndex][tileY * map.width + tileX],
             )
-            if (raw == 0 && layerIndex > 0) continue // empty upper cell
+            // Empty upper cell: chip 0 or autotile pattern 0000. Slot 1
+            // pattern 4444 (104444) is a real passable overlay.
+            if ((layerIndex > 0 && raw == 0) || raw in 100000 until 200000) continue
             val entry = if (raw >= 100000) {
-                val autoIndex = raw / 100000 - 1
-                if (autoIndex < 0) continue
-                entries.getOrNull(baseTileCount + autoIndex)
+                entries.getOrNull(raw / 100000)
             } else {
-                entries.getOrNull(raw)
+                entries.getOrNull(autotileCellCount + raw)
             } ?: continue
             if (entry.downArrow && layerIndex > 0) continue // defer to lower layer
             return entry to raw

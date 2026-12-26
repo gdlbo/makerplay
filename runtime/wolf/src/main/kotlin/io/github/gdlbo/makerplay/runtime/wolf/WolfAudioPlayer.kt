@@ -105,6 +105,9 @@ class WolfAudioPlayer {
         var fadeRemaining: Int = 0,
         var removeAtFadeEnd: Boolean = false,
         val seekMs: Int = 0,
+        var delayRemaining: Int = 0,
+        val loopPointMs: Int = 0,
+        var prepared: Boolean = false,
     )
 
     private val voices = ArrayList<Voice>()
@@ -178,6 +181,30 @@ class WolfAudioPlayer {
         val iterator = voices.iterator()
         while (iterator.hasNext()) {
             val voice = iterator.next()
+            if (voice.delayRemaining > 0) {
+                voice.delayRemaining--
+                if (voice.delayRemaining == 0 && voice.prepared) {
+                    if (voice.seekMs > 0) {
+                        runCatching { voice.player.seekTo(voice.seekMs) }
+                    }
+                    runCatching { voice.player.start() }.onFailure {
+                        releaseVoice(voice)
+                        iterator.remove()
+                    }
+                }
+                continue
+            }
+            if (voice.looping && voice.loopPointMs > 0) {
+                // MediaPlayer looping wraps to 0, so a loop point is
+                // honoured by seeking back near the end instead.
+                val duration = runCatching { voice.player.duration }.getOrDefault(0)
+                val position = runCatching { voice.player.currentPosition }.getOrDefault(0)
+                if (duration > 0 && position >= duration - 100 &&
+                    position > voice.loopPointMs
+                ) {
+                    runCatching { voice.player.seekTo(voice.loopPointMs) }
+                }
+            }
             if (voice.fadeRemaining <= 0) {
                 if (voice.removeAtFadeEnd) {
                     releaseVoice(voice)
@@ -286,7 +313,8 @@ class WolfAudioPlayer {
         // MediaPlayer gain is 0..1; a corrupt percent clamps instead of
         // rejecting the request and leaving the previous track playing.
         val targetGain = WolfAudioMath.clampVolume(request.volumePercent / 100f)
-        if (request.looping) {
+        val effectiveSeekMs = if (seekMs > 0) seekMs else request.startMs
+        if (request.looping && request.startMs <= 0) {
             val existing = dedupeTarget(request.channel, identity)
             if (existing != null) {
                 if (seekMs > 0) runCatching { existing.player.seekTo(seekMs) }
@@ -341,7 +369,7 @@ class WolfAudioPlayer {
                     .build(),
             )
             setDataSource(player)
-            player.isLooping = request.looping
+            player.isLooping = request.looping && request.loopPointMs <= 0
             val initialGain = if (request.fadeFrames > 0) 0f else targetGain
             player.setVolume(initialGain, initialGain)
             val voice = Voice(
@@ -355,15 +383,28 @@ class WolfAudioPlayer {
                 fadeTo = targetGain,
                 fadeTotal = if (request.fadeFrames > 0) request.fadeFrames else 0,
                 fadeRemaining = if (request.fadeFrames > 0) request.fadeFrames else 0,
-                seekMs = seekMs,
+                seekMs = effectiveSeekMs,
+                delayRemaining = request.delayFrames.coerceAtLeast(0),
+                loopPointMs = request.loopPointMs.coerceAtLeast(0),
             )
             created = voice
             // Listeners before prepareAsync: registering after it races the
             // prepared callback and can leave the player silent forever.
             player.setOnCompletionListener {
                 synchronized(this) {
-                    voices.remove(voice)
-                    runCatching { it.release() }
+                    if (voice.looping && voice.loopPointMs > 0 && voice in voices) {
+                        val completed = it
+                        runCatching {
+                            completed.seekTo(voice.loopPointMs)
+                            completed.start()
+                        }.onFailure {
+                            voices.remove(voice)
+                            runCatching { completed.release() }
+                        }
+                    } else {
+                        voices.remove(voice)
+                        runCatching { it.release() }
+                    }
                 }
             }
             player.setOnErrorListener { failed, _, _ ->
@@ -384,6 +425,8 @@ class WolfAudioPlayer {
                     // prepared state on, so frequency applies here (and on
                     // retarget, where the player is usually prepared).
                     applyFrequency(it, voice.frequencyPercent)
+                    voice.prepared = true
+                    if (voice.delayRemaining > 0) return@setOnPreparedListener
                     if (voice.seekMs > 0) runCatching { it.seekTo(voice.seekMs) }
                     runCatching { it.start() }.onFailure {
                         voices.remove(voice)

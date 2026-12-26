@@ -124,7 +124,7 @@ class WolfPictureStateTest {
         val effect = EventCommand(
             paramCount = 8,
             commandType = 290,
-            params = intArrayOf(144, 2, 3, 3, 0, 0, 0),
+            params = intArrayOf(144, 1, 3, 3, 0, 0, 0),
             branchDepth = 0,
             strings = emptyList(),
             route = null,

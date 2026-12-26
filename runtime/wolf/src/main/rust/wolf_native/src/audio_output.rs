@@ -166,12 +166,23 @@ pub struct AudioPlayback {
     loop_end: usize,
     /// One-shot end-of-data already flushed to SDL.
     flushed: bool,
+    /// Frames to wait before queueing anything (delayed SE).
+    delay_remaining: i32,
+    started: bool,
 }
 // No callbacks access this object. The owner serializes mutations; SDL streams
 // permit calls from any thread, including destruction after ownership transfer.
 unsafe impl Send for AudioPlayback {}
 impl AudioPlayback {
-    pub fn start(audio: Arc<DecodedAudio>, looping: bool, gain: f32, rate: u32) -> Result<Self, String> {
+    pub fn start(
+        audio: Arc<DecodedAudio>,
+        looping: bool,
+        gain: f32,
+        rate: u32,
+        start_ms: i32,
+        loop_point_ms: i32,
+        delay_frames: i32,
+    ) -> Result<Self, String> {
         if audio.sample_rate == 0 || audio.channels == 0 || audio.channels > 8
             || audio.samples.is_empty() || !gain.is_finite() || gain < 0.0 || rate == 0 {
             return Err("invalid SDL audio playback parameters".into());
@@ -181,14 +192,28 @@ impl AudioPlayback {
             let spec = AudioSpec { format: 0x8120, channels: audio.channels as i32, freq: rate as i32 };
             let stream = SDL_OpenAudioDeviceStream(u32::MAX, &spec, None, std::ptr::null_mut());
             if stream.is_null() { let message = error(); SDL_QuitSubSystem(AUDIO); return Err(message); }
-            let (loop_start, loop_end) = audio.loop_range();
+            let (tag_loop_start, loop_end) = audio.loop_range();
+            // A command loop point wins over the file's own loop tags.
+            let frame_at = |ms: i32| {
+                (i64::from(ms.max(0)) * i64::from(audio.sample_rate) / 1000) as usize
+            };
+            let loop_start = if loop_point_ms > 0 && frame_at(loop_point_ms) < loop_end {
+                frame_at(loop_point_ms)
+            } else {
+                tag_loop_start
+            };
+            let cursor = frame_at(start_ms).min(audio.frames());
             let mut playback = Self {
                 stream, audio, rate, looping,
-                cursor: 0, loop_start, loop_end, flushed: false,
+                cursor, loop_start, loop_end, flushed: false,
+                delay_remaining: delay_frames.max(0),
+                started: delay_frames <= 0,
             };
             if !SDL_SetAudioStreamGain(stream, gain) { return Err(error()); }
-            playback.enqueue_ahead(0)?;
-            if !SDL_ResumeAudioStreamDevice(stream) { return Err(error()); }
+            if playback.started {
+                playback.enqueue_ahead(0)?;
+                if !SDL_ResumeAudioStreamDevice(stream) { return Err(error()); }
+            }
             Ok(playback)
         }
     }
@@ -230,6 +255,18 @@ impl AudioPlayback {
     }
     /// Returns false when a one-shot has drained.
     pub fn tick(&mut self) -> Result<bool, String> {
+        if !self.started {
+            self.delay_remaining -= 1;
+            if self.delay_remaining > 0 {
+                return Ok(true);
+            }
+            self.started = true;
+            self.enqueue_ahead(0)?;
+            if !unsafe { SDL_ResumeAudioStreamDevice(self.stream) } {
+                return Err(error());
+            }
+            return Ok(true);
+        }
         let queued = unsafe { SDL_GetAudioStreamQueued(self.stream) };
         let available = unsafe { SDL_GetAudioStreamAvailable(self.stream) };
         if queued < 0 || available < 0 { return Err(error()); }
@@ -285,7 +322,7 @@ impl AudioMixer {
         // stop is revived only when no different track has taken the
         // channel over; otherwise it is left to die and this request
         // replaces the current track below.
-        if request.looping {
+        if request.looping && request.start_ms <= 0 {
             let matches = |voice: &Voice| {
                 voice.looping && voice.channel == request.channel
                     && voice.identity == request.data_path
@@ -314,7 +351,15 @@ impl AudioMixer {
         let decoded = self.decode(root, &request.data_path)?;
         let rate = rate_for_frequency_percent(decoded.sample_rate, request.frequency_percent);
         let envelope = Envelope::fading_in(gain, request.fade_frames);
-        let playback = AudioPlayback::start(decoded, request.looping, envelope.current, rate)?;
+        let playback = AudioPlayback::start(
+            decoded,
+            request.looping,
+            envelope.current,
+            rate,
+            request.start_ms,
+            request.loop_point_ms,
+            request.delay_frames,
+        )?;
         if request.looping {
             // Replace the channel's previous BGM; with a fade it crossfades
             // out instead of cutting.
@@ -576,7 +621,7 @@ mod tests {
     }
     #[test]
     fn short_loop_wraps_at_loop_point_without_growing_cursor() {
-        let mut playback = AudioPlayback::start(decoded(100, Some(40)), true, 1.0, 8000).unwrap();
+        let mut playback = AudioPlayback::start(decoded(100, Some(40)), true, 1.0, 8000, 0, 0, 0).unwrap();
         for _ in 0..20 {
             assert!(playback.tick().unwrap());
             assert!((40..=100).contains(&playback.cursor), "cursor {}", playback.cursor);
@@ -584,10 +629,26 @@ mod tests {
     }
     #[test]
     fn one_shot_finishes_after_draining() {
-        let mut playback = AudioPlayback::start(decoded(100, None), false, 1.0, 8000).unwrap();
+        let mut playback = AudioPlayback::start(decoded(100, None), false, 1.0, 8000, 0, 0, 0).unwrap();
         // The stub drains instantly, so the first tick sees an empty queue
         // with everything flushed.
         assert!(!playback.tick().unwrap());
+    }
+    #[test]
+    fn start_offset_loop_point_and_delay_apply() {
+        // 8000 Hz: start at 5 ms (frame 40), loop from 2 ms (frame 16)
+        // instead of the tagged frame 40.
+        let mut playback =
+            AudioPlayback::start(decoded(100, Some(40)), true, 1.0, 8000, 5, 2, 0).unwrap();
+        assert_eq!(playback.loop_start, 16);
+        assert!(playback.cursor >= 40);
+        // A delayed one-shot queues nothing until the delay elapses.
+        let mut delayed =
+            AudioPlayback::start(decoded(100, None), false, 1.0, 8000, 0, 0, 2).unwrap();
+        assert!(delayed.tick().unwrap());
+        assert!(!delayed.started);
+        assert!(delayed.tick().unwrap());
+        assert!(delayed.started);
     }
     #[test]
     fn queue_target_is_half_a_second() {
@@ -616,6 +677,7 @@ mod tests {
         let request = crate::sound_command::SoundRequest {
             channel: 0, resource_id: 1, data_path: "Data/BGM/theme.wav".into(),
             volume_percent: 100, frequency_percent: 100, fade_frames: 0, looping: true,
+            start_ms: 0, loop_point_ms: 0, delay_frames: 0,
         };
         let mut mixer = AudioMixer::default();
         mixer.play(&root, &request).unwrap();
@@ -635,6 +697,7 @@ mod tests {
         let stop = crate::sound_command::SoundRequest {
             channel: 0, resource_id: 0xFFFF, data_path: String::new(),
             volume_percent: 100, frequency_percent: 100, fade_frames: 2, looping: false,
+            start_ms: 0, loop_point_ms: 0, delay_frames: 0,
         };
         mixer.play(&root, &stop).unwrap();
         mixer.tick();
@@ -691,6 +754,7 @@ mod tests {
         let request = |path: &str| crate::sound_command::SoundRequest {
             channel: 0, resource_id: 1, data_path: path.into(),
             volume_percent: 100, frequency_percent: 100, fade_frames: 0, looping: true,
+            start_ms: 0, loop_point_ms: 0, delay_frames: 0,
         };
         let mut mixer = AudioMixer::default();
         mixer.play(&root, &request("Data/BGM/theme.wma")).unwrap();

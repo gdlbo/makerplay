@@ -63,13 +63,33 @@ class WolfInterpreter(
         fun onTeleport(mapId: Int, tileX: Int, tileY: Int) {}
 
         /**
-         * Location move with an explicit target: -2 hero, -1 calling event,
-         * >= 0 map event id, -3..-7 party members. Default keeps the legacy
-         * hero-only behaviour for hosts that do not implement targets.
+         * Location move with an explicit target. Opcode 130 swaps the
+         * hero/calling sentinels versus 124/201/290: -1 hero, -2 calling
+         * event, >= 0 map event id. Default keeps the hero-only behaviour
+         * for hosts that do not implement event targets.
          */
         fun onTeleportTarget(mapId: Int, tileX: Int, tileY: Int, target: Int) {
-            if (target == -2) onTeleport(mapId, tileX, tileY)
+            if (target == -1) onTeleport(mapId, tileX, tileY)
         }
+
+        /** 124 character query: -2 hero, -1 calling event, >= 0 event id. */
+        fun onCharacterQuery(target: Int, field: Int): Int? = null
+
+        /** 124 position query at tile (x, y); field selects the attribute. */
+        fun onPositionQuery(field: Int, x: Int, y: Int): Int? = null
+
+        /** 124 picture query for one slot/field. */
+        fun onPictureQuery(slot: Int, field: Int): Int? = null
+
+        /** 124 "other" query (map id/size, mouse, caller id). */
+        fun onOtherQuery(field: Int): Int? = null
+
+        /**
+         * Keyboard-form 123 poll. Codes are 100 + DirectInput scancode
+         * (Z = 144, Enter = 128). With [specific], returns that code
+         * while the key is down and 0 otherwise.
+         */
+        fun onKeyboardPoll(specific: Int?): Int = 0
 
         /** Save/load hooks; return true when the operation succeeded. */
         fun onSave(slot: Int): Boolean = true
@@ -100,6 +120,11 @@ class WolfInterpreter(
 
         /** Clears a one-shot key latch after a waiting InputKey accepts it. */
         fun onKeyConsumed() {}
+
+        /** 122 user-input form; hosts without a keyboard keep the current
+         *  value or a placeholder so name-entry scripts can proceed. */
+        fun onStringInput(maxLength: Int, current: String): String =
+            current.ifBlank { "Hero" }
 
         /** Input gating (125 auto input, 126 ban/unban). */
         fun onAutoInput(command: EventCommand) {}
@@ -294,7 +319,7 @@ class WolfInterpreter(
                 }
             }
             is Blocking.KeyWait -> {
-                val key = host.onKeyPoll()
+                val key = pollInputKey(current.command)
                 if (key != 0) {
                     val target = current.command.params.getOrNull(0)
                     if (target != null) variables[decodeVariableRef(target)] = key
@@ -486,7 +511,7 @@ class WolfInterpreter(
                 // bit7 (map-parser BasicOptions/KeyOptions). Poll-only forms
                 // must not block when no key is down — title anti-repeat CEs
                 // spin on non-waiting 123 until keys clear.
-                val key = host.onKeyPoll()
+                val key = pollInputKey(command)
                 val target = command.params.getOrNull(0)
                 val waits = inputKeyWaits(command)
                 if (target != null) {
@@ -649,9 +674,52 @@ class WolfInterpreter(
 
     /** True when InputKey options request blocking until a key is pressed. */
     private fun inputKeyWaits(command: EventCommand): Boolean {
+        // Byte 0 of the options word is BasicOptions/KeyOptions; bit 7 waits.
         val options = command.params.getOrNull(1) ?: return true
-        val bits = if (options in 0..255) options else (options shr 8) and 0xFF
-        return (bits and 0x80) != 0
+        return (options and 0x80) != 0
+    }
+
+    /**
+     * Polls one 123 command. Byte 1 low nibble is the input kind
+     * (0 basic, 1 keyboard, 2 pad, 3 mouse); bit 4 of byte 1 restricts
+     * a keyboard/pad poll to the key code in params[2].
+     */
+    private fun pollInputKey(command: EventCommand): Int {
+        val options = command.params.getOrNull(1) ?: 0
+        val inputType = (options shr 8) and 0x0F
+        if (inputType == 1 || inputType == 2) {
+            val specific = if (options and 0x1000 != 0) {
+                command.params.getOrNull(2)
+            } else {
+                null
+            }
+            return host.onKeyboardPoll(specific)
+        }
+        return filterInputKey(host.onKeyPoll(), command)
+    }
+
+    /** 123 basic-form key selection: low nibble direction set, bits
+     *  4/5/6 confirm/cancel/sub. Zero selection accepts any key. */
+    private fun filterInputKey(key: Int, command: EventCommand): Int {
+        if (key == 0) return 0
+        val options = command.params.getOrNull(1) ?: 0
+        if (((options shr 8) and 0x0F) != 0) return key
+        if ((options and 0x7F) == 0) return key
+        val directions = when (options and 0x0F) {
+            1, 2 -> setOf(2, 4, 6, 8)
+            3 -> setOf(8)
+            4 -> setOf(2)
+            5 -> setOf(4)
+            6 -> setOf(6)
+            7 -> setOf(8, 2)
+            8 -> setOf(4, 6)
+            else -> emptySet()
+        }
+        return if (key in directions ||
+            ((options and 0x10) != 0 && key == 10) ||
+            ((options and 0x20) != 0 && key == 11) ||
+            ((options and 0x40) != 0 && key == 7)
+        ) key else 0
     }
 
     private fun beginLoop(command: EventCommand, remaining: Int?) {
@@ -847,66 +915,59 @@ class WolfInterpreter(
     )
 
     /**
-     * Consumes the choice-case region following a 102 command: sequences of
-     * `[401 index] body� [499]`, an optional `[402|420|421] cancel body [499]`,
-     * terminated by any non-case command. Returns extracted bodies and moves
-     * the enclosing frame past the region.
+     * Consumes the choice-case region following a 102 command: sibling
+     * `[401 index]` / `[402|420|421]` special cases demarcated by their
+     * headers, closed by one 499. Returns extracted bodies and moves the
+     * enclosing frame past the region.
      */
     private fun extractChoiceBodies(): ChoiceBodies {
         val result = ChoiceBodies()
         val frame = frames.lastOrNull() ?: return result
-        val openers = BRANCH_OPENERS
 
-        var activeIndex: Int? = null
-        var isCancel = false
-        var segment: MutableList<EventCommand>? = null
-        var nesting = 0
-
-        while (frame.pc < frame.commands.size) {
-            val command = frame.commands[frame.pc]
-            if (nesting == 0) {
-                val startsCase = command.commandType == 401 || command.commandType == 402 ||
-                    command.commandType == 420 || command.commandType == 421
-                if (!startsCase) break
-                activeIndex = if (command.commandType == 401) {
-                    command.params.firstOrNull() ?: -1
-                } else {
-                    null // cancel/special case
-                }
-                isCancel = command.commandType != 401
-                segment = mutableListOf()
-                nesting = 1
-                frame.pc++
-                continue
+        // Cases are demarcated by sibling headers and one 499 closes the
+        // whole cluster. Inside a case, 102/111/112 open a nested cluster
+        // closed by its own 499 and loops are closed by 498; case headers
+        // open nothing. A header or 499 therefore ends the case only at
+        // zero depth on both counts.
+        while (frame.pc < frame.commands.size &&
+            frame.commands[frame.pc].commandType in CASE_HEADERS
+        ) {
+            val header = frame.commands[frame.pc]
+            val activeIndex = if (header.commandType == 401) {
+                header.params.firstOrNull() ?: -1
+            } else {
+                null // cancel/special case
             }
-            // Sibling case headers end this body; they are not nested openers.
-            if (nesting == 1 && command.commandType in CASE_HEADERS) {
-                val collected = requireNotNull(segment)
-                if (isCancel) result.specials += collected
-                else activeIndex?.let { result.cases[it] = collected }
-                segment = null
-                activeIndex = null
-                isCancel = false
-                nesting = 0
-                continue // re-process this header in the nesting == 0 path
-            }
-            // Inside a case body.
+            val isCancel = header.commandType != 401
             frame.pc++
-            if (command.commandType == 499) {
-                nesting--
-                if (nesting == 0) {
-                    val collected = requireNotNull(segment)
-                    if (isCancel) result.specials += collected
-                    else activeIndex?.let { result.cases[it] = collected }
-                    segment = mutableListOf()
-                    activeIndex = null
-                    isCancel = false
-                    continue
+            val bodyStart = frame.pc
+            var bodyEnd = frame.commands.size
+            var clusterDepth = 0
+            var loopDepth = 0
+            while (frame.pc < frame.commands.size) {
+                val commandType = frame.commands[frame.pc].commandType
+                if (clusterDepth == 0 && loopDepth == 0) {
+                    if (commandType in CASE_HEADERS) {
+                        bodyEnd = frame.pc
+                        break
+                    }
+                    if (commandType == 499) {
+                        bodyEnd = frame.pc
+                        frame.pc++ // consume the cluster terminator
+                        break
+                    }
                 }
-            } else if (command.commandType in openers) {
-                nesting++
+                when (commandType) {
+                    102, 111, 112 -> clusterDepth++
+                    499 -> if (clusterDepth > 0) clusterDepth--
+                    170, 176, 179 -> loopDepth++
+                    498 -> if (loopDepth > 0) loopDepth--
+                }
+                frame.pc++
             }
-            requireNotNull(segment).add(command)
+            val segment = frame.commands.subList(bodyStart, bodyEnd).toList()
+            if (isCancel) result.specials += segment
+            else activeIndex?.let { result.cases[it] = segment }
         }
         result.resumedFromPc = frame.pc
         // Special bodies follow the choice cases in declaration order:
@@ -1050,13 +1111,43 @@ class WolfInterpreter(
     }
 
     private fun evaluateStringCondition(command: EventCommand) {
-        // Documented subset: compares strings[0] equality against variable key
-        // in params[0]; falls through to else otherwise.
-        val key = command.params.firstOrNull() ?: 0
-        val expected = command.strings.firstOrNull().orEmpty()
-        lastConditionSatisfied = (strings[key] ?: "") == expected
+        // params[0] low nibble is the case count, params[1..] the string
+        // refs, strings[i] the literal case i compares against.
+        val count = ((command.params.firstOrNull() ?: 0) and 0x0F).coerceAtLeast(0)
+        var matched = -1
+        for (index in 0 until count) {
+            val rawRef = command.params.getOrNull(1 + index) ?: break
+            val expected = command.strings.getOrNull(index).orEmpty()
+            if ((strings[decodeStringRef(rawRef)] ?: "") == expected) {
+                matched = index
+                break
+            }
+        }
+        lastConditionSatisfied = matched >= 0
         lastBranchWasChoice = false
-        if (!lastConditionSatisfied) skipCurrentBranch()
+        if (matched < 0) {
+            val nextIsCase = frames.lastOrNull()?.let { frame ->
+                frame.commands.getOrNull(frame.pc)?.commandType in CASE_HEADERS
+            } ?: false
+            if (!nextIsCase) skipCurrentBranch()
+            return
+        }
+        if (count <= 1) return
+        val frame = frames.lastOrNull() ?: return
+        var caseIndex = 0
+        var cursor = frame.pc
+        while (cursor < frame.commands.size) {
+            if (frame.commands[cursor].commandType !in CASE_HEADERS) break
+            val endPc = caseBodyEnd(frame, cursor)
+            if (caseIndex == matched) {
+                val body = frame.commands.subList(cursor, endPc).toList()
+                frame.pc = branchEndAfter(frame, endPc)
+                if (body.isNotEmpty()) frames.addLast(Frame(body, root = false))
+                return
+            }
+            caseIndex++
+            cursor = endPc
+        }
     }
 
     internal fun compare(actual: Int, operatorCode: Int, expected: Int): Boolean = when (operatorCode) {
@@ -1097,8 +1188,8 @@ class WolfInterpreter(
             6 -> randomInRange(a, b)
             else -> a // 15 nothing, and unknown calculations keep the left side
         }
-        val current = variables[target] ?: 0
-        variables[target] = when (assignment) {
+        val current = if (p[0] >= 1_000_000_000) varValue(p[0]) else variables[target] ?: 0
+        val result = when (assignment) {
             0 -> value
             1 -> current + value
             2 -> current - value
@@ -1112,6 +1203,11 @@ class WolfInterpreter(
             10 -> sinX1000(a)
             11 -> cosX1000(a)
             else -> value
+        }
+        if (p[0] >= 1_000_000_000) {
+            host.database()?.writeRef(p[0], result)
+        } else {
+            variables[target] = result
         }
     }
 
@@ -1151,6 +1247,8 @@ class WolfInterpreter(
         in 8_000_000..8_999_999 -> randomInRange(0, ref - 8_000_000)
         // 3000000+X: string variable read as a number (leading numeric prefix).
         in 3_000_000..3_999_999 -> stringToNumber(strings[ref - 3_000_000].orEmpty())
+        // Packed database operand (user/changeable/system bands).
+        in 1_000_000_000..Int.MAX_VALUE -> host.database()?.readRef(ref) ?: 0
         else -> variables[decodeVariableRef(ref)] ?: 0
     }
 
@@ -1161,40 +1259,89 @@ class WolfInterpreter(
             ?.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())?.toInt() ?: 0
     }
 
-    private fun setVariablePlus(command: EventCommand) {
-        // SetVariableEx shapes seen in real deployments (the 0x4000 low word picks
-        // the sub-query):
-        //   [dest, 0x3000, keyCode]                 - is this WOLF key down?
-        //   [dest, 0x4000, firstSlot, count]        - index of the picture under
-        //                                             the cursor, or -1
-        // Anything else keeps the previous behaviour of assigning the operand.
-        val p = command.params
-        if (p.size >= 3 && p[1] == 0x3000) {
-            val keyCode = operandValue(p[2])
-            variables[decodeVariableRef(p[0])] = if (host.onKeyPoll() == keyCode) 1 else 0
-            return
-        }
-        if (p.size >= 3 && p[1] == 0x4000) {
-            // WOLF's picture menus hit-test pictures against the mouse cursor to
-            // decide what is hovered/clicked; a host with no cursor can never
-            // satisfy them, which is why the title menu was inoperable.
-            val dest = decodeVariableRef(p[0])
-            val cursor = host.onPointerPosition()
-            val firstSlot = operandValue(p[2])
-            val count = if (p.size >= 4) operandValue(p[3]) else 1
-            variables[dest] = if (cursor == null) {
-                -1
-            } else {
-                host.onPictureAt(cursor.first, cursor.second, firstSlot, count)
+    /**
+     * Operand resolution including the position-addressing references:
+     * 9100000+10*event+field, 9180000+10*member+field (member 0 is the
+     * hero), 9190000+field (this event). Their shadow/direction field
+     * numbers (5/6) differ from the 124 character fields (8/5).
+     */
+    private fun operandValueHost(raw: Int): Int {
+        val (target, field) = when (raw) {
+            in 9_100_000..9_179_999 -> {
+                val rest = raw - 9_100_000
+                (rest / 10) to (rest % 10)
             }
-            return
+            in 9_180_000..9_189_999 -> {
+                val rest = raw - 9_180_000
+                (-2 - rest / 10) to (rest % 10)
+            }
+            in 9_190_000..9_199_999 -> -1 to (raw - 9_190_000)
+            else -> return operandValue(raw)
         }
-        if (p.size >= 2) variables[decodeVariableRef(p[0])] = operandValue(p[1])
+        val characterField = when (field) {
+            5 -> 8
+            6 -> 5
+            else -> field
+        }
+        return host.onCharacterQuery(target, characterField) ?: 0
+    }
+
+    private fun setVariablePlus(command: EventCommand) {
+        // Header word: byte 0 options, byte 1 packs the assignment
+        // operator in its low nibble and the query kind in its high
+        // nibble (1 character, 2 position, 3 other, 4 picture). The
+        // position kind keeps its field selector in byte 2, so the
+        // layer-tag forms read [dest, 0x082000, xRef, yRef] (layer 1)
+        // and [dest, 0x092000, xRef, yRef] (layer 2).
+        val p = command.params
+        if (p.isEmpty()) return
+        val header = p.getOrNull(1) ?: 0
+        val kind = (header shr 12) and 0x0F
+        val value = when (kind) {
+            1 -> host.onCharacterQuery(
+                operandValueHost(p.getOrNull(2) ?: 0),
+                p.getOrNull(3) ?: 0,
+            ) ?: 0
+            2 -> host.onPositionQuery(
+                (header shr 16) and 0xFF,
+                operandValueHost(p.getOrNull(2) ?: 0),
+                operandValueHost(p.getOrNull(3) ?: 0),
+            ) ?: 0
+            3 -> host.onOtherQuery(p.getOrNull(2) ?: 0) ?: 0
+            4 -> host.onPictureQuery(
+                operandValueHost(p.getOrNull(2) ?: 0),
+                p.getOrNull(3) ?: 0,
+            ) ?: 0
+            else -> operandValue(header)
+        }
+        val dest = decodeVariableRef(p[0])
+        val current = variables[dest] ?: 0
+        variables[dest] = when ((header shr 8) and 0x0F) {
+            1 -> current + value
+            2 -> current - value
+            3 -> current * value
+            4 -> if (value != 0) current / value else 0
+            5 -> if (value != 0) current % value else 0
+            6 -> maxOf(current, value)
+            7 -> minOf(current, value)
+            8 -> kotlin.math.abs(value)
+            else -> value
+        }
     }
 
     private fun setString(command: EventCommand) {
         val p = command.params
         if (p.isEmpty()) return
+        // User-input form: options low nibble 3, params[2] max length.
+        val options = p.getOrNull(1) ?: 0
+        if ((options and 0x0F) == 3 && command.strings.all { it.isEmpty() }) {
+            val maxLength = p.getOrNull(2) ?: 0
+            val target = decodeStringRef(p[0])
+            var value = host.onStringInput(maxLength, strings[target].orEmpty())
+            if (maxLength > 0) value = value.take(maxLength)
+            strings[target] = value
+            return
+        }
         val expanded = host.expandText(command.strings.firstOrNull().orEmpty())
         if (expanded.startsWith("<<GET_FILE_EXIST>>")) {
             val file = expanded.removePrefix("<<GET_FILE_EXIST>>").trim()
@@ -1235,10 +1382,11 @@ class WolfInterpreter(
     }
 
     private fun teleport(command: EventCommand) {
-        // WOLF location-move command: {target, x, y, mapId, flags}. The target
-        // is -1 for the calling event and -2 for the protagonist. Map/position
-        // operands may be variable references. Preserve the old three-field
-        // subset for legacy fixtures.
+        // WOLF location-move command: {target, x, y, mapId, flags}. The
+        // target is -1 for the protagonist and -2 for the calling event
+        // (130 swaps the sentinels versus 124/201/290). Map/position
+        // operands may be variable references. Preserve the old
+        // three-field subset for legacy fixtures.
         val p = command.params
         val mapIndex = if (p.size >= 4) 3 else 0
         val xIndex = if (p.size >= 4) 1 else 1
@@ -1246,7 +1394,7 @@ class WolfInterpreter(
         val mapId = p.getOrNull(mapIndex)?.let(::operandValue) ?: return
         val tileX = p.getOrNull(xIndex)?.let(::operandValue) ?: return
         val tileY = p.getOrNull(yIndex)?.let(::operandValue) ?: return
-        val target = if (p.size >= 4) operandValue(p[0]) else -2
+        val target = if (p.size >= 4) operandValue(p[0]) else -1
         if (mapId >= 0) host.onTeleportTarget(mapId, tileX, tileY, target)
     }
 

@@ -133,10 +133,19 @@ class WolfCoreStateTest {
         assertTrue(input.allBanned)
         input.applyBan(cmd(126, listOf(0)))
         assertFalse(input.allBanned)
-        // Basic form: address up+confirm (0x01|0x10), enable only confirm.
-        input.applyBan(cmd(126, listOf(0x11 or (0x10 shl 8))))
-        assertTrue(input.isBanned(WolfInputState.KEY_UP))
+        // Basic form: directions selected, mode 1 (movement NO, key OK),
+        // as Nasu's title issues (496): confirm polling stays alive.
+        input.applyBan(cmd(126, listOf(496)))
+        assertTrue(input.isMovementBanned(WolfInputState.KEY_UP))
+        assertTrue(input.isMovementBanned(WolfInputState.KEY_DOWN))
         assertFalse(input.isBanned(WolfInputState.KEY_CONFIRM))
+        assertFalse(input.isBanned(WolfInputState.KEY_UP))
+        // Mode 2 bans key polling too; mode 0 re-enables.
+        input.applyBan(cmd(126, listOf(0x01 or (2 shl 8))))
+        assertTrue(input.isBanned(WolfInputState.KEY_CONFIRM))
+        input.applyBan(cmd(126, listOf(0xF1)))
+        assertFalse(input.isBanned(WolfInputState.KEY_CONFIRM))
+        assertFalse(input.isMovementBanned(WolfInputState.KEY_UP))
         // Device form, keyboard key 10, disable (enabled byte != 0).
         input.applyBan(cmd(126, listOf((1 shl 24) or (1 shl 8), 10)))
         assertTrue(input.isBanned(WolfInputState.KEY_CONFIRM))
@@ -150,7 +159,7 @@ class WolfCoreStateTest {
     fun autoInputFormsAndExpiry() {
         val input = WolfInputState()
         // Basic mask: confirm bit.
-        input.applyAutoInput(cmd(125, listOf(0x10)))
+        input.applyAutoInput(cmd(125, listOf(0x01)))
         assertEquals(WolfInputState.KEY_CONFIRM, input.autoKey)
         input.tickAuto()
         assertEquals(WolfInputState.KEY_CONFIRM, input.autoKey)

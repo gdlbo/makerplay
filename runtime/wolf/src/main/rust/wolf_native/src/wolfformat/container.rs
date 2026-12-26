@@ -14,6 +14,8 @@ impl WolfContainer {
     pub const VERSION_V3: u8 = 0x55;
 
     /// Database-family footer bytes.
+    /// Editor 2.10 (e.g. Misao) closes databases with 0xC1.
+    pub const FOOTER_V210: u8 = 0xC1;
     pub const FOOTER_V2: u8 = 0xC2;
     pub const FOOTER_V30: u8 = 0xC3;
     pub const FOOTER_V33: u8 = 0xC4;
@@ -108,13 +110,16 @@ mod tests {
     #[test]
     fn validates_footers() {
         let accepted = [
+            WolfContainer::FOOTER_V210,
             WolfContainer::FOOTER_V2,
             WolfContainer::FOOTER_V30,
             WolfContainer::FOOTER_V33,
         ];
-        let ok = [WolfContainer::FOOTER_V33];
-        let mut r = BoundedReader::new(&ok);
-        assert!(WolfContainer::read_footer(&mut r, &accepted).is_ok());
+        for footer in accepted {
+            let ok = [footer];
+            let mut r = BoundedReader::new(&ok);
+            assert!(WolfContainer::read_footer(&mut r, &accepted).is_ok());
+        }
 
         let bad = [0x00u8];
         let mut r = BoundedReader::new(&bad);

@@ -18,7 +18,7 @@ when only `.wolf` files are present.
 | Editor family | Loose files (`Data/` folder) | `.wolf` archives | Notes |
 | --- | --- | --- | --- |
 | 1.x | Not supported | Not supported | No 1.x header handling exists; only the v2 (`0x00`) and v3 (`0x55`) version bytes are accepted |
-| 2.x | Supported | Legacy DX3-DX6 and classic DX8 archives | Shift-JIS strings, database footer `0xC2` |
+| 2.x | Supported | Legacy DX3-DX6 and classic DX8 archives | Shift-JIS strings, database footers `0xC1` (2.10) and `0xC2` |
 | 3.x (before 3.5) | Supported | Classic, modern (3.31+) and ChaCha2 archives | UTF-8 strings, database footers `0xC3`/`0xC4` |
 | 3.5 | Supported | Classic, modern and ChaCha2 archives | LZ4-packed bodies are unpacked: databases (revision `0xC4`), `CommonEvent.dat` (revision `0xCC`/`0x93`), and `.mps` maps (revision `0x65` and up), including the extra per-command metadata |
 | Pro | Partial | Archive layer supported | Loose data goes through the same v2/v3 parsers, and `Game.dat` parsing tolerates the extra Pro fields before the string table. Pro archives (legacy, ChaCha2 and 3.x key-archive variants) are read when the key archive ships beside the data archives; files additionally protected inside a Pro archive are not unprotected, and `SysDataBaseBasic.dat` bodies are validated for framing only, not decoded |

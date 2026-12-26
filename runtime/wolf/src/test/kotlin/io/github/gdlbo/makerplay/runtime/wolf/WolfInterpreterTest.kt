@@ -100,6 +100,16 @@ class WolfInterpreterTest {
             hovered.add(firstSlot + count + x * 0 + y * 0)
             return if (pointer != null && count > 0) count - 1 else -1
         }
+        var heldKeyboard: List<Int> = emptyList()
+        override fun onCharacterQuery(target: Int, field: Int): Int = target * 100 + field
+        override fun onPositionQuery(field: Int, x: Int, y: Int): Int =
+            field * 1000 + x * 10 + y
+        override fun onPictureQuery(slot: Int, field: Int): Int = slot * 10 + field
+        override fun onOtherQuery(field: Int): Int = 1000 + field
+        override fun onKeyboardPoll(specific: Int?): Int = when {
+            specific != null -> if (specific in heldKeyboard) specific else 0
+            else -> heldKeyboard.firstOrNull() ?: 0
+        }
     }
 
     private fun host() = RecordingHost()
@@ -243,7 +253,8 @@ class WolfInterpreterTest {
         interpreter.strings[2] = "モノクロ"
         interpreter.start(
             listOf(
-                cmd(112, params = listOf(2), strings = listOf("モノクロ"), depth = 1),
+                cmd(112, params = listOf(1, 3_000_002), strings = listOf("モノクロ"), depth = 1),
+                cmd(401, params = listOf(1)),
                 cmd(101, strings = listOf("MATCH"), depth = 1),
                 cmd(499, depth = 1),
             ),
@@ -618,7 +629,7 @@ class WolfInterpreterTest {
     @Test
     fun keyWaitPollStoresPressedKey() {
         val h = host()
-        h.keyPollResult = 5
+        h.keyPollResult = 6
         val interpreter = WolfInterpreter(h)
         interpreter.start(
             listOf(
@@ -627,7 +638,7 @@ class WolfInterpreterTest {
             ),
         )
         interpreter.tick()
-        assertEquals(5, interpreter.variables[0])
+        assertEquals(6, interpreter.variables[0])
         assertTrue(interpreter.currentBlocking() is WolfInterpreter.Blocking.Message)
     }
 
@@ -760,23 +771,74 @@ class WolfInterpreterTest {
     }
 
     @Test
-    fun pictureHitTestReportsHoveredSlotOrMinusOne() {
+    fun setVariableExCharacterQueryReadsTargetField() {
         val h = host()
         val interpreter = WolfInterpreter(h)
-        // WOLF's picture menus read the cursor: [dest, 0x4000, firstSlot, count]
-        // yields the hovered picture index, or -1 with no pointer.
-        interpreter.start(listOf(cmd(124, params = listOf(7, 0x4000, 1, 3))))
+        interpreter.start(
+            listOf(
+                cmd(124, params = listOf(7, 4096, -2, 9)),
+                cmd(124, params = listOf(8, 4352, -2, 2)),
+                cmd(124, params = listOf(9, 4096, -1, 6)),
+            ),
+        )
+        interpreter.variables[8] = 10
         interpreter.tick()
-        assertEquals("no cursor must report -1", -1, interpreter.variables[7])
+        assertEquals(-191, interpreter.variables[7])
+        assertEquals(-188, interpreter.variables[8])
+        assertEquals(-94, interpreter.variables[9])
+    }
+
+    @Test
+    fun setVariableExPositionQueryReadsLayerTagAtCharacterTile() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(
+                cmd(124, params = listOf(7, 532480, 9190000, 9190001)),
+                cmd(124, params = listOf(8, 598016, 9180000, 9180001)),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(6901, interpreter.variables[7])
+        assertEquals(6801, interpreter.variables[8])
+    }
+
+    @Test
+    fun setVariableExOtherAndPictureQueries() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(
+                cmd(124, params = listOf(7, 0x3000, 0)),
+                cmd(124, params = listOf(8, 0x4000, 1, 3)),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(1000, interpreter.variables[7])
+        assertEquals(13, interpreter.variables[8])
+    }
+
+    @Test
+    fun inputKeyKeyboardSpecificAndBasicPollForms() {
+        val h = host()
+        h.heldKeyboard = listOf(144)
+        h.keyPollResult = 6
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(
+                cmd(123, params = listOf(7, 4352, 144)),
+                cmd(123, params = listOf(8, 131073)),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(144, interpreter.variables[7])
+        assertEquals(6, interpreter.variables[8])
 
         val h2 = host()
-        h2.pointer = 100 to 200
         val i2 = WolfInterpreter(h2)
-        i2.start(listOf(cmd(124, params = listOf(7, 0x4000, 1, 3))))
+        i2.start(listOf(cmd(123, params = listOf(7, 4352, 144))))
         i2.tick()
-        // The recording host returns count-1, so a hit is a non-negative index.
-        assertEquals(2, i2.variables[7])
-        assertTrue("host must be asked to hit test", h2.hovered.isNotEmpty())
+        assertEquals(0, i2.variables[7])
     }
 
     @Test
@@ -786,7 +848,7 @@ class WolfInterpreterTest {
         val h = host()
         h.keyPollResult = 20
         val interpreter = WolfInterpreter(h)
-        interpreter.start(listOf(cmd(123, params = listOf(5, 1))))
+        interpreter.start(listOf(cmd(123, params = listOf(5, 3 shl 8))))
         interpreter.tick()
         assertEquals("pressed code must be stored", 20, interpreter.variables[5])
     }

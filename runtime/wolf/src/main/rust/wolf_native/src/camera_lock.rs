@@ -6,6 +6,10 @@ impl CameraLock {
   self.mask=match op {2=>3,3=>0,4=>self.mask|1,5=>self.mask|2,_=>return Err(format!("unsupported camera lock operation {op}"))};
   Ok(())
  }
+ pub fn peek(&self,x:i32,y:i32)->(i32,i32) {
+  let (previous_x,previous_y)=self.last.unwrap_or((x,y));
+  (if self.mask&1!=0 {previous_x}else{x},if self.mask&2!=0 {previous_y}else{y})
+ }
  pub fn apply(&mut self,x:i32,y:i32)->(i32,i32) {
   let (previous_x,previous_y)=self.last.unwrap_or((x,y));
   let result=(if self.mask&1!=0 {previous_x}else{x},if self.mask&2!=0 {previous_y}else{y});

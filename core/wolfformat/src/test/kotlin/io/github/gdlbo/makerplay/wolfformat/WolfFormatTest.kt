@@ -64,6 +64,9 @@ object WolfFixture {
         tileSize: Int = 40,
         fps: Int = 60,
         v3: Boolean = true,
+        u16Count: Int = 19,
+        charaDirections: Int = 4,
+        charaPatterns: Int = 3,
     ): ByteArray {
         val u8Settings = byteArrayOf(
             tileSize.toByte(),
@@ -79,6 +82,8 @@ object WolfFixture {
             1, // language japanese
             0, 0, 0, 0, 0, // image scale, inactive, system language...
         )
+        u8Settings[1] = charaDirections.toByte()
+        u8Settings[7] = charaPatterns.toByte()
         val strings = if (v3) {
             listOf(title, "SERIAL", encryptionKey, "font.fnt", "", "", "", "hero.png", "", "", "", "", "")
         } else {
@@ -86,10 +91,10 @@ object WolfFixture {
         }
         val stringBlock = ByteArrayOutputStream().apply { strings.forEach { write(wolfString(it)) } }.toByteArray()
 
-        val u16 = ShortArray(19)
-        u16[16] = width.toShort()
-        u16[17] = height.toShort()
-        u16[18] = 0x0300
+        val u16 = ShortArray(u16Count)
+        if (u16Count > 16) u16[16] = width.toShort()
+        if (u16Count > 17) u16[17] = height.toShort()
+        if (u16Count > 18) u16[18] = 0x0300
 
         val out = ByteArrayOutputStream()
         out.write(coreMagic())
@@ -174,6 +179,16 @@ class WolfContainerTest {
     }
 
     @Test
+    fun acceptsEditor210DatabaseFooter() {
+        // Editor 2.10 closes databases with 0xC1.
+        assertTrue(WolfContainer.FOOTER_V210 in WolfContainer.DATABASE_FOOTERS)
+        WolfContainer.readFooter(
+            BoundedReader(byteArrayOf(WolfContainer.FOOTER_V210.toByte())),
+            WolfContainer.DATABASE_FOOTERS,
+        )
+    }
+
+    @Test
     fun rejectsUnknownVersionByte() {
         val bad = WolfFixture.coreMagic() + byteArrayOf(0x33.toByte()) +
             byteArrayOf('F'.code.toByte(), 'M'.code.toByte(), 0)
@@ -197,6 +212,39 @@ class GameDatTest {
         assertEquals(1280, dat.screenWidth)
         assertEquals(720, dat.screenHeight)
         assertEquals(60, dat.fps)
+        assertEquals(4, dat.charaDirections)
+        assertEquals(3, dat.charaPatterns)
+    }
+
+    @Test
+    fun parsesV2GameDatWithoutStoredScreenSize() {
+        // Editor 2.10: 16 u16 settings, no width/height entries.
+        val dat = GameDat.parse(
+            WolfFixture.gameDat(v3 = false, u16Count = 16, charaDirections = 8, charaPatterns = 5),
+        )
+        assertFalse(dat.v3)
+        assertEquals(640, dat.screenWidth)
+        assertEquals(480, dat.screenHeight)
+        assertEquals(8, dat.charaDirections)
+        assertEquals(5, dat.charaPatterns)
+    }
+
+    @Test
+    fun rejectsShortU16SettingsBlock() {
+        // 16 entries are only enough for v2; v3 stores the screen size.
+        assertThrows(WolfFormatException::class.java) {
+            GameDat.parse(WolfFixture.gameDat(u16Count = 16))
+        }
+        assertThrows(WolfFormatException::class.java) {
+            GameDat.parse(WolfFixture.gameDat(v3 = false, u16Count = 15))
+        }
+    }
+
+    @Test
+    fun clampsCharaLayoutSettings() {
+        val dat = GameDat.parse(WolfFixture.gameDat(charaDirections = 7, charaPatterns = 4))
+        assertEquals(4, dat.charaDirections)
+        assertEquals(3, dat.charaPatterns)
     }
 
     @Test
@@ -278,6 +326,31 @@ class MapFileTest {
     }
 
     @Test
+    fun parsesPlaceholderZeroSizedMap() {
+        // Editor 2.10 Map000: 0x0, no events, no layer words, footer last.
+        val out = java.io.ByteArrayOutputStream()
+        repeat(10) { out.write(0) }
+        out.write("WOLFM".map { it.code.toByte() }.toByteArray())
+        out.write(0)
+        out.write(0x00) // v2
+        out.write(byteArrayOf(0, 0, 0))
+        out.write(0x64) // revision at offset 20
+        out.write(byteArrayOf(0, 0, 0, 0x65))
+        out.write(WolfFixture.wolfString("none"))
+        out.write(WolfFixture.s4(0)) // tileset id
+        out.write(WolfFixture.u4(0)) // width
+        out.write(WolfFixture.u4(0)) // height
+        out.write(WolfFixture.u4(0)) // events
+        out.write(0x66) // footer
+        val map = MapFile.parse(out.toByteArray())
+        assertEquals(0, map.width)
+        assertEquals(0, map.height)
+        assertEquals(3, map.layers.size)
+        assertTrue(map.layers.all { it.isEmpty() })
+        assertEquals(0, map.events.size)
+    }
+
+    @Test
     fun exposesColumnMajorFileCellsInRowMajorOrder() {
         val data = minimalMap()
         val start = data.size - 1 - 12 * 4
@@ -299,6 +372,18 @@ class MapFileTest {
     fun rejectsBadMagic() {
         val broken = minimalMap().also { it[12] = 'X'.code.toByte() }
         MapFile.parse(broken)
+    }
+}
+
+class BasicDataFileTest {
+
+    @Test
+    fun acceptsEditor210Footer() {
+        val data = ByteArray(10) + byteArrayOf(0xC0.toByte()) +
+            WolfFixture.u4(1) + byteArrayOf(1, 2, 3) +
+            byteArrayOf(WolfContainer.FOOTER_V210.toByte())
+        val parsed = BasicDataFile.parseSystemBasics(data)
+        assertEquals(1, parsed.declaredCount)
     }
 }
 

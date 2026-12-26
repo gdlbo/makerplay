@@ -53,7 +53,7 @@ class WolfGameEngineTest {
                 title = "ts", baseTilesetFile = "MapChip/t.png",
                 autoTileFiles = List(31) { "" },
                 tagNumbers = emptyList(),
-                tilePassability = passabilityByTile,
+                tilePassability = List(32) { passability() } + passabilityByTile,
             ),
         ),
     )
@@ -121,7 +121,7 @@ class WolfGameEngineTest {
         // firing only after a successful move makes them unreachable.
         val blocked = passability("up", "down", "left", "right")
         val tilesets = TileSetData(v3 = true, tilesets = listOf(
-            TileSetData.Tileset("t", "base.png", emptyList(), emptyList(), listOf(blocked, blocked)),
+            TileSetData.Tileset("t", "base.png", emptyList(), emptyList(), listOf(blocked, blocked, blocked)),
         ))
         // Hero starts at (1,1); the door event sits on the blocked tile (2,1).
         val layer0 = flatMapLayer { 0 }.toMutableList().also { it[1 * 4 + 2] = 1 }
@@ -439,13 +439,13 @@ class WolfGameEngineTest {
     @Test
     fun autotilePassabilityUsesFileCountPlusBlankSlot() {
         val wall = passability("up", "down", "left", "right")
-        // v2 shape: 15 autotile files -> 16 entries after 2 base chips.
-        val entries = listOf(passability(), passability()) +
-            List(16) { if (it == 1) wall else passability() }
+        // Palette order: blank + 15 autotile cells precede base chips.
+        val entries = List(16) { if (it == 2) wall else passability() } +
+            listOf(passability(), passability())
         val ts = TileSetData(v3 = false, tilesets = listOf(
             TileSetData.Tileset("t", "base.png", List(15) { "" }, emptyList(), entries),
         ))
-        // raw 200000 = autotile file 0, entry base(2) + (2 - 1) = 3 = wall.
+        // raw 200000 = autotile slot 2, palette entry 2 = wall.
         val layer0 = flatMapLayer { 0 }.toMutableList().also { it[1] = 200000 }
         val engine = WolfGameEngine(project(), map(layer0 = layer0), tilesets = ts)
         assertFalse(engine.walkable(1, 0, WolfGameEngine.Direction.RIGHT))
@@ -591,10 +591,48 @@ class WolfGameEngineTest {
     }
 
     @Test
+    fun characterShiftAndQueriesSharePixelPositions() {
+        val open = passability()
+        val tilesets = TileSetData(
+            v3 = true,
+            tilesets = listOf(
+                TileSetData.Tileset(
+                    title = "ts", baseTilesetFile = "MapChip/t.png",
+                    autoTileFiles = List(31) { "" },
+                    tagNumbers = List(32) { 0 } + listOf(0, 7, 2),
+                    tilePassability = List(35) { open },
+                ),
+            ),
+        )
+        val layer0 = flatMapLayer { 0 }.toMutableList().also { it[1 * 4 + 0] = 1 }
+        val layer1 = flatMapLayer { 0 }.toMutableList().also { it[1 * 4 + 0] = 2 }
+        val npc = event(3, 3, 0, listOf(page(0, graphicFile = "npc.png")))
+        val engine = WolfGameEngine(
+            project(), map(layer0 = layer0, events = listOf(npc), extraLayers = listOf(layer1)),
+            tilesets = tilesets, initialX = 1, initialY = 1,
+        )
+        assertTrue(engine.shiftCharacter(-2, -1, 5))
+        assertTrue(engine.shiftCharacter(-2, -1, 5))
+        assertEquals(0, engine.characterField(-2, 0))
+        assertEquals(1, engine.characterField(-2, 1))
+        assertEquals(1, engine.characterField(-2, 2))
+        assertEquals(2, engine.characterField(-2, 9))
+        assertEquals(7, engine.positionField(8, 0, 1))
+        assertEquals(2, engine.positionField(9, 0, 1))
+        assertTrue(engine.setCharacterOpacity(3, 255))
+        assertTrue(engine.shiftCharacter(3, -40, 0))
+        assertEquals(2, engine.characterField(3, 0))
+        assertEquals(3, engine.positionField(1, 2, 0))
+        assertTrue(engine.shakeCharacter(3, 2, 10, 3))
+        assertTrue(engine.setCharacterToggle(-2, 11, 1))
+        assertTrue(engine.setCharacterToggle(-2, 12, 0))
+    }
+
+    @Test
     fun chipCommandsChangeWalkabilityAndRevertOnMapChange() {
         val open = passability()
         val blocked = passability("up", "down", "left", "right")
-        val tilesets = tileset(listOf(open, blocked))
+        val tilesets = tileset(listOf(open, blocked) + List(32) { blocked })
         val engine = WolfGameEngine(
             project = project(),
             map = map(layer0 = flatMapLayer { 0 }),
@@ -615,8 +653,8 @@ class WolfGameEngineTest {
         // 240 reset form reverts settings.
         engine.applyChipChange(cmd(240, listOf(-1, 0))) { it }
         assertTrue(engine.walkable(2, 1, WolfGameEngine.Direction.RIGHT))
-        // 242: overwrite the cell with blocked chip 1.
-        engine.applyChipChange(cmd(242, listOf(0, 2, 1, 1, 1, 1))) { it }
+        // 242: overwrite the cell with a blocked base chip.
+        engine.applyChipChange(cmd(242, listOf(0, 2, 1, 1, 1, 17))) { it }
         assertFalse(engine.walkable(2, 1, WolfGameEngine.Direction.RIGHT))
         // Map change reverts overwrites.
         engine.replaceMap(map(layer0 = flatMapLayer { 0 }), tileX = 1, tileY = 1)

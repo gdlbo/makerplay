@@ -12,7 +12,7 @@
 //!   wolf-headless <game-dir> [options]
 //!
 //!   --frames N          frames to run (default 600)
-//!   --map NAME          start map without .mps (default: first parseable)
+//!   --map NAME          start map without .mps (default: scored boot map)
 //!   --script FILE       input script, see README.md
 //!   --auto-ok-every N   tap confirm every N frames (0 = off, default 0)
 //!   --shot-every N      screenshot every N frames (default 120, 0 = last only)
@@ -22,8 +22,12 @@
 //!                       (default: <out>/saves, never the game folder)
 //!   --seconds N         wall-clock limit (default 120)
 //!   --probe-only        parse the deployment, print the summary, exit
+//!   --dump-events       print map event pages/commands, exit
 //!   --strict            fail on unsupported host operations instead of
 //!                       collecting and reporting them
+//!   --trace             log host requests (sound/picture/teleport/
+//!                       unsupported/blocked changes) to <out>/trace.log
+//!   --text-input TEXT   answer for 122 user-input forms (name entry)
 //!
 //! Exit codes: 0 = ran clean, 2 = runtime error, 3 = deployment unhealthy.
 
@@ -49,7 +53,13 @@ struct Options {
     save_root: Option<PathBuf>,
     seconds: u64,
     probe_only: bool,
+    dump_events: bool,
+    dump_common: bool,
+    dump_tilesets: bool,
+    dump_db: bool,
     strict: bool,
+    trace: bool,
+    text_input: Option<String>,
 }
 
 fn parse_options() -> Result<Options, String> {
@@ -65,7 +75,13 @@ fn parse_options() -> Result<Options, String> {
         save_root: None,
         seconds: 120,
         probe_only: false,
+        dump_events: false,
+        dump_common: false,
+        dump_tilesets: false,
+        dump_db: false,
         strict: false,
+        trace: false,
+        text_input: None,
     };
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -83,7 +99,13 @@ fn parse_options() -> Result<Options, String> {
             "--save-root" => opts.save_root = Some(PathBuf::from(value("--save-root")?)),
             "--seconds" => opts.seconds = value("--seconds")?.parse().map_err(|_| "bad --seconds")?,
             "--probe-only" => opts.probe_only = true,
+            "--dump-events" => opts.dump_events = true,
+            "--dump-common" => opts.dump_common = true,
+            "--dump-tilesets" => opts.dump_tilesets = true,
+            "--dump-db" => opts.dump_db = true,
             "--strict" => opts.strict = true,
+            "--trace" => opts.trace = true,
+            "--text-input" => opts.text_input = Some(value("--text-input")?),
             "-h" | "--help" => return Err("usage".into()),
             other if !other.starts_with('-') && opts.game_dir.as_os_str().is_empty() => {
                 opts.game_dir = PathBuf::from(other)
@@ -180,30 +202,15 @@ fn print_probe(summary: &DeploymentSummary) {
     );
 }
 
-/// First parseable map, `Map001`-style names first: that is the boot map
-/// in most deployments, and the one the app's own picker prefers.
-fn pick_map(root: &Path) -> Result<String, String> {
-    let dir = root.join("Data/MapData");
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .flatten()
-        .filter_map(|e| {
-            let path = e.path();
-            (path.extension().is_some_and(|x| x.eq_ignore_ascii_case("mps")))
-                .then(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
-                .flatten()
-        })
-        .collect();
-    names.sort_by_key(|name| {
-        let digits: String = name.chars().filter(|c| c.is_ascii_digit()).collect();
-        (digits.parse::<i64>().unwrap_or(i64::MAX), name.clone())
-    });
-    for name in &names {
-        if GameSession::open(root, name).is_ok() {
-            return Ok(name.clone());
-        }
-    }
-    Err(format!("no parseable map in {} ({} candidates)", dir.display(), names.len()))
+/// Boot map and hero start from the shared selection (system database
+/// starting position reconciled with title/choice/autorun scoring), not
+/// alphabet: alphabetical order boots field maps like `Dungeon` before
+/// `TitleMap`.
+fn pick_map(root: &Path) -> Result<wolf_native::initial_map::InitialStart, String> {
+    let start = wolf_native::initial_map::pick_initial_start(root)?;
+    GameSession::open(root, &start.map_name)
+        .map_err(|e| format!("initial map {}: {e}", start.map_name))?;
+    Ok(start)
 }
 
 #[derive(Debug, Clone)]
@@ -383,10 +390,10 @@ fn run(opts: &Options) -> i32 {
     if opts.probe_only {
         return if summary.is_healthy() { 0 } else { 3 };
     }
-    let map = match &opts.map {
-        Some(map) => map.clone(),
+    let (map, hero_start) = match &opts.map {
+        Some(map) => (map.clone(), None),
         None => match pick_map(&root) {
-            Ok(map) => map,
+            Ok(start) => (start.map_name, start.hero),
             Err(error) => {
                 eprintln!("{error}");
                 return 3;
@@ -397,15 +404,120 @@ fn run(opts: &Options) -> i32 {
         if summary.screen_width > 0 { summary.screen_width } else { 640 },
         if summary.screen_height > 0 { summary.screen_height } else { 480 },
     );
-    println!("map={map} viewport={width}x{height} frames={}", opts.frames);
+    println!("map={map} hero_start={hero_start:?} viewport={width}x{height} frames={}", opts.frames);
 
-    let session = match GameSession::open(&root, &map) {
+    if opts.dump_tilesets {
+        let path = root.join("Data/BasicData/TileSetData.dat");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => { eprintln!("{error}"); return 3; }
+        };
+        match wolf_native::wolfformat::tileset::TileSetData::parse(&bytes) {
+            Ok(parsed) => {
+                println!("tilesets v3={} revision={} count={}", parsed.v3, parsed.revision, parsed.tilesets.len());
+                for (index, tileset) in parsed.tilesets.iter().enumerate() {
+                    let blocked = tileset.tile_passability.iter().filter(|e| e.fully_blocked()).count();
+                    let counter = tileset.tile_passability.iter().filter(|e| e.counter_enabled).count();
+                    println!("tileset {index} {:?} base={:?} autos={} passability={} fully_blocked={blocked} counter={counter} first_raw={:?}",
+                        tileset.title, tileset.base_tileset_file, tileset.auto_tile_files.len(),
+                        tileset.tile_passability.len(),
+                        tileset.tile_passability.iter().take(96).map(|e| e.raw).collect::<Vec<_>>());
+                    println!("  autotile passability raw={:?} files={:?}",
+                        tileset.tile_passability.iter().skip(tileset.tile_passability.len().saturating_sub(tileset.auto_tile_files.len() + 1)).map(|e| e.raw).collect::<Vec<_>>(),
+                        tileset.auto_tile_files);
+                    println!("  tag_numbers={:?}", tileset.tag_numbers);
+                }
+                return 0;
+            }
+            Err(error) => { eprintln!("{error}"); return 3; }
+        }
+    }
+    if opts.dump_db {
+        let db = wolf_native::interpreter::database::Database::load(&root.join("Data"));
+        for (name, kind) in [
+            ("changeable", wolf_native::interpreter::database::Kind::Changeable),
+            ("system", wolf_native::interpreter::database::Kind::System),
+            ("user", wolf_native::interpreter::database::Kind::User),
+        ] {
+            let Some(bank) = db.bank(kind) else { continue };
+            for (index, type_state) in bank.types.iter().enumerate() {
+                println!("db {name} type {index} {:?} fields={:?} entries={}",
+                    type_state.name, type_state.field_names, type_state.entries.len());
+                for (entry_index, entry) in type_state.entries.iter().enumerate() {
+                    println!("  entry {entry_index} {:?} numbers={:?} strings={:?}",
+                        type_state.entry_names.get(entry_index), entry.numbers, entry.strings);
+                }
+            }
+        }
+        return 0;
+    }
+    if opts.dump_common {
+        let path = root.join("Data/BasicData/CommonEvent.dat");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => { eprintln!("{error}"); return 3; }
+        };
+        match wolf_native::wolfformat::common_event::CommonEventDat::parse(&bytes) {
+            Ok(parsed) => {
+                for event in &parsed.events {
+                    println!("common {} {:?} run={} cond_var={:?} cond_value={:?} commands={}",
+                        event.id, event.title, event.run_condition,
+                        event.condition_variable, event.condition_value, event.commands.len());
+                    for (pc, command) in event.commands.iter().enumerate() {
+                        println!("  {pc}: opcode={} params={:?} strings={:?} depth={}",
+                            command.command_type, command.params, command.strings, command.branch_depth);
+                    }
+                }
+                return 0;
+            }
+            Err(error) => { eprintln!("{error}"); return 3; }
+        }
+    }
+    if opts.dump_events {
+        let bytes = match std::fs::read(root.join(format!("Data/MapData/{map}.mps"))) {
+            Ok(bytes) => bytes,
+            Err(error) => { eprintln!("{error}"); return 3; }
+        };
+        match wolf_native::wolfformat::map::MapFile::parse(&bytes) {
+            Ok(parsed) => {
+                println!("map {map} {}x{} tileset={} events={}", parsed.width, parsed.height, parsed.tileset_id, parsed.events.len());
+                for (layer_index, layer) in parsed.layers.iter().enumerate() {
+                    let mut counts = std::collections::HashMap::new();
+                    for raw in layer { *counts.entry(*raw).or_insert(0usize) += 1; }
+                    let mut top: Vec<_> = counts.into_iter().collect();
+                    top.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+                    println!("layer {layer_index} top chips {:?}", &top[..top.len().min(12)]);
+                            for y in 0..parsed.height {
+                                let row: Vec<i32> = (0..parsed.width).map(|x| layer[(y * parsed.width + x) as usize]).collect();
+                                println!("  L{layer_index} y{y}: {row:?}");
+                            }
+                }
+                for event in &parsed.events {
+                    for (index, page) in event.pages.iter().enumerate() {
+                        println!("event {} {:?} at {},{} page {index} trigger={} graphic={:?} cond vars={:?} values={:?} switches={:?}",
+                            event.event_id, event.title, event.x, event.y, page.trigger_condition,
+                            page.graphic_file, page.trigger_variables, page.trigger_values, page.trigger_switches);
+                        for (pc, command) in page.commands.iter().enumerate() {
+                            println!("  {pc}: opcode={} params={:?} strings={:?} depth={}",
+                                command.command_type, command.params, command.strings, command.branch_depth);
+                        }
+                    }
+                }
+                return 0;
+            }
+            Err(error) => { eprintln!("{error}"); return 3; }
+        }
+    }
+    let mut session = match GameSession::open(&root, &map) {
         Ok(session) => session,
         Err(error) => {
             eprintln!("session: {error}");
             return 3;
         }
     };
+    if let Some((x, y)) = hero_start {
+        session.set_hero(x, y);
+    }
     let mut state = AppState::new(width, height).with_session(session);
     state.input.resize_window(width, height);
     if let Err(error) = state.initialize_gameplay(&root.join("Data")) {
@@ -419,6 +531,7 @@ fn run(opts: &Options) -> i32 {
     }
     state.save_root = Some(save_root);
     state.collect_unsupported = !opts.strict;
+    state.text_input = opts.text_input.clone();
 
     let script = match &opts.script {
         Some(path) => match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| parse_script(&t)) {
@@ -431,6 +544,12 @@ fn run(opts: &Options) -> i32 {
         None => Vec::new(),
     };
 
+    let mut trace_log = if opts.trace {
+        std::fs::File::create(opts.out.join("trace.log")).ok()
+    } else {
+        None
+    };
+    let mut last_trace_state = String::new();
     let started = Instant::now();
     let mut last_hash = 0u64;
     let mut unchanged_shots = 0u32;
@@ -472,6 +591,59 @@ fn run(opts: &Options) -> i32 {
                     eprintln!("pictures: {error}");
                     return 2;
                 }
+            }
+        }
+        if let Some(log) = trace_log.as_mut() {
+            use std::io::Write as _;
+            let state_line = format!(
+                "map={:?} hero={:?} events={:?} walkable={:?} cells={:?} banned={:?} move_banned={:?} blocked={} finished={}",
+                state.session.as_ref().map(|s| s.map_name()),
+                state.session.as_ref().map(|s| s.hero_tile()),
+                state.event_pixel_positions(),
+                state.session.as_ref().map(|s| {
+                    let (hx, hy) = s.hero_tile();
+                    [
+                        s.walkable(hx, hy - 1, 0, -1),
+                        s.walkable(hx, hy + 1, 0, 1),
+                        s.walkable(hx - 1, hy, -1, 0),
+                        s.walkable(hx + 1, hy, 1, 0),
+                    ]
+                }),
+                state.session.as_ref().map(|s| {
+                    let (hx, hy) = s.hero_tile();
+                    [s.cell_debug(hx, hy - 1), s.cell_debug(hx, hy + 1),
+                     s.cell_debug(hx - 1, hy), s.cell_debug(hx + 1, hy)]
+                }),
+                host.banned_keys,
+                host.movement_banned_keys,
+                match state.interpreter.blocking() {
+                    Some(wolf_native::interpreter::Blocking::Wait { .. }) => "Wait".to_string(),
+                    other => format!("{other:?}"),
+                },
+                state.interpreter.is_finished(),
+            );
+            let mut parts: Vec<String> = Vec::new();
+            if state_line != last_trace_state {
+                parts.push(state_line.clone());
+                last_trace_state = state_line;
+            }
+            for command in &host.sound_commands {
+                parts.push(format!("sound params={:?} strings={:?}", command.params, command.strings));
+            }
+            for spec in &host.pictures {
+                parts.push(format!("picture slot={} name={:?} at {},{}", spec.slot, spec.name, spec.x, spec.y));
+            }
+            if host.teleports > 0 {
+                parts.push(format!("teleports={}", host.teleports));
+            }
+            for operation in &host.unsupported_ops {
+                parts.push(format!("unsupported {operation}"));
+            }
+            if let Some(message) = &host.message {
+                parts.push(format!("message {message:?}"));
+            }
+            if !parts.is_empty() {
+                let _ = writeln!(log, "frame {frame}: {}", parts.join(" | "));
             }
         }
         state.input.set_button(1, false);

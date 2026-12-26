@@ -73,6 +73,13 @@ class WolfPictureState {
         val tweenPatternStep: Int = 0,
         val tweenFramesLeft: Int = 0,
         val tweenFramesTotal: Int = 0,
+        /** 290 pattern-switch range (zero-based, inclusive); -1 = inactive. */
+        val patternCycleStart: Int = -1,
+        val patternCycleEnd: Int = -1,
+        val patternCycleDirection: Int = 1,
+        val patternCycleRoundTrip: Boolean = false,
+        val patternCycleTimer: Int = 0,
+        val patternCycleDuration: Int = 1,
     ) {
         val centerOrigin: Boolean get() = anchor == 1
     }
@@ -217,26 +224,41 @@ class WolfPictureState {
                         tweenFramesTotal = frames,
                     )
                 }
-                8 -> existing.copy(
-                    pattern = (existing.pattern + 1).coerceAtMost(
-                        (existing.divisionWidth * existing.divisionHeight - 1).coerceAtLeast(0),
-                    ),
-                )
-                9, 10 -> {
-                    val frames = command.params.getOrNull(1)?.coerceAtLeast(0) ?: 0
-                    val cells = (existing.divisionWidth * existing.divisionHeight).coerceAtLeast(1)
-                    val stepped = (existing.pattern + 1) % cells
-                    existing.copy(
-                        pattern = if (frames == 0) stepped else existing.pattern,
-                        effectFrames = frames,
-                        tweenOpacityFrom = existing.opacity,
-                        tweenOpacityTo = existing.opacity,
-                        tweenZoomFrom = existing.zoom,
-                        tweenZoomTo = existing.zoom,
-                        tweenPatternStep = if (frames == 0) 0 else 1,
-                        tweenFramesLeft = frames,
-                        tweenFramesTotal = frames,
-                    )
+                // Pattern switch: values are the start/end pattern
+                // numbers (1-based); duration is frames per pattern.
+                // Type 8 runs once, 9 loops, 10 round-trips.
+                8, 9, 10 -> {
+                    val frames = (command.params.getOrNull(1) ?: 1).coerceAtLeast(1)
+                    val cells = (existing.divisionWidth * existing.divisionHeight)
+                        .coerceAtLeast(1)
+                    val start = (p4 - 1).coerceIn(0, cells - 1)
+                    val end = if (p5 > 0) {
+                        (p5 - 1).coerceIn(start, cells - 1)
+                    } else {
+                        cells - 1
+                    }
+                    val sameCycle = existing.patternCycleStart == start &&
+                        existing.patternCycleEnd == end &&
+                        existing.patternCycleDuration == frames &&
+                        existing.patternCycleRoundTrip == (effectType == 10)
+                    if (sameCycle) {
+                        existing
+                    } else {
+                        existing.copy(
+                            pattern = if (existing.pattern in start..end) {
+                                existing.pattern
+                            } else {
+                                start
+                            },
+                            patternCycleStart = start,
+                            patternCycleEnd = end,
+                            patternCycleDirection = 1,
+                            patternCycleRoundTrip = effectType == 10,
+                            patternCycleTimer = 0,
+                            patternCycleDuration = frames,
+                            tweenPatternStep = if (effectType == 8) 0 else 1,
+                        )
+                    }
                 }
                 else -> existing
             }
@@ -257,6 +279,35 @@ class WolfPictureState {
             // picture holds its starting values until the delay expires.
             if (picture.delayFrames > 0) {
                 slots[slot] = picture.copy(delayFrames = picture.delayFrames - 1)
+                changed = true
+                continue
+            }
+            if (picture.patternCycleStart >= 0 && picture.tweenPatternStep != 0) {
+                val timer = picture.patternCycleTimer + 1
+                if (timer < picture.patternCycleDuration.coerceAtLeast(1)) {
+                    slots[slot] = picture.copy(patternCycleTimer = timer)
+                } else {
+                    var direction = picture.patternCycleDirection
+                    var pattern = picture.pattern + direction
+                    if (pattern > picture.patternCycleEnd) {
+                        if (picture.patternCycleRoundTrip) {
+                            direction = -1
+                            pattern = (picture.patternCycleEnd - 1)
+                                .coerceAtLeast(picture.patternCycleStart)
+                        } else {
+                            pattern = picture.patternCycleStart
+                        }
+                    } else if (pattern < picture.patternCycleStart) {
+                        direction = 1
+                        pattern = (picture.patternCycleStart + 1)
+                            .coerceAtMost(picture.patternCycleEnd)
+                    }
+                    slots[slot] = picture.copy(
+                        pattern = pattern,
+                        patternCycleDirection = direction,
+                        patternCycleTimer = 0,
+                    )
+                }
                 changed = true
                 continue
             }
