@@ -206,6 +206,18 @@ Runtime (`runtime/wolf`):
 - A subset of the cheat module: teleport by map ID, set variables,
   no-clip, save/recall position
 
+## Tested
+
+Headless runs (`tools/wolf-headless`, the same Rust interpreter and
+compositor the app ships) of v2, v3 and Pro deployments reach gameplay:
+title screens, name entry, map movement, dialogue, menus and save
+selection render and respond to scripted input over 10-minute runs, and a
+3.24 GiB Pro `Data.wolf` passes the importer size limit and probes
+cleanly headless (103 maps, hero visible on the first gameplay map). That is interpreter-coverage
+evidence, not device verification: Android rendering, audio output and
+touch input still need on-device checks, and a game can hit a known gap
+below even when its files parse.
+
 ## Known gaps
 
 - Archives protected by a key that is not a standard family key, the
