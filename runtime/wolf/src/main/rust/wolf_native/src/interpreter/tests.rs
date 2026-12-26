@@ -39,6 +39,32 @@ fn move_route_target_resolves_cself_reference_before_host_dispatch() {
 }
 
 #[test]
+fn party_command_resolves_member_and_graphic_self_variables() {
+    // Party-init common events loop over members with the index in a
+    // CSelf slot and the walk graphic in a CSelf string slot; both must
+    // resolve before host dispatch, while that bank is still live.
+    struct PartyHost(Option<EventCommand>);
+    impl Host for PartyHost {
+        fn on_party(&mut self, command: &EventCommand) {
+            self.0 = Some(command.clone());
+        }
+    }
+    let mut interpreter = Interpreter::new(60);
+    interpreter
+        .variables
+        .insert(super::refs::self_var_key(10), 1);
+    interpreter
+        .strings
+        .insert(super::refs::self_var_key(9), "CharaChip/hero.png".into());
+    interpreter.start(vec![p(270, &[257, 1_600_010, 1_600_009])]);
+    let mut host = PartyHost(None);
+    interpreter.tick_default(&mut host);
+    let command = host.0.expect("party command dispatched");
+    assert_eq!(command.params, vec![1, 1, 1_600_009]);
+    assert_eq!(command.strings, vec!["CharaChip/hero.png".to_string()]);
+}
+
+#[test]
 fn common_runner_shares_globals_and_preserves_each_stacks_self_bank() {
     let mut main = Interpreter::new(60);
     main.variables.insert(7, 10);

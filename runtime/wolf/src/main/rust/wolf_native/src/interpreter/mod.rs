@@ -733,7 +733,14 @@ impl Interpreter {
                     host.on_database(command);
                 }
             }
-            270 => host.on_party(command),
+            270 => {
+                // Resolve member/graphic references now, while the calling
+                // common event's CSelf slots are live: the host applies
+                // party commands after the event returns and its CSelf
+                // bank has been restored to the caller's.
+                let resolved = self.resolve_party_command(command);
+                host.on_party(&resolved);
+            }
             280 => {
                 let resolved = self.resolve_command_refs(command);
                 host.on_map_effect(&resolved)
@@ -1919,6 +1926,39 @@ impl Interpreter {
         result.resumed_from_pc = pc as i32;
         self.frames[frame_index].pc = pc;
         result
+    }
+
+    /// Party Graphics (270): params[1] is the member index and, when the
+    /// graphics-is-variable flag (bit 8) is set, params[2] references the
+    /// walk graphic. Party-init common events loop over members with both
+    /// in CSelf slots, so resolve them against the live banks and hand the
+    /// host a literal member plus the graphic in strings[0].
+    fn resolve_party_command(&mut self, command: &EventCommand) -> EventCommand {
+        let mut resolved = command.clone();
+        if let Some(member) = resolved.params.get_mut(1) {
+            if is_variable_ref(*member) {
+                *member = self.var_value(*member);
+            }
+        }
+        let options = resolved.params.first().copied().unwrap_or(0);
+        if options & 0x100 != 0 {
+            if let Some(raw) = resolved.params.get(2).copied() {
+                // A normal variable holds the string-variable index that
+                // names the graphic; CSelf and string variables name it
+                // directly.
+                let key = if (2_000_000..=2_999_999).contains(&raw) {
+                    self.var_value(raw)
+                } else {
+                    decode_string_ref(raw)
+                };
+                let graphic = self.strings.get(&key).cloned().unwrap_or_default();
+                resolved.strings = vec![graphic];
+                if let Some(options) = resolved.params.first_mut() {
+                    *options &= !0x100;
+                }
+            }
+        }
+        resolved
     }
 
     /// Picture/sound parameters carry variable references (e.g. a picture slot

@@ -1906,7 +1906,10 @@ class WolfRuntimeBackend(
 
                     /** 270 Party Graphics: member walk graphics and party flags. */
                     override fun onParty(command: EventCommand) {
-                        val changed = party.apply(command) { ref ->
+                        val changed = party.apply(
+                            command,
+                            resolveMember = { ref -> readNumberRef(ref) },
+                        ) { ref ->
                             when (ref) {
                                 in 3_000_000..3_999_999 -> readStringRef(ref)
                                 in 1_600_000..1_699_999 -> readStringRef(ref)

@@ -1241,15 +1241,37 @@ impl AppState {
     /// Applies 270 party commands. The leader (member 1) drives the
     /// hero sheet/visibility; follower graphics have no native sprite
     /// list in this host and are reported instead of dropped silently.
+    /// The member index and the graphic may both be variable references:
+    /// party-init common events loop over members with the index in a
+    /// CSelf slot and the walk graphic in a CSelf string slot.
     fn apply_party_commands(&mut self, host: &mut crate::frame_host::LoopHost) {
         for command in std::mem::take(&mut host.party_commands) {
             let options = command.params.first().copied().unwrap_or(0);
             let operation = options & 0x0F;
             let special = (options >> 4) & 0x0F;
-            let member = command.params.get(1).copied().unwrap_or(0);
+            let member_raw = command.params.get(1).copied().unwrap_or(0);
+            let member = if member_raw >= 1_000_000 {
+                let key = crate::interpreter::refs::decode_variable_ref(member_raw);
+                self.interpreter.variables.get(&key).copied().unwrap_or(0)
+            } else {
+                member_raw
+            };
             let graphic = if options & 0x100 != 0 {
                 command.params.get(2).map(|raw| {
-                    let key = crate::interpreter::refs::decode_string_ref(*raw);
+                    // A normal variable holds the string-variable index
+                    // that names the graphic; CSelf and string variables
+                    // name it directly.
+                    let key = if (2_000_000..=2_999_999).contains(raw) {
+                        let index_key =
+                            crate::interpreter::refs::decode_variable_ref(*raw);
+                        self.interpreter
+                            .variables
+                            .get(&index_key)
+                            .copied()
+                            .unwrap_or(0)
+                    } else {
+                        crate::interpreter::refs::decode_string_ref(*raw)
+                    };
                     self.interpreter.strings.get(&key).cloned().unwrap_or_default()
                 })
             } else {

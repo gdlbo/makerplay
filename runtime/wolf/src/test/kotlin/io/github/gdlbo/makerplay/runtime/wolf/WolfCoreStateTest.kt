@@ -44,6 +44,21 @@ class WolfCoreStateTest {
     }
 
     @Test
+    fun partyMemberAndGraphicFromSelfVariables() {
+        // Party-init common events loop over members: the member index
+        // sits in a CSelf slot and the walk graphic in a CSelf string slot.
+        val party = WolfPartyState(null)
+        assertTrue(
+            party.apply(
+                cmd(270, listOf(257, 1_600_010, 1_600_009)),
+                resolveMember = { ref -> if (ref == 1_600_010) 1 else -1 },
+            ) { ref -> if (ref == 1_600_009) "hero.png" else null },
+        )
+        assertEquals("hero.png", party.leaderGraphic())
+        assertTrue(party.heroVisible())
+    }
+
+    @Test
     fun partySpecialsTransparentSaveLoadFollowing() {
         val party = WolfPartyState("hero.png")
         party.apply(cmd(270, listOf(1, 1), listOf("a.png"))) { null }

@@ -15,7 +15,8 @@ import io.github.gdlbo.makerplay.wolfformat.EventCommand
  * the interpreter's other decodings cite):
  * - 270: params[0] packs operation (low nibble), special operation (next
  *   nibble) and a graphics-is-variable flag (bit 8); params[1] is the member
- *   index for remove/insert/replace; the graphic is strings[0], or a variable
+ *   index for remove/insert/replace, itself possibly a variable reference;
+ *   the graphic is strings[0], or a variable
  *   reference in params[2] when the flag is set.
  * - 240: params = [chip, options]; option bits are the tileset passability
  *   bits (1 no-down, 2 no-left, 4 no-right, 8 no-up, 16 above-hero/star,
@@ -99,14 +100,22 @@ class WolfPartyState(initialGraphic: String? = null) {
     /**
      * Applies one 270 command. [resolveGraphic] turns a variable reference
      * (params[2] when the graphics-is-variable flag is set) into a file name.
+     * [resolveMember] turns a variable reference in params[1] into the member
+     * index: party-init common events loop over members with the index in a
+     * CSelf slot and the walk graphic in a CSelf string slot.
      * Returns true when visible state changed.
      */
-    fun apply(command: EventCommand, resolveGraphic: (Int) -> String?): Boolean {
+    fun apply(
+        command: EventCommand,
+        resolveMember: (Int) -> Int = { it },
+        resolveGraphic: (Int) -> String?,
+    ): Boolean {
         val options = command.params.getOrNull(0) ?: return false
         val operation = options and 0x0F
         val special = (options ushr 4) and 0x0F
         val graphicIsVariable = (options and 0x100) != 0
-        val member = command.params.getOrNull(1) ?: 0
+        val memberRaw = command.params.getOrNull(1) ?: 0
+        val member = if (memberRaw >= 1_000_000) resolveMember(memberRaw) else memberRaw
         val graphic = when {
             graphicIsVariable -> command.params.getOrNull(2)?.let(resolveGraphic)
             else -> command.strings.firstOrNull()
