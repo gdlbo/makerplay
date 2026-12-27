@@ -57,6 +57,74 @@ class WolfSaveFormatTest {
     }
 
     @Test
+    fun extraStateRoundTrips() {
+        val extra = state.copy(
+            pictures = listOf(
+                WolfPictureState.Picture(
+                    slot = 12, fileName = "Data/Picture/a.png", x = 10, y = -4,
+                    anchor = 1, opacity = 128, divisionWidth = 4, divisionHeight = 2,
+                    pattern = 3, zoom = 150, zoomY = 80, angleTenths = 450,
+                    blendMode = 1, displayType = 2, colourR = 200, colourG = 0,
+                    colourB = 100, delayFrames = 5, isText = false,
+                    fillWidth = 64, fillHeight = 32, fillColor = 0x112233,
+                    effectFrames = 30, tweenOpacityFrom = 0, tweenOpacityTo = 128,
+                    tweenZoomFrom = 100, tweenZoomTo = 150, tweenPatternStep = 1,
+                    tweenFramesLeft = 7, tweenFramesTotal = 30,
+                ),
+                WolfPictureState.Picture(slot = 3, fileName = "text", x = 0, y = 0, isText = true),
+            ),
+            toneRed = 50, toneGreen = 100, toneBlue = 200,
+            transitionMaskId = 4, transitionFrames = 60, transitionFlag = true,
+            partySavedMembers = listOf("a.png", ""),
+            partySavedTransparent = true, partySavedFollowing = false,
+            placement = WolfGameEngine.PlacementSnapshot(
+                heroPixelX = 123.5, heroPixelY = 64.25, heroOpacity = 90,
+                heroSlipThrough = true, scrollLocked = true,
+                scrollLockedX = true, scrollLockedY = false,
+                scrollPixelX = 32, scrollPixelY = 16,
+                events = listOf(
+                    WolfGameEngine.EventPlacement(
+                        7, 96.5, 32.0, "LEFT", 200, true, false, true, 12, true,
+                    ),
+                ),
+                completedAutoruns = mapOf(7 to 2, 9 to 0),
+            ),
+            database = WolfDatabase.Snapshot(
+                cells = listOf(
+                    WolfDatabase.CellChange(0, 1, 2, 0, -42, null),
+                    WolfDatabase.CellChange(2, 0, 0, 1, 0, "name"),
+                ),
+                shapes = listOf(WolfDatabase.TypeShape(2, 0, 3, listOf("a", "b", "c"))),
+                xyArrays = mapOf(5 to listOf(Triple(1, 2, 99), Triple(-1, 0, 7))),
+            ),
+            loopingAudio = listOf(
+                WolfSaveFormat.LoopingAudio(0, "Data/BGM/theme.ogg", 80, 110, 12345),
+                WolfSaveFormat.LoopingAudio(1, "Data/BGS/rain.ogg", 100, 100, 0),
+            ),
+        )
+        assertEquals(extra, WolfSaveFormat.decode(WolfSaveFormat.encode(extra)))
+    }
+
+    @Test
+    fun preExtraSaveDecodesWithDefaults() {
+        val encoded = WolfSaveFormat.encode(state.copy(facing = "LEFT"))
+        var offset = WolfSaveFormat.MAGIC.size + 4
+        repeat(4) {
+            val size = (encoded[offset].toInt() and 0xFF) or
+                ((encoded[offset + 1].toInt() and 0xFF) shl 8) or
+                ((encoded[offset + 2].toInt() and 0xFF) shl 16) or
+                ((encoded[offset + 3].toInt() and 0xFF) shl 24)
+            offset += 4 + size
+        }
+        val decoded = WolfSaveFormat.decode(encoded.copyOfRange(0, offset))
+        assertEquals("LEFT", decoded.facing)
+        assertTrue(decoded.pictures.isEmpty())
+        assertEquals(100, decoded.toneRed)
+        assertTrue(decoded.loopingAudio.isEmpty())
+        assertTrue(decoded.database.cells.isEmpty())
+    }
+
+    @Test
     fun preCoreSaveDecodesWithDefaults() {
         // A save written before the core section ends after the strings
         // section: magic + version + three length-prefixed sections.

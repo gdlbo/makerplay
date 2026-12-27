@@ -15,9 +15,9 @@ Requires Android 12 (API 31) or newer.
   stay on the device; there is no real Steam account or cloud), and
   automatic fixes for common plugin breakage
 - WOLF RPG Editor 2.x, 3.x and 3.5 games, loose or in `.wolf` archives
-  (legacy, classic, modern and ChaCha2; Pro archives when their key archive
-  is present) — see [WOLF compatibility](docs/wolf-compatibility.md) for
-  the matrix and known gaps
+  (legacy, classic, modern and ChaCha2; Pro deployments when their key
+  archive is present) — see [WOLF compatibility](docs/wolf-compatibility.md)
+  for the matrix and known gaps
 - Games packed into a single EVB-style `.exe` are expanded on import
 
 Compatibility is best-effort: some games will still break, especially ones
@@ -26,7 +26,9 @@ and lets you copy the session log instead of sitting on a loading screen.
 
 ## Adding games
 
-- Pick a folder, or a ZIP/7z archive (password supported; RAR is not)
+- Pick a folder, or a ZIP/7z archive (password supported; RAR is not).
+  Large games import as well, up to 16 GiB in total, including a
+  multi-gigabyte `Data.wolf`
 - Copy mode imports the game into private storage; direct mode runs it from
   its original folder and needs full storage access. Archives and
   system-picker folders always copy

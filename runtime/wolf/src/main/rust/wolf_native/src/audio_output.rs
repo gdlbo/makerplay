@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::audio::DecodedAudio;
 #[repr(C)]
 struct AudioSpec { format: u32, channels: i32, freq: i32 }
-#[cfg(not(test))]
+#[cfg(all(not(test), not(feature = "headless")))]
 extern "C" {
     fn SDL_InitSubSystem(flags: u32) -> bool;
     fn SDL_QuitSubSystem(flags: u32);
@@ -31,7 +31,7 @@ extern "C" {
 /// so mixer/envelope/cursor logic runs without a device. Queue-depth
 /// behaviour against a real device is covered by the pure
 /// `frames_to_queue` bound below.
-#[cfg(test)]
+#[cfg(any(test, feature = "headless"))]
 mod sdl_stub {
     use super::{c_char, c_void, AudioSpec};
     pub unsafe fn SDL_InitSubSystem(_flags: u32) -> bool { true }
@@ -55,7 +55,7 @@ mod sdl_stub {
     pub unsafe fn SDL_GetAudioStreamQueued(_s: *mut c_void) -> i32 { 0 }
     pub unsafe fn SDL_SetAudioStreamGain(_s: *mut c_void, _g: f32) -> bool { true }
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "headless"))]
 use sdl_stub::*;
 const AUDIO: u32 = 0x10;
 /// Simultaneous voices; past this the oldest one-shot is stolen.
@@ -166,12 +166,23 @@ pub struct AudioPlayback {
     loop_end: usize,
     /// One-shot end-of-data already flushed to SDL.
     flushed: bool,
+    /// Frames to wait before queueing anything (delayed SE).
+    delay_remaining: i32,
+    started: bool,
 }
 // No callbacks access this object. The owner serializes mutations; SDL streams
 // permit calls from any thread, including destruction after ownership transfer.
 unsafe impl Send for AudioPlayback {}
 impl AudioPlayback {
-    pub fn start(audio: Arc<DecodedAudio>, looping: bool, gain: f32, rate: u32) -> Result<Self, String> {
+    pub fn start(
+        audio: Arc<DecodedAudio>,
+        looping: bool,
+        gain: f32,
+        rate: u32,
+        start_ms: i32,
+        loop_point_ms: i32,
+        delay_frames: i32,
+    ) -> Result<Self, String> {
         if audio.sample_rate == 0 || audio.channels == 0 || audio.channels > 8
             || audio.samples.is_empty() || !gain.is_finite() || gain < 0.0 || rate == 0 {
             return Err("invalid SDL audio playback parameters".into());
@@ -181,14 +192,28 @@ impl AudioPlayback {
             let spec = AudioSpec { format: 0x8120, channels: audio.channels as i32, freq: rate as i32 };
             let stream = SDL_OpenAudioDeviceStream(u32::MAX, &spec, None, std::ptr::null_mut());
             if stream.is_null() { let message = error(); SDL_QuitSubSystem(AUDIO); return Err(message); }
-            let (loop_start, loop_end) = audio.loop_range();
+            let (tag_loop_start, loop_end) = audio.loop_range();
+            // A command loop point wins over the file's own loop tags.
+            let frame_at = |ms: i32| {
+                (i64::from(ms.max(0)) * i64::from(audio.sample_rate) / 1000) as usize
+            };
+            let loop_start = if loop_point_ms > 0 && frame_at(loop_point_ms) < loop_end {
+                frame_at(loop_point_ms)
+            } else {
+                tag_loop_start
+            };
+            let cursor = frame_at(start_ms).min(audio.frames());
             let mut playback = Self {
                 stream, audio, rate, looping,
-                cursor: 0, loop_start, loop_end, flushed: false,
+                cursor, loop_start, loop_end, flushed: false,
+                delay_remaining: delay_frames.max(0),
+                started: delay_frames <= 0,
             };
             if !SDL_SetAudioStreamGain(stream, gain) { return Err(error()); }
-            playback.enqueue_ahead(0)?;
-            if !SDL_ResumeAudioStreamDevice(stream) { return Err(error()); }
+            if playback.started {
+                playback.enqueue_ahead(0)?;
+                if !SDL_ResumeAudioStreamDevice(stream) { return Err(error()); }
+            }
             Ok(playback)
         }
     }
@@ -230,6 +255,18 @@ impl AudioPlayback {
     }
     /// Returns false when a one-shot has drained.
     pub fn tick(&mut self) -> Result<bool, String> {
+        if !self.started {
+            self.delay_remaining -= 1;
+            if self.delay_remaining > 0 {
+                return Ok(true);
+            }
+            self.started = true;
+            self.enqueue_ahead(0)?;
+            if !unsafe { SDL_ResumeAudioStreamDevice(self.stream) } {
+                return Err(error());
+            }
+            return Ok(true);
+        }
         let queued = unsafe { SDL_GetAudioStreamQueued(self.stream) };
         let available = unsafe { SDL_GetAudioStreamAvailable(self.stream) };
         if queued < 0 || available < 0 { return Err(error()); }
@@ -257,11 +294,30 @@ pub struct AudioMixer {
     voices: Vec<Voice>,
     /// Lazily opened deployment archives for BGM/SE stored in `.wolf` files.
     archives: Option<(std::path::PathBuf, crate::wolfformat::archive::DeploymentArchives)>,
+    /// Root whose archives failed to open, so candidate probing for a
+    /// missing track does not rescan the deployment for every extension.
+    archives_failed_root: Option<std::path::PathBuf>,
     /// Recently decoded tracks, oldest first.
     cache: Vec<(String, Arc<DecodedAudio>)>,
 }
 impl AudioMixer {
     pub fn play(&mut self, root: &std::path::Path, request: &crate::sound_command::SoundRequest) -> Result<(), String> {
+        // Preload decodes into the cache without a voice; free drops the
+        // cached decode. Neither touches playing voices, and a stop-form
+        // operand names no resource to preload or free.
+        match request.process {
+            1 => {
+                if request.resource_id != 0xFFFF {
+                    self.decode(root, &request.data_path)?;
+                }
+                return Ok(());
+            }
+            3 => {
+                self.cache.retain(|(path, _)| path != &request.data_path);
+                return Ok(());
+            }
+            _ => {}
+        }
         if request.resource_id == 0xFFFF {
             if request.fade_frames <= 0 {
                 self.voices.retain(|voice| voice.channel != request.channel);
@@ -282,7 +338,7 @@ impl AudioMixer {
         // stop is revived only when no different track has taken the
         // channel over; otherwise it is left to die and this request
         // replaces the current track below.
-        if request.looping {
+        if request.looping && request.start_ms <= 0 {
             let matches = |voice: &Voice| {
                 voice.looping && voice.channel == request.channel
                     && voice.identity == request.data_path
@@ -311,7 +367,15 @@ impl AudioMixer {
         let decoded = self.decode(root, &request.data_path)?;
         let rate = rate_for_frequency_percent(decoded.sample_rate, request.frequency_percent);
         let envelope = Envelope::fading_in(gain, request.fade_frames);
-        let playback = AudioPlayback::start(decoded, request.looping, envelope.current, rate)?;
+        let playback = AudioPlayback::start(
+            decoded,
+            request.looping,
+            envelope.current,
+            rate,
+            request.start_ms,
+            request.loop_point_ms,
+            request.delay_frames,
+        )?;
         if request.looping {
             // Replace the channel's previous BGM; with a fade it crossfades
             // out instead of cutting.
@@ -353,28 +417,35 @@ impl AudioMixer {
             self.cache.push(entry);
             return Ok(audio);
         }
-        let decoded = if crate::deployment_files::file_exists(root, data_path)? {
-            // file_exists matched case-insensitively; resolve the real path
-            // the same way instead of assuming the database casing is exact.
-            let path = resolve_case_insensitive(root, data_path)
-                .unwrap_or_else(|| root.join(data_path));
-            crate::audio::decode_file(&path)?
-        } else {
-            // Archive-only deployments keep BGM/SE inside `.wolf` files.
-            if self.archives.as_ref().is_none_or(|(cached_root, _)| cached_root != root) {
-                self.archives = Some((
-                    root.to_path_buf(),
-                    crate::wolfformat::archive::DeploymentArchives::open(root, None)?,
-                ));
+        // The named file first, then the same base name in every decodable
+        // format: a game naming `theme.wma` (no decoder) or a missing
+        // `theme.ogg` still plays when `theme.mp3` sits beside it, loose
+        // or in an archive. An undecodable extension goes last, in case
+        // the content was renamed and actually decodes.
+        let candidates = audio_candidates(data_path);
+        let mut first_error: Option<String> = None;
+        let mut decoded: Option<DecodedAudio> = None;
+        for candidate in &candidates {
+            match self.decode_candidate(root, candidate) {
+                Ok(audio) => {
+                    if candidate != data_path {
+                        eprintln!(
+                            "wolf audio: {data_path} unavailable, playing {candidate} instead"
+                        );
+                    }
+                    decoded = Some(audio);
+                    break;
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
             }
-            let (_, archives) = self.archives.as_ref().unwrap();
-            let bytes = archives.read(data_path)
-                .map_err(|_| format!("sound file missing: {data_path}"))?;
-            let extension = std::path::Path::new(data_path)
-                .extension()
-                .and_then(|value| value.to_str());
-            crate::audio::decode_bytes(&bytes, extension)?
-        };
+        }
+        let decoded = decoded.ok_or_else(|| {
+            first_error.unwrap_or_else(|| format!("sound file missing: {data_path}"))
+        })?;
         let decoded = Arc::new(decoded);
         if decoded.samples.len() <= MAX_CACHED_SAMPLES {
             self.cache.push((data_path.to_string(), Arc::clone(&decoded)));
@@ -384,6 +455,44 @@ impl AudioMixer {
             }
         }
         Ok(decoded)
+    }
+
+    fn decode_candidate(
+        &mut self,
+        root: &std::path::Path,
+        data_path: &str,
+    ) -> Result<DecodedAudio, String> {
+        if crate::deployment_files::file_exists(root, data_path)? {
+            // file_exists matched case-insensitively; resolve the real path
+            // the same way instead of assuming the database casing is exact.
+            let path = resolve_case_insensitive(root, data_path)
+                .unwrap_or_else(|| root.join(data_path));
+            return crate::audio::decode_file(&path);
+        }
+        // Archive-only deployments keep BGM/SE inside `.wolf` files.
+        if self.archives.as_ref().is_none_or(|(cached_root, _)| cached_root != root) {
+            if self.archives_failed_root.as_deref() == Some(root) {
+                return Err(format!("sound file missing: {data_path}"));
+            }
+            match crate::wolfformat::archive::DeploymentArchives::open(root, None) {
+                Ok(opened) => {
+                    self.archives = Some((root.to_path_buf(), opened));
+                    self.archives_failed_root = None;
+                }
+                Err(_) => {
+                    self.archives_failed_root = Some(root.to_path_buf());
+                    return Err(format!("sound file missing: {data_path}"));
+                }
+            }
+        }
+        let (_, archives) = self.archives.as_ref().unwrap();
+        let bytes = archives
+            .read(data_path)
+            .map_err(|_| format!("sound file missing: {data_path}"))?;
+        let extension = std::path::Path::new(data_path)
+            .extension()
+            .and_then(|value| value.to_str());
+        crate::audio::decode_bytes(&bytes, extension)
     }
 
     /// Advances envelopes and refill once per game frame. A failing voice
@@ -405,6 +514,40 @@ impl AudioMixer {
             if alive { index += 1; } else { self.voices.remove(index); }
         }
     }
+}
+
+/// Paths to try for one sound request: the named file, then the same base
+/// name with each decodable extension. A named file whose extension has
+/// no decoder (`.wma`) is tried last instead of first, so a decodable
+/// sibling wins without a doomed decode attempt, while renamed content
+/// still gets its chance.
+pub fn audio_candidates(data_path: &str) -> Vec<String> {
+    let normalized = data_path.replace('\\', "/");
+    let (dir, file) = match normalized.rsplit_once('/') {
+        Some((dir, file)) => (format!("{dir}/"), file),
+        None => (String::new(), normalized.as_str()),
+    };
+    let (stem, extension) = match file.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
+        _ => (file, None),
+    };
+    let alternatives: Vec<String> = crate::audio::AUDIO_EXTENSIONS
+        .iter()
+        .filter(|candidate| {
+            !extension.is_some_and(|extension| extension.eq_ignore_ascii_case(candidate))
+        })
+        .map(|candidate| format!("{dir}{stem}.{candidate}"))
+        .collect();
+    let named_first = !extension.is_some_and(crate::audio::is_unsupported_audio_extension);
+    let mut candidates = Vec::with_capacity(alternatives.len() + 1);
+    if named_first {
+        candidates.push(normalized);
+        candidates.extend(alternatives);
+    } else {
+        candidates.extend(alternatives);
+        candidates.push(normalized);
+    }
+    candidates
 }
 
 /// Resolves a deployment-relative path case-insensitively, mirroring
@@ -494,7 +637,7 @@ mod tests {
     }
     #[test]
     fn short_loop_wraps_at_loop_point_without_growing_cursor() {
-        let mut playback = AudioPlayback::start(decoded(100, Some(40)), true, 1.0, 8000).unwrap();
+        let mut playback = AudioPlayback::start(decoded(100, Some(40)), true, 1.0, 8000, 0, 0, 0).unwrap();
         for _ in 0..20 {
             assert!(playback.tick().unwrap());
             assert!((40..=100).contains(&playback.cursor), "cursor {}", playback.cursor);
@@ -502,10 +645,26 @@ mod tests {
     }
     #[test]
     fn one_shot_finishes_after_draining() {
-        let mut playback = AudioPlayback::start(decoded(100, None), false, 1.0, 8000).unwrap();
+        let mut playback = AudioPlayback::start(decoded(100, None), false, 1.0, 8000, 0, 0, 0).unwrap();
         // The stub drains instantly, so the first tick sees an empty queue
         // with everything flushed.
         assert!(!playback.tick().unwrap());
+    }
+    #[test]
+    fn start_offset_loop_point_and_delay_apply() {
+        // 8000 Hz: start at 5 ms (frame 40), loop from 2 ms (frame 16)
+        // instead of the tagged frame 40.
+        let mut playback =
+            AudioPlayback::start(decoded(100, Some(40)), true, 1.0, 8000, 5, 2, 0).unwrap();
+        assert_eq!(playback.loop_start, 16);
+        assert!(playback.cursor >= 40);
+        // A delayed one-shot queues nothing until the delay elapses.
+        let mut delayed =
+            AudioPlayback::start(decoded(100, None), false, 1.0, 8000, 0, 0, 2).unwrap();
+        assert!(delayed.tick().unwrap());
+        assert!(!delayed.started);
+        assert!(delayed.tick().unwrap());
+        assert!(delayed.started);
     }
     #[test]
     fn queue_target_is_half_a_second() {
@@ -532,8 +691,9 @@ mod tests {
         wav.extend_from_slice(&[0; 8]);
         std::fs::write(root.join("Data/BGM/theme.wav"), &wav).unwrap();
         let request = crate::sound_command::SoundRequest {
-            channel: 0, resource_id: 1, data_path: "Data/BGM/theme.wav".into(),
+            process: 0, channel: 0, resource_id: 1, data_path: "Data/BGM/theme.wav".into(),
             volume_percent: 100, frequency_percent: 100, fade_frames: 0, looping: true,
+            start_ms: 0, loop_point_ms: 0, delay_frames: 0,
         };
         let mut mixer = AudioMixer::default();
         mixer.play(&root, &request).unwrap();
@@ -551,14 +711,112 @@ mod tests {
         assert_eq!(mixer.voices.len(), 1, "failed replacement keeps the old BGM");
         // Fade-out stop removes the voice after the fade.
         let stop = crate::sound_command::SoundRequest {
-            channel: 0, resource_id: 0xFFFF, data_path: String::new(),
+            process: 0, channel: 0, resource_id: 0xFFFF, data_path: String::new(),
             volume_percent: 100, frequency_percent: 100, fade_frames: 2, looping: false,
+            start_ms: 0, loop_point_ms: 0, delay_frames: 0,
         };
         mixer.play(&root, &stop).unwrap();
         mixer.tick();
         assert_eq!(mixer.voices.len(), 1);
         mixer.tick();
         assert_eq!(mixer.voices.len(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn preload_caches_without_a_voice_and_free_evicts() {
+        let root = std::env::temp_dir().join(format!("wolf-audio-preload-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Data/BGM")).unwrap();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&44u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&8u32.to_le_bytes());
+        wav.extend_from_slice(&[0; 8]);
+        std::fs::write(root.join("Data/BGM/theme.wav"), &wav).unwrap();
+        let request = |process: i32| crate::sound_command::SoundRequest {
+            process, channel: 0, resource_id: 1, data_path: "Data/BGM/theme.wav".into(),
+            volume_percent: 100, frequency_percent: 100, fade_frames: 0, looping: true,
+            start_ms: 0, loop_point_ms: 0, delay_frames: 0,
+        };
+        let mut mixer = AudioMixer::default();
+        mixer.play(&root, &request(1)).unwrap();
+        assert_eq!(mixer.voices.len(), 0, "preload must not start a voice");
+        assert_eq!(mixer.cache.len(), 1);
+        // Playback reuses the preloaded decode; free then evicts the cache
+        // entry without stopping the playing voice.
+        mixer.play(&root, &request(0)).unwrap();
+        assert_eq!(mixer.voices.len(), 1);
+        mixer.play(&root, &request(3)).unwrap();
+        assert_eq!(mixer.cache.len(), 0);
+        assert_eq!(mixer.voices.len(), 1, "free must not stop playback");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn audio_candidates_try_named_file_then_siblings() {
+        let candidates = audio_candidates("Data/BGM/theme.ogg");
+        assert_eq!(candidates[0], "Data/BGM/theme.ogg");
+        assert_eq!(candidates[1], "Data/BGM/theme.opus");
+        assert!(candidates.contains(&"Data/BGM/theme.mp3".to_string()));
+        assert_eq!(
+            candidates.iter().filter(|path| path.ends_with(".ogg")).count(),
+            1,
+        );
+        // WMA has no decoder: decodable siblings go first, the named file
+        // last in case its content was renamed.
+        let wma = audio_candidates("Data\\BGM\\theme.wma");
+        assert_eq!(wma[0], "Data/BGM/theme.ogg");
+        assert_eq!(wma.last().unwrap(), "Data/BGM/theme.wma");
+        // Dots in the stem and no extension at all both keep working.
+        assert_eq!(audio_candidates("Data/SE/hit.v2.wav")[1], "Data/SE/hit.v2.ogg");
+        assert_eq!(audio_candidates("Data/SE/hit")[0], "Data/SE/hit");
+        assert_eq!(audio_candidates("Data/SE/hit")[1], "Data/SE/hit.ogg");
+    }
+    #[test]
+    fn mixer_falls_back_to_sibling_format() {
+        let root = std::env::temp_dir().join(format!("wolf-audio-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Data/BGM")).unwrap();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&44u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&8u32.to_le_bytes());
+        wav.extend_from_slice(&[0; 8]);
+        std::fs::write(root.join("Data/BGM/theme.wav"), &wav).unwrap();
+        // A real WMA header: undecodable, but the .wav sibling plays.
+        let mut wma = vec![
+            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+            0xCE, 0x6C,
+        ];
+        wma.extend_from_slice(&[0; 64]);
+        std::fs::write(root.join("Data/BGM/theme.wma"), &wma).unwrap();
+        let request = |path: &str| crate::sound_command::SoundRequest {
+            process: 0, channel: 0, resource_id: 1, data_path: path.into(),
+            volume_percent: 100, frequency_percent: 100, fade_frames: 0, looping: true,
+            start_ms: 0, loop_point_ms: 0, delay_frames: 0,
+        };
+        let mut mixer = AudioMixer::default();
+        mixer.play(&root, &request("Data/BGM/theme.wma")).unwrap();
+        assert_eq!(mixer.voices.len(), 1);
+        // Missing named file with a decodable sibling also plays.
+        mixer.play(&root, &request("Data/BGM/theme.ogg")).unwrap();
+        assert_eq!(mixer.voices.len(), 1);
+        // Nothing decodable anywhere is still an error.
+        assert!(mixer.play(&root, &request("Data/BGM/absent.wma")).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

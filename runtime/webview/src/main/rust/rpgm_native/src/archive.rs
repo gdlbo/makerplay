@@ -160,7 +160,10 @@ fn extract_zip(
                                 .by_index(index as usize)
                                 .map_err(|_| error("Archive entry could not be read"))?,
                         };
-                        let name = entry.name().to_string();
+                        let name = entry
+                            .name()
+                            .map_err(|_| error("Archive entry name could not be decoded"))?
+                            .into_owned();
                         if entry.is_dir() {
                             let dir = safe_join(dest, &name)?;
                             fs::create_dir_all(&dir)

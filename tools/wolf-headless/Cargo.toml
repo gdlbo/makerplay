@@ -1,0 +1,15 @@
+[package]
+name = "wolf-headless"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Headless Wolf RPG runner for checking games on a host machine"
+
+# Standalone on purpose: no workspace, no Android toolchain, no SDL.
+# It links the same interpreter/compositor the app ships, built with the
+# `headless` feature so no SDL/GLES/JNI symbols are referenced.
+[dependencies]
+wolf_native = { path = "../../runtime/wolf/src/main/rust/wolf_native", features = ["headless"] }
+
+[profile.release]
+opt-level = 2

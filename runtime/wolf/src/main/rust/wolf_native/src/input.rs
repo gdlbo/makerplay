@@ -121,6 +121,9 @@ pub struct InputState {
     middle_down: bool,
     /// Keys currently held, as WOLF codes.
     held_keys: Vec<i32>,
+    /// Keys currently held, as keyboard codes (100 + DirectInput
+    /// scancode), for keyboard-form InputKey polls.
+    held_keyboard: Vec<i32>,
     /// One-shot key latch: survives the press being released so a script that
     /// polls only on some frames still sees it. Cleared by `consume_key`.
     latched_key: i32,
@@ -142,6 +145,7 @@ impl InputState {
             right_down: false,
             middle_down: false,
             held_keys: Vec::new(),
+            held_keyboard: Vec::new(),
             latched_key: 0,
             latch_ttl: 0,
             press_edges: 0,
@@ -210,7 +214,9 @@ impl InputState {
         }
     }
 
-    /// Presses a key by WOLF code.
+    /// Presses a key by WOLF code. The basic confirm/cancel/sub keys
+    /// also register their usual keyboard codes (Z/X/Shift), so a
+    /// keyboard-form poll for Z sees a scripted or touch confirm.
     pub fn key_down(&mut self, wolf_key: i32) {
         if wolf_key == 0 {
             return;
@@ -218,12 +224,53 @@ impl InputState {
         if !self.held_keys.contains(&wolf_key) {
             self.held_keys.push(wolf_key);
         }
+        if let Some(code) = keyboard_code_for_basic(wolf_key) {
+            self.keyboard_down(code);
+        }
         self.latch(wolf_key);
         self.press_edges += 1;
     }
 
+    /// Whether a WOLF key code is currently held (movement polling).
+    pub fn is_key_down(&self, wolf_key: i32) -> bool {
+        self.held_keys.contains(&wolf_key)
+    }
+
     pub fn key_up(&mut self, wolf_key: i32) {
         self.held_keys.retain(|k| *k != wolf_key);
+        if let Some(code) = keyboard_code_for_basic(wolf_key) {
+            self.keyboard_up(code);
+        }
+    }
+
+    /// Presses a key by keyboard code (100 + DirectInput scancode).
+    pub fn keyboard_down(&mut self, code: i32) {
+        if code > 0 && !self.held_keyboard.contains(&code) {
+            self.held_keyboard.push(code);
+        }
+    }
+
+    pub fn keyboard_up(&mut self, code: i32) {
+        self.held_keyboard.retain(|k| *k != code);
+    }
+
+    pub fn held_keyboard(&self) -> &[i32] {
+        &self.held_keyboard
+    }
+
+    /// Keyboard-form poll: the specific code while held, any held code
+    /// for an unrestricted poll, else 0.
+    pub fn poll_keyboard(&self, specific: Option<i32>) -> i32 {
+        match specific {
+            Some(code) => {
+                if self.held_keyboard.contains(&code) {
+                    code
+                } else {
+                    0
+                }
+            }
+            None => self.held_keyboard.first().copied().unwrap_or(0),
+        }
     }
 
     fn latch(&mut self, wolf_key: i32) {
@@ -275,6 +322,7 @@ impl InputState {
         self.right_down = false;
         self.middle_down = false;
         self.held_keys.clear();
+        self.held_keyboard.clear();
         self.latched_key = 0;
         self.latch_ttl = 0;
     }
@@ -293,6 +341,56 @@ pub fn mouse_code_for(left: bool, right: bool, middle: bool) -> Option<i32> {
     } else {
         None
     }
+}
+
+/// Keyboard code (100 + DirectInput scancode) a basic WOLF key stands
+/// for: confirm is Z, cancel is X, sub is left Shift, menu is Tab.
+pub fn keyboard_code_for_basic(wolf_key: i32) -> Option<i32> {
+    match wolf_key {
+        KEY_OK => Some(144),
+        KEY_CANCEL => Some(145),
+        KEY_SHIFT => Some(142),
+        KEY_MENU => Some(115),
+        KEY_UP => Some(300),
+        KEY_DOWN => Some(308),
+        KEY_LEFT => Some(303),
+        KEY_RIGHT => Some(305),
+        _ => None,
+    }
+}
+
+/// Maps an SDL scancode to a keyboard code (100 + DirectInput
+/// scancode), or 0 for keys with no mapping here.
+pub fn keyboard_code_for_scancode(scancode: i32) -> i32 {
+    // SDL_SCANCODE_A..Z are 4..29 in alphabetical order; DirectInput
+    // letter codes follow the keyboard rows.
+    const DIK_LETTERS: [i32; 26] = [
+        30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47,
+        17, 45, 21, 44,
+    ];
+    if (4..=29).contains(&scancode) {
+        return 100 + DIK_LETTERS[(scancode - 4) as usize];
+    }
+    let dik = match scancode {
+        40 => 28,   // Return
+        41 => 1,    // Escape
+        42 => 14,   // Backspace
+        43 => 15,   // Tab
+        44 => 57,   // Space
+        79 => 205,  // Right
+        80 => 203,  // Left
+        81 => 208,  // Down
+        82 => 200,  // Up
+        88 => 156,  // Keypad Enter
+        225 => 42,  // Left Shift
+        229 => 54,  // Right Shift
+        224 => 29,  // Left Ctrl
+        228 => 157, // Right Ctrl
+        226 => 56,  // Left Alt
+        230 => 184, // Right Alt
+        _ => return 0,
+    };
+    100 + dik
 }
 
 /// Maps an SDL scancode to a WOLF key code.

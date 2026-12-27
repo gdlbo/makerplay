@@ -53,7 +53,8 @@ impl DeploymentSummary {
 /// caller can report it rather than take the process down.
 pub fn probe_deployment(data_dir: &Path) -> DeploymentSummary {
     let mut summary = DeploymentSummary::default();
-    let basic = data_dir.join("BasicData");
+    let basic = crate::deployment_files::resolve_dir(data_dir, "BasicData")
+        .unwrap_or_else(|| data_dir.join("BasicData"));
 
     match gamedat::GameDat::parse(&read_or_record(&basic, "Game.dat", &mut summary)) {
         Ok(g) => {
@@ -100,7 +101,7 @@ pub fn probe_deployment(data_dir: &Path) -> DeploymentSummary {
         Err(e) => record(&mut summary, "CommonEvent.dat", e),
     }
 
-    if let Ok(entries) = std::fs::read_dir(data_dir.join("MapData")) {
+    if let Ok(entries) = std::fs::read_dir(crate::deployment_files::resolve_dir(data_dir, "MapData").unwrap_or_else(|| data_dir.join("MapData"))) {
         let mut paths: Vec<_> = entries
             .flatten()
             .map(|e| e.path())
@@ -140,7 +141,8 @@ pub fn probe_deployment(data_dir: &Path) -> DeploymentSummary {
 }
 
 fn read_or_record(basic: &Path, name: &str, summary: &mut DeploymentSummary) -> Vec<u8> {
-    let path = basic.join(name);
+    let path = crate::deployment_files::resolve_path(basic, name)
+        .unwrap_or_else(|| basic.join(name));
     match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) => {

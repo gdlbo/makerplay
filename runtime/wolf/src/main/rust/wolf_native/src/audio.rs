@@ -1,5 +1,9 @@
-//! Rust PCM decoding for WOLF BGM/SE: Ogg/Vorbis, WAV (PCM/ADPCM), MP3,
-//! FLAC, AAC/M4A and MIDI, loose or from `.wolf` archives.
+//! Rust PCM decoding for WOLF BGM/SE: Ogg/Vorbis, Ogg/Opus, WAV
+//! (PCM/ADPCM), MP3, FLAC, AAC/M4A, AIFF and MIDI, loose or from `.wolf`
+//! archives. An OGV file decodes to its Vorbis/Opus audio track only:
+//! there is no Theora decoder, so the picture is dropped and the sound
+//! plays. WMA has no pure-Rust decoder and fails with a named error; the
+//! mixer then looks for the same track in another format.
 //!
 //! Everything decodes to interleaved float PCM up front (bounded by
 //! [`MAX_SAMPLES`]); the mixer then only queues slices. Loop points come
@@ -7,9 +11,50 @@
 //! `smpl` chunk, or MIDI loop markers, when the file carries them.
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use symphonia::core::{audio::SampleBuffer, codecs::DecoderOptions, errors::Error,
-    formats::FormatOptions, io::MediaSourceStream, meta::Value, meta::MetadataOptions,
-    probe::Hint};
+use symphonia::core::{audio::SampleBuffer, codecs::DecoderOptions, codecs::CODEC_TYPE_OPUS,
+    codecs::CODEC_TYPE_WMA, errors::Error, formats::FormatOptions, io::MediaSourceStream,
+    meta::Value, meta::MetadataOptions, probe::Hint};
+
+/// Audio extensions the runtime can decode, best first. When the file a
+/// game names is missing or undecodable (a `.wma` track, say), the mixer
+/// tries the same base name with these extensions in this order.
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "ogg", "opus", "mp3", "wav", "flac", "m4a", "aac", "mid", "midi", "oga", "aiff", "aif", "ogv",
+];
+
+/// Extensions naming audio no decoder here (or on Android) can play.
+pub fn is_unsupported_audio_extension(extension: &str) -> bool {
+    matches!(extension.to_ascii_lowercase().as_str(), "wma" | "asf" | "wmv")
+}
+
+/// ASF header GUID, the container WMA audio ships in.
+const ASF_HEADER_GUID: [u8; 16] = [
+    0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C,
+];
+
+/// Named error for formats recognised by magic but not decodable, so the
+/// log says what the file is instead of a bare probe failure. `head` is
+/// the start of the file; Ogg codec headers sit in the first pages.
+pub fn unsupported_format_error(head: &[u8], extension: Option<&str>) -> Option<String> {
+    if head.starts_with(&ASF_HEADER_GUID)
+        || extension.is_some_and(is_unsupported_audio_extension)
+    {
+        return Some(
+            "WMA audio is not supported: no WMA decoder is bundled".into(),
+        );
+    }
+    if head.starts_with(b"OggS") {
+        let window = &head[..head.len().min(64 * 1024)];
+        let has = |needle: &[u8]| window.windows(needle.len()).any(|part| part == needle);
+        if has(b"\x80theora") && !has(b"\x01vorbis") && !has(b"OpusHead") {
+            return Some(
+                "OGV video has no Vorbis/Opus audio track and Theora video is not decoded"
+                    .into(),
+            );
+        }
+    }
+    None
+}
 
 /// Decoded-size ceiling: 32M float samples (128 MiB), about six minutes of
 /// stereo 44.1 kHz. Longer tracks fail to decode and the mixer skips them;
@@ -49,11 +94,14 @@ impl DecodedAudio {
 pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
     let extension = path.extension().and_then(|value| value.to_str());
     // Sniff MIDI by magic, not just extension: deployments rename files.
-    let mut header = [0u8; 16];
+    // The head also names undecodable formats (WMA, Theora-only OGV) when
+    // decoding fails, instead of a bare probe error.
+    let mut header = vec![0u8; 64 * 1024];
     let header_len = std::fs::File::open(path)
         .and_then(|mut file| file.read(&mut header))
         .map_err(|error| format!("audio {}: {error}", path.display()))?;
-    if crate::midi::is_midi(&header[..header_len]) {
+    header.truncate(header_len);
+    if crate::midi::is_midi(&header) {
         let data = std::fs::read(path).map_err(|error| format!("audio {}: {error}", path.display()))?;
         return decode_bytes(&data, extension)
             .map_err(|error| format!("audio {}: {error}", path.display()));
@@ -63,7 +111,10 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
     let mut hint = Hint::new();
     if let Some(extension) = extension { hint.with_extension(extension); }
     let mut audio = decode_stream(MediaSourceStream::new(Box::new(file), Default::default()), &hint)
-        .map_err(|error| format!("audio {}: {error}", path.display()))?;
+        .map_err(|error| {
+            let error = unsupported_format_error(&header, extension).unwrap_or(error);
+            format!("audio {}: {error}", path.display())
+        })?;
     apply_loop(&mut audio, wav_loop);
     Ok(audio)
 }
@@ -91,7 +142,8 @@ pub fn decode_bytes(data: &[u8], extension: Option<&str>) -> Result<DecodedAudio
     let mut audio = decode_stream(
         MediaSourceStream::new(Box::new(std::io::Cursor::new(data.to_vec())), Default::default()),
         &hint,
-    )?;
+    )
+    .map_err(|error| unsupported_format_error(data, extension).unwrap_or(error))?;
     apply_loop(&mut audio, wav_loop);
     Ok(audio)
 }
@@ -106,12 +158,46 @@ fn apply_loop(audio: &mut DecodedAudio, wav_loop: Option<(usize, usize)>) {
 }
 
 fn decode_stream(stream: MediaSourceStream, hint: &Hint) -> Result<DecodedAudio, String> {
+    // Gapless timestamps make the Ogg frame count span exactly the
+    // granule positions, which the Opus end trim relies on.
     let mut format = symphonia::default::get_probe().format(hint, stream,
-        &FormatOptions::default(), &MetadataOptions::default()).map_err(|error| error.to_string())?.format;
-    let track = format.default_track().ok_or("audio has no default track")?;
-    let id = track.id;
-    let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|error| error.to_string())?;
+        &FormatOptions { enable_gapless: true, ..FormatOptions::default() }, &MetadataOptions::default()).map_err(|error| error.to_string())?.format;
+    // First track a decoder exists for, not blindly the first track: an
+    // OGV's Theora stream is skipped by the Ogg demuxer, but containers
+    // that do list a video or unsupported track must still yield their
+    // audio track instead of failing on the default.
+    let mut chosen: Option<(u32, PacketDecoder)> = None;
+    let mut unsupported: Vec<String> = Vec::new();
+    for track in format.tracks() {
+        if track.codec_params.codec == CODEC_TYPE_OPUS {
+            match OpusTrackDecoder::new(&track.codec_params) {
+                Ok(decoder) => {
+                    chosen = Some((track.id, PacketDecoder::Opus(Box::new(decoder))));
+                    break;
+                }
+                Err(error) => unsupported.push(error),
+            }
+            continue;
+        }
+        match symphonia::default::get_codecs()
+            .make(&track.codec_params, &DecoderOptions::default())
+        {
+            Ok(decoder) => {
+                chosen = Some((track.id, PacketDecoder::Symphonia(decoder)));
+                break;
+            }
+            Err(_) => unsupported.push(codec_name(track.codec_params.codec)),
+        }
+    }
+    let (id, mut decoder) = chosen.ok_or_else(|| {
+        if unsupported.iter().any(|name| name == "WMA") {
+            "WMA audio is not supported: no WMA decoder is bundled".to_string()
+        } else if unsupported.is_empty() {
+            "audio has no decodable track".to_string()
+        } else {
+            format!("unsupported audio codec: {}", unsupported.join(", "))
+        }
+    })?;
     let mut loop_tags: Vec<(String, String)> = Vec::new();
     collect_loop_tags(&mut *format, &mut loop_tags);
     let mut output = DecodedAudio {
@@ -135,37 +221,32 @@ fn decode_stream(stream: MediaSourceStream, hint: &Hint) -> Result<DecodedAudio,
             Err(error) => return Err(error.to_string()),
         };
         if packet.track_id() != id { continue; }
-        let decoded = match decoder.decode(&packet) {
+        let (rate, channels, samples) = match decoder.decode(&packet) {
             Ok(decoded) => decoded,
-            Err(Error::DecodeError(_)) => {
+            // One corrupt packet must not silence the whole track.
+            Err(PacketError::Skip) => {
                 skipped += 1;
                 if skipped > MAX_SKIPPED_PACKETS { return Err("audio is mostly corrupt packets".into()); }
                 continue;
             }
-            Err(Error::ResetRequired) => {
-                decoder.reset();
-                continue;
-            }
-            Err(error) => return Err(error.to_string()),
+            Err(PacketError::Fatal(error)) => return Err(error),
         };
-        let rate = decoded.spec().rate;
-        let channels = decoded.spec().channels.count() as u32;
+        if samples.is_empty() { continue; }
         if rate == 0 || channels == 0 { return Err("invalid audio sample format".into()); }
         if output.sample_rate != 0 && (output.sample_rate != rate || output.channels != channels) {
             return Err("audio changes sample format midstream".into());
         }
         output.sample_rate = rate;
         output.channels = channels;
-        let mut samples = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
-        samples.copy_interleaved_ref(decoded);
         if output.samples.len().saturating_add(samples.len()) > MAX_SAMPLES {
             return Err("decoded audio exceeds 128 MiB limit".into());
         }
-        output.samples.extend(samples.samples().iter().map(|sample| {
+        output.samples.extend(samples.iter().map(|sample| {
             if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 }
         }));
     }
     collect_loop_tags(&mut *format, &mut loop_tags);
+    decoder.finish(&mut output);
     if output.samples.is_empty() { return Err("audio contains no decoded samples".into()); }
     if output.channels > 8 {
         // SDL streams take at most 8 channels; fold wider layouts to stereo.
@@ -176,6 +257,275 @@ fn decode_stream(stream: MediaSourceStream, hint: &Hint) -> Result<DecodedAudio,
     output.loop_start_frame = loop_start;
     output.loop_end_frame = loop_end;
     Ok(output)
+}
+
+enum PacketError {
+    /// Corrupt packet; skip it and keep decoding.
+    Skip,
+    Fatal(String),
+}
+
+/// One track's packet decoder: Symphonia's, or Opus (demuxed by Symphonia,
+/// decoded by ropus, a pure-Rust libopus port).
+enum PacketDecoder {
+    Symphonia(Box<dyn symphonia::core::codecs::Decoder>),
+    Opus(Box<OpusTrackDecoder>),
+}
+
+impl PacketDecoder {
+    /// Decodes one packet to (sample rate, channels, interleaved float PCM).
+    fn decode(
+        &mut self,
+        packet: &symphonia::core::formats::Packet,
+    ) -> Result<(u32, u32, Vec<f32>), PacketError> {
+        match self {
+            PacketDecoder::Opus(decoder) => decoder.decode(packet.buf()),
+            PacketDecoder::Symphonia(decoder) => {
+                let decoded = match decoder.decode(packet) {
+                    Ok(decoded) => decoded,
+                    Err(Error::DecodeError(_)) => return Err(PacketError::Skip),
+                    Err(Error::ResetRequired) => {
+                        decoder.reset();
+                        return Ok((0, 0, Vec::new()));
+                    }
+                    Err(error) => return Err(PacketError::Fatal(error.to_string())),
+                };
+                let rate = decoded.spec().rate;
+                let channels = decoded.spec().channels.count() as u32;
+                let mut samples =
+                    SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
+                samples.copy_interleaved_ref(decoded);
+                Ok((rate, channels, samples.samples().to_vec()))
+            }
+        }
+    }
+
+    fn finish(&mut self, output: &mut DecodedAudio) {
+        if let PacketDecoder::Opus(decoder) = self {
+            decoder.finish(output);
+        }
+    }
+}
+
+fn codec_name(codec: symphonia::core::codecs::CodecType) -> String {
+    if codec == CODEC_TYPE_WMA {
+        "WMA".into()
+    } else if codec == CODEC_TYPE_OPUS {
+        "Opus".into()
+    } else {
+        format!("codec {codec:?}")
+    }
+}
+
+/// Parsed `OpusHead` identification header (RFC 7845 section 5.1).
+#[derive(Debug, PartialEq)]
+struct OpusHead {
+    channels: u32,
+    pre_skip: u32,
+    /// Output gain in Q8 dB.
+    gain: i32,
+    mapping_family: u8,
+    streams: u8,
+    coupled_streams: u8,
+    mapping: Vec<u8>,
+}
+
+fn parse_opus_head(data: &[u8]) -> Result<OpusHead, String> {
+    if data.len() < 19 || &data[0..8] != b"OpusHead" {
+        return Err("Opus track has no OpusHead header".into());
+    }
+    let channels = u32::from(data[9]);
+    if channels == 0 || channels > 8 {
+        return Err(format!("Opus channel count {channels} is not supported"));
+    }
+    let pre_skip = u32::from(u16::from_le_bytes([data[10], data[11]]));
+    let gain = i32::from(i16::from_le_bytes([data[16], data[17]]));
+    let mapping_family = data[18];
+    let (streams, coupled_streams, mapping) = match mapping_family {
+        0 => {
+            if channels > 2 {
+                return Err("Opus mapping family 0 with more than 2 channels".into());
+            }
+            (1, u8::from(channels == 2), (0..channels as u8).collect())
+        }
+        1 | 255 => {
+            if data.len() < 21 + channels as usize {
+                return Err("OpusHead channel mapping is truncated".into());
+            }
+            (
+                data[19],
+                data[20],
+                data[21..21 + channels as usize].to_vec(),
+            )
+        }
+        other => return Err(format!("Opus channel mapping family {other} is not supported")),
+    };
+    Ok(OpusHead {
+        channels,
+        pre_skip,
+        gain,
+        mapping_family,
+        streams,
+        coupled_streams,
+        mapping,
+    })
+}
+
+enum OpusInner {
+    Single(ropus::Decoder),
+    Multi(ropus::OpusMSDecoder),
+}
+
+struct OpusTrackDecoder {
+    inner: OpusInner,
+    channels: u32,
+    /// Encoder delay frames still to drop from the head (RFC 7845 pre-skip).
+    pre_skip_remaining: usize,
+    /// Gain factor for the multistream path, whose decoder has no gain
+    /// control; the single-stream decoder applies the header gain itself.
+    gain_factor: f32,
+    /// Total frames the container promises, when it says; the final packet
+    /// is padded past the end and the excess is trimmed in `finish`.
+    expected_frames: Option<usize>,
+    scratch_f32: Vec<f32>,
+    scratch_i16: Vec<i16>,
+}
+
+impl OpusTrackDecoder {
+    fn new(params: &symphonia::core::codecs::CodecParameters) -> Result<Self, String> {
+        let extra = params
+            .extra_data
+            .as_deref()
+            .ok_or("Opus track has no OpusHead header")?;
+        let head = parse_opus_head(extra)?;
+        let channels = params
+            .channels
+            .map(|channels| channels.count() as u32)
+            .unwrap_or(head.channels);
+        if channels != head.channels {
+            return Err("Opus header and container channel counts differ".into());
+        }
+        let (inner, gain_factor) = if head.mapping_family == 0 {
+            let layout = if channels == 1 {
+                ropus::Channels::Mono
+            } else {
+                ropus::Channels::Stereo
+            };
+            let mut decoder = ropus::Decoder::new(48_000, layout)
+                .map_err(|error| format!("Opus decoder: {error:?}"))?;
+            decoder
+                .set_gain(head.gain)
+                .map_err(|error| format!("Opus decoder gain: {error:?}"))?;
+            (OpusInner::Single(decoder), 1.0)
+        } else {
+            let decoder = ropus::OpusMSDecoder::new(
+                48_000,
+                channels as i32,
+                i32::from(head.streams),
+                i32::from(head.coupled_streams),
+                &head.mapping,
+            )
+            .map_err(|code| format!("Opus multistream decoder: error {code}"))?;
+            // Header gain is Q8 dB: 10^(gain / 256 / 20).
+            (OpusInner::Multi(decoder), 10f32.powf(head.gain as f32 / 5120.0))
+        };
+        let pre_skip = head.pre_skip;
+        Ok(Self {
+            inner,
+            channels,
+            pre_skip_remaining: pre_skip as usize,
+            gain_factor,
+            // The container frame count spans the pre-skip and the final
+            // packet's padding; neither is playable audio.
+            expected_frames: params.n_frames.map(|frames| {
+                frames
+                    .saturating_sub(u64::from(pre_skip))
+                    .saturating_sub(u64::from(params.padding.unwrap_or(0))) as usize
+            }),
+            // 120 ms at 48 kHz is the longest Opus packet.
+            scratch_f32: vec![0.0; 5760 * channels as usize],
+            scratch_i16: vec![0; 5760 * channels as usize],
+        })
+    }
+
+    fn decode(&mut self, packet: &[u8]) -> Result<(u32, u32, Vec<f32>), PacketError> {
+        if packet.is_empty() {
+            return Ok((48_000, self.channels, Vec::new()));
+        }
+        let frames = match &mut self.inner {
+            OpusInner::Single(decoder) => decoder
+                .decode_float(packet, &mut self.scratch_f32, ropus::DecodeMode::Normal)
+                .map_err(|_| PacketError::Skip)?,
+            OpusInner::Multi(decoder) => {
+                let frames = decoder
+                    .decode(
+                        Some(packet),
+                        packet.len() as i32,
+                        &mut self.scratch_i16,
+                        5760,
+                        false,
+                    )
+                    .map_err(|_| PacketError::Skip)?;
+                if frames < 0 {
+                    return Err(PacketError::Skip);
+                }
+                let frames = frames as usize;
+                for (out, sample) in self
+                    .scratch_f32
+                    .iter_mut()
+                    .zip(self.scratch_i16.iter())
+                    .take(frames * self.channels as usize)
+                {
+                    *out = *sample as f32 / 32768.0 * self.gain_factor;
+                }
+                frames
+            }
+        };
+        let mut samples = self.scratch_f32[..frames * self.channels as usize].to_vec();
+        if self.pre_skip_remaining > 0 {
+            let drop_frames = self.pre_skip_remaining.min(frames);
+            samples.drain(..drop_frames * self.channels as usize);
+            self.pre_skip_remaining -= drop_frames;
+        }
+        Ok((48_000, self.channels, samples))
+    }
+
+    fn finish(&mut self, output: &mut DecodedAudio) {
+        if let Some(expected) = self.expected_frames {
+            let channels = output.channels as usize;
+            if channels > 0 && output.frames() > expected {
+                output.samples.truncate(expected * channels);
+            }
+        }
+    }
+}
+
+/// 16-bit PCM WAV bytes for decoded audio, for handing Rust-decoded tracks
+/// (an OGV's audio track, AIFF) to the Kotlin `MediaPlayer` path.
+pub fn encode_wav16(audio: &DecodedAudio) -> Option<Vec<u8>> {
+    if audio.sample_rate == 0 || audio.channels == 0 || audio.channels > 8 {
+        return None;
+    }
+    let data_bytes = u32::try_from(audio.samples.len().checked_mul(2)?).ok()?;
+    let channels = audio.channels;
+    let mut wav = Vec::with_capacity(44 + audio.samples.len() * 2);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&(channels as u16).to_le_bytes());
+    wav.extend_from_slice(&audio.sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(audio.sample_rate * channels * 2).to_le_bytes());
+    wav.extend_from_slice(&((channels * 2) as u16).to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for sample in &audio.samples {
+        let pcm = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+    Some(wav)
 }
 
 fn collect_loop_tags(
@@ -405,6 +755,156 @@ mod tests {
     fn invalid_audio_is_an_error() {
         assert!(decode_bytes(&[0; 64], None).is_err());
         assert!(decode_bytes(&[], Some("ogg")).is_err());
+    }
+
+    fn ogg_page(serial: u32, sequence: u32, header_type: u8, granule: i64, packets: &[&[u8]]) -> Vec<u8> {
+        let mut segments: Vec<u8> = Vec::new();
+        for packet in packets {
+            let mut remaining = packet.len();
+            while remaining >= 255 {
+                segments.push(255);
+                remaining -= 255;
+            }
+            segments.push(remaining as u8);
+        }
+        let mut page = b"OggS".to_vec();
+        page.push(0);
+        page.push(header_type);
+        page.extend_from_slice(&granule.to_le_bytes());
+        page.extend_from_slice(&serial.to_le_bytes());
+        page.extend_from_slice(&sequence.to_le_bytes());
+        page.extend_from_slice(&0u32.to_le_bytes());
+        page.push(segments.len() as u8);
+        page.extend_from_slice(&segments);
+        for packet in packets {
+            page.extend_from_slice(packet);
+        }
+        // Ogg CRC-32: polynomial 0x04c11db7, no reflection or final xor.
+        let mut crc = 0u32;
+        for byte in &page {
+            crc ^= u32::from(*byte) << 24;
+            for _ in 0..8 {
+                crc = if crc & 0x8000_0000 != 0 {
+                    (crc << 1) ^ 0x04c1_1db7
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        page
+    }
+
+    /// Ogg Opus file built with the same codec that decodes it: 25 packets
+    /// of 20 ms stereo sine, pre-skip 312, loop tags in OpusTags.
+    fn opus_bytes() -> Vec<u8> {
+        let mut encoder = ropus::Encoder::builder(
+            48_000,
+            ropus::Channels::Stereo,
+            ropus::Application::Audio,
+        )
+        .build()
+        .unwrap();
+        let mut head = b"OpusHead".to_vec();
+        head.push(1);
+        head.push(2);
+        head.extend_from_slice(&312u16.to_le_bytes());
+        head.extend_from_slice(&48_000u32.to_le_bytes());
+        head.extend_from_slice(&0i16.to_le_bytes());
+        head.push(0);
+        let mut tags = b"OpusTags".to_vec();
+        tags.extend_from_slice(&0u32.to_le_bytes());
+        tags.extend_from_slice(&2u32.to_le_bytes());
+        for tag in ["LOOPSTART=4800", "LOOPLENGTH=9600"] {
+            tags.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+            tags.extend_from_slice(tag.as_bytes());
+        }
+        let mut bytes = ogg_page(7, 0, 0x02, 0, &[&head]);
+        bytes.extend(ogg_page(7, 1, 0, 0, &[&tags]));
+        let mut granule = 312i64;
+        for packet_index in 0..25 {
+            let mut pcm = vec![0i16; 960 * 2];
+            for frame in 0..960 {
+                let t = (packet_index * 960 + frame) as f32 / 48_000.0;
+                let sample = (t * 440.0 * std::f32::consts::TAU).sin() * 16_000.0;
+                pcm[frame * 2] = sample as i16;
+                pcm[frame * 2 + 1] = sample as i16;
+            }
+            let mut packet = vec![0u8; 4000];
+            let len = encoder.encode(&pcm, &mut packet).unwrap();
+            packet.truncate(len);
+            granule += 960;
+            let header_type = if packet_index == 24 { 0x04 } else { 0 };
+            bytes.extend(ogg_page(7, 2 + packet_index as u32, header_type, granule, &[&packet]));
+        }
+        bytes
+    }
+
+    #[test]
+    fn decodes_ogg_opus_with_preskip_and_loop_tags() {
+        let bytes = opus_bytes();
+        let audio = decode_bytes(&bytes, Some("opus")).unwrap();
+        assert_eq!((audio.sample_rate, audio.channels), (48_000, 2));
+        // 25 * 960 frames minus the 312 pre-skip frames.
+        assert_eq!(audio.frames(), 25 * 960 - 312);
+        assert!(audio.samples.iter().any(|sample| sample.abs() > 0.1));
+        assert_eq!(audio.loop_range(), (4800, 4800 + 9600));
+        // Renamed to .ogg, as deployments do, it still decodes by content.
+        let renamed = decode_bytes(&bytes, Some("ogg")).unwrap();
+        assert_eq!(renamed.frames(), audio.frames());
+    }
+
+    #[test]
+    fn opus_head_parses_mapping_families() {
+        let mut head = b"OpusHead".to_vec();
+        head.extend_from_slice(&[1, 6]);
+        head.extend_from_slice(&312u16.to_le_bytes());
+        head.extend_from_slice(&48_000u32.to_le_bytes());
+        head.extend_from_slice(&(-256i16).to_le_bytes());
+        head.extend_from_slice(&[1, 4, 2, 0, 4, 1, 2, 3, 5]);
+        let parsed = parse_opus_head(&head).unwrap();
+        assert_eq!(parsed.channels, 6);
+        assert_eq!(parsed.pre_skip, 312);
+        assert_eq!(parsed.gain, -256);
+        assert_eq!((parsed.streams, parsed.coupled_streams), (4, 2));
+        assert_eq!(parsed.mapping, vec![0, 4, 1, 2, 3, 5]);
+        assert!(parse_opus_head(b"OpusHead").is_err());
+        assert!(parse_opus_head(&[0; 32]).is_err());
+    }
+
+    #[test]
+    fn wma_and_theora_only_files_fail_with_named_errors() {
+        let mut wma = ASF_HEADER_GUID.to_vec();
+        wma.extend_from_slice(&[0; 64]);
+        let error = decode_bytes(&wma, Some("wma")).unwrap_err();
+        assert!(error.contains("WMA"), "{error}");
+        // Theora identification packet alone in an Ogg page.
+        let mut theora = vec![0x80];
+        theora.extend_from_slice(b"theora");
+        theora.extend_from_slice(&[0; 42]);
+        let ogv = ogg_page(9, 0, 0x02, 0, &[&theora]);
+        let error = decode_bytes(&ogv, Some("ogv")).unwrap_err();
+        assert!(error.contains("Theora"), "{error}");
+        // A renamed decodable file is not rejected by its extension alone:
+        // the named error only replaces a real decode failure.
+        let wav = wav_bytes(&[], &[0, 0, 1000, -1000]);
+        assert!(decode_bytes(&wav, Some("wma")).is_ok());
+    }
+
+    #[test]
+    fn encoded_wav16_decodes_back() {
+        let audio = DecodedAudio {
+            sample_rate: 44_100,
+            channels: 2,
+            samples: vec![0.0, 0.5, -0.5, 1.0],
+            loop_start_frame: None,
+            loop_end_frame: None,
+        };
+        let wav = encode_wav16(&audio).unwrap();
+        let back = decode_bytes(&wav, Some("wav")).unwrap();
+        assert_eq!((back.sample_rate, back.channels), (44_100, 2));
+        assert_eq!(back.frames(), 2);
+        assert!((back.samples[1] - 0.5).abs() < 0.001);
     }
 }
 

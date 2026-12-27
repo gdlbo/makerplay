@@ -14,14 +14,27 @@ impl WolfContainer {
     pub const VERSION_V3: u8 = 0x55;
 
     /// Database-family footer bytes.
+    /// Editor 2.10 (e.g. Misao) closes databases with 0xC1.
+    pub const FOOTER_V210: u8 = 0xC1;
     pub const FOOTER_V2: u8 = 0xC2;
     pub const FOOTER_V30: u8 = 0xC3;
     pub const FOOTER_V33: u8 = 0xC4;
     /// TileSetData closes with its own constant.
     pub const FOOTER_TILESET: u8 = 0xCF;
 
+    /// Some Pro deployments prepend this notice to the script databases;
+    /// the real `.dat` follows it after a NUL byte.
+    const NOTICE_PREFIX: &[u8] =
+        b"Extracting data from encrypted files violates the guidelines.\0";
+
+    /// Drops the Pro notice prefix when present.
+    pub fn strip_notice_prefix(data: &[u8]) -> &[u8] {
+        data.strip_prefix(Self::NOTICE_PREFIX).unwrap_or(data)
+    }
+
     /// True when `data` starts with the WOLF core magic.
     pub fn is_wolf_dat(data: &[u8]) -> bool {
+        let data = Self::strip_notice_prefix(data);
         data.len() >= Self::CORE_MAGIC.len() && data[..6] == Self::CORE_MAGIC
     }
 
@@ -88,6 +101,17 @@ mod tests {
     }
 
     #[test]
+    fn strips_the_pro_notice_prefix() {
+        let mut data = WolfContainer::NOTICE_PREFIX.to_vec();
+        data.extend_from_slice(&header(true, 0xC4));
+        assert!(WolfContainer::is_wolf_dat(&data));
+        assert_eq!(
+            WolfContainer::strip_notice_prefix(&data),
+            header(true, 0xC4).as_slice()
+        );
+    }
+
+    #[test]
     fn reads_v3_and_v2_headers() {
         for (v3, revision) in [(true, 0xC4u8), (false, 0xC2)] {
             let data = header(v3, revision);
@@ -108,13 +132,16 @@ mod tests {
     #[test]
     fn validates_footers() {
         let accepted = [
+            WolfContainer::FOOTER_V210,
             WolfContainer::FOOTER_V2,
             WolfContainer::FOOTER_V30,
             WolfContainer::FOOTER_V33,
         ];
-        let ok = [WolfContainer::FOOTER_V33];
-        let mut r = BoundedReader::new(&ok);
-        assert!(WolfContainer::read_footer(&mut r, &accepted).is_ok());
+        for footer in accepted {
+            let ok = [footer];
+            let mut r = BoundedReader::new(&ok);
+            assert!(WolfContainer::read_footer(&mut r, &accepted).is_ok());
+        }
 
         let bad = [0x00u8];
         let mut r = BoundedReader::new(&bad);

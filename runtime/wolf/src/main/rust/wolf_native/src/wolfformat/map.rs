@@ -192,10 +192,20 @@ fn parse_body(data: &[u8], title_len_offset: usize, revision: u8) -> Result<MapF
     let tileset_id = r.i32()?;
     let width = r.count("map width")? as i32;
     let height = r.count("map height")? as i32;
-    if width <= 0 || height <= 0 || width as i64 * height as i64 > 8_000_000 {
+    // Editor 2.10 ships a placeholder map (Map000) that is 0x0 with no
+    // events and no layer words: title, tileset, three zero counts, footer.
+    let placeholder = width == 0 && height == 0;
+    if (!placeholder && (width <= 0 || height <= 0))
+        || width as i64 * height as i64 > 8_000_000
+    {
         return Err(FormatError(format!("implausible map size {width}x{height}")));
     }
     let event_count = r.count("map event")?;
+    if placeholder && event_count != 0 {
+        return Err(FormatError(
+            "placeholder map must not declare events".into(),
+        ));
+    }
 
     // From revision 0x67 the file stores an unknown word and the real layer
     // count; earlier revisions are always three planes.
@@ -207,14 +217,17 @@ fn parse_body(data: &[u8], title_len_offset: usize, revision: u8) -> Result<MapF
     };
 
     let total_pixels = width as usize * height as usize;
-    let first_pixel = r.u32()?;
-    let layers: Vec<Vec<i32>> = if first_pixel == EMPTY_LAYERS {
+    // A placeholder stores no layer words at all, not even the marker.
+    let first_pixel = if placeholder { None } else { Some(r.u32()?) };
+    let layers: Vec<Vec<i32>> = if placeholder {
+        vec![Vec::new(); layer_count]
+    } else if first_pixel == Some(EMPTY_LAYERS) {
         // An empty map stores only the marker word.
         vec![vec![0i32; total_pixels]; layer_count]
     } else {
         let total = total_pixels * layer_count;
         let mut all = Vec::with_capacity(total);
-        all.push(first_pixel as i32);
+        all.push(first_pixel.unwrap_or_default() as i32);
         for _ in 1..total {
             all.push(r.i32()?);
         }
@@ -240,6 +253,13 @@ fn parse_body(data: &[u8], title_len_offset: usize, revision: u8) -> Result<MapF
         events.push(read_event(&mut r, v3, revision)?);
     }
     r.u8()?; // footer byte varies by editor revision
+    if placeholder && r.remaining() != 0 {
+        // The footer must be the last byte; otherwise this candidate offset
+        // merely landed in a run of zeros inside a real map.
+        return Err(FormatError(
+            "placeholder map has trailing bytes after the footer".into(),
+        ));
+    }
 
     Ok(MapFile {
         v3,
@@ -498,8 +518,28 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_zero_sized_map() {
-        assert!(MapFile::parse(&tiny_map(0, 0, 0)).is_err());
+    fn parses_a_placeholder_zero_sized_map() {
+        // 0x0, no events, no layer words, footer is the last byte.
+        let map = MapFile::parse(&tiny_map(0, 0, 0)).unwrap();
+        assert_eq!(map.width, 0);
+        assert_eq!(map.height, 0);
+        assert_eq!(map.layers.len(), 3);
+        assert!(map.layers.iter().all(|layer| layer.is_empty()));
+        assert!(map.events.is_empty());
+    }
+
+    #[test]
+    fn rejects_a_half_zero_map_size() {
+        assert!(MapFile::parse(&tiny_map(0, 3, 0)).is_err());
+        assert!(MapFile::parse(&tiny_map(3, 0, 0)).is_err());
+    }
+
+    #[test]
+    fn rejects_a_placeholder_map_with_events_or_trailing_bytes() {
+        assert!(MapFile::parse(&tiny_map(0, 0, 1)).is_err());
+        let mut trailing = tiny_map(0, 0, 0);
+        trailing.push(0);
+        assert!(MapFile::parse(&trailing).is_err());
     }
 
     #[test]

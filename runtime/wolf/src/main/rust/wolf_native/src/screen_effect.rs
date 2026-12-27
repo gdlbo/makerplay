@@ -2,11 +2,19 @@
 //!
 //! Transition setup layout is from GamePro.exe sub_A1F130: mask in
 //! params[0], duration in params[2] when present, otherwise the low half
-//! of params[1], whose 0x10000 bit is a flag. 161 captures the frame on
-//! screen, 162 crossfades from that capture to the live frame over the
-//! selected duration. Mask graphics are not loaded, so every mask
-//! degrades to the same crossfade; mask -2 reuses the previous mask and
-//! executing without a capture fades in from black.
+//! of params[1], whose 0x10000 bit is a flag (the editor's wait option,
+//! not a direction or inversion switch). 161 captures the frame on
+//! screen, 162 blends from that capture to the live frame over the
+//! selected duration. A non-negative mask id names an entry of system
+//! database type 11 (transition types); the host resolves that entry to
+//! its registered image and hands it over as a [`MaskSource`]. Pixels
+//! reveal in order of mask luminance, dark first, with a soft edge.
+//! When the entry or its file is missing the entry name picks a
+//! procedural pattern (horizontal fade, stripes, checker, radial and
+//! the like), and an unnamed entry falls back to a pattern by id, so a
+//! game without mask graphics still wipes instead of crossfading. Mask
+//! -1 is a plain crossfade, mask -2 reuses the previous mask and
+//! executing without a capture blends in from black.
 //!
 //! 151 sets the screen colour tone: per-channel percent values, 100
 //! neutral, 0..200 documented, reached over a frame count (0 snaps); a
@@ -51,6 +59,200 @@ impl TransitionConfig {
         })
     }
 }
+
+/// System database type holding the transition entries.
+pub const TRANSITION_TYPE_INDEX: usize = 11;
+/// Width of the soft reveal edge, in luminance steps.
+const MASK_SOFT_EDGE: i32 = 32;
+
+/// What the host resolved for one mask id: the registered image when it
+/// could be loaded, plus the entry name either way.
+#[derive(Debug, Clone, Default)]
+pub struct MaskSource {
+    pub image: Option<Image>,
+    pub entry_name: String,
+}
+
+/// Procedural reveal shapes, used when no mask image is available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskPattern {
+    HorizontalWipe,
+    VerticalWipe,
+    VerticalStripes,
+    HorizontalStripes,
+    Checker,
+    Radial,
+    Diagonal,
+    Diamond,
+}
+
+impl MaskPattern {
+    /// Pattern for a system database entry name, or `None` when the name
+    /// says fade/instant or nothing recognisable.
+    pub fn from_entry_name(name: &str) -> Option<Self> {
+        let lower = name.to_lowercase();
+        let stripes = lower.contains('じ') && lower.contains('ま')
+            || lower.contains('縞')
+            || lower.contains("stripe")
+            || lower.contains("blind");
+        let horizontal = lower.contains('横') || lower.contains("horizontal");
+        let vertical = lower.contains('縦') || lower.contains("vertical");
+        if stripes {
+            return Some(if horizontal {
+                Self::HorizontalStripes
+            } else {
+                Self::VerticalStripes
+            });
+        }
+        if lower.contains("チェック") || lower.contains('市') && lower.contains('松')
+            || lower.contains("checker") || lower.contains("check")
+        {
+            return Some(Self::Checker);
+        }
+        if lower.contains('円') || lower.contains('丸') || lower.contains("radial")
+            || lower.contains("circle") || lower.contains("iris")
+        {
+            return Some(Self::Radial);
+        }
+        if lower.contains("斜め") || lower.contains("diagonal") {
+            return Some(Self::Diagonal);
+        }
+        if lower.contains("ひし") || lower.contains('菱') || lower.contains("diamond") {
+            return Some(Self::Diamond);
+        }
+        if horizontal {
+            return Some(Self::HorizontalWipe);
+        }
+        if vertical {
+            return Some(Self::VerticalWipe);
+        }
+        None
+    }
+
+    /// Deterministic fallback for an entry with no usable name or image.
+    /// Id 0 is the standard horizontal fade, so the cycle starts there.
+    pub fn for_mask_id(mask_id: i32) -> Self {
+        const CYCLE: [MaskPattern; 8] = [
+            MaskPattern::HorizontalWipe,
+            MaskPattern::VerticalStripes,
+            MaskPattern::Checker,
+            MaskPattern::Radial,
+            MaskPattern::Diagonal,
+            MaskPattern::VerticalWipe,
+            MaskPattern::HorizontalStripes,
+            MaskPattern::Diamond,
+        ];
+        CYCLE[mask_id.rem_euclid(CYCLE.len() as i32) as usize]
+    }
+
+    /// Reveal threshold 0..255 at a pixel: low reveals first.
+    pub fn threshold(self, x: usize, y: usize, width: usize, height: usize) -> i32 {
+        let fx = if width > 1 { x as f32 / (width - 1) as f32 } else { 0.0 };
+        let fy = if height > 1 { y as f32 / (height - 1) as f32 } else { 0.0 };
+        let value = match self {
+            Self::HorizontalWipe => fx,
+            Self::VerticalWipe => fy,
+            Self::VerticalStripes => stripes(fx, width),
+            Self::HorizontalStripes => stripes(fy, height),
+            Self::Checker => {
+                let cell = (width / 16).max(8);
+                let cx = x / cell;
+                let cy = y / cell;
+                let within = ((x % cell) + (y % cell)) as f32 / (2 * cell) as f32;
+                ((cx + cy) % 2) as f32 * 0.5 + within * 0.5
+            }
+            Self::Radial => {
+                let dx = fx - 0.5;
+                let dy = fy - 0.5;
+                (dx * dx + dy * dy).sqrt() / std::f32::consts::FRAC_1_SQRT_2
+            }
+            Self::Diagonal => (fx + fy) / 2.0,
+            Self::Diamond => (fx - 0.5).abs() + (fy - 0.5).abs(),
+        };
+        (value.clamp(0.0, 1.0) * 255.0) as i32
+    }
+}
+
+fn stripes(fraction: f32, extent: usize) -> f32 {
+    let count = 12.0;
+    let scaled = fraction * count;
+    let stripe = scaled.floor();
+    let within = scaled - stripe;
+    let stagger = if extent > 1 { stripe / (count - 1.0) } else { 0.0 };
+    within * 0.85 + stagger * 0.15
+}
+
+/// The resolved reveal shape for the selected transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TransitionMask {
+    Fade,
+    Pattern(MaskPattern),
+    /// Per-pixel luminance plane, sampled nearest-neighbour to the frame.
+    Image { luminance: Vec<u8>, width: usize, height: usize },
+}
+
+impl TransitionMask {
+    fn resolve(mask_id: i32, source: Option<MaskSource>) -> Self {
+        if mask_id < 0 {
+            return Self::Fade;
+        }
+        if let Some(source) = source {
+            if let Some(image) = source.image.filter(|i| i.width > 0 && i.height > 0) {
+                let luminance = image
+                    .rgba
+                    .chunks_exact(4)
+                    .map(|pixel| {
+                        let lum = (i32::from(pixel[0]) * 299
+                            + i32::from(pixel[1]) * 587
+                            + i32::from(pixel[2]) * 114)
+                            / 1000;
+                        (lum * i32::from(pixel[3]) / 255) as u8
+                    })
+                    .collect();
+                return Self::Image {
+                    luminance,
+                    width: image.width as usize,
+                    height: image.height as usize,
+                };
+            }
+            if let Some(pattern) = MaskPattern::from_entry_name(&source.entry_name) {
+                return Self::Pattern(pattern);
+            }
+            if is_fade_name(&source.entry_name) {
+                return Self::Fade;
+            }
+        }
+        Self::Pattern(MaskPattern::for_mask_id(mask_id))
+    }
+
+    fn threshold(&self, x: usize, y: usize, width: usize, height: usize) -> Option<i32> {
+        match self {
+            Self::Fade => None,
+            Self::Pattern(pattern) => Some(pattern.threshold(x, y, width, height)),
+            Self::Image { luminance, width: mw, height: mh } => {
+                let sx = x * mw / width.max(1);
+                let sy = y * mh / height.max(1);
+                Some(i32::from(luminance.get(sy * mw + sx).copied().unwrap_or(0)))
+            }
+        }
+    }
+}
+
+fn is_fade_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("フェード") || lower.contains("fade")
+        || lower.contains("瞬間") || lower.contains("instant")
+}
+
+/// Live-frame weight 0..255 for one pixel. `progress` is 0..255 over the
+/// transition; a threshold of 0 reveals first and 255 last, with the
+/// soft edge centred so both endpoints are exact.
+pub fn mask_weight(progress: i32, threshold: i32) -> i32 {
+    let progress = progress.clamp(0, 255);
+    let threshold = threshold.clamp(0, 255);
+    ((progress * 255 - threshold * (255 - MASK_SOFT_EDGE)) / MASK_SOFT_EDGE).clamp(0, 255)
+}
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tone {
@@ -126,6 +328,7 @@ pub struct ScreenEffects {
     flash_frames_left: i32,
     flash_revert_to: Tone,
     snapshot: Option<Image>,
+    mask: Option<TransitionMask>,
     prepared: bool,
     transition_frames_left: i32,
     transition_frames_total: i32,
@@ -146,9 +349,33 @@ impl ScreenEffects {
         self.tone != Tone::NEUTRAL || self.transition_frames_left > 0
     }
 
+    /// Restores a saved tone and drops any in-flight transition.
+    pub fn restore_tone(&mut self, tone: Tone) {
+        self.tone = tone;
+        self.tone_from = tone;
+        self.tone_to = tone;
+        self.tone_frames_left = 0;
+        self.tone_frames_total = 0;
+        self.flash_frames_left = 0;
+        self.snapshot = None;
+        self.mask = None;
+        self.prepared = false;
+        self.transition_frames_left = 0;
+        self.transition_frames_total = 0;
+        self.version += 1;
+    }
+
     /// Applies one 151/160/161/162 command. `capture` is the frame
-    /// currently on screen, used only by 161. False for other opcodes.
-    pub fn apply(&mut self, command_type: i32, params: &[i32], capture: Option<&Image>) -> bool {
+    /// currently on screen, used only by 161; `mask` is the host's
+    /// resolution of the 160 mask id, used only by 160. False for other
+    /// opcodes.
+    pub fn apply(
+        &mut self,
+        command_type: i32,
+        params: &[i32],
+        capture: Option<&Image>,
+        mask: Option<MaskSource>,
+    ) -> bool {
         match command_type {
             151 => {
                 if let Some(request) = decode_tone(params) {
@@ -160,6 +387,12 @@ impl ScreenEffects {
                     if config.mask_id == MASK_REUSE {
                         config.mask_id =
                             self.transition_config.map_or(MASK_FADE, |previous| previous.mask_id);
+                        // Reuse keeps the already resolved mask shape.
+                        if self.mask.is_none() {
+                            self.mask = Some(TransitionMask::resolve(config.mask_id, mask));
+                        }
+                    } else {
+                        self.mask = Some(TransitionMask::resolve(config.mask_id, mask));
                     }
                     self.transition_config = Some(config);
                 }
@@ -259,7 +492,7 @@ impl ScreenEffects {
         changed
     }
 
-    /// Applies the current tone, then the transition crossfade, in place.
+    /// Applies the current tone, then the transition blend, in place.
     /// Alpha is left alone; a differently sized snapshot is sampled
     /// nearest-neighbour and no snapshot means fade from black.
     pub fn apply_to_frame(&self, image: &mut Image) {
@@ -281,13 +514,24 @@ impl ScreenEffects {
             }
         }
         if self.transition_frames_left > 0 && self.transition_frames_total > 0 {
-            let live = (self.transition_frames_total - self.transition_frames_left) * 255
+            let progress = (self.transition_frames_total - self.transition_frames_left) * 255
                 / self.transition_frames_total;
-            if live < 255 {
-                let held = 255 - live;
+            if progress < 255 {
                 let from = self.snapshot.as_ref().filter(|s| s.width > 0 && s.height > 0);
                 for y in 0..height {
                     for x in 0..width {
+                        let live = match self
+                            .mask
+                            .as_ref()
+                            .and_then(|mask| mask.threshold(x, y, width, height))
+                        {
+                            Some(threshold) => mask_weight(progress, threshold),
+                            None => progress,
+                        };
+                        if live >= 255 {
+                            continue;
+                        }
+                        let held = 255 - live;
                         let i = (y * width + x) * 4;
                         for channel in 0..3 {
                             let held_value = from.map_or(0, |snapshot| {
@@ -343,12 +587,12 @@ mod tests {
     #[test]
     fn tone_snaps_tweens_and_flash_restores() {
         let mut effects = ScreenEffects::default();
-        assert!(effects.apply(151, &[0, 0, 0, 0], None));
+        assert!(effects.apply(151, &[0, 0, 0, 0], None, None));
         let mut dark = frame(200, 100, 50);
         effects.apply_to_frame(&mut dark);
         assert_eq!(rgb(&dark), [0, 0, 0]);
 
-        effects.apply(151, &[100, 100, 100, 10], None);
+        effects.apply(151, &[100, 100, 100, 10], None, None);
         for _ in 0..5 {
             effects.tick();
         }
@@ -362,7 +606,7 @@ mod tests {
         assert!(!effects.is_animating());
         assert!(!effects.is_active());
 
-        effects.apply(151, &[200, 200, 200, 3, 1], None);
+        effects.apply(151, &[200, 200, 200, 3, 1], None, None);
         let mut white = frame(10, 10, 10);
         effects.apply_to_frame(&mut white);
         assert_eq!(rgb(&white), [255, 255, 255]);
@@ -393,13 +637,14 @@ mod tests {
     #[test]
     fn transition_crossfades_from_capture_and_mask_reuse_keeps_mask() {
         let mut effects = ScreenEffects::default();
-        effects.apply(160, &[3, 0, 4], None);
-        effects.apply(160, &[-2, 4], None);
+        effects.apply(160, &[3, 0, 4], None, None);
+        effects.apply(160, &[-2, 4], None, None);
         assert_eq!(effects.transition_config.unwrap().mask_id, 3);
+        effects.apply(160, &[-1, 4], None, None);
 
         let captured = frame(0, 0, 0);
-        effects.apply(161, &[], Some(&captured));
-        effects.apply(162, &[], None);
+        effects.apply(161, &[], Some(&captured), None);
+        effects.apply(162, &[], None, None);
         let mut first = frame(200, 100, 0);
         effects.apply_to_frame(&mut first);
         assert_eq!(rgb(&first), [0, 0, 0]);
@@ -421,21 +666,134 @@ mod tests {
     #[test]
     fn execute_without_capture_fades_from_black_and_instant_is_instant() {
         let mut effects = ScreenEffects::default();
-        effects.apply(160, &[-1, 2], None);
-        effects.apply(162, &[], None);
+        effects.apply(160, &[-1, 2], None, None);
+        effects.apply(162, &[], None, None);
         effects.tick();
         let mut mid = frame(255, 255, 255);
         effects.apply_to_frame(&mut mid);
         assert_eq!(rgb(&mid), [127, 127, 127]);
 
         let mut instant = ScreenEffects::default();
-        instant.apply(160, &[-1, 0], None);
-        instant.apply(161, &[], Some(&frame(0, 0, 0)));
-        instant.apply(162, &[], None);
+        instant.apply(160, &[-1, 0], None, None);
+        instant.apply(161, &[], Some(&frame(0, 0, 0)), None);
+        instant.apply(162, &[], None, None);
         assert!(!instant.is_animating());
         let mut live = frame(9, 8, 7);
         instant.apply_to_frame(&mut live);
         assert_eq!(rgb(&live), [9, 8, 7]);
-        assert!(!instant.apply(150, &[1], None));
+        assert!(!instant.apply(150, &[1], None, None));
+    }
+    #[test]
+    fn mask_weight_endpoints_and_soft_edge() {
+        assert_eq!(mask_weight(0, 0), 0);
+        assert_eq!(mask_weight(0, 255), 0);
+        assert_eq!(mask_weight(255, 0), 255);
+        assert_eq!(mask_weight(255, 255), 255);
+        assert_eq!(mask_weight(128, 128), 128);
+        // Dark thresholds reveal before bright ones at the same progress.
+        assert!(mask_weight(64, 0) > mask_weight(64, 128));
+        assert_eq!(mask_weight(64, 255), 0);
+        // Monotonic in progress for a fixed threshold.
+        let mut previous = -1;
+        for progress in (0..=255).step_by(17) {
+            let weight = mask_weight(progress, 96);
+            assert!(weight >= previous);
+            previous = weight;
+        }
+    }
+
+    #[test]
+    fn mask_image_reveals_dark_pixels_first() {
+        // 4x1 mask: black, dark grey, light grey, white.
+        let mut mask = Image::new(4, 1);
+        for (i, value) in [0u8, 85, 170, 255].iter().enumerate() {
+            mask.rgba[i * 4..i * 4 + 4].copy_from_slice(&[*value, *value, *value, 255]);
+        }
+        let mut effects = ScreenEffects::default();
+        effects.apply(160, &[5, 4], None, Some(MaskSource {
+            image: Some(mask),
+            entry_name: String::new(),
+        }));
+        let mut captured = Image::new(4, 1);
+        for pixel in captured.rgba.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[0, 0, 0, 255]);
+        }
+        effects.apply(161, &[], Some(&captured), None);
+        effects.apply(162, &[], None, None);
+        effects.tick();
+        effects.tick(); // halfway
+        let mut live = Image::new(4, 1);
+        for pixel in live.rgba.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[255, 255, 255, 255]);
+        }
+        effects.apply_to_frame(&mut live);
+        let reds: Vec<u8> = (0..4).map(|i| live.rgba[i * 4]).collect();
+        assert_eq!(reds[0], 255, "black mask pixel fully revealed");
+        assert!(reds[1] > reds[2], "darker reveals ahead of lighter: {reds:?}");
+        assert_eq!(reds[3], 0, "white mask pixel still held");
+    }
+
+    #[test]
+    fn procedural_patterns_cover_the_frame() {
+        for pattern in [
+            MaskPattern::HorizontalWipe,
+            MaskPattern::VerticalWipe,
+            MaskPattern::VerticalStripes,
+            MaskPattern::HorizontalStripes,
+            MaskPattern::Checker,
+            MaskPattern::Radial,
+            MaskPattern::Diagonal,
+            MaskPattern::Diamond,
+        ] {
+            let mut min = 255;
+            let mut max = 0;
+            for y in 0..48 {
+                for x in 0..64 {
+                    let t = pattern.threshold(x, y, 64, 48);
+                    assert!((0..=255).contains(&t));
+                    min = min.min(t);
+                    max = max.max(t);
+                }
+            }
+            assert!(min < 32, "{pattern:?} starts near zero, min {min}");
+            assert!(max > 200, "{pattern:?} ends near full, max {max}");
+        }
+        // Wipe direction: left reveals before right, top before bottom.
+        assert!(MaskPattern::HorizontalWipe.threshold(0, 0, 64, 48)
+            < MaskPattern::HorizontalWipe.threshold(63, 0, 64, 48));
+        assert!(MaskPattern::VerticalWipe.threshold(0, 0, 64, 48)
+            < MaskPattern::VerticalWipe.threshold(0, 47, 64, 48));
+        // Radial reveals the centre before the corners.
+        assert!(MaskPattern::Radial.threshold(32, 24, 64, 48)
+            < MaskPattern::Radial.threshold(0, 0, 64, 48));
+    }
+
+    #[test]
+    fn entry_names_and_ids_pick_patterns_without_an_image() {
+        assert_eq!(MaskPattern::from_entry_name("横フェード"), Some(MaskPattern::HorizontalWipe));
+        assert_eq!(MaskPattern::from_entry_name("縦じま"), Some(MaskPattern::VerticalStripes));
+        assert_eq!(MaskPattern::from_entry_name("横じま"), Some(MaskPattern::HorizontalStripes));
+        assert_eq!(MaskPattern::from_entry_name("チェック"), Some(MaskPattern::Checker));
+        assert_eq!(MaskPattern::from_entry_name("円形"), Some(MaskPattern::Radial));
+        assert_eq!(MaskPattern::from_entry_name("瞬間表示"), None);
+        assert_eq!(MaskPattern::for_mask_id(0), MaskPattern::HorizontalWipe);
+        assert_ne!(MaskPattern::for_mask_id(1), MaskPattern::for_mask_id(2));
+
+        // A named entry with no image wipes; it does not crossfade.
+        let mut effects = ScreenEffects::default();
+        effects.apply(160, &[0, 4], None, Some(MaskSource {
+            image: None,
+            entry_name: "横フェード".into(),
+        }));
+        effects.apply(162, &[], None, None);
+        effects.tick();
+        effects.tick();
+        let mut live = Image::new(4, 1);
+        for pixel in live.rgba.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[255, 255, 255, 255]);
+        }
+        effects.apply_to_frame(&mut live);
+        assert_eq!(live.rgba[0], 255);
+        assert_eq!(live.rgba[12], 0);
     }
 }

@@ -30,6 +30,33 @@ class WolfVideoTest {
     }
 
     @Test
+    fun fallbackNamesSwapExtensionKeepingFolderAndLoopSuffix() {
+        assertEquals(
+            listOf(
+                "Picture/op_loop.mp4",
+                "Picture/op_loop.webm",
+                "Picture/op_loop.mpeg",
+                "Picture/op_loop.mpg",
+                "Picture/op_loop.avi",
+            ),
+            WolfVideo.fallbackNames("Picture/op_loop.ogv"),
+        )
+        assertEquals(
+            listOf("op.webm", "op.mpeg", "op.mpg", "op.avi", "op.ogv"),
+            WolfVideo.fallbackNames("op.mp4"),
+        )
+    }
+
+    @Test
+    fun ogvAviAndMpgPreferDecodableFallback() {
+        assertTrue(WolfVideo.prefersFallback("op.ogv"))
+        assertTrue(WolfVideo.prefersFallback("Picture\\OP.AVI"))
+        assertTrue(WolfVideo.prefersFallback("op.mpg"))
+        assertFalse(WolfVideo.prefersFallback("op.mp4"))
+        assertFalse(WolfVideo.prefersFallback("op.webm"))
+    }
+
+    @Test
     fun loopSuffixInFileNameLoops() {
         assertTrue(WolfVideo.isLooping("bg_loop.mp4"))
         assertTrue(WolfVideo.isLooping("Picture/bg_LOOP.ogv"))

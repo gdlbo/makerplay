@@ -25,23 +25,60 @@ pub struct DataBaseProject {
 
 impl DataBaseProject {
     pub fn parse(data: &[u8], v3: bool) -> Result<Self> {
-        let mut r = BoundedReader::new(data);
-        let count = r.count("database project type")?;
-        let mut types = Vec::with_capacity(count);
-        for _ in 0..count {
-            types.push(read_type(&mut r, v3)?);
+        Self::parse_with_seed(data, v3, None)
+    }
+
+    /// Parses a sidecar whose matching `.dat` was Pro-protected. `seed` is
+    /// the XOR seed from the dat key block (Pro 3.1) or 0 (Pro 3.5); plain
+    /// and seed-0 forms are tried as fallbacks so mixed deployments load.
+    pub fn parse_with_seed(data: &[u8], v3: bool, seed: Option<u32>) -> Result<Self> {
+        if let Some(seed) = seed {
+            let mut decrypted = data.to_vec();
+            super::pro_protection::xor_project(&mut decrypted, seed);
+            if let Ok(project) = Self::parse_plain(&decrypted, v3) {
+                return Ok(project);
+            }
         }
-        if r.remaining() != 0 {
-            return Err(super::bounded::FormatError(format!(
-                "database project has {} trailing byte(s)",
-                r.remaining()
-            )));
+        match Self::parse_plain(data, v3) {
+            Ok(project) => Ok(project),
+            Err(error) => {
+                if seed == Some(0) {
+                    return Err(error);
+                }
+                let mut decrypted = data.to_vec();
+                super::pro_protection::xor_project(&mut decrypted, 0);
+                Self::parse_plain(&decrypted, v3).map_err(|_| error)
+            }
         }
-        Ok(Self { types })
+    }
+
+    fn parse_plain(data: &[u8], v3: bool) -> Result<Self> {
+        match parse_layout(data, v3, true) {
+            Ok(project) => Ok(project),
+            // `SysDataBaseBasic.project` and other basic sidecars stop after
+            // the description: no field metadata tail follows.
+            Err(full_error) => parse_layout(data, v3, false).map_err(|_| full_error),
+        }
     }
 }
 
-fn read_type(r: &mut BoundedReader<'_>, v3: bool) -> Result<DbTypeMeta> {
+fn parse_layout(data: &[u8], v3: bool, full: bool) -> Result<DataBaseProject> {
+    let mut r = BoundedReader::new(data);
+    let count = r.count("database project type")?;
+    let mut types = Vec::with_capacity(count);
+    for _ in 0..count {
+        types.push(read_type(&mut r, v3, full)?);
+    }
+    if r.remaining() != 0 {
+        return Err(super::bounded::FormatError(format!(
+            "database project has {} trailing byte(s)",
+            r.remaining()
+        )));
+    }
+    Ok(DataBaseProject { types })
+}
+
+fn read_type(r: &mut BoundedReader<'_>, v3: bool, full: bool) -> Result<DbTypeMeta> {
     let name = r.string(v3)?;
     let field_count = r.count("database project field")?;
     let mut field_names = Vec::with_capacity(field_count);
@@ -54,6 +91,15 @@ fn read_type(r: &mut BoundedReader<'_>, v3: bool) -> Result<DbTypeMeta> {
         entry_names.push(r.string(v3)?);
     }
     let description = r.string(v3)?;
+    if !full {
+        return Ok(DbTypeMeta {
+            name,
+            field_names,
+            entry_names,
+            description,
+            field_types: Vec::new(),
+        });
+    }
 
     let field_type_list_size = r.u32()? as usize;
     if field_type_list_size < field_count {
@@ -156,6 +202,41 @@ mod tests {
         assert_eq!(t.field_names, vec!["hp", "name"]);
         assert_eq!(t.entry_names, vec!["Seris", "Wolf"]);
         assert_eq!(t.field_types.len(), 2);
+    }
+
+    #[test]
+    fn parses_a_basic_project_without_the_metadata_tail() {
+        // Name, fields, entries, description, then the next type directly.
+        let mut v = Vec::new();
+        v.extend_from_slice(&2u32.to_le_bytes());
+        for (name, fields, entries) in [
+            ("map", vec!["bgm"], vec!["town", "field"]),
+            ("names", vec![], vec!["a", "b", "c"]),
+        ] {
+            fn put(v: &mut Vec<u8>, s: &str) {
+                let mut b = s.as_bytes().to_vec();
+                b.push(0);
+                v.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                v.extend_from_slice(&b);
+            }
+            put(&mut v, name);
+            v.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+            for f in &fields {
+                put(&mut v, f);
+            }
+            v.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for e in &entries {
+                put(&mut v, e);
+            }
+            put(&mut v, "");
+        }
+        let parsed = DataBaseProject::parse(&v, true).unwrap();
+        assert_eq!(parsed.types.len(), 2);
+        assert_eq!(parsed.types[0].name, "map");
+        assert_eq!(parsed.types[0].field_names, vec!["bgm"]);
+        assert_eq!(parsed.types[0].entry_names, vec!["town", "field"]);
+        assert!(parsed.types[0].field_types.is_empty());
+        assert_eq!(parsed.types[1].entry_names.len(), 3);
     }
 
     #[test]

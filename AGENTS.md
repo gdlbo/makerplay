@@ -8,9 +8,10 @@
 - AGP stays at 9.3.0; newer AGP does not build in the maintainer's
   Android Studio. Compose BOM stays at 2026.08 for the same ceiling
   (compileSdk 37)
-- CI (`.github/workflows/android.yml`) installs SDK platform 36 while
-  build-logic requires compileSdk/targetSdk 37; the platform must be
-  bumped to 37 in the workflow by hand
+- CI (`.github/workflows/android.yml`, job "Build and verify") runs
+  `initCheck :app:assembleRelease` and passes on GitHub runners. Its env
+  still names SDK platform 36 while build-logic requires
+  compileSdk/targetSdk 37; align the env to 37 when touching the workflow
 - `.gitignore` contains `/docs`, so new files under `docs/` need a force
   add or they silently stay out of git
 - WOLF format parsers exist twice: Kotlin `core/wolfformat` and Rust

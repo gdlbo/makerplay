@@ -44,3 +44,7 @@ runtime/webview/src/main/jniLibs/
 # Rust wolf_native (M3 staging)
 runtime/wolf/src/main/rust/wolf_native/target/
 runtime/wolf/src/main/rust/wolf_native/android-libs/
+
+# wolf-headless
+tools/wolf-headless/target/
+tools/wolf-headless/Cargo.lock

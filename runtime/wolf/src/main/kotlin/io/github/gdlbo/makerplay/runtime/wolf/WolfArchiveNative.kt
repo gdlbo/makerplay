@@ -38,6 +38,19 @@ object WolfArchiveNative {
     fun renderMidiWav(data: ByteArray): ByteArray? =
         if (isAvailable) nativeRenderMidiWav(data) else null
 
+    /**
+     * Decodes audio bytes with the Rust decoders to WAV bytes: Ogg/Vorbis,
+     * Ogg/Opus, MP3, FLAC, AAC, AIFF, MIDI, and an OGV's audio track
+     * (Android has no Theora decoder, so MediaPlayer drops the sound with
+     * the picture). Null when undecodable, WMA included.
+     */
+    fun decodeAudioWav(data: ByteArray, extension: String): ByteArray? =
+        if (isAvailable) nativeDecodeAudioWav(data, extension) else null
+
+    /** File form of [decodeAudioWav] for loose files. */
+    fun decodeAudioFileWav(path: String): ByteArray? =
+        if (isAvailable) nativeDecodeAudioFileWav(path) else null
+
     private external fun nativeListPaths(root: String, key: ByteArray): String?
 
     private external fun nativeSummaries(root: String, key: ByteArray): String?
@@ -47,4 +60,8 @@ object WolfArchiveNative {
     private external fun nativeClose(root: String, key: ByteArray)
 
     private external fun nativeRenderMidiWav(data: ByteArray): ByteArray?
+
+    private external fun nativeDecodeAudioWav(data: ByteArray, extension: String): ByteArray?
+
+    private external fun nativeDecodeAudioFileWav(path: String): ByteArray?
 }

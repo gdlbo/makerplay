@@ -39,10 +39,34 @@ pub struct DbType {
 pub struct DataBaseDat {
     pub v3: bool,
     pub types: Vec<DbType>,
+    /// XOR seed for the matching `.project` sidecar when this file was
+    /// Pro-protected; `None` for plain files.
+    pub project_seed: Option<u32>,
 }
 
 impl DataBaseDat {
     pub fn parse(data: &[u8]) -> Result<Self> {
+        let candidates = super::pro_protection::unprotect_candidates(
+            data,
+            super::pro_protection::ProFileKind::DataBase,
+        )?;
+        let mut last_error = None;
+        for candidate in &candidates {
+            match Self::parse_plain(&candidate.data) {
+                Ok(mut parsed) => {
+                    parsed.project_seed = candidate.project_seed;
+                    return Ok(parsed);
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            super::bounded::FormatError("no unprotected candidate".into())
+        }))
+    }
+
+    fn parse_plain(data: &[u8]) -> Result<Self> {
+        let data = WolfContainer::strip_notice_prefix(data);
         // v3.5 databases (revision 0xC4 at offset 10) LZ4-pack the body from
         // offset 11 onward, keeping the standard 11-byte header prefix.
         let working: Vec<u8> = if data.len() > 10 && data[10] == WolfContainer::FOOTER_V33 {
@@ -73,12 +97,17 @@ impl DataBaseDat {
         WolfContainer::read_footer(
             &mut r,
             &[
+                WolfContainer::FOOTER_V210,
                 WolfContainer::FOOTER_V2,
                 WolfContainer::FOOTER_V30,
                 WolfContainer::FOOTER_V33,
             ],
         )?;
-        Ok(Self { v3, types })
+        Ok(Self {
+            v3,
+            types,
+            project_seed: None,
+        })
     }
 }
 
@@ -94,6 +123,24 @@ fn read_type(r: &mut BoundedReader<'_>, v3: bool) -> Result<DbType> {
     } else {
         None
     };
+    read_type_body(r, v3, data_id_method, data_id_string, property_count)
+}
+
+/// Type body without the sub-header: positions, then entries. This is the
+/// whole record in `SysDataBaseBasic.dat`, which carries no type header,
+/// data-id method or type string.
+pub(crate) fn read_bare_type(r: &mut BoundedReader<'_>, v3: bool) -> Result<DbType> {
+    let property_count = r.count("property position")?;
+    read_type_body(r, v3, 0, None, property_count)
+}
+
+fn read_type_body(
+    r: &mut BoundedReader<'_>,
+    v3: bool,
+    data_id_method: u32,
+    data_id_string: Option<String>,
+    property_count: usize,
+) -> Result<DbType> {
 
     let mut positions = Vec::with_capacity(property_count);
     for _ in 0..property_count {
@@ -207,6 +254,17 @@ mod tests {
         let parsed = DataBaseDat::parse(&data).unwrap();
         assert_eq!(parsed.types[0].data_id_string.as_deref(), Some("BTL_order"));
         assert_eq!(parsed.types[0].property_positions, vec![INT_START]);
+    }
+
+    #[test]
+    fn parses_an_editor_210_database() {
+        // Editor 2.10 stamps both the revision byte and the footer 0xC1.
+        let mut data = db(false, &[("t", vec![INT_START], 1)], WolfContainer::FOOTER_V210);
+        let last = data.len() - 1;
+        data[last] = WolfContainer::FOOTER_V210;
+        let parsed = DataBaseDat::parse(&data).unwrap();
+        assert!(!parsed.v3);
+        assert_eq!(parsed.types.len(), 1);
     }
 
     #[test]

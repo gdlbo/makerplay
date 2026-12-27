@@ -365,7 +365,7 @@ pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfNativeJni
     let result = with_loop(|slot| {
         let running = slot.as_mut().ok_or("no native loop is running")?;
         let session=running.state.session.as_ref().ok_or("no deployment session")?;
-        let root=session.deployment_root().join("Data");
+        let root=crate::deployment_files::data_dir(session.deployment_root());
         // Stable deployment namespace; never write inside the deployment itself.
         let mut identity=0xcbf29ce484222325u64;
         for byte in session.deployment_root().to_string_lossy().as_bytes() {identity=(identity^u64::from(*byte)).wrapping_mul(0x100000001b3);}

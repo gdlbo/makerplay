@@ -118,10 +118,19 @@ data class MapFile(
             val tilesetId = reader.readS4()
             val width = reader.readCount("map width")
             val height = reader.readCount("map height")
-            if (width <= 0 || height <= 0 || width.toLong() * height > BoundedReader.Limits.DEFAULT.maxCount) {
+            // Editor 2.10 ships a placeholder map (Map000) that is 0x0 with
+            // no events and no layer words: title, tileset, three zero
+            // counts, footer.
+            val placeholder = width == 0 && height == 0
+            if ((!placeholder && (width <= 0 || height <= 0)) ||
+                width.toLong() * height > BoundedReader.Limits.DEFAULT.maxCount
+            ) {
                 throw WolfFormatException("Unreasonable map size ${width}x$height")
             }
             val eventCount = reader.readCount("map event")
+            if (placeholder && eventCount != 0) {
+                throw WolfFormatException("Placeholder map must not declare events")
+            }
 
             // v3.5+ maps record an extra word and the actual layer count.
             val layerCount = if (revision >= 0x67) {
@@ -137,9 +146,12 @@ data class MapFile(
             // word of the block (0xFFFFFFFF marks an empty map).
             val totalPixels = width * height
             // One contiguous layer area of width*height*layerCount pixel words; a
-            // leading 0xFFFFFFFF marks an empty (all-default) map.
-            val firstPixel = reader.readU4()
-            val layers: List<IntArray> = if (firstPixel == 0xFFFFFFFFL) {
+            // leading 0xFFFFFFFF marks an empty (all-default) map. A placeholder
+            // stores no layer words at all, not even the marker.
+            val firstPixel = if (placeholder) -1L else reader.readU4()
+            val layers: List<IntArray> = if (placeholder) {
+                List(layerCount) { IntArray(0) }
+            } else if (firstPixel == 0xFFFFFFFFL) {
                 // Empty map: only the marker word is present.
                 List(layerCount) { IntArray(totalPixels) }
             } else {
@@ -160,6 +172,11 @@ data class MapFile(
             val events = ArrayList<MapEvent>(eventCount)
             repeat(eventCount) { events.add(readEvent(reader, v3, revision)) }
             reader.readU1() // footer byte varies by editor revision
+            if (placeholder && reader.remaining != 0) {
+                // The footer must be the last byte; otherwise this candidate
+                // offset merely landed in a run of zeros inside a real map.
+                throw WolfFormatException("Placeholder map has trailing bytes after the footer")
+            }
 
             return MapFile(
                 v3 = v3,

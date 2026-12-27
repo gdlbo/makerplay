@@ -64,6 +64,9 @@ object WolfFixture {
         tileSize: Int = 40,
         fps: Int = 60,
         v3: Boolean = true,
+        u16Count: Int = 19,
+        charaDirections: Int = 4,
+        charaPatterns: Int = 3,
     ): ByteArray {
         val u8Settings = byteArrayOf(
             tileSize.toByte(),
@@ -79,6 +82,8 @@ object WolfFixture {
             1, // language japanese
             0, 0, 0, 0, 0, // image scale, inactive, system language...
         )
+        u8Settings[1] = charaDirections.toByte()
+        u8Settings[7] = charaPatterns.toByte()
         val strings = if (v3) {
             listOf(title, "SERIAL", encryptionKey, "font.fnt", "", "", "", "hero.png", "", "", "", "", "")
         } else {
@@ -86,10 +91,10 @@ object WolfFixture {
         }
         val stringBlock = ByteArrayOutputStream().apply { strings.forEach { write(wolfString(it)) } }.toByteArray()
 
-        val u16 = ShortArray(19)
-        u16[16] = width.toShort()
-        u16[17] = height.toShort()
-        u16[18] = 0x0300
+        val u16 = ShortArray(u16Count)
+        if (u16Count > 16) u16[16] = width.toShort()
+        if (u16Count > 17) u16[17] = height.toShort()
+        if (u16Count > 18) u16[18] = 0x0300
 
         val out = ByteArrayOutputStream()
         out.write(coreMagic())
@@ -174,6 +179,16 @@ class WolfContainerTest {
     }
 
     @Test
+    fun acceptsEditor210DatabaseFooter() {
+        // Editor 2.10 closes databases with 0xC1.
+        assertTrue(WolfContainer.FOOTER_V210 in WolfContainer.DATABASE_FOOTERS)
+        WolfContainer.readFooter(
+            BoundedReader(byteArrayOf(WolfContainer.FOOTER_V210.toByte())),
+            WolfContainer.DATABASE_FOOTERS,
+        )
+    }
+
+    @Test
     fun rejectsUnknownVersionByte() {
         val bad = WolfFixture.coreMagic() + byteArrayOf(0x33.toByte()) +
             byteArrayOf('F'.code.toByte(), 'M'.code.toByte(), 0)
@@ -197,6 +212,39 @@ class GameDatTest {
         assertEquals(1280, dat.screenWidth)
         assertEquals(720, dat.screenHeight)
         assertEquals(60, dat.fps)
+        assertEquals(4, dat.charaDirections)
+        assertEquals(3, dat.charaPatterns)
+    }
+
+    @Test
+    fun parsesV2GameDatWithoutStoredScreenSize() {
+        // Editor 2.10: 16 u16 settings, no width/height entries.
+        val dat = GameDat.parse(
+            WolfFixture.gameDat(v3 = false, u16Count = 16, charaDirections = 8, charaPatterns = 5),
+        )
+        assertFalse(dat.v3)
+        assertEquals(640, dat.screenWidth)
+        assertEquals(480, dat.screenHeight)
+        assertEquals(8, dat.charaDirections)
+        assertEquals(5, dat.charaPatterns)
+    }
+
+    @Test
+    fun rejectsShortU16SettingsBlock() {
+        // 16 entries are only enough for v2; v3 stores the screen size.
+        assertThrows(WolfFormatException::class.java) {
+            GameDat.parse(WolfFixture.gameDat(u16Count = 16))
+        }
+        assertThrows(WolfFormatException::class.java) {
+            GameDat.parse(WolfFixture.gameDat(v3 = false, u16Count = 15))
+        }
+    }
+
+    @Test
+    fun clampsCharaLayoutSettings() {
+        val dat = GameDat.parse(WolfFixture.gameDat(charaDirections = 7, charaPatterns = 4))
+        assertEquals(4, dat.charaDirections)
+        assertEquals(3, dat.charaPatterns)
     }
 
     @Test
@@ -278,6 +326,31 @@ class MapFileTest {
     }
 
     @Test
+    fun parsesPlaceholderZeroSizedMap() {
+        // Editor 2.10 Map000: 0x0, no events, no layer words, footer last.
+        val out = java.io.ByteArrayOutputStream()
+        repeat(10) { out.write(0) }
+        out.write("WOLFM".map { it.code.toByte() }.toByteArray())
+        out.write(0)
+        out.write(0x00) // v2
+        out.write(byteArrayOf(0, 0, 0))
+        out.write(0x64) // revision at offset 20
+        out.write(byteArrayOf(0, 0, 0, 0x65))
+        out.write(WolfFixture.wolfString("none"))
+        out.write(WolfFixture.s4(0)) // tileset id
+        out.write(WolfFixture.u4(0)) // width
+        out.write(WolfFixture.u4(0)) // height
+        out.write(WolfFixture.u4(0)) // events
+        out.write(0x66) // footer
+        val map = MapFile.parse(out.toByteArray())
+        assertEquals(0, map.width)
+        assertEquals(0, map.height)
+        assertEquals(3, map.layers.size)
+        assertTrue(map.layers.all { it.isEmpty() })
+        assertEquals(0, map.events.size)
+    }
+
+    @Test
     fun exposesColumnMajorFileCellsInRowMajorOrder() {
         val data = minimalMap()
         val start = data.size - 1 - 12 * 4
@@ -299,6 +372,89 @@ class MapFileTest {
     fun rejectsBadMagic() {
         val broken = minimalMap().also { it[12] = 'X'.code.toByte() }
         MapFile.parse(broken)
+    }
+}
+
+class BasicDataFileTest {
+
+    private fun systemBasics(footer: Int = 0xC0): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        out.write(ByteArray(10))
+        out.write(0xC0)
+        out.write(WolfFixture.u4(3))
+        // String+number type with two entries.
+        out.write(WolfFixture.u4(2))
+        out.write(WolfFixture.u4(2000))
+        out.write(WolfFixture.u4(1000))
+        out.write(WolfFixture.u4(2))
+        out.write(WolfFixture.s4(7))
+        out.write(WolfFixture.wolfString("sample"))
+        out.write(WolfFixture.s4(-1))
+        out.write(WolfFixture.wolfString(""))
+        // Fieldless name table.
+        out.write(WolfFixture.u4(0))
+        out.write(WolfFixture.u4(2))
+        // Numbers-only type.
+        out.write(WolfFixture.u4(3))
+        out.write(WolfFixture.u4(1000))
+        out.write(WolfFixture.u4(1001))
+        out.write(WolfFixture.u4(1002))
+        out.write(WolfFixture.u4(1))
+        out.write(WolfFixture.s4(1))
+        out.write(WolfFixture.s4(2))
+        out.write(WolfFixture.s4(3))
+        out.write(footer)
+        return out.toByteArray()
+    }
+
+    @Test
+    fun decodesSystemBasicsTypes() {
+        val parsed = BasicDataFile.parseSystemBasics(systemBasics(), v3 = true)
+        assertEquals(3, parsed.declaredCount)
+        assertEquals(listOf(2000, 1000), parsed.types[0].propertyPositions.toList())
+        assertEquals(listOf(7), parsed.types[0].entries[0].numbers.toList())
+        assertEquals(listOf("sample"), parsed.types[0].entries[0].strings)
+        assertEquals(listOf(-1), parsed.types[0].entries[1].numbers.toList())
+        assertEquals(2, parsed.types[1].entries.size)
+        assertEquals(listOf(1, 2, 3), parsed.types[2].entries[0].numbers.toList())
+    }
+
+    @Test
+    fun acceptsEditor210Footer() {
+        val parsed = BasicDataFile.parseSystemBasics(
+            systemBasics(footer = WolfContainer.FOOTER_V210),
+            v3 = true,
+        )
+        assertEquals(3, parsed.declaredCount)
+    }
+
+    @Test(expected = WolfFormatException::class)
+    fun rejectsSystemBasicsWithTrailingBytes() {
+        BasicDataFile.parseSystemBasics(systemBasics() + byteArrayOf(0xFF.toByte()), v3 = true)
+    }
+
+    @Test
+    fun parsesBasicProjectWithoutMetadataTail() {
+        val out = java.io.ByteArrayOutputStream()
+        out.write(WolfFixture.u4(2))
+        for ((name, fields, entries) in listOf(
+            Triple("map", listOf("bgm"), listOf("town", "field")),
+            Triple("names", emptyList(), listOf("a", "b", "c")),
+        )) {
+            out.write(WolfFixture.wolfString(name))
+            out.write(WolfFixture.u4(fields.size.toLong()))
+            fields.forEach { out.write(WolfFixture.wolfString(it)) }
+            out.write(WolfFixture.u4(entries.size.toLong()))
+            entries.forEach { out.write(WolfFixture.wolfString(it)) }
+            out.write(WolfFixture.wolfString(""))
+        }
+        val parsed = DataBaseProject.parse(out.toByteArray(), v3 = true)
+        assertEquals(2, parsed.types.size)
+        assertEquals("map", parsed.types[0].name)
+        assertEquals(listOf("bgm"), parsed.types[0].fieldNames)
+        assertEquals(listOf("town", "field"), parsed.types[0].entryNames)
+        assertEquals(0, parsed.types[0].fieldTypes.size)
+        assertEquals(3, parsed.types[1].entryNames.size)
     }
 }
 
@@ -327,5 +483,359 @@ class WolfArchiveKeyTest {
         assertFalse(original.contentEquals(encoded))
         WolfArchiveReader.decode(encoded, 123L, key)
         assertTrue(original.contentEquals(encoded))
+    }
+}
+
+class LooseGamePathsTest {
+
+    @Test
+    fun resolvesWrongCaseLoosePaths() {
+        val root = java.nio.file.Files.createTempDirectory("wolf-loose-case").toFile()
+        try {
+            val basic = java.io.File(root, "data/basicdata")
+            basic.mkdirs()
+            java.io.File(basic, "game.dat").writeBytes(byteArrayOf(1, 2, 3))
+            val maps = java.io.File(root, "data/MAPDATA")
+            maps.mkdirs()
+            java.io.File(maps, "map000.MPS").writeBytes(byteArrayOf(4))
+
+            val source = DirectoryGameDataSource(root)
+            assertTrue(source.has("Data/BasicData/Game.dat"))
+            assertEquals(listOf<Byte>(1, 2, 3), source.read("Data/BasicData/Game.dat").toList())
+            assertEquals(listOf("map000.MPS"), source.list("Data/MapData"))
+            assertTrue(source.has("Data\\MapData\\Map000.mps"))
+            assertFalse(source.has("../outside"))
+            assertFalse(source.has("Data/BasicData/Missing.dat"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+}
+
+class ProProtectionTest {
+
+    private fun content(): ByteArray =
+        byteArrayOf(0xC3.toByte()) + ByteArray(600) { ((it * 7 + 3) and 0xFF).toByte() }
+
+    private fun xorV20(data: ByteArray, seeds: IntArray) {
+        val steps = intArrayOf(1, 2, 5)
+        for (pass in 0..2) {
+            val rand = MsvcRandom(seeds[pass])
+            var i = 0
+            while (i < data.size) {
+                data[i] = (data[i].toInt() xor (rand.next() ushr 12)).toByte()
+                i += steps[pass]
+            }
+        }
+    }
+
+    @Test
+    fun plainFilesPassThrough() {
+        val plain = ProFileKind.DataBase.magic(true) + content()
+        val candidates = ProProtection.candidates(plain, ProFileKind.DataBase)
+        assertEquals(1, candidates.size)
+        assertTrue(candidates[0].data.contentEquals(plain))
+        assertNull(candidates[0].projectSeed)
+    }
+
+    @Test
+    fun v20BodyRoundTrips() {
+        val body = content()
+        xorV20(body, intArrayOf(0x11, 0x33, 0x99))
+        val file = byteArrayOf(0x11, 1, 2, 0x33, 4, 5, 6, 7, 8, 0x99.toByte()) + body
+        val candidates = ProProtection.candidates(file, ProFileKind.CommonEvent)
+        val expected = ProFileKind.CommonEvent.magic(false) + content()
+        assertTrue(candidates[0].data.contentEquals(expected))
+    }
+
+    @Test
+    fun v1GameFormRoundTripsWithProjectSeed() {
+        val key = "sample-key".toByteArray(Charsets.US_ASCII)
+        val body = ByteArray(5) + WolfFixture.u4(key.size.toLong()) + key + content()
+        xorV20(body, intArrayOf(0x11, 0x33, 0x99))
+        val file = byteArrayOf(
+            0x11, 0x50, 2, 0x33, 4, 0x54, 6, 7, 8, 0x99.toByte(),
+        ) + body
+        val candidates = ProProtection.candidates(file, ProFileKind.DataBase)
+        val expected = ProFileKind.DataBase.magic(true) + content()
+        assertTrue(candidates[0].data.contentEquals(expected))
+        assertEquals('s'.code, candidates[0].projectSeed)
+    }
+
+    @Test
+    fun v33RoundTrips() {
+        val kind = ProFileKind.CommonEvent
+        val file = ByteArray(143)
+        file[1] = 0x50
+        file[5] = 0x55
+        for (i in 6 until file.size) file[i] = (i * 13).toByte()
+        val full = file + content()
+        val k = intArrayOf(
+            full[11].toInt() and 0xFF, full[12].toInt() and 0xFF,
+            full[13].toInt() and 0xFF, full[14].toInt() and 0xFF,
+        )
+        val d7 = full[7].toInt() and 0xFF
+        val seedBytes = intArrayOf(
+            (d7 + k[0] * 3) and 0xFF, k[1] xor k[2], k[3] xor d7,
+            (k[2] + d7 - k[0]) and 0xFF,
+        )
+        val (key, iv) = aesKeyGen(seedBytes)
+        val end = 20 + minOf(full.size - 20, 326)
+        WolfAes(key, iv).apply(full, 20, end)
+        val seeds = intArrayOf(
+            full[0].toInt() and 0xFF, full[3].toInt() and 0xFF, full[9].toInt() and 0xFF,
+        )
+        val x = (seeds[0] shl 16) or (seeds[1] shl 8) or seeds[2]
+        val y = (x shl 13) xor x
+        val z = (y ushr 17) xor y
+        val mt = Mt19937(z xor (z shl 5))
+        val rounds = IntArray(128) { mt.next() }
+        for (i in 10 until full.size) {
+            full[i] = (full[i].toInt() xor (rounds[i % 128] and 0xFF)).toByte()
+        }
+        val candidates = ProProtection.candidates(full, kind)
+        val expected = kind.magic(true) + content()
+        assertTrue(candidates[0].data.contentEquals(expected))
+    }
+
+
+    @Test
+    fun v35RoundTripsForEachKind() {
+        for (kind in ProFileKind.entries) {
+            val header = ByteArray(143)
+            header[1] = 0x50
+            header[5] = 0x57
+            for (i in 6 until header.size) header[i] = (i * 13).toByte()
+            val file = header + content()
+            // Encrypt: keys from the clear header, AES, then xorshift.
+            val rand = MsvcRandom(file[12].toInt() and 0xFF)
+            var aesSize = file.size - 20
+            if (aesSize >= rand.next() % 126 + 200) {
+                aesSize = minOf(aesSize, rand.next() % 126 + 200)
+            }
+            val d0 = file[7].toInt() and 0xFF
+            val d1 = file[11].toInt() and 0xFF
+            val d2 = file[13].toInt() and 0xFF
+            val dynamic = intArrayOf(
+                (d0 + 2 * d1) % 0xF6,
+                d2 xor (file[14].toInt() and 0xFF),
+                d0 xor (file[12].toInt() and 0xFF),
+                (d0 + d2 - d1) and 0xFF,
+            ).map { if (it == 0) 1 else it }
+            val password = ByteArray(dynamic.size) { dynamic[it].toByte() } + kind.staticSalt()
+            val digest = wolfSha512Hex(password).toByteArray(Charsets.US_ASCII)
+            WolfAes(digest.copyOfRange(12, 28), digest.copyOfRange(73, 89))
+                .apply(file, 20, 20 + aesSize)
+            val indices = kind.seedIndices()
+            val seed = (0x0B shl 24) or
+                ((file[indices[0]].toInt() and 0xFF) shl 16) or
+                ((file[indices[1]].toInt() and 0xFF) shl 8) or
+                (file[indices[2]].toInt() and 0xFF)
+            var rn = seed
+            rn = rn xor (rn shl 11)
+            rn = rn xor (rn ushr 19)
+            rn = rn xor (rn shl 7)
+            for (i in 10 until file.size) {
+                val v1 = (((rn shl 15) xor rn) shr 21) xor (rn shl 15) xor rn
+                rn = (v1 shl 9) xor v1
+                file[i] = (file[i].toInt() xor (rn % 0xF9)).toByte()
+            }
+
+            val candidates = ProProtection.candidates(file, kind)
+            val expected = kind.magic(true) + content()
+            assertTrue(kind.name, candidates[0].data.contentEquals(expected))
+            assertEquals(0, candidates[0].projectSeed)
+        }
+    }
+
+    @Test
+    fun mt19937MatchesReferenceSequence() {
+        val mt = Mt19937(5489)
+        assertEquals(3499211612L, mt.next().toUInt().toLong())
+        assertEquals(581869302L, mt.next().toUInt().toLong())
+        assertEquals(3890346734L, mt.next().toUInt().toLong())
+    }
+
+    @Test
+    fun projectXorIsAnInvolution() {
+        val data = "project sidecar".toByteArray(Charsets.US_ASCII)
+        val original = data.copyOf()
+        ProProtection.xorProject(data, 0)
+        assertFalse(data.contentEquals(original))
+        ProProtection.xorProject(data, 0)
+        assertTrue(data.contentEquals(original))
+    }
+}
+
+class WolfxTest {
+    private fun staticBlob(key: ByteArray): ByteArray {
+        val blob = ByteArray(64) { 0xAA.toByte() }
+        var dynamic = 0xBE
+        for ((i, k) in key.withIndex()) {
+            val slot = i % 64
+            val mixed = ((blob[slot].toInt() and 0xFF) xor (k.toInt() and 0xFF)) + dynamic
+            blob[slot] = ((mixed shl 3) or (mixed ushr 5)).toByte()
+            dynamic = (k.toInt() and 0xFF) xor ((0xB3 * dynamic) and 0xFF)
+        }
+        repeat(5) {
+            for (j in 0 until 64) {
+                val value = (blob[(j + 13) % 64].toInt() and 0xFF) +
+                    ((blob[j].toInt() and 0xFF) xor (blob[(j + 7) % 64].toInt() and 0xFF))
+                blob[j] = ((value ushr 7) or (value shl 1)).toByte()
+            }
+        }
+        for (j in blob.indices) if (blob[j].toInt() == 0) blob[j] = 1
+        return blob
+    }
+
+    private fun fnv1(data: ByteArray): Int {
+        var hash = 0x811C9DC5.toInt()
+        for (byte in data) hash = 0x01000193 * (hash xor (byte.toInt() and 0xFF))
+        return hash
+    }
+
+    private fun encrypt(
+        plain: ByteArray,
+        key: String,
+        stringIndex: Int,
+        string: String,
+        intIndex: Int,
+        intValue: Int,
+    ): ByteArray {
+        val blobStatic = staticBlob(key.toByteArray(Charsets.UTF_8))
+        val dataOffset = 512 + (blobStatic[0].toInt() and 0xFF) + (blobStatic[1].toInt() and 0xFF)
+        val data = ByteArray(dataOffset + plain.size)
+        "WOLFX".toByteArray().copyInto(data)
+        byteArrayOf(1, 2, 3, 4).copyInto(data, 5)
+        var seed = fnv1(blobStatic) xor 0x01020304
+        for (byte in blobStatic) seed = seed xor (byte.toInt() and 0xFF)
+        val blob = ByteArray(256)
+        for (i in blob.indices) {
+            seed = seed * 1664525 + 1013904223
+            blob[i] = seed.toByte()
+        }
+        val stringHash = fnv1(string.toByteArray(Charsets.UTF_8))
+        val intPart = intIndex xor ((stringHash and 0xFFFF0000.toInt()) ushr 8) xor
+            (stringHash and 0xFFFF)
+        val header = byteArrayOf(
+            (stringIndex ushr 8).toByte(), stringIndex.toByte(),
+            (intPart ushr 16).toByte(), (intPart ushr 8).toByte(), intPart.toByte(),
+        )
+        for (i in 0 until 5) data[10 + i] = (header[i].toInt() xor blob[i].toInt()).toByte()
+        val modVal = byteArrayOf(
+            (intIndex ushr 16).toByte(), (intIndex ushr 8).toByte(), intIndex.toByte(),
+        )
+        val intMod = if (intValue == 0) {
+            ByteArray(4)
+        } else {
+            val mixed = (intValue shl 13) xor (73244475 * intValue)
+            byteArrayOf(
+                (mixed ushr 24).toByte(), (mixed ushr 16).toByte(),
+                (mixed ushr 8).toByte(), mixed.toByte(),
+            )
+        }
+        val stringBytes = string.toByteArray(Charsets.UTF_8)
+        for (i in blob.indices) {
+            val stringByte = if (stringBytes.isEmpty()) 0 else stringBytes[i % stringBytes.size].toInt()
+            blob[i] = (blob[i].toInt() xor header[i % 2].toInt() xor stringByte xor
+                intMod[i and 3].toInt() xor modVal[i % 3].toInt()).toByte()
+        }
+        val last = plain.size - 1
+        for (i in 0 until 5) {
+            data[15 + i] = (plain[last * i / 4].toInt() xor blob[5 + i].toInt()).toByte()
+        }
+        for ((i, byte) in plain.withIndex()) {
+            val index = dataOffset + i
+            data[index] = (byte.toInt() xor blob[(index - 10) % 256].toInt()).toByte()
+        }
+        return data
+    }
+
+    @Test
+    fun decryptsAWolfxPayloadWithKeyAndVariables() {
+        val plain = ByteArray(5000) { (it * 31 % 251).toByte() }
+        val data = encrypt(plain, "sample-key", 12, "sample-string", 345, 6789)
+        val decrypted = Wolfx.decrypt(
+            data, "sample-key",
+            { if (it == 12) "sample-string" else "" },
+            { if (it == 345) 6789 else 0 },
+        )
+        assertTrue(plain.contentEquals(decrypted))
+        assertNull(Wolfx.decrypt(data, "other", { "sample-string" }, { 6789 }))
+        assertNull(Wolfx.decrypt(data, "sample-key", { "" }, { 6789 }))
+    }
+
+    @Test
+    fun decryptsWithTheEmptyKey() {
+        val plain = "sample payload bytes for the empty key".repeat(40).toByteArray()
+        val data = encrypt(plain, "", 10_000, "", 1_000_000, 0)
+        assertTrue(plain.contentEquals(Wolfx.decrypt(data, "", { "" }, { 0 })))
+        assertFalse(Wolfx.isWolfx("PNG....".toByteArray()))
+        assertNull(Wolfx.decrypt("short".toByteArray(), "", { "" }, { 0 }))
+    }
+
+    @Test
+    fun fileKeysWinOverFolderKeys() {
+        val keys = WolfxKeys()
+        assertEquals("", keys.keyFor("Picture/sample.png.wolfx"))
+        keys.set("Data/Picture/", "folder")
+        keys.set("Data/Picture/sample.png", "file")
+        assertEquals("file", keys.keyFor("Picture/sample.png.wolfx"))
+        assertEquals("folder", keys.keyFor("picture/other.png.wolfx"))
+        assertEquals("", keys.keyFor("Sound/sample.ogg.wolfx"))
+        keys.clear()
+        assertTrue(keys.isEmpty())
+    }
+}
+
+class CommonEventDatTest {
+
+    @Test
+    fun retainsArgumentCountsDefaultsAndReturnIndex() {
+        val out = ByteArrayOutputStream()
+        out.write(WolfFixture.coreMagic())
+        out.write(0x55)
+        out.write(byteArrayOf('F'.code.toByte(), 'C'.code.toByte(), 0))
+        out.write(0xCE)
+        WolfFixture.writeU4(out, 1)
+        out.write(0x8E)
+        WolfFixture.writeU4(out, 7)
+        out.write(0x21)
+        WolfFixture.writeU4(out, 2_000_010)
+        out.write(WolfFixture.s4(-3))
+        out.write(2)
+        out.write(1)
+        out.write(WolfFixture.wolfString("conditional"))
+        WolfFixture.writeU4(out, 0)
+        out.write(byteArrayOf(1, 0, 0, 0, 0))
+        out.write(WolfFixture.wolfString(""))
+        out.write(0x8F)
+        WolfFixture.writeU4(out, 0)
+        WolfFixture.writeU4(out, 0)
+        WolfFixture.writeU4(out, 0)
+        WolfFixture.writeU4(out, 0)
+        WolfFixture.writeU4(out, 2)
+        out.write(WolfFixture.s4(10))
+        out.write(WolfFixture.s4(20))
+        out.write(0x90)
+        WolfFixture.writeU4(out, 0)
+        repeat(100) { out.write(WolfFixture.wolfString("")) }
+        out.write(0x91)
+        out.write(ByteArray(5))
+        out.write(0x92)
+        out.write(WolfFixture.wolfString(""))
+        out.write(WolfFixture.s4(10))
+        out.write(0x92)
+        out.write(0x8F)
+
+        val event = CommonEventDat.parse(out.toByteArray()).events.single()
+        assertEquals(1, event.runCondition)
+        assertEquals(2, event.conditionOperator)
+        assertEquals(2_000_010, event.conditionVariableRaw)
+        assertEquals(-3, event.conditionValue)
+        assertEquals(2, event.numberArgCount)
+        assertEquals(1, event.stringArgCount)
+        assertEquals(listOf(10, 20), event.numericArgDefaults)
+        assertEquals(10, event.returnSelfIndex)
     }
 }

@@ -186,4 +186,75 @@ class WolfScreenEffectStateTest {
         assertFalse(state.isAnimating)
         assertFalse(state.isActive)
     }
+    @Test
+    fun `mask weight endpoints and soft edge`() {
+        assertEquals(0, WolfScreenEffectState.maskWeight(0, 0))
+        assertEquals(0, WolfScreenEffectState.maskWeight(0, 255))
+        assertEquals(255, WolfScreenEffectState.maskWeight(255, 0))
+        assertEquals(255, WolfScreenEffectState.maskWeight(255, 255))
+        assertEquals(128, WolfScreenEffectState.maskWeight(128, 128))
+        assertTrue(
+            WolfScreenEffectState.maskWeight(64, 0) >
+                WolfScreenEffectState.maskWeight(64, 128),
+        )
+        assertEquals(0, WolfScreenEffectState.maskWeight(64, 255))
+    }
+
+    @Test
+    fun `mask image reveals dark pixels first`() {
+        val maskRgba = ByteArray(4 * 4)
+        listOf(0, 85, 170, 255).forEachIndexed { i, value ->
+            maskRgba[i * 4] = value.toByte()
+            maskRgba[i * 4 + 1] = value.toByte()
+            maskRgba[i * 4 + 2] = value.toByte()
+            maskRgba[i * 4 + 3] = 255.toByte()
+        }
+        val state = WolfScreenEffectState()
+        state.apply(cmd(160, 5, 4), WolfScreenEffectState.MaskSource(
+            WolfScreenEffectState.Snapshot(maskRgba, 4, 1), "",
+        ))
+        state.apply(cmd(161)) { WolfScreenEffectState.Snapshot(frame(0, 0, 0, 4, 1), 4, 1) }
+        state.apply(cmd(162))
+        repeat(2) { state.tick() }
+        val live = frame(255, 255, 255, 4, 1)
+        state.applyToFrame(live, 4, 1)
+        val reds = (0 until 4).map { live[it * 4].toInt() and 0xFF }
+        assertEquals("black mask pixel fully revealed", 255, reds[0])
+        assertTrue("darker reveals ahead of lighter: $reds", reds[1] > reds[2])
+        assertEquals("white mask pixel still held", 0, reds[3])
+    }
+
+    @Test
+    fun `entry names and ids pick procedural patterns`() {
+        assertEquals(
+            WolfScreenEffectState.MaskPattern.HORIZONTAL_WIPE,
+            WolfScreenEffectState.MaskPattern.fromEntryName("横フェード"),
+        )
+        assertEquals(
+            WolfScreenEffectState.MaskPattern.VERTICAL_STRIPES,
+            WolfScreenEffectState.MaskPattern.fromEntryName("縦じま"),
+        )
+        assertEquals(
+            WolfScreenEffectState.MaskPattern.CHECKER,
+            WolfScreenEffectState.MaskPattern.fromEntryName("チェック"),
+        )
+        assertNull(WolfScreenEffectState.MaskPattern.fromEntryName("瞬間表示"))
+        assertEquals(
+            WolfScreenEffectState.MaskPattern.HORIZONTAL_WIPE,
+            WolfScreenEffectState.MaskPattern.forMaskId(0),
+        )
+
+        // A named entry with no image wipes instead of crossfading.
+        val state = WolfScreenEffectState()
+        state.apply(
+            cmd(160, 0, 4),
+            WolfScreenEffectState.MaskSource(null, "横フェード"),
+        )
+        state.apply(cmd(162))
+        repeat(2) { state.tick() }
+        val live = frame(255, 255, 255, 4, 1)
+        state.applyToFrame(live, 4, 1)
+        assertEquals(255, live[0].toInt() and 0xFF)
+        assertEquals(0, live[12].toInt() and 0xFF)
+    }
 }

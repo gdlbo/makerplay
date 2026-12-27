@@ -351,6 +351,28 @@ class GameImportEngineTest {
     }
 
     @Test
+    fun importsWolfArchiveLargerThanTwoGib() = runBlocking {
+        val header = ByteArray(256)
+        header[0] = 'D'.code.toByte()
+        header[1] = 'X'.code.toByte()
+        header[2] = 8
+        header[4] = 128.toByte()
+        header[8] = 64
+        header[16] = 128.toByte()
+        header[24] = 16
+        header[32] = 64
+        header[40] = 0xe9.toByte()
+        header[41] = 0xfd.toByte()
+        val entries = RpgMakerFixtureGenerator.mz().map { (path, bytes) ->
+            ImportEntry(path, bytes.size.toLong()) { ByteArrayInputStream(bytes) }
+        } + ImportEntry("Data.wolf", 3_478_923_509L) { ByteArrayInputStream(header) }
+
+        GameImportEngine().import(ImportSource { entries }, store, "large-wolf-archive")
+
+        assertTrue(java.io.File(root, "large-wolf-archive/Data.wolf").isFile)
+    }
+
+    @Test
     fun rejectsUndecryptableWolfArchives() {
         val sourceFiles = mapOf("Data/BasicData.wolf" to ByteArray(64))
 

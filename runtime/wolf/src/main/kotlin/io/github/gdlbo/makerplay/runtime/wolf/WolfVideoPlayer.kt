@@ -81,6 +81,35 @@ object WolfVideo {
         return name.substringAfterLast('.').lowercase() in EXTENSIONS
     }
 
+    /**
+     * Same-base-name video names to try when the named file is missing or
+     * in a format Android usually cannot decode, best first: MP4 (H.264)
+     * and WebM (VP8/VP9) play on typical devices; OGV (Theora), AVI and
+     * MPG only where a device codec exists, so they rank last.
+     */
+    val FALLBACK_EXTENSIONS = listOf("mp4", "webm", "mpeg", "mpg", "avi", "ogv")
+
+    /** True when a same-name MP4/WebM should win over the named file. */
+    fun prefersFallback(fileName: String): Boolean =
+        fileName.replace('\\', '/').substringAfterLast('/')
+            .substringAfterLast('.', "")
+            .lowercase() in setOf("ogv", "avi", "mpg", "mpeg")
+
+    /** [fileName] with its extension swapped for each fallback, in order. */
+    fun fallbackNames(fileName: String): List<String> {
+        val normalized = fileName.replace('\\', '/')
+        val dir = normalized.substringBeforeLast('/', "")
+        val name = normalized.substringAfterLast('/')
+        val stem = name.substringBeforeLast('.')
+        val own = name.substringAfterLast('.', "").lowercase()
+        return FALLBACK_EXTENSIONS
+            .filter { it != own }
+            .map { extension ->
+                val swapped = "$stem.$extension"
+                if (dir.isEmpty()) swapped else "$dir/$swapped"
+            }
+    }
+
     /** WOLF loops video pictures whose file name contains `_loop.`. */
     fun isLooping(fileName: String): Boolean =
         fileName.replace('\\', '/').substringAfterLast('/')
@@ -352,7 +381,7 @@ private class WolfVideoController(
                 when {
                     request.file != null && request.file.isFile ->
                         setDataSource(request.file.canonicalPath)
-                    !bytes.isNullOrEmpty() ->
+                    bytes?.isNotEmpty() == true ->
                         setDataSource(ByteMediaDataSource(bytes))
                     else -> throw IllegalStateException(
                         "no video source for ${request.identity}",

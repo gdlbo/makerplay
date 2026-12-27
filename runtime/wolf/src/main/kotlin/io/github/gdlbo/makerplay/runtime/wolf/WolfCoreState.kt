@@ -15,7 +15,8 @@ import io.github.gdlbo.makerplay.wolfformat.EventCommand
  * the interpreter's other decodings cite):
  * - 270: params[0] packs operation (low nibble), special operation (next
  *   nibble) and a graphics-is-variable flag (bit 8); params[1] is the member
- *   index for remove/insert/replace; the graphic is strings[0], or a variable
+ *   index for remove/insert/replace, itself possibly a variable reference;
+ *   the graphic is strings[0], or a variable
  *   reference in params[2] when the flag is set.
  * - 240: params = [chip, options]; option bits are the tileset passability
  *   bits (1 no-down, 2 no-left, 4 no-right, 8 no-up, 16 above-hero/star,
@@ -49,6 +50,24 @@ class WolfPartyState(initialGraphic: String? = null) {
 
     fun heroVisible(): Boolean = leaderGraphic() != null
 
+    /**
+     * Walk graphics trailing the leader, nearest follower first. Blank slots
+     * draw nothing and take no trail spacing; transparency and following-off
+     * hide the whole party trail.
+     */
+    fun followerGraphics(): List<String> {
+        if (transparent || !following) return emptyList()
+        val visible = members.filter { !it.isNullOrBlank() }.filterNotNull()
+        return visible.drop(1)
+    }
+
+    /** True for the 270 special that gathers the party onto the hero. */
+    fun isWarpToHero(command: EventCommand): Boolean {
+        val options = command.params.getOrNull(0) ?: return false
+        return (options and 0x0F) == OP_SPECIAL &&
+            ((options ushr 4) and 0x0F) == SPECIAL_WARP_TO_HERO
+    }
+
     fun reset(initialGraphic: String?) {
         members.clear()
         members += initialGraphic?.takeIf { it.isNotBlank() }
@@ -56,6 +75,17 @@ class WolfPartyState(initialGraphic: String? = null) {
         following = true
         synchro = false
         savedMembers = null
+    }
+
+    /** Members stashed by SPECIAL_SAVE_MEMBERS, or null when never saved. */
+    fun savedSnapshot(): List<String?>? = savedMembers?.toList()
+    fun savedTransparent(): Boolean = savedTransparent
+    fun savedFollowing(): Boolean = savedFollowing
+
+    fun restoreSavedSnapshot(members: List<String?>?, transparent: Boolean, following: Boolean) {
+        savedMembers = members?.toList()
+        savedTransparent = transparent
+        savedFollowing = following
     }
 
     fun restore(saved: List<String?>, transparent: Boolean, following: Boolean, synchro: Boolean) {
@@ -70,14 +100,22 @@ class WolfPartyState(initialGraphic: String? = null) {
     /**
      * Applies one 270 command. [resolveGraphic] turns a variable reference
      * (params[2] when the graphics-is-variable flag is set) into a file name.
+     * [resolveMember] turns a variable reference in params[1] into the member
+     * index: party-init common events loop over members with the index in a
+     * CSelf slot and the walk graphic in a CSelf string slot.
      * Returns true when visible state changed.
      */
-    fun apply(command: EventCommand, resolveGraphic: (Int) -> String?): Boolean {
+    fun apply(
+        command: EventCommand,
+        resolveMember: (Int) -> Int = { it },
+        resolveGraphic: (Int) -> String?,
+    ): Boolean {
         val options = command.params.getOrNull(0) ?: return false
         val operation = options and 0x0F
         val special = (options ushr 4) and 0x0F
         val graphicIsVariable = (options and 0x100) != 0
-        val member = command.params.getOrNull(1) ?: 0
+        val memberRaw = command.params.getOrNull(1) ?: 0
+        val member = if (memberRaw >= 1_000_000) resolveMember(memberRaw) else memberRaw
         val graphic = when {
             graphicIsVariable -> command.params.getOrNull(2)?.let(resolveGraphic)
             else -> command.strings.firstOrNull()
@@ -140,7 +178,8 @@ class WolfPartyState(initialGraphic: String? = null) {
             members += null
             true
         }
-        SPECIAL_WARP_TO_HERO -> true // followers already trail the hero; nothing to move
+        // The host resets the follower trail onto the hero for this one.
+        SPECIAL_WARP_TO_HERO -> true
         SPECIAL_SYNCHRO_ON -> { synchro = true; true }
         SPECIAL_SYNCHRO_OFF -> { synchro = false; true }
         SPECIAL_TRANSPARENT_ON -> { transparent = true; true }
@@ -292,16 +331,22 @@ class WolfChipState {
  */
 class WolfInputState {
 
-    /** Banned basic inputs, by WOLF key id (see backend key mapping). */
+    /** Basic inputs banned for key polling, by WOLF key id. */
     private val bannedKeys = mutableSetOf<Int>()
+
+    /** Basic inputs banned for hero movement only (126 mode 1). */
+    private val movementBannedKeys = mutableSetOf<Int>()
 
     /** True when every basic input is banned. */
     val allBanned: Boolean get() = bannedKeys.containsAll(BASIC_KEYS)
 
     fun isBanned(key: Int): Boolean = key in bannedKeys
 
+    fun isMovementBanned(key: Int): Boolean = key in movementBannedKeys || key in bannedKeys
+
     fun clear() {
         bannedKeys.clear()
+        movementBannedKeys.clear()
         autoKey = 0
         autoFrames = 0
     }
@@ -309,6 +354,8 @@ class WolfInputState {
     fun restore(banned: Collection<Int>) {
         bannedKeys.clear()
         bannedKeys += banned.filter { it in BASIC_KEYS }
+        movementBannedKeys.clear()
+        movementBannedKeys += bannedKeys
     }
 
     fun bannedSnapshot(): List<Int> = bannedKeys.sorted()
@@ -316,9 +363,9 @@ class WolfInputState {
     /**
      * Applies a 126 Input Toggle command.
      *
-     * Basic form: byte 0 selects which inputs the command addresses, byte 1
-     * is the enabled mask for them (bit set = input stays enabled), byte 3 is
-     * the input type. Device form (type != 0) addresses a whole device; with
+     * Basic form: byte 0 selects inputs, byte 1 is the mode (0 movement
+     * and key input OK, 1 movement NO / key input OK, 2 both NO), byte 3
+     * is the input type. Device form (type != 0) addresses a whole device; with
      * no separate pad/mouse player input here it maps onto all basic inputs
      * except a lone keyboard-key form, which bans just that key when it is a
      * basic key id.
@@ -329,31 +376,62 @@ class WolfInputState {
             // Legacy shape seen in fixtures: a bare nonzero flag bans all.
             bannedKeys.clear()
             bannedKeys += BASIC_KEYS
+            movementBannedKeys.clear()
+            movementBannedKeys += BASIC_KEYS
             return
         }
         if (command.params.size == 1 && word in 0..1) {
             bannedKeys.clear()
-            if (word != 0) bannedKeys += BASIC_KEYS
+            movementBannedKeys.clear()
+            if (word != 0) {
+                bannedKeys += BASIC_KEYS
+                movementBannedKeys += BASIC_KEYS
+            }
             return
         }
+        // Byte 0 selects inputs, byte 1 is the mode (0 movement+key OK,
+        // 1 movement NO / key OK, 2 movement+key NO), byte 3 the type.
         val addressed = word and 0xFF
-        val enabled = (word ushr 8) and 0xFF
+        val mode = (word ushr 8) and 0xFF
         val type = (word ushr 24) and 0xFF
         if (type != 0) {
-            // Device form: byte 1 == 0 means enable (parser Device.enable).
-            val enable = enabled == 0
+            // Device form: mode byte 0 means enable.
+            val enable = mode == 0
             val keyCode = command.params.getOrNull(1)
             if (addressed == DEVICE_KEYBOARD_KEY && keyCode != null && keyCode in BASIC_KEYS) {
-                if (enable) bannedKeys -= keyCode else bannedKeys += keyCode
+                if (enable) {
+                    bannedKeys -= keyCode
+                    movementBannedKeys -= keyCode
+                } else {
+                    bannedKeys += keyCode
+                    movementBannedKeys += keyCode
+                }
             } else {
                 bannedKeys.clear()
-                if (!enable) bannedKeys += BASIC_KEYS
+                movementBannedKeys.clear()
+                if (!enable) {
+                    bannedKeys += BASIC_KEYS
+                    movementBannedKeys += BASIC_KEYS
+                }
             }
             return
         }
         for ((bit, key) in BASIC_INPUT_BITS) {
             if (addressed and bit == 0) continue
-            if (enabled and bit != 0) bannedKeys -= key else bannedKeys += key
+            when (mode) {
+                0 -> {
+                    bannedKeys -= key
+                    movementBannedKeys -= key
+                }
+                1 -> {
+                    bannedKeys -= key
+                    movementBannedKeys += key
+                }
+                else -> {
+                    bannedKeys += key
+                    movementBannedKeys += key
+                }
+            }
         }
     }
 
@@ -419,19 +497,15 @@ class WolfInputState {
             KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_CONFIRM, KEY_CANCEL, KEY_SHIFT,
         )
 
-        /**
-         * Basic-input mask bits in editor order (directions, confirm, cancel,
-         * sub). The parser names the fields but the bit order is not pinned by
-         * a second source, so this stays a single table to correct.
-         */
+        /** Basic-input mask bits (125/126 byte 0), confirm/cancel/sub low. */
         val BASIC_INPUT_BITS: List<Pair<Int, Int>> = listOf(
-            0x01 to KEY_UP,
-            0x02 to KEY_DOWN,
-            0x04 to KEY_LEFT,
-            0x08 to KEY_RIGHT,
-            0x10 to KEY_CONFIRM,
-            0x20 to KEY_CANCEL,
-            0x40 to KEY_SHIFT,
+            0x01 to KEY_CONFIRM,
+            0x02 to KEY_CANCEL,
+            0x04 to KEY_SHIFT,
+            0x10 to KEY_DOWN,
+            0x20 to KEY_LEFT,
+            0x40 to KEY_RIGHT,
+            0x80 to KEY_UP,
         )
 
         private const val DEVICE_KEYBOARD_KEY = 0
@@ -447,6 +521,8 @@ data class WolfSaveSlotInfo(
     val mapPath: String = "",
     val tileX: Int = 0,
     val tileY: Int = 0,
+    /** Occupied by a shipped official save rather than a MakerPlay snapshot. */
+    val official: Boolean = false,
 )
 
 /**
@@ -478,15 +554,28 @@ class WolfSaveLoadUi(val slots: List<WolfSaveSlotInfo>) {
         Mode.CHOOSE_ACTION -> listOf("Save", "Load").mapIndexed { i, label ->
             if (i == cursor) "> $label" else "  $label"
         }
-        Mode.CHOOSE_SLOT -> slots.mapIndexed { i, info ->
-            val marker = if (i == cursor) ">" else " "
-            val detail = if (info.occupied) {
-                val map = info.mapPath.substringAfterLast('/').substringBeforeLast('.')
-                "$map (${info.tileX},${info.tileY})"
-            } else {
-                "----"
-            }
-            "$marker ${info.slot}: $detail"
+        Mode.CHOOSE_SLOT -> {
+            // One page of slots at a time: twenty rows overflow the message
+            // window and push the cursor off screen.
+            val pageStart = (cursor / PAGE_SIZE) * PAGE_SIZE
+            slots.subList(pageStart, minOf(pageStart + PAGE_SIZE, slots.size))
+                .mapIndexed { offset, info ->
+                    val i = pageStart + offset
+                    val marker = if (i == cursor) ">" else " "
+                    val detail = if (info.occupied) {
+                        val map = info.mapPath.substringAfterLast('/')
+                            .substringBeforeLast('.')
+                        val where = if (map.isBlank()) "" else "$map (${info.tileX},${info.tileY})"
+                        if (info.official) {
+                            if (where.isBlank()) "official save" else "$where [official]"
+                        } else {
+                            where
+                        }
+                    } else {
+                        "----"
+                    }
+                    "$marker ${info.slot}: $detail"
+                }
         }
     }
 
@@ -494,12 +583,28 @@ class WolfSaveLoadUi(val slots: List<WolfSaveSlotInfo>) {
     fun onKey(key: Int): Result {
         val rowCount = if (mode == Mode.CHOOSE_ACTION) 2 else slots.size
         return when (key) {
-            WolfInputState.KEY_UP, WolfInputState.KEY_LEFT -> {
+            WolfInputState.KEY_UP -> {
                 if (rowCount > 0) cursor = (cursor - 1 + rowCount) % rowCount
                 Result.None
             }
-            WolfInputState.KEY_DOWN, WolfInputState.KEY_RIGHT -> {
+            WolfInputState.KEY_DOWN -> {
                 if (rowCount > 0) cursor = (cursor + 1) % rowCount
+                Result.None
+            }
+            WolfInputState.KEY_LEFT -> {
+                if (mode == Mode.CHOOSE_SLOT && rowCount > 0) {
+                    cursor = (cursor - PAGE_SIZE).coerceAtLeast(0)
+                } else if (rowCount > 0) {
+                    cursor = (cursor - 1 + rowCount) % rowCount
+                }
+                Result.None
+            }
+            WolfInputState.KEY_RIGHT -> {
+                if (mode == Mode.CHOOSE_SLOT && rowCount > 0) {
+                    cursor = (cursor + PAGE_SIZE).coerceAtMost(rowCount - 1)
+                } else if (rowCount > 0) {
+                    cursor = (cursor + 1) % rowCount
+                }
                 Result.None
             }
             WolfInputState.KEY_CANCEL -> {
@@ -520,12 +625,21 @@ class WolfSaveLoadUi(val slots: List<WolfSaveSlotInfo>) {
         if (mode == Mode.CHOOSE_ACTION) {
             action = if (cursor == 0) Action.SAVE else Action.LOAD
             mode = Mode.CHOOSE_SLOT
-            cursor = 0
+            // Loading starts on the first occupied slot, saving on slot 1.
+            cursor = if (action == Action.LOAD) {
+                slots.indexOfFirst { it.occupied }.coerceAtLeast(0)
+            } else {
+                0
+            }
             return Result.None
         }
         val info = slots.getOrNull(cursor) ?: return Result.None
         // Loading an empty slot is not a choice; stay in the list.
         if (action == Action.LOAD && !info.occupied) return Result.None
         return Result.Confirmed(action, info.slot)
+    }
+
+    companion object {
+        const val PAGE_SIZE = 10
     }
 }

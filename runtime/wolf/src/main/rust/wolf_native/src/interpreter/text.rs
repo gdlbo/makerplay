@@ -16,6 +16,18 @@ pub type Strings = HashMap<i32, String>;
 
 /// Expands the variable/string subset of WOLF's escape tags.
 pub fn interpolate(raw: &str, variables: &Variables, strings: &Strings) -> String {
+    let mut current = raw.to_string();
+    for _ in 0..16 {
+        let next = interpolate_once(&current, variables, strings);
+        if next == current {
+            return next;
+        }
+        current = next;
+    }
+    current
+}
+
+fn interpolate_once(raw: &str, variables: &Variables, strings: &Strings) -> String {
     if !raw.contains('\\') {
         return raw.to_string();
     }
@@ -92,20 +104,23 @@ fn try_expand(
                 s.clone()
             } else if let Some(s) = strings.get(&(1_600_000 + id)) {
                 s.clone()
-            } else if let Some(s) = strings.get(&id) {
-                s.clone()
             } else {
-                let value = variables
-                    .get(&decoded)
-                    .or_else(|| variables.get(&id))
-                    .copied()
-                    .unwrap_or(0);
-                value.to_string()
+                variables.get(&decoded).copied().unwrap_or(0).to_string()
             }
         }
         "s" => {
             let id = arg.trim().parse::<i32>().ok()?;
             strings.get(&id).cloned().unwrap_or_default()
+        }
+        // System variables live in their own bank (see refs::sys_var_key);
+        // face scripts build database paths from \sys[0].
+        "sys" => {
+            let id = arg.trim().parse::<i32>().ok()?;
+            variables
+                .get(&super::refs::sys_var_key(id))
+                .copied()
+                .unwrap_or(0)
+                .to_string()
         }
         // No database model yet; leave the tag intact.
         "cdb" | "udb" | "sdb" => return None,
@@ -239,6 +254,13 @@ mod tests {
     #[test]
     fn tag_names_are_case_insensitive() {
         assert_eq!(interpolate(r"\V[1]", &vars(&[(1, 5)]), &strs(&[])), "5");
+    }
+
+    #[test]
+    fn expands_nested_tags_inside_out() {
+        let v = vars(&[(12, 5)]);
+        let s = strs(&[(-1_000_005, "nested")]);
+        assert_eq!(interpolate(r"\cself[\v[12]]", &v, &s), "nested");
     }
 
     #[test]

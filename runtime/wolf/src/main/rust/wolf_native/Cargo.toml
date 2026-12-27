@@ -6,7 +6,12 @@ publish = false
 
 [lib]
 # Linked whole-archive into CMake `libwolf_native.so` (with SDL3).
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+# Host build without SDL/GLES/JNI: the interpreter, compositor and format
+# parsers only, for tools/wolf-headless. Android builds never enable it.
+headless = []
 
 [dependencies]
 
@@ -17,6 +22,10 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 ttf-parser = "0.25.1"
 jpeg-decoder = "0.3.2"
 symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis", "wav", "pcm", "mp3", "flac", "aac", "isomp4", "adpcm", "aiff"] }
+# Opus packet decoding (Symphonia demuxes Ogg Opus but ships no decoder).
+# Pure Rust port of libopus, BSD-3-Clause; no C code is compiled into the
+# app, its build script only writes an empty DNN weights blob.
+ropus = "0.14"
 # Archive entry names declare Shift-JIS / Windows-1252 code pages.
 encoding_rs = "0.8.44"
 

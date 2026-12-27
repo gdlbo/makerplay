@@ -1,5 +1,6 @@
 package io.github.gdlbo.makerplay.runtime.wolf
 
+import io.github.gdlbo.makerplay.wolfformat.CommonEventDat
 import io.github.gdlbo.makerplay.wolfformat.EventCommand
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -54,7 +55,11 @@ class WolfInterpreterTest {
         var keyWaitPolls = 0
         var keyWaitResult = true
         var keyPollResult: Int = 0
+        var keyConsumed = 0
         var moveFinished = true
+        val stopNonPicture = mutableListOf<Boolean>()
+        val moveDuringEvent = mutableListOf<Boolean>()
+        val mapEventCalls = mutableListOf<Pair<Int, Boolean>>()
 
         override fun onMessage(text: String) { messages.add(text) }
         override fun onChoices(options: List<String>) { choices.add(options) }
@@ -62,6 +67,9 @@ class WolfInterpreterTest {
         override fun onPicture(command: EventCommand) { pictures.add(command) }
         override fun onScreenEffect(command: EventCommand) { screenEffects.add(command) }
         override fun onTeleport(mapId: Int, tileX: Int, tileY: Int) {
+            teleports.add(Triple(mapId, tileX, tileY))
+        }
+        override fun onTeleportTarget(mapId: Int, tileX: Int, tileY: Int, target: Int) {
             teleports.add(Triple(mapId, tileX, tileY))
         }
         override fun onSave(slot: Int): Boolean { saves.add(slot); return true }
@@ -85,12 +93,36 @@ class WolfInterpreterTest {
             return keyWaitResult
         }
         override fun onKeyPoll(): Int = keyPollResult
+        override fun onKeyConsumed() { keyConsumed++ }
+        val deletedFiles = mutableListOf<String>()
+        override fun onDeleteFile(name: String): Boolean {
+            deletedFiles.add(name)
+            return name.endsWith(".sav")
+        }
         var pointer: Pair<Int, Int>? = null
         val hovered = mutableListOf<Int>()
         override fun onPointerPosition(): Pair<Int, Int>? = pointer
         override fun onPictureAt(x: Int, y: Int, firstSlot: Int, count: Int): Int {
             hovered.add(firstSlot + count + x * 0 + y * 0)
             return if (pointer != null && count > 0) count - 1 else -1
+        }
+        var heldKeyboard: List<Int> = emptyList()
+        override fun onCharacterQuery(target: Int, field: Int): Int = target * 100 + field
+        override fun onPositionQuery(field: Int, x: Int, y: Int): Int =
+            field * 1000 + x * 10 + y
+        override fun onPictureQuery(slot: Int, field: Int): Int = slot * 10 + field
+        override fun onOtherQuery(field: Int): Int = 1000 + field
+        override fun onStopNonPicture(stopped: Boolean) { stopNonPicture.add(stopped) }
+        override fun onMoveDuringEvent(enabled: Boolean) { moveDuringEvent.add(enabled) }
+        override fun onCallMapEvent(eventId: Int, reserve: Boolean): Boolean {
+            mapEventCalls.add(eventId to reserve)
+            return true
+        }
+        val proFeatures = mutableListOf<EventCommand>()
+        override fun onProFeature(command: EventCommand) { proFeatures.add(command) }
+        override fun onKeyboardPoll(specific: Int?): Int = when {
+            specific != null -> if (specific in heldKeyboard) specific else 0
+            else -> heldKeyboard.firstOrNull() ?: 0
         }
     }
 
@@ -235,7 +267,8 @@ class WolfInterpreterTest {
         interpreter.strings[2] = "モノクロ"
         interpreter.start(
             listOf(
-                cmd(112, params = listOf(2), strings = listOf("モノクロ"), depth = 1),
+                cmd(112, params = listOf(1, 3_000_002), strings = listOf("モノクロ"), depth = 1),
+                cmd(401, params = listOf(1)),
                 cmd(101, strings = listOf("MATCH"), depth = 1),
                 cmd(499, depth = 1),
             ),
@@ -386,6 +419,58 @@ class WolfInterpreterTest {
         assertEquals(listOf(2), h.loads)
     }
 
+    @Test
+    fun namedStringFieldRoundTripsThroughHost() {
+        val fields = HashMap<Pair<String, Int>, String>()
+        val h = object : WolfInterpreter.Host {
+            override fun onMessage(text: String) = Unit
+            override fun onChoices(options: List<String>) = Unit
+            override fun onWriteSaveString(name: String, field: Int, value: String): Boolean {
+                fields[name to field] = value
+                return true
+            }
+            override fun onReadSaveString(name: String, field: Int): String =
+                fields[name to field].orEmpty()
+        }
+        val interpreter = WolfInterpreter(h)
+        interpreter.strings[4] = "Save/System.sav"
+        interpreter.strings[1] = "主人公"
+        interpreter.start(
+            listOf(
+                cmd(222, params = listOf(3_000_001, 3_000_004, 3_000_009, 0)),
+                cmd(221, params = listOf(3_000_002, 3_000_004, 3_000_009, 0)),
+            ),
+        )
+        interpreter.tick()
+        assertEquals("主人公", fields["Save/System.sav" to 3_000_009])
+        assertEquals("主人公", interpreter.strings[2])
+    }
+
+    @Test
+    fun nameEntryBlocksUntilSubmitted() {
+        val h = object : WolfInterpreter.Host {
+            override fun onMessage(text: String) = Unit
+            override fun onChoices(options: List<String>) = Unit
+            override fun onStringInput(maxLength: Int, current: String): String? = null
+        }
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(
+                cmd(122, params = listOf(3_000_001, 8195, 4)),
+                cmd(122, params = listOf(3_000_002), strings = listOf("done")),
+            ),
+        )
+        interpreter.tick()
+        val blocking = interpreter.currentBlocking()
+        assertTrue(blocking is WolfInterpreter.Blocking.StringInput)
+        assertEquals(4, (blocking as WolfInterpreter.Blocking.StringInput).maxLength)
+        assertNull(interpreter.strings[2])
+        interpreter.submitStringInput("Heroine")
+        interpreter.tick()
+        assertEquals("Hero", interpreter.strings[1])
+        assertEquals("done", interpreter.strings[2])
+    }
+
     // --- common event slices --------------------------------------------------------
 
     @Test
@@ -427,6 +512,302 @@ class WolfInterpreterTest {
         interpreter.tick()
         interpreter.advance()
         assertEquals(listOf("OP"), h.messages)
+    }
+
+
+    private fun definition(
+        id: Int,
+        title: String,
+        commands: List<EventCommand>,
+        numberArgCount: Int = 0,
+        stringArgCount: Int = 0,
+        numericArgDefaults: List<Int> = emptyList(),
+        returnSelfIndex: Int = -1,
+    ) = CommonEventDat.CommonEvent(
+        id = id,
+        runCondition = 0,
+        conditionVariableRaw = 2_000_000,
+        conditionValue = 0,
+        conditionOperator = 2,
+        title = title,
+        commands = commands,
+        numberArgCount = numberArgCount,
+        stringArgCount = stringArgCount,
+        numericArgDefaults = numericArgDefaults,
+        returnSelfIndex = returnSelfIndex,
+    )
+
+    private fun interpreterWith(
+        h: RecordingHost,
+        definitions: List<CommonEventDat.CommonEvent>,
+        parallel: Boolean = false,
+    ) = WolfInterpreter(
+        h,
+        commonEvents = definitions.associate { it.id to it.commands },
+        commonEventsByName = definitions.associate { it.title to it.commands },
+        commonEventDefinitions = definitions,
+        parallelContext = parallel,
+    )
+
+    @Test
+    fun stringArgumentsDefaultsAndNumericReturnUseCselfSlots() {
+        val h = host()
+        val interpreter = interpreterWith(
+            h,
+            listOf(
+                definition(
+                    7,
+                    "args",
+                    listOf(
+                        cmd(121, params = listOf(2_000_001, 1_600_000, 0, 0)),
+                        cmd(121, params = listOf(2_000_002, 1_600_001, 0, 0)),
+                        cmd(101, strings = listOf("""\cself[5]""")),
+                        cmd(121, params = listOf(1_600_010, 77, 0, 0)),
+                    ),
+                    numberArgCount = 2,
+                    stringArgCount = 1,
+                    numericArgDefaults = listOf(10, 20),
+                    returnSelfIndex = 10,
+                ),
+            ),
+        )
+        interpreter.variables[-1_000_000] = 111
+        interpreter.variables[-1_000_001] = 222
+        interpreter.strings[-1_000_005] = "caller"
+        interpreter.strings[0] = "hello"
+        interpreter.start(
+            listOf(cmd(210, params = listOf(500_007, 0x0100_0011, 42, 3_000_000, 1_600_001))),
+        )
+        interpreter.tick()
+        assertEquals(listOf("hello"), h.messages)
+        interpreter.advance()
+        interpreter.tick()
+        assertEquals(42, interpreter.variables[1])
+        assertEquals(20, interpreter.variables[2])
+        assertEquals(111, interpreter.variables[-1_000_000])
+        assertEquals(77, interpreter.variables[-1_000_001])
+        assertEquals("caller", interpreter.strings[-1_000_005])
+    }
+
+    @Test
+    fun stringReturnIsWrittenAfterCallerBankIsRestored() {
+        val h = host()
+        val interpreter = interpreterWith(
+            h,
+            listOf(
+                definition(
+                    8,
+                    "string return",
+                    listOf(cmd(122, params = listOf(1_600_005), strings = listOf("result"))),
+                    returnSelfIndex = 5,
+                ),
+            ),
+        )
+        interpreter.strings[-1_000_005] = "caller"
+        interpreter.strings[1] = "old"
+        interpreter.start(listOf(cmd(210, params = listOf(8, 0x0100_0000, 3_000_001))))
+        interpreter.tick()
+        assertEquals("result", interpreter.strings[1])
+        assertEquals("caller", interpreter.strings[-1_000_005])
+    }
+
+    @Test
+    fun variableTargetCanCallCommonOrMapEvent() {
+        val h = host()
+        val interpreter = interpreterWith(
+            h,
+            listOf(
+                definition(
+                    7,
+                    "target",
+                    listOf(cmd(121, params = listOf(2_000_003, 9, 0, 0))),
+                ),
+            ),
+        )
+        interpreter.variables[-1_000_010] = 500_007
+        interpreter.variables[-1_000_011] = 12
+        interpreter.start(
+            listOf(
+                cmd(210, params = listOf(1_600_010, 0)),
+                cmd(210, params = listOf(1_600_011, 0)),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(9, interpreter.variables[3])
+        assertEquals(listOf(12 to false), h.mapEventCalls)
+    }
+
+    @Test
+    fun relativeCallUsesCurrentCommonEvent() {
+        val h = host()
+        val interpreter = interpreterWith(
+            h,
+            listOf(
+                definition(9, "wrong", listOf(cmd(101, strings = listOf("wrong")))),
+                definition(10, "current", listOf(cmd(210, params = listOf(600_101, 0)))),
+                definition(11, "next", listOf(cmd(101, strings = listOf("next")))),
+            ),
+        )
+        assertTrue(interpreter.startCommonEvent(10))
+        interpreter.tick()
+        assertEquals(listOf("next"), h.messages)
+    }
+
+    @Test
+    fun nameCallExpandsNameAndLaterDuplicatesWin() {
+        val h = host()
+        val interpreter = interpreterWith(
+            h,
+            listOf(
+                definition(1, "duplicate", listOf(cmd(101, strings = listOf("first")))),
+                definition(2, "duplicate", listOf(cmd(101, strings = listOf("second")))),
+                definition(3, "dynamic", listOf(cmd(101, strings = listOf("dynamic")))),
+            ),
+        )
+        interpreter.strings[-1_000_005] = "dynamic"
+        interpreter.start(
+            listOf(
+                cmd(300, params = listOf(0, 0), strings = listOf("duplicate")),
+                cmd(300, params = listOf(0, 0), strings = listOf("""\cself[5]""")),
+            ),
+        )
+        interpreter.tick()
+        interpreter.advance()
+        interpreter.tick()
+        assertEquals(listOf("second", "dynamic"), h.messages)
+    }
+
+    @Test
+    fun commonEventSelfVariablesPersistAcrossCalls() {
+        val h = host()
+        val event = definition(
+            12,
+            "stored",
+            listOf(
+                cmd(121, params = listOf(2_000_020, 1_600_003, 0, 0)),
+                cmd(121, params = listOf(2_000_021, 1_600_000, 0, 0)),
+                cmd(121, params = listOf(1_600_003, 99, 0, 0)),
+                cmd(122, params = listOf(1_600_006), strings = listOf("stored")),
+            ),
+            numberArgCount = 1,
+        )
+        val store = mutableMapOf(
+            12 to (
+                mutableMapOf(-1_000_000 to 5, -1_000_003 to 41) to
+                    mutableMapOf(-1_000_006 to "seed")
+                ),
+        )
+        val interpreter = WolfInterpreter(
+            h,
+            commonEvents = mapOf(event.id to event.commands),
+            commonEventDefinitions = listOf(event),
+            commonSelfStore = store,
+        )
+        interpreter.variables[-1_000_003] = 123
+        interpreter.start(listOf(cmd(210, params = listOf(500_012, 1, 7))))
+        interpreter.tick()
+        assertEquals(41, interpreter.variables[20])
+        assertEquals(7, interpreter.variables[21])
+        assertEquals(123, interpreter.variables[-1_000_003])
+        assertEquals(7, store[12]?.first?.get(-1_000_000))
+        assertEquals(99, store[12]?.first?.get(-1_000_003))
+        assertEquals("stored", store[12]?.second?.get(-1_000_006))
+
+        interpreter.start(listOf(cmd(210, params = listOf(500_012, 1, 8))))
+        interpreter.tick()
+        assertEquals(99, interpreter.variables[20])
+        assertEquals(8, interpreter.variables[21])
+
+        interpreter.start(listOf(cmd(211, params = listOf(500_012, 1, 9))))
+        interpreter.tick()
+        interpreter.tick()
+        assertEquals(99, interpreter.variables[20])
+        assertEquals(9, interpreter.variables[21])
+    }
+
+    @Test
+    fun reservedCommonEventsRunInOrderAfterRootEvent() {
+        val h = host()
+        val interpreter = interpreterWith(
+            h,
+            listOf(
+                definition(1, "one", listOf(cmd(101, strings = listOf("reserved one")))),
+                definition(2, "two", listOf(cmd(101, strings = listOf("reserved two")))),
+            ),
+        )
+        interpreter.start(
+            listOf(
+                cmd(211, params = listOf(500_001, 0)),
+                cmd(211, params = listOf(500_002, 0)),
+                cmd(101, strings = listOf("root")),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(listOf("root"), h.messages)
+        interpreter.advance()
+        interpreter.tick()
+        assertEquals(listOf("root", "reserved one"), h.messages)
+        interpreter.advance()
+        interpreter.tick()
+        assertEquals(listOf("root", "reserved one", "reserved two"), h.messages)
+    }
+
+    @Test
+    fun parallelReserveIsQueuedForForeground() {
+        val h = host()
+        val interpreter = interpreterWith(
+            h,
+            listOf(definition(1, "reserved", listOf(cmd(101, strings = listOf("reserved"))))),
+            parallel = true,
+        )
+        interpreter.start(
+            listOf(
+                cmd(211, params = listOf(500_001, 0)),
+                cmd(121, params = listOf(2_000_004, 6, 0, 0)),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(emptyList<String>(), h.messages)
+        assertEquals(6, interpreter.variables[4])
+        val reserved = interpreter.takeReservedCommonEvents()
+        assertEquals(1, reserved.size)
+        assertEquals(1, reserved[0].id)
+    }
+
+    @Test
+    fun stopNonPictureAndMoveDuringEventReachHost() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(listOf(cmd(177), cmd(231), cmd(178), cmd(230)))
+        interpreter.tick()
+        assertEquals(listOf(true, false), h.stopNonPicture)
+        assertEquals(listOf(false, true), h.moveDuringEvent)
+    }
+
+    @Test
+    fun messageChoiceAndStringAssignmentExpandLocalTags() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.variables[12] = 5
+        interpreter.variables[-1_000_000] = 9
+        interpreter.strings[-1_000_005] = "name"
+        interpreter.strings[0] = "text"
+        interpreter.start(
+            listOf(
+                cmd(
+                    101,
+                    strings = listOf("""\v[12] \cself[0] \cself[5] \s[0] \cself[\v[12]]"""),
+                ),
+                cmd(122, params = listOf(3_000_002), strings = listOf("""\cself[5]-\v[12]""")),
+                cmd(102, strings = listOf("""\cself[5]""", "other")),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(listOf("5 9 name text name"), h.messages)
+        interpreter.advance()
+        interpreter.tick()
+        assertEquals("name-5", interpreter.strings[2])
+        assertEquals(listOf(listOf("name", "other")), h.choices)
     }
 
     // --- robustness -------------------------------------------------------------------
@@ -521,6 +902,37 @@ class WolfInterpreterTest {
     }
 
     @Test
+    fun loopTimesRunsMoreThan64Iterations() {
+        val interpreter = WolfInterpreter(host())
+        interpreter.start(
+            listOf(
+                cmd(179, params = listOf(200)),
+                cmd(121, params = listOf(1, 1, 0, 0x100)),
+                cmd(498),
+            ),
+        )
+        interpreter.tick()
+        assertTrue(interpreter.finished)
+        assertEquals(200, interpreter.variables[1])
+    }
+
+    @Test
+    fun deleteFileStringCommandReachesHost() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(
+                cmd(122, params = listOf(5), strings = listOf("<<DEL_FILE>>Save/AUTO1.sav")),
+                cmd(122, params = listOf(6), strings = listOf("<<DEL_FILE>>Save/missing.txt")),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(listOf("Save/AUTO1.sav", "Save/missing.txt"), h.deletedFiles)
+        assertEquals("1", interpreter.strings[5])
+        assertEquals("0", interpreter.strings[6])
+    }
+
+    @Test
     fun infiniteLoopWithBreakExitsEarly() {
         val h = host()
         val interpreter = WolfInterpreter(h)
@@ -579,7 +991,7 @@ class WolfInterpreterTest {
     @Test
     fun keyWaitPollStoresPressedKey() {
         val h = host()
-        h.keyPollResult = 5
+        h.keyPollResult = 6
         val interpreter = WolfInterpreter(h)
         interpreter.start(
             listOf(
@@ -588,7 +1000,7 @@ class WolfInterpreterTest {
             ),
         )
         interpreter.tick()
-        assertEquals(5, interpreter.variables[0])
+        assertEquals(6, interpreter.variables[0])
         assertTrue(interpreter.currentBlocking() is WolfInterpreter.Blocking.Message)
     }
 
@@ -691,6 +1103,20 @@ class WolfInterpreterTest {
     }
 
     @Test
+    fun autoInputResolvesVariableReferences() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.variables[10] = 113
+        interpreter.start(
+            listOf(cmd(125, params = listOf(16 shl 24, 2_000_010))),
+        )
+        interpreter.tick()
+        assertEquals(1, h.autoInputs.size)
+        // The options word stays literal; the key operand resolves.
+        assertEquals(listOf(16 shl 24, 113), h.autoInputs[0].params.toList())
+    }
+
+    @Test
     fun setVariableExUsesTheSameVariableBank() {
         val h = host()
         val interpreter = WolfInterpreter(h)
@@ -721,23 +1147,74 @@ class WolfInterpreterTest {
     }
 
     @Test
-    fun pictureHitTestReportsHoveredSlotOrMinusOne() {
+    fun setVariableExCharacterQueryReadsTargetField() {
         val h = host()
         val interpreter = WolfInterpreter(h)
-        // WOLF's picture menus read the cursor: [dest, 0x4000, firstSlot, count]
-        // yields the hovered picture index, or -1 with no pointer.
-        interpreter.start(listOf(cmd(124, params = listOf(7, 0x4000, 1, 3))))
+        interpreter.start(
+            listOf(
+                cmd(124, params = listOf(7, 4096, -2, 9)),
+                cmd(124, params = listOf(8, 4352, -2, 2)),
+                cmd(124, params = listOf(9, 4096, -1, 6)),
+            ),
+        )
+        interpreter.variables[8] = 10
         interpreter.tick()
-        assertEquals("no cursor must report -1", -1, interpreter.variables[7])
+        assertEquals(-191, interpreter.variables[7])
+        assertEquals(-188, interpreter.variables[8])
+        assertEquals(-94, interpreter.variables[9])
+    }
+
+    @Test
+    fun setVariableExPositionQueryReadsLayerTagAtCharacterTile() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(
+                cmd(124, params = listOf(7, 532480, 9190000, 9190001)),
+                cmd(124, params = listOf(8, 598016, 9180000, 9180001)),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(6901, interpreter.variables[7])
+        assertEquals(6801, interpreter.variables[8])
+    }
+
+    @Test
+    fun setVariableExOtherAndPictureQueries() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(
+                cmd(124, params = listOf(7, 0x3000, 0)),
+                cmd(124, params = listOf(8, 0x4000, 1, 3)),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(1000, interpreter.variables[7])
+        assertEquals(13, interpreter.variables[8])
+    }
+
+    @Test
+    fun inputKeyKeyboardSpecificAndBasicPollForms() {
+        val h = host()
+        h.heldKeyboard = listOf(144)
+        h.keyPollResult = 6
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(
+                cmd(123, params = listOf(7, 4352, 144)),
+                cmd(123, params = listOf(8, 131073)),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(144, interpreter.variables[7])
+        assertEquals(6, interpreter.variables[8])
 
         val h2 = host()
-        h2.pointer = 100 to 200
         val i2 = WolfInterpreter(h2)
-        i2.start(listOf(cmd(124, params = listOf(7, 0x4000, 1, 3))))
+        i2.start(listOf(cmd(123, params = listOf(7, 4352, 144))))
         i2.tick()
-        // The recording host returns count-1, so a hit is a non-negative index.
-        assertEquals(2, i2.variables[7])
-        assertTrue("host must be asked to hit test", h2.hovered.isNotEmpty())
+        assertEquals(0, i2.variables[7])
     }
 
     @Test
@@ -747,7 +1224,7 @@ class WolfInterpreterTest {
         val h = host()
         h.keyPollResult = 20
         val interpreter = WolfInterpreter(h)
-        interpreter.start(listOf(cmd(123, params = listOf(5, 1))))
+        interpreter.start(listOf(cmd(123, params = listOf(5, 3 shl 8))))
         interpreter.tick()
         assertEquals("pressed code must be stored", 20, interpreter.variables[5])
     }
@@ -890,6 +1367,73 @@ class WolfInterpreterTest {
     }
 
     @Test
+    fun proFeatureSubcommand7RegistersWolfxKeyAnd8ResetsAll() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(
+                cmd(1000, listOf(7), listOf("Data/Picture/sample.png", "sample-key")),
+                cmd(1000, listOf(3), listOf("Save/sample.txt")),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(listOf(7, 3), h.proFeatures.map { it.params.first() })
+        assertEquals(
+            "sample-key",
+            interpreter.wolfxKeys.keyFor("Picture/sample.png.wolfx"),
+        )
+        interpreter.start(listOf(cmd(1000, listOf(8))))
+        interpreter.tick()
+        assertTrue(interpreter.wolfxKeys.isEmpty())
+    }
+
+    @Test
+    fun proFeatureSubcommand5WaitsMilliseconds() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.variables[3] = 250
+        interpreter.start(
+            listOf(
+                cmd(1000, listOf(5, 2_000_003)),
+                cmd(121, listOf(7, 1, 0, 0x100)),
+            ),
+        )
+        interpreter.tick()
+        assertTrue(interpreter.isBlocked())
+        assertNull(interpreter.variables[7])
+        repeat(20) { interpreter.tick() }
+        assertEquals(1, interpreter.variables[7])
+    }
+
+    @Test
+    fun proFeatureRestartExpandsArgumentsAndStopsTheEvent() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.variables[0] = 7
+        interpreter.start(
+            listOf(
+                cmd(1000, listOf(6), listOf("""-basic "R\v[0]"""")),
+                cmd(121, listOf(7, 1, 0, 0x100)),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(1, h.proFeatures.size)
+        assertEquals(listOf("""-basic "R7""""), h.proFeatures[0].strings)
+        assertTrue(interpreter.finished)
+        assertNull(interpreter.variables[7])
+    }
+
+    @Test
+    fun proFeatureVibrationResolvesNumericFields() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.variables[1] = 500
+        interpreter.start(listOf(cmd(1000, listOf(9, 2_000_001, 120))))
+        interpreter.tick()
+        assertEquals(listOf(9, 500, 120), h.proFeatures[0].params.toList())
+    }
+
+    @Test
     fun forceCloseWindowClearsMessageAndChoice() {
         val h = host()
         val interpreter = WolfInterpreter(h)
@@ -898,5 +1442,164 @@ class WolfInterpreterTest {
         assertTrue(interpreter.forceCloseWindow())
         assertNull(interpreter.currentBlocking())
         assertFalse(interpreter.forceCloseWindow())
+    }
+
+    @Test
+    fun systemVariablesDoNotCollideWithCself() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(
+                cmd(121, params = listOf(9_000_013, 7, 0, 0)),
+                cmd(121, params = listOf(1_600_013, 9, 0, 0)),
+                cmd(121, params = listOf(2_000_001, 9_000_013, 0, 0)),
+                cmd(121, params = listOf(2_000_002, 1_600_013, 0, 0)),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(7, interpreter.variables[WolfInterpreter.sysVarKey(13)])
+        assertEquals(9, interpreter.variables[-1_000_013])
+        assertEquals(7, interpreter.variables[1])
+        assertEquals(9, interpreter.variables[2])
+    }
+
+    @Test
+    fun messagePrefixAndWindowStateDriveSys0AndSys12() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(
+                cmd(101, strings = listOf("@12 hello")),
+                cmd(102, strings = listOf("yes")),
+                cmd(401, params = listOf(1), depth = 1),
+                cmd(0, depth = 1),
+                cmd(499),
+                cmd(420, depth = 1),
+                cmd(0, depth = 1),
+                cmd(499),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(12, interpreter.variables[WolfInterpreter.sysVarKey(0)])
+        assertEquals(1, interpreter.variables[WolfInterpreter.sysVarKey(12)])
+        interpreter.advance()
+        assertEquals(0, interpreter.variables[WolfInterpreter.sysVarKey(12)])
+        assertEquals(12, interpreter.variables[WolfInterpreter.sysVarKey(0)])
+        interpreter.tick()
+        assertEquals(1, interpreter.variables[WolfInterpreter.sysVarKey(12)])
+        assertTrue(interpreter.cancelChoice())
+        assertEquals(0, interpreter.variables[WolfInterpreter.sysVarKey(12)])
+    }
+
+    @Test
+    fun sysInterpolationReadsSystemBank() {
+        assertEquals(
+            "face3",
+            WolfText.interpolate(
+                "face\\sys[0]",
+                mapOf(WolfInterpreter.sysVarKey(0) to 3, -1_000_000 to 9),
+                emptyMap(),
+            ),
+        )
+        assertEquals("a  b", WolfText.stripPresentationMarkup("a  b"))
+    }
+
+    @Test
+    fun falseBranchWithNestedConditionDoesNotSwallowLaterBranches() {
+        // Menu-draw shape: sequential single-case conditions on one CSelf,
+        // an early false branch containing a nested condition, and the
+        // matching branch last. Skipping must land on each next condition.
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.variables[-1_000_000] = 0
+        fun cond(value: Int) = cmd(111, params = listOf(1, 1_600_000, value, 2))
+        interpreter.start(
+            listOf(
+                cond(-1),
+                cmd(401, params = listOf(1)),
+                cmd(101, strings = listOf("erase"), depth = 1),
+                cmd(172, depth = 1),
+                cmd(0, depth = 1),
+                cmd(499),
+                cond(1),
+                cmd(401, params = listOf(1)),
+                cmd(111, params = listOf(1, 1_600_001, -2, 2), depth = 1),
+                cmd(401, params = listOf(1), depth = 1),
+                cmd(172, depth = 2),
+                cmd(0, depth = 2),
+                cmd(499, depth = 1),
+                cmd(101, strings = listOf("cursor"), depth = 1),
+                cmd(172, depth = 1),
+                cmd(0, depth = 1),
+                cmd(499),
+                cond(2),
+                cmd(401, params = listOf(1)),
+                cmd(101, strings = listOf("profile"), depth = 1),
+                cmd(0, depth = 1),
+                cmd(499),
+                cond(0),
+                cmd(401, params = listOf(1)),
+                cmd(101, strings = listOf("draw"), depth = 1),
+                cmd(0, depth = 1),
+                cmd(499),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(listOf("draw"), h.messages)
+    }
+
+    @Test
+    fun bare176ContinuesToLoopTop() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(
+                cmd(170),
+                cmd(121, params = listOf(2_000_010, 1, 0, 0x100)),
+                cmd(111, params = listOf(1, 2_000_010, 3, 4)),
+                cmd(401, params = listOf(1)),
+                cmd(176),
+                cmd(499),
+                cmd(171),
+                cmd(498),
+                cmd(101, strings = listOf("done")),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(3, interpreter.variables[10])
+        assertEquals(listOf("done"), h.messages)
+    }
+
+    @Test
+    fun pictureFileFromStringTakesLastNonEmptyRef() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        // Geometry CSelf refs may hold strings too; the filename ref is last.
+        interpreter.strings[-1_000_000] = "geometry.png"
+        interpreter.strings[-1_000_005] = "face.png"
+        interpreter.start(
+            listOf(
+                cmd(
+                    150,
+                    params = listOf(0, 1, 1_600_000, 1_600_005),
+                    strings = listOf(""),
+                ),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(listOf("face.png"), h.pictures.single().strings)
+    }
+
+    @Test
+    fun reserveCommonEventConsumesLatchedKey() {
+        val h = host()
+        val interpreter = WolfInterpreter(
+            h,
+            commonEvents = mapOf(5 to listOf(cmd(101, strings = listOf("menu")))),
+        )
+        interpreter.start(listOf(cmd(211, params = listOf(5))))
+        interpreter.tick()
+        assertEquals(listOf("menu"), h.messages)
+        assertEquals(1, h.keyConsumed)
     }
 }

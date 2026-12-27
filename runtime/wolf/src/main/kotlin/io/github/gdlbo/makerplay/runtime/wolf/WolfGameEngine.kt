@@ -46,9 +46,118 @@ class WolfGameEngine(
         const val ROUTE_REPEAT = 1 shl 0
         const val ROUTE_SKIP_IMPOSSIBLE = 1 shl 1
         const val ROUTE_WAIT = 1 shl 2
+
+        /** Six party members at most, so five trail behind the leader. */
+        const val MAX_FOLLOWERS = 5
     }
 
-    enum class Direction { UP, DOWN, LEFT, RIGHT }
+    /**
+     * Facing. Diagonal values only surface when the game uses
+     * 8-direction movement; on 4-direction sheets they resolve to a
+     * cardinal row for drawing (see [sheetRow]).
+     */
+    enum class Direction {
+        UP, DOWN, LEFT, RIGHT, DOWN_LEFT, DOWN_RIGHT, UP_LEFT, UP_RIGHT;
+
+        val isDiagonal: Boolean get() = ordinal >= DOWN_LEFT.ordinal
+
+        /** Row inside its sheet block; diagonals live in a second block. */
+        val sheetRow: Int
+            get() = when (this) {
+                DOWN, DOWN_LEFT -> 0
+                LEFT, DOWN_RIGHT -> 1
+                RIGHT, UP_LEFT -> 2
+                UP, UP_RIGHT -> 3
+            }
+
+        val dx: Int
+            get() = when (this) {
+                LEFT, DOWN_LEFT, UP_LEFT -> -1
+                RIGHT, DOWN_RIGHT, UP_RIGHT -> 1
+                else -> 0
+            }
+
+        val dy: Int
+            get() = when (this) {
+                DOWN, DOWN_LEFT, DOWN_RIGHT -> 1
+                UP, UP_LEFT, UP_RIGHT -> -1
+                else -> 0
+            }
+
+        /** Numpad notation the editor stores (1 down-left .. 9 up-right). */
+        val numpad: Int
+            get() = when (this) {
+                DOWN_LEFT -> 1
+                DOWN -> 2
+                DOWN_RIGHT -> 3
+                LEFT -> 4
+                RIGHT -> 6
+                UP_LEFT -> 7
+                UP -> 8
+                UP_RIGHT -> 9
+            }
+
+        val opposite: Direction
+            get() = when (this) {
+                DOWN -> UP
+                UP -> DOWN
+                LEFT -> RIGHT
+                RIGHT -> LEFT
+                DOWN_LEFT -> UP_RIGHT
+                UP_RIGHT -> DOWN_LEFT
+                DOWN_RIGHT -> UP_LEFT
+                UP_LEFT -> DOWN_RIGHT
+            }
+
+        fun rotateRight(): Direction = when (this) {
+            UP -> RIGHT
+            RIGHT -> DOWN
+            DOWN -> LEFT
+            LEFT -> UP
+            UP_RIGHT -> DOWN_RIGHT
+            DOWN_RIGHT -> DOWN_LEFT
+            DOWN_LEFT -> UP_LEFT
+            UP_LEFT -> UP_RIGHT
+        }
+
+        fun rotateLeft(): Direction = when (this) {
+            UP -> LEFT
+            LEFT -> DOWN
+            DOWN -> RIGHT
+            RIGHT -> UP
+            UP_LEFT -> DOWN_LEFT
+            DOWN_LEFT -> DOWN_RIGHT
+            DOWN_RIGHT -> UP_RIGHT
+            UP_RIGHT -> UP_LEFT
+        }
+
+        /**
+         * Facing after stepping this way. 8-direction sheets keep the
+         * diagonal; 4-direction sheets take the vertical component,
+         * or the horizontal one when [current] faces against it.
+         */
+        fun resolveStepFacing(current: Direction, diagonalSprites: Boolean): Direction {
+            if (!isDiagonal || diagonalSprites) return this
+            val vertical = if (dy > 0) DOWN else UP
+            val horizontal = if (dx > 0) RIGHT else LEFT
+            return if (current == horizontal.opposite) horizontal else vertical
+        }
+
+        companion object {
+            fun fromDelta(dx: Int, dy: Int): Direction? = when {
+                dx == 0 && dy == 0 -> null
+                dx == 0 -> if (dy > 0) DOWN else UP
+                dy == 0 -> if (dx > 0) RIGHT else LEFT
+                dx < 0 && dy > 0 -> DOWN_LEFT
+                dx > 0 && dy > 0 -> DOWN_RIGHT
+                dx < 0 -> UP_LEFT
+                else -> UP_RIGHT
+            }
+
+            fun fromNumpad(value: Int): Direction? =
+                entries.firstOrNull { it.numpad == value }
+        }
+    }
     enum class Trigger { CONFIRM_KEY, AUTORUN, PARALLEL, PLAYER_TOUCH, EVENT_TOUCH }
 
     data class Position(val tileX: Int, val tileY: Int, val offsetX: Double = 0.0, val offsetY: Double = 0.0)
@@ -58,6 +167,23 @@ class WolfGameEngine(
         val eventId: Int,
         val page: MapFile.Page,
         val trigger: Trigger,
+    )
+
+    /** Runtime snapshot of one party follower for presentation. */
+    data class FollowerState(
+        val pixelX: Double,
+        val pixelY: Double,
+        val facing: Direction,
+        val moving: Boolean,
+        val walkFrames: Long,
+        val opacity: Int = 255,
+        val colourOffset: Triple<Int, Int, Int> = Triple(0, 0, 0),
+        val graphicFile: String? = null,
+        val patternColumn: Int? = null,
+        val idleAnimation: Boolean = false,
+        val moveAnimation: Boolean = true,
+        val aboveHero: Boolean = false,
+        val animationFrequency: Int = 3,
     )
 
     /** Runtime snapshot of one map event for presentation. */
@@ -70,6 +196,13 @@ class WolfGameEngine(
         val opacity: Int,
         val moving: Boolean,
         val walkFrames: Long,
+        val colourOffset: Triple<Int, Int, Int> = Triple(0, 0, 0),
+        val graphicFile: String? = null,
+        val patternColumn: Int? = null,
+        val idleAnimation: Boolean = false,
+        val moveAnimation: Boolean = true,
+        val aboveHero: Boolean = false,
+        val animationFrequency: Int = 3,
     )
 
     var tickCount: Long = 0L
@@ -83,10 +216,32 @@ class WolfGameEngine(
         var slipThrough = false
         var aboveHero = false
         var fixedDirection = false
+        var idleAnimation = false
+        var moveAnimation = true
+        var squareHitbox = false
+        var halfTileMovement = false
+        var graphicEntry: Int? = null
+        var graphicFile: String? = null
+        var patternColumn: Int? = null
+        var basePatternColumn = 1
+        var moveSpeedSetting = 4
+        var moveFrequency = 0
+        var animationFrequency = 3
         var opacity = 255
         var moving = false
         var walkFrames = 0L
         var route: RoutePlayback? = null
+        /** 290 character-effect visual state. */
+        var shakeFrames = 0
+        var shakeDx = 0
+        var shakeDy = 0
+        var flashFrames = 0
+        var flashTotal = 0
+        var flashRgb = Triple(0, 0, 0)
+        var flickerRgb = Triple(0, 0, 0)
+        var flickerDuration = 0
+        var flickerSaw = false
+        val effectToggles = HashMap<Int, Int>()
     }
 
     private class EventActor(val event: MapFile.MapEvent, val actor: Actor) {
@@ -94,6 +249,7 @@ class WolfGameEngine(
         var pageIndex: Int = -1
         var cooldown: Int = 0
         var customRouteDone: Boolean = false
+        var departed: Boolean = false
     }
 
     private class RoutePlayback(
@@ -103,7 +259,7 @@ class WolfGameEngine(
         /** Command routes (opcode 201) gate WaitForMove; page routes do not. */
         val commandRoute: Boolean,
         val waitUntilDone: Boolean = false,
-        val pauseAfterStepFrames: Int,
+        var pauseAfterStepFrames: Int,
         var moveSpeed: Double,
         var halfTileMovement: Boolean = false,
     ) {
@@ -118,7 +274,69 @@ class WolfGameEngine(
     private val hero = Actor(
         initialX * project.tileSize.toDouble(),
         initialY * project.tileSize.toDouble(),
+    ).apply {
+        squareHitbox = project.heroSquareHitbox
+    }
+
+    /** One hero path sample; [distance] is arc length from the trail start. */
+    private class TrailPoint(val pixelX: Double, val pixelY: Double, val distance: Double)
+
+    /**
+     * Hero path the party trails along, oldest first. Followers sit one tile
+     * of arc length apart behind the hero and ignore passability: the hero
+     * already proved the path walkable, and a follower must not get stuck on
+     * a door or NPC that moved onto it since.
+     */
+    private val heroTrail: Deque<TrailPoint> = ArrayDeque()
+    private val followerSlots = Array(MAX_FOLLOWERS) {
+        FollowerState(hero.pixelX, hero.pixelY, Direction.DOWN, moving = false, walkFrames = 0L)
+    }
+    private val followerActors = Array(MAX_FOLLOWERS) {
+        Actor(hero.pixelX, hero.pixelY).apply {
+            basePatternColumn = project.charaPatterns.coerceIn(3, 5) / 2
+            moveSpeedSetting = project.heroMoveSpeed
+        }
+    }
+    private val followerDetached = BooleanArray(MAX_FOLLOWERS)
+
+    /** Resolves a route graphic entry (system database type 8) to a file. */
+    var routeGraphicResolver: (Int) -> String? = { null }
+
+    /** Plays a route sound entry (system database type 3, SE channel). */
+    var routeSoundPlayer: (Int) -> Unit = {}
+
+    /** Reads a raw variable reference used as a route-step operand. */
+    var routeVariableReader: (Int) -> Int = { raw ->
+        if (raw >= 1_000_000) readVariable(decodePageVarRef(raw)) else raw
+    }
+
+    /** Writes a raw variable reference from a route variable step. */
+    var routeVariableWriter: (Int, Int) -> Unit = { _, _ -> }
+
+    /** Identity of the loaded map, used to park cross-map event moves. */
+    var currentMapKey: String? = null
+
+    private data class ParkedEvent(
+        val tileX: Int,
+        val tileY: Int,
+        val facing: Direction,
+        val opacity: Int,
+        val slipThrough: Boolean,
+        val aboveHero: Boolean,
+        val fixedDirection: Boolean,
+        val idleAnimation: Boolean,
+        val moveAnimation: Boolean,
+        val squareHitbox: Boolean,
+        val halfTileMovement: Boolean,
+        val graphicEntry: Int?,
+        val graphicFile: String?,
+        val patternColumn: Int?,
+        val moveSpeedSetting: Int,
+        val moveFrequency: Int,
+        val animationFrequency: Int,
     )
+
+    private val parkedEvents = HashMap<String, HashMap<Int, ParkedEvent>>()
     private var eventActors: List<EventActor> = emptyList()
     private val random = Random(randomSeed)
 
@@ -134,12 +352,101 @@ class WolfGameEngine(
         get() = hero.facing
     val heroMoving: Boolean get() = hero.moving
     val heroWalkFrames: Long get() = hero.walkFrames
+    val heroGraphicFile: String? get() = hero.graphicFile
+    val heroPatternColumn: Int? get() = hero.patternColumn
+    val heroIdleAnimation: Boolean get() = hero.idleAnimation
+    val heroMoveAnimation: Boolean get() = hero.moveAnimation
+    val heroAboveHero: Boolean get() = hero.aboveHero
+    val heroAnimationFrequency: Int get() = hero.animationFrequency
     var heroOpacity: Int
         get() = hero.opacity
         set(value) { hero.opacity = value.coerceIn(0, 255) }
 
     /** Event whose interpreter is running; move-route target -1 resolves to it. */
     var currentEventId: Int? = null
+
+    /** 230/231: autonomous map-event movement while an event is processed. */
+    var moveDuringEvent: Boolean = true
+
+    /** One map event's runtime placement, for saves. */
+    data class EventPlacement(
+        val eventId: Int, val pixelX: Double, val pixelY: Double,
+        val facing: String, val opacity: Int, val slipThrough: Boolean,
+        val aboveHero: Boolean, val fixedDirection: Boolean,
+        val cooldown: Int, val customRouteDone: Boolean,
+        val departed: Boolean = false,
+        val idleAnimation: Boolean = false,
+        val moveAnimation: Boolean = true,
+        val squareHitbox: Boolean = false,
+        val halfTileMovement: Boolean = false,
+    )
+
+    /** Hero/scroll/event placement that a save must carry besides the tile. */
+    data class PlacementSnapshot(
+        val heroPixelX: Double = -1.0, val heroPixelY: Double = -1.0,
+        val heroOpacity: Int = 255, val heroSlipThrough: Boolean = false,
+        val heroAboveHero: Boolean = false, val heroFixedDirection: Boolean = false,
+        val scrollLocked: Boolean = false, val scrollPixelX: Int = 0,
+        val scrollPixelY: Int = 0,
+        val scrollLockedX: Boolean = scrollLocked,
+        val scrollLockedY: Boolean = scrollLocked,
+        val events: List<EventPlacement> = emptyList(),
+        val completedAutoruns: Map<Int, Int> = emptyMap(),
+    )
+
+    fun placementSnapshot(): PlacementSnapshot = PlacementSnapshot(
+        heroPixelX = hero.pixelX, heroPixelY = hero.pixelY,
+        heroOpacity = hero.opacity, heroSlipThrough = hero.slipThrough,
+        heroAboveHero = hero.aboveHero, heroFixedDirection = hero.fixedDirection,
+        scrollLocked = scrollLockedX || scrollLockedY,
+        scrollPixelX = scrollPixelX, scrollPixelY = scrollPixelY,
+        scrollLockedX = scrollLockedX, scrollLockedY = scrollLockedY,
+        events = eventActors.map { ea ->
+            EventPlacement(
+                ea.event.eventId, ea.actor.pixelX, ea.actor.pixelY,
+                ea.actor.facing.name, ea.actor.opacity, ea.actor.slipThrough,
+                ea.actor.aboveHero, ea.actor.fixedDirection, ea.cooldown,
+                ea.customRouteDone, ea.departed, ea.actor.idleAnimation,
+                ea.actor.moveAnimation, ea.actor.squareHitbox,
+                ea.actor.halfTileMovement,
+            )
+        },
+        completedAutoruns = HashMap(completedAutoruns),
+    )
+
+    /** Applies a saved placement after [replaceMap] rebuilt the actors. */
+    fun restorePlacement(snapshot: PlacementSnapshot) {
+        if (snapshot.heroPixelX >= 0) hero.pixelX = snapshot.heroPixelX
+        if (snapshot.heroPixelY >= 0) hero.pixelY = snapshot.heroPixelY
+        hero.opacity = snapshot.heroOpacity.coerceIn(0, 255)
+        hero.slipThrough = snapshot.heroSlipThrough
+        hero.aboveHero = snapshot.heroAboveHero
+        hero.fixedDirection = snapshot.heroFixedDirection
+        scrollLockedX = snapshot.scrollLockedX
+        scrollLockedY = snapshot.scrollLockedY
+        scrollPixelX = snapshot.scrollPixelX
+        scrollPixelY = snapshot.scrollPixelY
+        val byId = eventActors.associateBy { it.event.eventId }
+        for (saved in snapshot.events) {
+            val ea = byId[saved.eventId] ?: continue
+            ea.actor.pixelX = saved.pixelX
+            ea.actor.pixelY = saved.pixelY
+            runCatching { ea.actor.facing = Direction.valueOf(saved.facing) }
+            ea.actor.opacity = saved.opacity.coerceIn(0, 255)
+            ea.actor.slipThrough = saved.slipThrough
+            ea.actor.aboveHero = saved.aboveHero
+            ea.actor.fixedDirection = saved.fixedDirection
+            ea.cooldown = saved.cooldown
+            ea.customRouteDone = saved.customRouteDone
+            ea.departed = saved.departed
+            ea.actor.idleAnimation = saved.idleAnimation
+            ea.actor.moveAnimation = saved.moveAnimation
+            ea.actor.squareHitbox = saved.squareHitbox
+            ea.actor.halfTileMovement = saved.halfTileMovement
+        }
+        completedAutoruns.clear()
+        completedAutoruns.putAll(snapshot.completedAutoruns)
+    }
 
     /** Set when an event transfers; consumed by the host. */
     var pendingTransfer: Pair<Int, Pair<Int, Int>>? = null
@@ -154,7 +461,8 @@ class WolfGameEngine(
     private val completedAutoruns = HashMap<Int, Int>()
     private val heldDirections = mutableSetOf<Direction>()
     private var confirmPressedThisTick = false
-    private var scrollLocked = false
+    private var scrollLockedX = false
+    private var scrollLockedY = false
     private var scrollPixelX = 0
     private var scrollPixelY = 0
     private var shakeRemaining = 0
@@ -167,28 +475,29 @@ class WolfGameEngine(
 
     /** Tile passability cache for the current map's tileset. */
     private var passability: List<TileSetData.Passability>? = null
-    private var baseTileCount: Int = 0
+    private var autotileCellCount: Int = 0
 
     /** Picture and bitmap caches owned outside the engine; set by the runtime host. */
     var onMapReplaced: () -> Unit = {}
 
     init {
+        hero.basePatternColumn = project.charaPatterns.coerceIn(3, 5) / 2
+        hero.moveSpeedSetting = project.heroMoveSpeed
         refreshTilesetState()
         resetEventActors()
+        resetFollowerTrail()
     }
 
     /**
-     * Base-chip passability count for the current tileset. Entries are the
-     * base sheet's tiles followed by one entry per autotile slot plus the
-     * reserved blank slot: v2 tilesets carry 15 autotile files (16 slots),
-     * v3 carry 31 (32 slots).
+     * Palette cells before the base chips (blank cell plus autotile slots:
+     * v2 carries 15 autotile files, v3 carries 31). Tag/passability entries
+     * follow palette order.
      */
     private fun refreshTilesetState() {
         val tileset = tilesets.tilesets
             .getOrNull(chipState.chipsetOverride ?: map.tilesetId)
         passability = tileset?.tilePassability
-        val autotileSlots = (tileset?.autoTileFiles?.size ?: 0) + 1
-        baseTileCount = ((passability?.size ?: 0) - autotileSlots).coerceAtLeast(0)
+        autotileCellCount = (tileset?.autoTileFiles?.size ?: 0) + 1
     }
 
     private fun resetEventActors() {
@@ -200,7 +509,8 @@ class WolfGameEngine(
     }
 
     /** Applies a successful map transfer and discards triggers from the prior map. */
-    fun replaceMap(nextMap: MapFile, tileX: Int, tileY: Int) {
+    fun replaceMap(nextMap: MapFile, tileX: Int, tileY: Int, mapKey: String? = null) {
+        if (mapKey != null) currentMapKey = mapKey
         // Chip overrides are per-map in WOLF; a transfer reverts them.
         chipState.clear()
         map = nextMap
@@ -212,17 +522,53 @@ class WolfGameEngine(
         hero.pixelY = clampedY * ts
         hero.route = null
         hero.slipThrough = false
+        hero.aboveHero = false
+        hero.fixedDirection = false
         hero.moving = false
+        // Followers gather on the hero; the old map's path means nothing here.
+        resetFollowerTrail()
         pendingTransfer = null
         firedTriggers.clear()
         lastRefusedTouch = null
         completedAutoruns.clear()
         insidePlayerTouch.clear()
         heldDirections.clear()
-        scrollLocked = false
+        scrollLockedX = false
+        scrollLockedY = false
         shakeRemaining = 0
         resetEventActors()
+        applyParkedEvents()
         onMapReplaced()
+    }
+
+    private fun applyParkedEvents() {
+        val key = currentMapKey ?: return
+        val parked = parkedEvents[key] ?: return
+        val ts = project.tileSize.toDouble()
+        for (ea in eventActors) {
+            val saved = parked[ea.event.eventId] ?: continue
+            val actor = ea.actor
+            actor.pixelX = saved.tileX.coerceIn(0, (map.width - 1).coerceAtLeast(0)) * ts
+            actor.pixelY = saved.tileY.coerceIn(0, (map.height - 1).coerceAtLeast(0)) * ts
+            actor.facing = saved.facing
+            actor.opacity = saved.opacity.coerceIn(0, 255)
+            actor.slipThrough = saved.slipThrough
+            actor.aboveHero = saved.aboveHero
+            actor.fixedDirection = saved.fixedDirection
+            actor.idleAnimation = saved.idleAnimation
+            actor.moveAnimation = saved.moveAnimation
+            actor.squareHitbox = saved.squareHitbox
+            actor.halfTileMovement = saved.halfTileMovement
+            actor.graphicEntry = saved.graphicEntry
+            actor.graphicFile = saved.graphicFile
+            actor.patternColumn = saved.patternColumn
+            actor.moveSpeedSetting = saved.moveSpeedSetting
+            actor.moveFrequency = saved.moveFrequency
+            actor.animationFrequency = saved.animationFrequency
+            actor.route = null
+            actor.moving = false
+            ea.departed = false
+        }
     }
 
     fun setFacing(direction: Direction) {
@@ -257,17 +603,226 @@ class WolfGameEngine(
     }
 
     fun eventStates(): List<EventState> = eventActors.mapNotNull { ea ->
+        if (ea.departed) return@mapNotNull null
         val page = ea.page ?: return@mapNotNull null
+        val shakeSign = if (ea.actor.shakeFrames % 2 == 0) 1 else -1
         EventState(
             event = ea.event,
             page = page,
-            pixelX = ea.actor.pixelX,
-            pixelY = ea.actor.pixelY,
+            pixelX = ea.actor.pixelX +
+                if (ea.actor.shakeFrames > 0) ea.actor.shakeDx * shakeSign else 0,
+            pixelY = ea.actor.pixelY +
+                if (ea.actor.shakeFrames > 0) ea.actor.shakeDy * shakeSign else 0,
             facing = ea.actor.facing,
             opacity = ea.actor.opacity,
+            colourOffset = colourOffset(ea.actor),
             moving = ea.actor.moving,
             walkFrames = ea.actor.walkFrames,
+            graphicFile = ea.actor.graphicFile,
+            patternColumn = ea.actor.patternColumn,
+            idleAnimation = ea.actor.idleAnimation,
+            moveAnimation = ea.actor.moveAnimation,
+            aboveHero = ea.actor.aboveHero,
+            animationFrequency = ea.actor.animationFrequency,
         )
+    }
+
+    /**
+     * First [count] followers, nearest first. Slots are tracked whether or
+     * not a member currently occupies them, so inserting a member mid-map
+     * places it on the trail instead of on the hero.
+     */
+    fun followerStates(count: Int): List<FollowerState> =
+        followerSlots.take(count.coerceIn(0, MAX_FOLLOWERS)).mapIndexed { index, state ->
+            val actor = followerActors[index]
+            val sign = if (actor.shakeFrames % 2 == 0) 1 else -1
+            state.copy(
+                pixelX = state.pixelX + if (actor.shakeFrames > 0) actor.shakeDx * sign else 0,
+                pixelY = state.pixelY + if (actor.shakeFrames > 0) actor.shakeDy * sign else 0,
+                opacity = actor.opacity,
+                colourOffset = colourOffset(actor),
+            )
+        }
+
+    fun heroColourOffset(): Triple<Int, Int, Int> = colourOffset(hero)
+
+    private fun colourOffset(actor: Actor): Triple<Int, Int, Int> {
+        var r = 0
+        var g = 0
+        var b = 0
+        if (actor.flashFrames > 0 && actor.flashTotal > 0) {
+            r += actor.flashRgb.first * 255 / 100 * actor.flashFrames / actor.flashTotal
+            g += actor.flashRgb.second * 255 / 100 * actor.flashFrames / actor.flashTotal
+            b += actor.flashRgb.third * 255 / 100 * actor.flashFrames / actor.flashTotal
+        }
+        if (actor.flickerDuration > 0 && actor.flickerRgb != Triple(0, 0, 0)) {
+            val duration = actor.flickerDuration.toLong()
+            val strength = if (actor.flickerSaw) {
+                1.0 - (tickCount % duration).toDouble() / duration
+            } else if (tickCount % (duration * 2) < duration) {
+                1.0
+            } else {
+                0.0
+            }
+            r += (actor.flickerRgb.first * 2.55 * strength).toInt()
+            g += (actor.flickerRgb.second * 2.55 * strength).toInt()
+            b += (actor.flickerRgb.third * 2.55 * strength).toInt()
+        }
+        return Triple(r, g, b)
+    }
+
+    /** Gathers every follower onto the hero (270 warp-to-hero special). */
+    fun warpFollowersToHero() {
+        resetFollowerTrail()
+    }
+
+    private fun followerStateOf(index: Int): FollowerState {
+        val actor = followerActors[index]
+        return FollowerState(
+            pixelX = actor.pixelX,
+            pixelY = actor.pixelY,
+            facing = actor.facing,
+            moving = actor.moving,
+            walkFrames = actor.walkFrames,
+            opacity = actor.opacity,
+            graphicFile = actor.graphicFile,
+            patternColumn = actor.patternColumn,
+            idleAnimation = actor.idleAnimation,
+            moveAnimation = actor.moveAnimation,
+            aboveHero = actor.aboveHero,
+            animationFrequency = actor.animationFrequency,
+        )
+    }
+
+    private fun resetFollowerTrail() {
+        heroTrail.clear()
+        heroTrail.addLast(TrailPoint(hero.pixelX, hero.pixelY, 0.0))
+        for (index in followerSlots.indices) {
+            val actor = followerActors[index]
+            actor.pixelX = hero.pixelX
+            actor.pixelY = hero.pixelY
+            actor.facing = hero.facing
+            actor.route = null
+            actor.moving = false
+            followerDetached[index] = false
+            followerSlots[index] = followerStateOf(index)
+        }
+    }
+
+    /** Records the hero's end-of-frame position and re-seats the followers. */
+    private fun sampleFollowerTrail() {
+        val last = heroTrail.peekLast() ?: run {
+            resetFollowerTrail()
+            return
+        }
+        val dx = hero.pixelX - last.pixelX
+        val dy = hero.pixelY - last.pixelY
+        val step = kotlin.math.hypot(dx, dy)
+        if (step > 0.001) {
+            heroTrail.addLast(TrailPoint(hero.pixelX, hero.pixelY, last.distance + step))
+            // Keep a tile of slack past the last follower so interpolation
+            // at the cutoff still has a segment to sit on.
+            val keepFrom = heroTrail.peekLast().distance -
+                (MAX_FOLLOWERS + 1) * project.tileSize
+            while (heroTrail.size > 2 && heroTrail.elementAt(1).distance <= keepFrom) {
+                heroTrail.pollFirst()
+            }
+        }
+        val heroMoved = step > 0.001
+        val total = heroTrail.peekLast().distance
+        for (index in followerSlots.indices) {
+            val actor = followerActors[index]
+            val target = total - (index + 1) * project.tileSize
+            val (pixelX, pixelY, facing) = trailPointAt(target)
+            if (actor.route != null) {
+                followerSlots[index] = followerStateOf(index)
+                continue
+            }
+            if (followerDetached[index]) {
+                if (heroMoved) {
+                    val dx = pixelX - actor.pixelX
+                    val dy = pixelY - actor.pixelY
+                    val distance = kotlin.math.hypot(dx, dy)
+                    val speed = maxOf(heroSpeed(), routeSpeed(actor.moveSpeedSetting))
+                    if (distance <= speed) {
+                        actor.pixelX = pixelX
+                        actor.pixelY = pixelY
+                        actor.facing = facing
+                        actor.moving = distance > 0.001
+                        followerDetached[index] = false
+                    } else {
+                        actor.pixelX += dx / distance * speed
+                        actor.pixelY += dy / distance * speed
+                        actor.facing = directionOf(dx, dy)
+                        actor.moving = true
+                    }
+                    if (actor.moving) actor.walkFrames += actor.animationFrequency
+                } else {
+                    actor.moving = false
+                }
+                followerSlots[index] = followerStateOf(index)
+                continue
+            }
+            val moved = abs(pixelX - actor.pixelX) > 0.001 ||
+                abs(pixelY - actor.pixelY) > 0.001
+            actor.pixelX = pixelX
+            actor.pixelY = pixelY
+            actor.facing = facing
+            actor.moving = moved
+            if (moved) actor.walkFrames += actor.animationFrequency
+            followerSlots[index] = followerStateOf(index)
+        }
+    }
+
+    /** Position and travel direction [distance] along the recorded path. */
+    private fun trailPointAt(distance: Double): Triple<Double, Double, Direction> {
+        val first = heroTrail.peekFirst()
+        if (distance <= first.distance || heroTrail.size == 1) {
+            // Not enough path yet: stacked where the trail began, facing the
+            // way the hero set off (or the hero's facing before any step).
+            val next = heroTrail.elementAtOrNull(1)
+            val facing = if (next == null) {
+                hero.facing
+            } else {
+                directionOf(next.pixelX - first.pixelX, next.pixelY - first.pixelY)
+            }
+            return Triple(first.pixelX, first.pixelY, facing)
+        }
+        var previous = first
+        for (point in heroTrail) {
+            if (point.distance >= distance) {
+                val segment = point.distance - previous.distance
+                val fraction = if (segment > 0.001) {
+                    (distance - previous.distance) / segment
+                } else {
+                    0.0
+                }
+                return Triple(
+                    previous.pixelX + (point.pixelX - previous.pixelX) * fraction,
+                    previous.pixelY + (point.pixelY - previous.pixelY) * fraction,
+                    directionOf(point.pixelX - previous.pixelX, point.pixelY - previous.pixelY),
+                )
+            }
+            previous = point
+        }
+        val last = heroTrail.peekLast()
+        return Triple(last.pixelX, last.pixelY, hero.facing)
+    }
+
+    private fun directionOf(dx: Double, dy: Double): Direction {
+        val direction = Direction.fromDelta(
+            when {
+                dx < -0.001 -> -1
+                dx > 0.001 -> 1
+                else -> 0
+            },
+            when {
+                dy < -0.001 -> -1
+                dy > 0.001 -> 1
+                else -> 0
+            },
+        ) ?: return hero.facing
+        return direction.resolveStepFacing(hero.facing, project.charaDirections == 8)
     }
 
     /** Current input state; called once per tick before [tick]. */
@@ -280,29 +835,38 @@ class WolfGameEngine(
     /** Advances exactly one logical frame. */
     fun tick() {
         if (pendingTransfer != null) return
-        advanceRouteAndEffects()
+        advanceRouteAndEffects(sampleTrail = false)
         val routeBlocksInput = hero.route?.let { it.commandRoute && it.waitUntilDone } == true
         if (!routeBlocksInput && heldDirections.isNotEmpty()) {
-            val direction = orderedDirection(heldDirections)
-            hero.facing = direction
-            tryMove(hero, isHero = true, dirX = dxOf(direction), dirY = dyOf(direction),
-                distance = heroSpeed())
+            val direction = inputDirection(heldDirections)
+            hero.facing = direction.resolveStepFacing(hero.facing, project.charaDirections == 8)
+            val diagonal = direction.dx != 0 && direction.dy != 0
+            tryMove(
+                hero, isHero = true, dirX = direction.dx, dirY = direction.dy,
+                distance = heroSpeed() * if (diagonal) 0.7071 else 1.0,
+            )
         } else if (!routeBlocksInput) {
             checkActionTrigger()
         }
+        sampleFollowerTrail()
         detectTouchTriggers()
         detectStandingTriggers()
     }
 
     /** Advances routes/NPCs/effects while an event interpreter is active. */
-    fun advanceRouteAndEffects() {
+    fun advanceRouteAndEffects(sampleTrail: Boolean = true) {
         if (pendingTransfer != null) return
         refreshEventPages()
         tickActorRoute(hero, isHero = true)
+        for (actor in followerActors) tickActorRoute(actor, isHero = false)
         for (ea in eventActors) {
-            if (ea.page == null) continue
+            if (ea.departed || ea.page == null) continue
             val route = ea.actor.route
             if (route != null) {
+                if (!moveDuringEvent && !route.commandRoute) {
+                    ea.actor.moving = false
+                    continue
+                }
                 tickActorRoute(ea.actor, isHero = false)
                 if (ea.actor.route == null && !route.commandRoute) {
                     // Autonomous step/route finished: pause per move frequency.
@@ -311,38 +875,37 @@ class WolfGameEngine(
                         ea.customRouteDone = true
                     }
                 }
-            } else {
+            } else if (moveDuringEvent) {
                 tickAutonomous(ea)
             }
         }
         if (shakeRemaining > 0) shakeRemaining--
+        for (actor in listOf(hero) + followerActors.toList() + eventActors.map { it.actor }) {
+            if (actor.idleAnimation && !actor.moving) {
+                actor.walkFrames += actor.animationFrequency
+            }
+            if (actor.shakeFrames > 0) actor.shakeFrames--
+            if (actor.flashFrames > 0) actor.flashFrames--
+        }
+        if (sampleTrail) sampleFollowerTrail()
         tickCount++
     }
 
     private fun heroSpeed(): Double =
-        (project.heroMoveSpeed * PIXELS_PER_FRAME_PER_SPEED_UNIT).coerceAtLeast(0.25)
+        (hero.moveSpeedSetting * PIXELS_PER_FRAME_PER_SPEED_UNIT).coerceAtLeast(0.25)
 
     private fun routeSpeed(setting: Int): Double =
         (setting.coerceAtLeast(1) * PIXELS_PER_FRAME_PER_SPEED_UNIT).coerceAtLeast(0.25)
 
     /**
-     * Pause after an autonomous tile step, by move-frequency setting.
-     * The editor only documents "higher is more frequent, max = every
-     * frame"; this table is the approximation used until measured.
+     * Pause between autonomous steps, by move-frequency setting
+     * (0..6, standard 3): the idle counter must pass 20 * f^2 frames
+     * at 60 fps, so higher values wait longer and 0 never waits.
+     * Forced command routes are not gated by frequency.
      */
     private fun pauseFrames(frequency: Int): Int {
-        val at60 = when {
-            frequency <= 0 -> 240
-            frequency == 1 -> 180
-            frequency == 2 -> 120
-            frequency == 3 -> 90
-            frequency == 4 -> 60
-            frequency == 5 -> 30
-            frequency == 6 -> 15
-            frequency == 7 -> 5
-            else -> 0
-        }
-        return at60 * project.fps.coerceAtLeast(1) / 60
+        val f = frequency.coerceIn(0, 6)
+        return 20 * f * f * project.fps.coerceAtLeast(1) / 60
     }
 
     /** Queues a custom move route on the hero. */
@@ -351,8 +914,9 @@ class WolfGameEngine(
         waitUntilDone: Boolean,
         skipImpossible: Boolean,
         repeat: Boolean = false,
-        moveSpeedSetting: Int = project.heroMoveSpeed,
+        moveSpeedSetting: Int = 0,
     ) {
+        if (moveSpeedSetting > 0) hero.moveSpeedSetting = moveSpeedSetting
         hero.route = RoutePlayback(
             steps = steps,
             skipImpossible = skipImpossible,
@@ -360,8 +924,33 @@ class WolfGameEngine(
             commandRoute = true,
             waitUntilDone = waitUntilDone,
             pauseAfterStepFrames = 0,
-            moveSpeed = routeSpeed(moveSpeedSetting),
+            moveSpeed = routeSpeed(hero.moveSpeedSetting),
+            halfTileMovement = hero.halfTileMovement,
         )
+    }
+
+    /** Queues a custom move route on a party follower (0 = first member). */
+    fun queueFollowerRoute(
+        index: Int,
+        steps: List<MoveRoute.Step>,
+        skipImpossible: Boolean,
+        repeat: Boolean = false,
+        moveSpeedSetting: Int = 0,
+    ): Boolean {
+        val actor = followerActors.getOrNull(index) ?: return false
+        if (moveSpeedSetting > 0) actor.moveSpeedSetting = moveSpeedSetting
+        followerDetached[index] = true
+        actor.route = RoutePlayback(
+            steps = steps,
+            skipImpossible = skipImpossible,
+            repeat = repeat,
+            commandRoute = true,
+            pauseAfterStepFrames = 0,
+            moveSpeed = routeSpeed(actor.moveSpeedSetting),
+            halfTileMovement = actor.halfTileMovement,
+        )
+        followerSlots[index] = followerStateOf(index)
+        return true
     }
 
     /** Queues a custom move route on a map event. False when no such event. */
@@ -373,15 +962,16 @@ class WolfGameEngine(
         moveSpeedSetting: Int = 0,
     ): Boolean {
         val ea = eventActors.firstOrNull { it.event.eventId == eventId } ?: return false
-        val setting = if (moveSpeedSetting > 0) moveSpeedSetting
-            else ea.page?.route?.moveSpeed?.takeIf { it > 0 } ?: project.heroMoveSpeed
+        if (ea.departed) return false
+        if (moveSpeedSetting > 0) ea.actor.moveSpeedSetting = moveSpeedSetting
         ea.actor.route = RoutePlayback(
             steps = steps,
             skipImpossible = skipImpossible,
             repeat = repeat,
             commandRoute = true,
             pauseAfterStepFrames = 0,
-            moveSpeed = routeSpeed(setting),
+            moveSpeed = routeSpeed(ea.actor.moveSpeedSetting),
+            halfTileMovement = ea.actor.halfTileMovement,
         )
         return true
     }
@@ -389,7 +979,18 @@ class WolfGameEngine(
     /** True when no opcode-201 command route is running on hero or events. */
     fun routesIdle(): Boolean =
         hero.route?.commandRoute != true &&
+            followerActors.none { it.route?.commandRoute == true } &&
             eventActors.none { it.actor.route?.commandRoute == true }
+
+    /** Moves the hero instantly within the current map. */
+    fun teleportHero(tileX: Int, tileY: Int) {
+        val ts = project.tileSize.toDouble()
+        hero.pixelX = tileX.coerceIn(0, (map.width - 1).coerceAtLeast(0)) * ts
+        hero.pixelY = tileY.coerceIn(0, (map.height - 1).coerceAtLeast(0)) * ts
+        hero.route = null
+        hero.moving = false
+        resetFollowerTrail()
+    }
 
     /** Moves an event instantly (teleport command targeting an event). */
     fun teleportEvent(eventId: Int, tileX: Int, tileY: Int): Boolean {
@@ -399,6 +1000,291 @@ class WolfGameEngine(
         ea.actor.pixelY = tileY.coerceIn(0, (map.height - 1).coerceAtLeast(0)) * ts
         ea.actor.route = null
         ea.actor.moving = false
+        ea.departed = false
+        currentMapKey?.let { key ->
+            parkedEvents.getOrPut(key) { HashMap() }[eventId] =
+                parkedEventOf(ea.actor, tileX, tileY)
+        }
+        return true
+    }
+
+    /**
+     * Parks an event on another map. It leaves the current map at once and
+     * is placed when that map loads; the placement is kept for later visits.
+     */
+    fun teleportEventToMap(eventId: Int, mapKey: String, tileX: Int, tileY: Int): Boolean {
+        if (mapKey == currentMapKey) return teleportEvent(eventId, tileX, tileY)
+        val ea = eventActors.firstOrNull { it.event.eventId == eventId }
+        val actor = ea?.actor
+        parkedEvents.getOrPut(mapKey) { HashMap() }[eventId] = if (actor != null) {
+            parkedEventOf(actor, tileX, tileY)
+        } else {
+            ParkedEvent(
+                tileX = tileX, tileY = tileY, facing = Direction.DOWN, opacity = 255,
+                slipThrough = false, aboveHero = false, fixedDirection = false,
+                idleAnimation = false, moveAnimation = true, squareHitbox = false,
+                halfTileMovement = false, graphicEntry = null, graphicFile = null,
+                patternColumn = null, moveSpeedSetting = project.heroMoveSpeed,
+                moveFrequency = 0, animationFrequency = 3,
+            )
+        }
+        if (ea != null) {
+            ea.departed = true
+            ea.actor.route = null
+            ea.actor.moving = false
+        }
+        return true
+    }
+
+    private fun parkedEventOf(actor: Actor, tileX: Int, tileY: Int) = ParkedEvent(
+        tileX = tileX,
+        tileY = tileY,
+        facing = actor.facing,
+        opacity = actor.opacity,
+        slipThrough = actor.slipThrough,
+        aboveHero = actor.aboveHero,
+        fixedDirection = actor.fixedDirection,
+        idleAnimation = actor.idleAnimation,
+        moveAnimation = actor.moveAnimation,
+        squareHitbox = actor.squareHitbox,
+        halfTileMovement = actor.halfTileMovement,
+        graphicEntry = actor.graphicEntry,
+        graphicFile = actor.graphicFile,
+        patternColumn = actor.patternColumn,
+        moveSpeedSetting = actor.moveSpeedSetting,
+        moveFrequency = actor.moveFrequency,
+        animationFrequency = actor.animationFrequency,
+    )
+
+    private fun actorForTarget(target: Int): Pair<Actor, EventActor?>? = when (target) {
+        -2 -> hero to null
+        -1 -> currentEventId?.let { id ->
+            eventActors.firstOrNull { it.event.eventId == id && !it.departed }
+                ?.let { it.actor to it }
+        }
+        in -7..-3 -> followerActors.getOrNull(-target - 3)?.let { it to null }
+        in 0..Int.MAX_VALUE ->
+            eventActors.firstOrNull { it.event.eventId == target && !it.departed }
+                ?.let { it.actor to it }
+        else -> null
+    }
+
+    private fun rawChipAt(layer: Int, tileX: Int, tileY: Int): Int {
+        if (tileX !in 0 until map.width || tileY !in 0 until map.height) return -1
+        val plane = map.layers.getOrNull(layer) ?: return -1
+        return chipState.chipAt(layer, tileX, tileY, plane[tileY * map.width + tileX])
+    }
+
+    private fun isClearChip(layer: Int, raw: Int): Boolean =
+        // Autotile ID 1 is the reserved blank chip, whatever its pattern.
+        raw < 0 || (layer > 0 && raw == 0) || raw in 100000 until 200000
+
+    private fun chipNumberAt(layer: Int, tileX: Int, tileY: Int): Int {
+        val raw = rawChipAt(layer, tileX, tileY)
+        if (isClearChip(layer, raw)) return 0
+        return if (raw >= 100000) raw / 100000 else raw
+    }
+
+    private fun tagOfChip(raw: Int): Int {
+        if (raw < 0) return 0
+        val tileset = tilesets.tilesets
+            .getOrNull(chipState.chipsetOverride ?: map.tilesetId) ?: return 0
+        val index = if (raw >= 100000) raw / 100000 - 1 else autotileCellCount + raw
+        return tileset.tagNumbers.getOrNull(index) ?: 0
+    }
+
+    private fun layerTagAt(layer: Int, tileX: Int, tileY: Int): Int {
+        val raw = rawChipAt(layer, tileX, tileY)
+        return if (isClearChip(layer, raw)) 0 else tagOfChip(raw)
+    }
+
+    private fun uppermostLayer(tileX: Int, tileY: Int): Int? {
+        for (layer in map.layers.indices.reversed()) {
+            val raw = rawChipAt(layer, tileX, tileY)
+            if (raw >= 0 && !isClearChip(layer, raw)) return layer
+        }
+        return null
+    }
+
+    /** Hero-follow camera origin, clamped to the map. */
+    private fun followCameraPixel(): Pair<Int, Int> {
+        val ts = project.tileSize.coerceAtLeast(1)
+        val mapPixelW = map.width * ts
+        val mapPixelH = map.height * ts
+        val screenW = project.screenWidth.takeIf { it > 0 } ?: mapPixelW
+        val screenH = project.screenHeight.takeIf { it > 0 } ?: mapPixelH
+        val x = (hero.pixelX.toInt() + ts / 2 - screenW / 2)
+            .coerceIn(0, (mapPixelW - screenW).coerceAtLeast(0))
+        val y = (hero.pixelY.toInt() + ts / 2 - screenH / 2)
+            .coerceIn(0, (mapPixelH - screenH).coerceAtLeast(0))
+        return x to y
+    }
+
+    private fun cameraPixel(): Pair<Int, Int> {
+        val (followX, followY) = followCameraPixel()
+        return (if (scrollLockedX) scrollPixelX else followX) to
+            (if (scrollLockedY) scrollPixelY else followY)
+    }
+
+    /**
+     * 124 character field query. Fields: 0/1 tile X/Y, 2/3 precise
+     * (half-tile) X/Y, 4 height, 5 direction, 6/7 screen X/Y, 8 shadow,
+     * 9 tile tag, 10 event id, 11 on screen, 12 active page, 13 run
+     * condition, 14/15 range extension, 16 pattern, 17 moving,
+     * 28/29 screen X/Y with map zoom reflected (same value here).
+     */
+    fun characterField(target: Int, field: Int): Int? {
+        val (actor, eventActor) = actorForTarget(target) ?: return null
+        val tile = project.tileSize.coerceAtLeast(1)
+        val tileX = floor(actor.pixelX / tile).toInt()
+        val tileY = floor(actor.pixelY / tile).toInt()
+        val (cameraX, cameraY) = cameraPixel()
+        val screenX = actor.pixelX.toInt() - cameraX
+        val screenY = actor.pixelY.toInt() - cameraY
+        val page = eventActor?.page
+        return when (field) {
+            0 -> tileX
+            1 -> tileY
+            2 -> floor(actor.pixelX / (tile / 2.0)).toInt()
+            3 -> floor(actor.pixelY * 2 / tile).toInt() - 1
+            4 -> 0
+            5 -> actor.facing.numpad
+            6, 28 -> screenX
+            7, 29 -> screenY
+            8 -> page?.shadowGraphicId ?: 0
+            // A tag-0 chip is transparent for the current-tile-tag query.
+            9 -> map.layers.indices.reversed()
+                .firstNotNullOfOrNull { layerTagAt(it, tileX, tileY).takeIf { tag -> tag != 0 } } ?: 0
+            10 -> eventActor?.event?.eventId ?: -2
+            11 -> if (screenX >= -tile && screenY >= -tile &&
+                screenX < project.screenWidth && screenY < project.screenHeight
+            ) 1 else 0
+            12 -> eventActor?.let { if (it.pageIndex >= 0) it.pageIndex + 1 else 0 } ?: 0
+            13 -> page?.triggerCondition ?: 0
+            14 -> page?.rangeExtensionX ?: 0
+            15 -> page?.rangeExtensionY ?: 0
+            16 -> actor.patternColumn ?: page?.graphicCol ?: actor.basePatternColumn
+            17 -> if (actor.moving) 1 else 0
+            18 -> actor.opacity
+            else -> null
+        }
+    }
+
+    /**
+     * 124 position field query: 0 uppermost tag, 1 event id, 2 passable
+     * (tile), 3 passable (tile + event), 4 uppermost chip, 5/6/7 layer
+     * chip, 8/9/10 layer tag. Passable answers YES=0, NO=1.
+     */
+    fun positionField(field: Int, tileX: Int, tileY: Int): Int? {
+        val tilePassable = tileX in 0 until map.width && tileY in 0 until map.height &&
+            listOf(Direction.DOWN, Direction.LEFT, Direction.RIGHT, Direction.UP)
+                .any { walkable(tileX, tileY, it) } &&
+            !isCounterTile(tileX, tileY)
+        return when (field) {
+            // A tag-0 chip is transparent for the uppermost-tag query.
+            0 -> map.layers.indices.reversed()
+                .firstNotNullOfOrNull { layerTagAt(it, tileX, tileY).takeIf { tag -> tag != 0 } } ?: 0
+            1 -> eventAt(tileX, tileY)?.eventId ?: -1
+            2 -> if (tilePassable) 0 else 1
+            3 -> if (tilePassable && eventAt(tileX, tileY) == null) 0 else 1
+            4 -> uppermostLayer(tileX, tileY)?.let { chipNumberAt(it, tileX, tileY) } ?: 0
+            in 5..7 -> chipNumberAt(field - 5, tileX, tileY)
+            in 8..10 -> layerTagAt(field - 8, tileX, tileY)
+            else -> null
+        }
+    }
+
+    fun mapSize(): Pair<Int, Int> = map.width to map.height
+
+    /**
+     * 290 character position shift (type 7): pixel offset applied at
+     * once; scripts re-issue it every frame with velocity values.
+     */
+    fun shiftCharacter(target: Int, dx: Int, dy: Int): Boolean {
+        val (actor, _) = actorForTarget(target) ?: return false
+        val tile = project.tileSize.coerceAtLeast(1)
+        // Hero shifts respect tile passability, so a scripted gravity
+        // velocity rests on the ground instead of sinking through it.
+        // Event shifts stay unclamped: scripts move them freely.
+        var nextX = actor.pixelX + dx
+        var nextY = actor.pixelY + dy
+        if (target == -2) {
+            if (dx != 0) {
+                val destTile = floor(nextX / tile).toInt()
+                val direction = if (dx < 0) Direction.LEFT else Direction.RIGHT
+                if (destTile != floor(actor.pixelX / tile).toInt() &&
+                    !walkable(destTile, floor(actor.pixelY / tile).toInt(), direction)
+                ) nextX = actor.pixelX
+            }
+            if (dy != 0) {
+                val destTile = floor(nextY / tile).toInt()
+                val direction = if (dy < 0) Direction.UP else Direction.DOWN
+                if (destTile != floor(actor.pixelY / tile).toInt() &&
+                    !walkable(floor(nextX / tile).toInt(), destTile, direction)
+                ) nextY = actor.pixelY
+            }
+        }
+        actor.pixelX = nextX
+            .coerceIn(0.0, ((map.width - 1).coerceAtLeast(0) * tile).toDouble())
+        actor.pixelY = nextY
+            .coerceIn(0.0, ((map.height - 1).coerceAtLeast(0) * tile).toDouble())
+        actor.moving = dx != 0 || dy != 0
+        if (dx < 0 && !actor.fixedDirection) actor.facing = Direction.LEFT
+        if (dx > 0 && !actor.fixedDirection) actor.facing = Direction.RIGHT
+        return true
+    }
+
+    fun setCharacterOpacity(target: Int, value: Int): Boolean {
+        val actor = effectActor(target) ?: return false
+        actor.opacity = value.coerceIn(0, 255)
+        return true
+    }
+
+    private fun effectActor(target: Int): Actor? = when {
+        target in -7..-3 -> followerActors.getOrNull(-3 - target)
+        else -> actorForTarget(target)?.first
+    }
+
+    fun shakeCharacter(target: Int, duration: Int, dx: Int, dy: Int): Boolean {
+        val actor = effectActor(target) ?: return false
+        actor.shakeFrames = if (duration > 0) duration else 10
+        actor.shakeDx = dx
+        actor.shakeDy = dy
+        return true
+    }
+
+    fun flashCharacter(
+        target: Int,
+        duration: Int,
+        rgb: Triple<Int, Int, Int> = Triple(100, 100, 100),
+    ): Boolean {
+        val actor = effectActor(target) ?: return false
+        actor.flashFrames = if (duration > 0) duration else 6
+        actor.flashTotal = actor.flashFrames
+        actor.flashRgb = rgb
+        return true
+    }
+
+    /** 290 toggles: flicker/auto-flash colour; animation toggles are stored. */
+    fun setCharacterToggle(
+        target: Int,
+        kind: Int,
+        value: Int,
+        rgb: Triple<Int, Int, Int> = Triple(value, 0, 0),
+        duration: Int = 0,
+    ): Boolean {
+        val actor = effectActor(target) ?: return false
+        actor.effectToggles[kind] = value
+        if (kind == 2 || kind == 3) {
+            if (rgb == Triple(0, 0, 0) || duration <= 0) {
+                actor.flickerDuration = 0
+                actor.flickerRgb = Triple(0, 0, 0)
+            } else {
+                actor.flickerRgb = rgb
+                actor.flickerDuration = duration
+                actor.flickerSaw = kind == 3
+            }
+        }
         return true
     }
 
@@ -407,42 +1293,61 @@ class WolfGameEngine(
         shakeRemaining = durationFrames.coerceIn(0, 600)
     }
 
+    /** Locks both scroll axes at the current camera, or releases both. */
     fun setScrollLock(locked: Boolean) {
-        if (locked && !scrollLocked) {
-            val ts = project.tileSize
-            val mapPixelW = map.width * ts
-            val mapPixelH = map.height * ts
-            val screenW = project.screenWidth.takeIf { it > 0 } ?: mapPixelW
-            val screenH = project.screenHeight.takeIf { it > 0 } ?: mapPixelH
-            scrollPixelX = (hero.pixelX.toInt() + ts / 2 - screenW / 2)
-                .coerceIn(0, (mapPixelW - screenW).coerceAtLeast(0))
-            scrollPixelY = (hero.pixelY.toInt() + ts / 2 - screenH / 2)
-                .coerceIn(0, (mapPixelH - screenH).coerceAtLeast(0))
+        if (locked) {
+            lockScrollX()
+            lockScrollY()
+        } else {
+            unlockScroll()
         }
-        scrollLocked = locked
     }
 
+    /** Opcode 281 op 4: locks the camera X axis where it currently is. */
+    fun lockScrollX() {
+        if (!scrollLockedX) scrollPixelX = followCameraPixel().first
+        scrollLockedX = true
+    }
+
+    /** Opcode 281 op 5: locks the camera Y axis where it currently is. */
+    fun lockScrollY() {
+        if (!scrollLockedY) scrollPixelY = followCameraPixel().second
+        scrollLockedY = true
+    }
+
+    /** MoveScreen: locks both axes and shifts the camera, clamped to the map. */
     fun scrollBy(dx: Int, dy: Int) {
-        if (!scrollLocked) setScrollLock(true)
+        lockScrollX()
+        lockScrollY()
         val maxX = (map.width * project.tileSize - project.screenWidth).coerceAtLeast(0)
         val maxY = (map.height * project.tileSize - project.screenHeight).coerceAtLeast(0)
-        scrollPixelX = (scrollPixelX + dx).coerceIn(0, maxX)
-        scrollPixelY = (scrollPixelY + dy).coerceIn(0, maxY)
+        scrollPixelX = (scrollPixelX.toLong() + dx).coerceIn(0L, maxX.toLong()).toInt()
+        scrollPixelY = (scrollPixelY.toLong() + dy).coerceIn(0L, maxY.toLong()).toInt()
     }
 
+    /** BackToHero / UnlockScroll: releases both axes. */
     fun unlockScroll() {
-        scrollLocked = false
+        scrollLockedX = false
+        scrollLockedY = false
     }
 
-    /** Camera pixel offset applied on top of hero-follow (shake + scroll lock). */
+    /**
+     * Per-axis camera value for the compositor: the absolute locked
+     * origin on a locked axis, the shake offset on a following axis.
+     * Shake applies on both.
+     */
     fun cameraOffset(): Pair<Int, Int> {
         val shakeX = if (shakeRemaining > 0) ((tickCount % 2L) * 2L - 1L).toInt() * shakePower else 0
         val shakeY = if (shakeRemaining > 0) (((tickCount / 2) % 2L) * 2L - 1L).toInt() * shakePower else 0
-        return if (scrollLocked) scrollPixelX + shakeX to scrollPixelY + shakeY
-        else shakeX to shakeY
+        return (if (scrollLockedX) scrollPixelX + shakeX else shakeX) to
+            (if (scrollLockedY) scrollPixelY + shakeY else shakeY)
     }
 
-    fun isScrollLocked(): Boolean = scrollLocked
+    fun isScrollLocked(): Boolean = scrollLockedX || scrollLockedY
+
+    fun isScrollLockedX(): Boolean = scrollLockedX
+
+    fun isScrollLockedY(): Boolean = scrollLockedY
 
     fun drainFiredTriggers(): List<FiredTrigger> {
         val out = mutableListOf<FiredTrigger>()
@@ -469,31 +1374,40 @@ class WolfGameEngine(
             if (!initial && index == ea.pageIndex) continue
             ea.pageIndex = index
             ea.page = ea.event.pages.getOrNull(index)
-            ea.cooldown = 0
+            // The first autonomous step waits the same frequency pause.
+            ea.cooldown = ea.page?.let { pauseFrames(it.route.moveFrequency) } ?: 0
             ea.customRouteDone = false
             if (ea.actor.route?.commandRoute != true) ea.actor.route = null
             ea.actor.moving = false
             val page = ea.page
             if (page != null) {
                 val options = page.route.behaviorOptionsRaw
+                ea.actor.idleAnimation = options and BEHAVIOR_IDLE_ANIMATION != 0
+                ea.actor.moveAnimation = options and BEHAVIOR_MOVE_ANIMATION != 0
+                ea.actor.fixedDirection = options and BEHAVIOR_FIXED_DIRECTION != 0
                 ea.actor.slipThrough = options and BEHAVIOR_SLIP_THROUGH != 0
                 ea.actor.aboveHero = options and BEHAVIOR_ABOVE_HERO != 0
-                ea.actor.fixedDirection = options and BEHAVIOR_FIXED_DIRECTION != 0
+                ea.actor.squareHitbox = options and BEHAVIOR_SQUARE_HITBOX != 0
+                ea.actor.halfTileMovement = options and BEHAVIOR_HALF_STEP != 0
+                ea.actor.graphicEntry = null
+                ea.actor.graphicFile = null
+                ea.actor.patternColumn = null
+                ea.actor.basePatternColumn = page.graphicCol
+                if (page.route.moveSpeed > 0) {
+                    ea.actor.moveSpeedSetting = page.route.moveSpeed
+                }
+                ea.actor.moveFrequency = page.route.moveFrequency
+                ea.actor.animationFrequency = page.route.animationFrequency
                 ea.actor.opacity = page.graphicOpacity.coerceIn(0, 255)
-                ea.actor.facing = directionOfRow(page.graphicRow)
+                // The page byte is the initial facing in numpad notation.
+                ea.actor.facing = (Direction.fromNumpad(page.graphicRow) ?: Direction.DOWN)
+                    .resolveStepFacing(Direction.DOWN, project.charaDirections == 8)
             }
             // Autorun re-arms when its page deactivates or changes.
             if (completedAutoruns[ea.event.eventId] != index) {
                 completedAutoruns.remove(ea.event.eventId)
             }
         }
-    }
-
-    private fun directionOfRow(row: Int): Direction = when (row) {
-        1 -> Direction.LEFT
-        2 -> Direction.RIGHT
-        3 -> Direction.UP
-        else -> Direction.DOWN
     }
 
     internal fun pageConditionsMet(page: MapFile.Page): Boolean {
@@ -523,7 +1437,7 @@ class WolfGameEngine(
         // values scripts actually set (CSelf and 9M system vars included).
         in 2_000_000..2_999_999 -> raw - 2_000_000
         in 8_000_000..8_999_999 -> -(raw - 8_000_000) - 1
-        in 9_000_000..9_999_999 -> -(raw - 9_000_000) - 1_000_000
+        in 9_000_000..9_000_999 -> -2_000_000 - (raw - 9_000_000)
         in 1_600_000..1_699_999 -> -1_000_000 - (raw - 1_600_000)
         else -> raw
     }
@@ -548,7 +1462,7 @@ class WolfGameEngine(
                     commandRoute = false,
                     pauseAfterStepFrames = pauseFrames(route.moveFrequency),
                     moveSpeed = routeSpeed(route.moveSpeed),
-                    halfTileMovement = route.behaviorOptionsRaw and BEHAVIOR_HALF_STEP != 0,
+                    halfTileMovement = ea.actor.halfTileMovement,
                 )
             }
             2 -> startAutonomousStep(ea, randomDirection())
@@ -559,12 +1473,7 @@ class WolfGameEngine(
                 if (maxOf(abs(dxTiles), abs(dyTiles)) > 8 || (dxTiles == 0 && dyTiles == 0)) {
                     startAutonomousStep(ea, randomDirection())
                 } else {
-                    val primary = if (abs(dxTiles) >= abs(dyTiles) && dxTiles != 0) {
-                        if (dxTiles > 0) Direction.RIGHT else Direction.LEFT
-                    } else {
-                        if (dyTiles > 0) Direction.DOWN else Direction.UP
-                    }
-                    startAutonomousStep(ea, primary)
+                    startAutonomousStep(ea, towardDelta(dxTiles, dyTiles) ?: randomDirection())
                 }
             }
         }
@@ -579,18 +1488,41 @@ class WolfGameEngine(
             commandRoute = false,
             pauseAfterStepFrames = 0,
             moveSpeed = routeSpeed(route.moveSpeed),
-            halfTileMovement = route.behaviorOptionsRaw and BEHAVIOR_HALF_STEP != 0,
+            halfTileMovement = ea.actor.halfTileMovement,
         )
     }
 
-    private fun randomDirection(): Direction =
-        Direction.entries[random.nextInt(Direction.entries.size)]
+    private fun randomDirection(): Direction {
+        val pool = if (project.moveDirections == 8) {
+            Direction.entries
+        } else {
+            Direction.entries.take(4)
+        }
+        return pool[random.nextInt(pool.size)]
+    }
+
+    /** Step direction toward a tile delta; diagonal in 8-direction games. */
+    private fun towardDelta(dx: Int, dy: Int): Direction? {
+        if (dx == 0 && dy == 0) return null
+        if (project.moveDirections == 8 && dx != 0 && dy != 0) {
+            return Direction.fromDelta(dx.coerceIn(-1, 1), dy.coerceIn(-1, 1))
+        }
+        return if (abs(dx) >= abs(dy) && dx != 0) {
+            if (dx > 0) Direction.RIGHT else Direction.LEFT
+        } else {
+            if (dy > 0) Direction.DOWN else Direction.UP
+        }
+    }
 
     private fun stepTypeOf(direction: Direction): Int = when (direction) {
         Direction.DOWN -> 0
         Direction.LEFT -> 1
         Direction.RIGHT -> 2
         Direction.UP -> 3
+        Direction.DOWN_LEFT -> 4
+        Direction.DOWN_RIGHT -> 5
+        Direction.UP_LEFT -> 6
+        Direction.UP_RIGHT -> 7
     }
 
     // ---- Move routes ------------------------------------------------------
@@ -625,7 +1557,6 @@ class WolfGameEngine(
             } else {
                 route.blockedFrames = 0
                 actor.moving = true
-                actor.walkFrames++
                 route.remainingPx -= maxOf(abs(actor.pixelX - beforeX), abs(actor.pixelY - beforeY))
                 if (route.remainingPx <= 0.001) {
                     route.remainingPx = 0.0
@@ -639,13 +1570,13 @@ class WolfGameEngine(
         var guard = 0
         while (route.index < route.steps.size && guard++ < 256) {
             val step = route.steps[route.index]
-            val arg = step.argsU4.firstOrNull() ?: step.argsU1.firstOrNull() ?: 0
+            fun rawArg(index: Int): Int = step.argsU4.getOrNull(index) ?: 0
+            fun arg(index: Int = 0): Int = resolveRouteValue(rawArg(index))
             when (step.type) {
                 0 -> startTileStep(actor, route, 0, 1)
                 1 -> startTileStep(actor, route, -1, 0)
                 2 -> startTileStep(actor, route, 1, 0)
                 3 -> startTileStep(actor, route, 0, -1)
-                // Diagonal order follows the editor's move list.
                 4 -> startTileStep(actor, route, -1, 1)
                 5 -> startTileStep(actor, route, 1, 1)
                 6 -> startTileStep(actor, route, -1, -1)
@@ -654,42 +1585,132 @@ class WolfGameEngine(
                 9 -> { turn(actor, Direction.LEFT); route.index++ }
                 10 -> { turn(actor, Direction.RIGHT); route.index++ }
                 11 -> { turn(actor, Direction.UP); route.index++ }
-                12 -> { turn(actor, Direction.DOWN); route.index++ }
-                13 -> { turn(actor, Direction.DOWN); route.index++ }
-                14 -> { turn(actor, Direction.UP); route.index++ }
-                15 -> { turn(actor, Direction.UP); route.index++ }
-                // 16..18 and 24..26 are inferred from the editor's route
-                // command list order; not yet verified against a deployment.
+                12 -> { turn(actor, Direction.DOWN_LEFT); route.index++ }
+                13 -> { turn(actor, Direction.DOWN_RIGHT); route.index++ }
+                14 -> { turn(actor, Direction.UP_LEFT); route.index++ }
+                15 -> { turn(actor, Direction.UP_RIGHT); route.index++ }
                 16 -> startTileStep(actor, route, randomDirection())
-                17 -> startTileStep(actor, route, towardHero(actor, flee = false))
-                18 -> startTileStep(actor, route, towardHero(actor, flee = true))
-                0x13 -> startTileStep(actor, route, actor.facing)
-                0x14 -> startTileStep(actor, route, opposite(actor.facing))
-                21 -> { jump(actor, step); route.index++ }
-                22 -> startTileStep(actor, route, towardEvent(actor, arg))
-                23 -> startTileStep(actor, route, towardPosition(
-                    actor,
-                    step.argsU4.getOrNull(0) ?: 0,
-                    step.argsU4.getOrNull(1) ?: 0,
-                ))
-                24 -> { turn(actor, randomDirection()); route.index++ }
-                25 -> { turn(actor, towardHero(actor, flee = false)); route.index++ }
-                26 -> { turn(actor, towardHero(actor, flee = true)); route.index++ }
-                27 -> { turn(actor, opposite(actor.facing)); route.index++ }
-                0x1d -> { route.moveSpeed = routeSpeed(arg); route.index++ }
-                0x26 -> { actor.slipThrough = true; route.index++ }
-                0x27 -> { actor.slipThrough = false; route.index++ }
+                17 -> {
+                    val direction = towardHero(actor, flee = false, stopAtTarget = true)
+                    if (direction == null) route.index++
+                    else startTileStep(actor, route, direction)
+                }
+                18 -> startTileStep(actor, route, towardHero(actor, flee = true) ?: actor.facing)
+                19 -> startTileStep(actor, route, actor.facing)
+                20 -> {
+                    // Backward keeps the current facing.
+                    val facing = actor.facing
+                    startTileStep(actor, route, facing.opposite)
+                    actor.facing = facing
+                }
+                21 -> { jump(actor, arg(0), arg(1)); route.index++ }
+                22 -> { turn(actor, actor.facing.rotateRight()); route.index++ }
+                23 -> { turn(actor, actor.facing.rotateLeft()); route.index++ }
+                24 -> {
+                    // Random turn: 90 degrees either way.
+                    val direction = if (random.nextBoolean()) {
+                        actor.facing.rotateRight()
+                    } else {
+                        actor.facing.rotateLeft()
+                    }
+                    turn(actor, direction)
+                    route.index++
+                }
+                25 -> { turn(actor, randomDirection()); route.index++ }
+                54 -> {
+                    val direction = towardPosition(actor, arg(0), arg(1))
+                    if (direction == null) route.index++
+                    else startTileStep(actor, route, direction)
+                }
+                26 -> { turn(actor, towardHero(actor, flee = false) ?: actor.facing); route.index++ }
+                27 -> { turn(actor, towardHero(actor, flee = true) ?: actor.facing); route.index++ }
+                28 -> {
+                    if (step.argsU4.size >= 2) {
+                        routeVariableWriter(rawArg(0), arg(1))
+                    }
+                    route.index++
+                }
+                29 -> {
+                    actor.moveSpeedSetting = arg().coerceIn(0, 32)
+                    route.moveSpeed = routeSpeed(actor.moveSpeedSetting)
+                    route.index++
+                }
+                30 -> {
+                    actor.moveFrequency = arg().coerceIn(0, 6)
+                    // Frequency gates autonomous movement only; a forced
+                    // command route runs whatever it is set to.
+                    if (!route.commandRoute) {
+                        route.pauseAfterStepFrames = pauseFrames(actor.moveFrequency)
+                    }
+                    route.index++
+                }
+                31 -> {
+                    actor.animationFrequency = arg().coerceIn(0, 16)
+                    route.index++
+                }
+                32 -> { actor.idleAnimation = true; route.index++ }
+                33 -> { actor.idleAnimation = false; route.index++ }
+                34 -> { actor.moveAnimation = true; route.index++ }
+                35 -> { actor.moveAnimation = false; route.index++ }
+                36 -> { actor.fixedDirection = true; route.index++ }
+                37 -> { actor.fixedDirection = false; route.index++ }
+                38 -> { actor.slipThrough = true; route.index++ }
+                39 -> { actor.slipThrough = false; route.index++ }
                 40 -> { actor.aboveHero = true; route.index++ }
                 41 -> { actor.aboveHero = false; route.index++ }
-                0x2d -> { actor.opacity = arg.coerceIn(0, 255); route.index++ }
-                0x2f -> {
-                    route.waitFrames = arg.coerceIn(0, 3600)
+                42 -> { actor.squareHitbox = true; route.index++ }
+                43 -> { actor.squareHitbox = false; route.index++ }
+                44 -> {
+                    val entry = arg()
+                    actor.graphicEntry = entry
+                    actor.graphicFile = if (entry < 0) {
+                        null
+                    } else {
+                        routeGraphicResolver(entry)
+                    }
+                    route.index++
+                }
+                45 -> { actor.opacity = arg().coerceIn(0, 255); route.index++ }
+                46 -> {
+                    val entry = arg()
+                    if (entry >= 0) routeSoundPlayer(entry)
+                    route.index++
+                }
+                47 -> {
+                    route.waitFrames = arg().coerceIn(0, 3600)
                     route.index++
                     return
                 }
-                0x30 -> { route.halfTileMovement = true; route.index++ }
-                0x31 -> { route.halfTileMovement = false; route.index++ }
-                else -> route.index++ // graphic/sound/variable steps: not applied yet
+                48 -> {
+                    actor.halfTileMovement = true
+                    route.halfTileMovement = true
+                    route.index++
+                }
+                49 -> {
+                    actor.halfTileMovement = false
+                    route.halfTileMovement = false
+                    route.index++
+                }
+                // Patterns 1..5 select sheet columns 0..4 directly.
+                50, 51, 52, 56, 57 -> {
+                    val column = when (step.type) {
+                        50 -> 0
+                        51 -> 1
+                        52 -> 2
+                        56 -> 3
+                        else -> 4
+                    }
+                    val patterns = project.charaPatterns.coerceIn(3, 5)
+                    actor.patternColumn = column.coerceAtMost(patterns - 1)
+                    route.index++
+                }
+                53 -> {
+                    val direction = towardEvent(actor, arg())
+                    if (direction == null) route.index++
+                    else startTileStep(actor, route, direction)
+                }
+                60 -> { warpActor(actor, arg(0), arg(1)); route.index++ }
+                else -> route.index++
             }
             if (route.remainingPx > 0.0) return
         }
@@ -715,11 +1736,24 @@ class WolfGameEngine(
     }
 
     private fun turn(actor: Actor, direction: Direction) {
-        if (!actor.fixedDirection) actor.facing = direction
+        if (!actor.fixedDirection) {
+            actor.facing = direction.resolveStepFacing(actor.facing, project.charaDirections == 8)
+        }
+    }
+
+    private fun resolveRouteValue(raw: Int): Int =
+        if (raw >= 1_000_000) routeVariableReader(raw) else raw
+
+    private fun warpActor(actor: Actor, tileX: Int, tileY: Int) {
+        val ts = project.tileSize.toDouble()
+        actor.pixelX = tileX.coerceIn(0, (map.width - 1).coerceAtLeast(0)) * ts
+        actor.pixelY = tileY.coerceIn(0, (map.height - 1).coerceAtLeast(0)) * ts
+        actor.moving = false
+        if (actor === hero) resetFollowerTrail()
     }
 
     private fun startTileStep(actor: Actor, route: RoutePlayback, direction: Direction) =
-        startTileStep(actor, route, dxOf(direction), dyOf(direction))
+        startTileStep(actor, route, direction.dx, direction.dy)
 
     private fun startTileStep(actor: Actor, route: RoutePlayback, dirX: Int, dirY: Int) {
         if (dirX == 0 && dirY == 0) {
@@ -727,11 +1761,9 @@ class WolfGameEngine(
             return
         }
         if (!actor.fixedDirection) {
-            actor.facing = when {
-                dirY > 0 && dirX == 0 -> Direction.DOWN
-                dirY < 0 && dirX == 0 -> Direction.UP
-                dirX < 0 -> Direction.LEFT
-                else -> Direction.RIGHT
+            Direction.fromDelta(dirX, dirY)?.let { direction ->
+                actor.facing =
+                    direction.resolveStepFacing(actor.facing, project.charaDirections == 8)
             }
         }
         route.dirX = dirX
@@ -740,77 +1772,67 @@ class WolfGameEngine(
         route.remainingPx = project.tileSize * if (route.halfTileMovement) 0.5 else 1.0
     }
 
-    private fun towardHero(actor: Actor, flee: Boolean): Direction {
+    private fun towardHero(
+        actor: Actor,
+        flee: Boolean,
+        stopAtTarget: Boolean = false,
+    ): Direction? {
         val ts = project.tileSize.toDouble()
         val dx = floor(hero.pixelX / ts).toInt() - floor(actor.pixelX / ts).toInt()
         val dy = floor(hero.pixelY / ts).toInt() - floor(actor.pixelY / ts).toInt()
-        val toward = when {
-            dx == 0 && dy == 0 -> actor.facing
-            abs(dx) >= abs(dy) && dx != 0 -> if (dx > 0) Direction.RIGHT else Direction.LEFT
-            else -> if (dy > 0) Direction.DOWN else Direction.UP
-        }
-        return if (flee) opposite(toward) else toward
+        if (stopAtTarget && dx == 0 && dy == 0) return null
+        val toward = towardDelta(dx, dy) ?: actor.facing
+        return if (flee) toward.opposite else toward
     }
 
-    private fun towardEvent(actor: Actor, eventId: Int): Direction {
-        val target = eventActors.firstOrNull { it.event.eventId == eventId }?.actor
-            ?: return actor.facing
+    private fun towardEvent(actor: Actor, eventId: Int): Direction? {
+        val target = eventActors.firstOrNull {
+            it.event.eventId == eventId && !it.departed
+        }?.actor
+            ?: return null
         val ts = project.tileSize.toDouble()
         val dx = floor(target.pixelX / ts).toInt() - floor(actor.pixelX / ts).toInt()
         val dy = floor(target.pixelY / ts).toInt() - floor(actor.pixelY / ts).toInt()
-        return when {
-            dx == 0 && dy == 0 -> actor.facing
-            abs(dx) >= abs(dy) && dx != 0 -> if (dx > 0) Direction.RIGHT else Direction.LEFT
-            else -> if (dy > 0) Direction.DOWN else Direction.UP
-        }
+        return towardDelta(dx, dy)
     }
 
-    private fun towardPosition(actor: Actor, tileX: Int, tileY: Int): Direction {
+    private fun towardPosition(actor: Actor, tileX: Int, tileY: Int): Direction? {
         val ts = project.tileSize.toDouble()
         val dx = tileX - floor(actor.pixelX / ts).toInt()
         val dy = tileY - floor(actor.pixelY / ts).toInt()
-        return when {
-            dx == 0 && dy == 0 -> actor.facing
-            abs(dx) >= abs(dy) && dx != 0 -> if (dx > 0) Direction.RIGHT else Direction.LEFT
-            else -> if (dy > 0) Direction.DOWN else Direction.UP
-        }
+        return towardDelta(dx, dy)
     }
 
-    private fun jump(actor: Actor, step: MoveRoute.Step) {
+    private fun jump(actor: Actor, dx: Int, dy: Int) {
         val ts = project.tileSize.toDouble()
-        val dx = step.argsU4.getOrNull(0) ?: 0
-        val dy = step.argsU4.getOrNull(1) ?: 0
         val destX = floor(actor.pixelX / ts).toInt() + dx
         val destY = floor(actor.pixelY / ts).toInt() + dy
         if (destX !in 0 until map.width || destY !in 0 until map.height) return
         actor.pixelX = destX * ts
         actor.pixelY = destY * ts
+        // A jump is not a path followers can walk; they gather on the hero.
+        if (actor === hero) resetFollowerTrail()
     }
 
-    private fun opposite(direction: Direction): Direction = when (direction) {
-        Direction.UP -> Direction.DOWN
-        Direction.DOWN -> Direction.UP
-        Direction.LEFT -> Direction.RIGHT
-        Direction.RIGHT -> Direction.LEFT
-    }
-
-    private fun dxOf(direction: Direction): Int = when (direction) {
-        Direction.LEFT -> -1
-        Direction.RIGHT -> 1
-        else -> 0
-    }
-
-    private fun dyOf(direction: Direction): Int = when (direction) {
-        Direction.UP -> -1
-        Direction.DOWN -> 1
-        else -> 0
-    }
-
-    private fun orderedDirection(directions: Set<Direction>): Direction = when {
-        Direction.UP in directions -> Direction.UP
-        Direction.DOWN in directions -> Direction.DOWN
-        Direction.LEFT in directions -> Direction.LEFT
-        else -> Direction.RIGHT
+    /**
+     * Held keys as one step direction. 8-direction games combine both
+     * axes; 4-direction games keep the vertical key when both are held.
+     */
+    private fun inputDirection(directions: Set<Direction>): Direction {
+        val dx = when {
+            Direction.LEFT in directions -> -1
+            Direction.RIGHT in directions -> 1
+            else -> 0
+        }
+        val dy = when {
+            Direction.UP in directions -> -1
+            Direction.DOWN in directions -> 1
+            else -> 0
+        }
+        if (project.moveDirections != 8 && dx != 0 && dy != 0) {
+            return if (dy > 0) Direction.DOWN else Direction.UP
+        }
+        return Direction.fromDelta(dx, dy) ?: hero.facing
     }
 
     // ---- Movement and collision -------------------------------------------
@@ -847,17 +1869,19 @@ class WolfGameEngine(
                 dirX != 0 -> walkable(destTileX, destTileY, if (dirX > 0) Direction.RIGHT else Direction.LEFT)
                 else -> walkable(destTileX, destTileY, if (dirY > 0) Direction.DOWN else Direction.UP)
             }
-            if (!terrainOk || occupied(destTileX, destTileY, self = actor)) {
+            if (!terrainOk || occupied(destTileX, destTileY, self = actor) ||
+                squareOccupied(actor, targetX, targetY, dirX, dirY)
+            ) {
                 if (isHero) onHeroRefused(destTileX, destTileY)
                 return 0.0
             }
         }
         actor.pixelX = targetX.coerceIn(0.0, ((map.width - 1) * ts).coerceAtLeast(0.0))
         actor.pixelY = targetY.coerceIn(0.0, ((map.height - 1) * ts).coerceAtLeast(0.0))
+        actor.moving = true
+        actor.walkFrames += actor.animationFrequency
         if (isHero) {
             lastRefusedTouch = null
-            hero.moving = true
-            hero.walkFrames++
         }
         return distance
     }
@@ -870,16 +1894,57 @@ class WolfGameEngine(
             floor(hero.pixelY / ts).toInt() == tileY
         ) return true
         return eventActors.any { ea ->
-            ea.actor !== self && ea.page != null && isSolid(ea) &&
+            ea.actor !== self && !ea.departed && ea.page != null && isSolid(ea) &&
                 floor(ea.actor.pixelX / ts).toInt() == tileX &&
                 floor(ea.actor.pixelY / ts).toInt() == tileY
         }
     }
 
+    /**
+     * 1x1 hitboxes reach one half-tile above the feet: a square actor
+     * blocks the half-row just above its feet, and a square mover also
+     * tests its own upper half-row. Half coordinates keep this exact
+     * for half-tile steps, where the effect is visible.
+     */
+    private fun squareOccupied(
+        self: Actor,
+        targetX: Double,
+        targetY: Double,
+        dirX: Int,
+        dirY: Int,
+    ): Boolean {
+        val half = project.tileSize / 2.0
+        val destHalfX = floor(
+            (targetX + if (dirX > 0) project.tileSize - 0.01 else 0.0) / half,
+        ).toInt()
+        val destHalfY = floor(
+            (targetY + if (dirY > 0) project.tileSize - 0.01 else 0.0) / half,
+        ).toInt()
+        fun blockedAt(halfY: Int): Boolean {
+            fun covers(actor: Actor): Boolean {
+                if (!actor.squareHitbox) return false
+                val feetHalfX = floor(actor.pixelX / half).toInt()
+                val feetHalfY = floor(actor.pixelY / half).toInt() + 1
+                return abs(feetHalfX - destHalfX) <= 1 && feetHalfY == halfY + 1
+            }
+            if (self !== hero && covers(hero)) return true
+            return eventActors.any { ea ->
+                ea.actor !== self && !ea.departed && ea.page != null && isSolid(ea) &&
+                    covers(ea.actor)
+            }
+        }
+        if (blockedAt(destHalfY)) return true
+        return self.squareHitbox && blockedAt(destHalfY - 1)
+    }
+
     private fun isSolid(ea: EventActor): Boolean {
         val page = ea.page ?: return false
-        if (ea.actor.slipThrough || ea.actor.aboveHero || ea.actor.opacity <= 0) return false
-        return page.graphicFile.isNotBlank() || page.graphicChipId > 0
+        if (ea.departed || ea.actor.slipThrough || ea.actor.aboveHero ||
+            ea.actor.opacity <= 0
+        ) return false
+        val graphic = ea.actor.graphicFile
+        return if (graphic != null) graphic.isNotBlank()
+        else page.graphicFile.isNotBlank() || page.graphicChipId > 0
     }
 
     private fun onHeroRefused(destTileX: Int, destTileY: Int) {
@@ -905,13 +1970,13 @@ class WolfGameEngine(
                 layerIndex, tileX, tileY,
                 map.layers[layerIndex][tileY * map.width + tileX],
             )
-            if (raw == 0 && layerIndex > 0) continue // empty upper cell
+            // Empty upper cell: chip 0 or autotile pattern 0000. Slot 1
+            // pattern 4444 (104444) is a real passable overlay.
+            if ((layerIndex > 0 && raw == 0) || raw in 100000 until 200000) continue
             val entry = if (raw >= 100000) {
-                val autoIndex = raw / 100000 - 1
-                if (autoIndex < 0) continue
-                entries.getOrNull(baseTileCount + autoIndex)
+                entries.getOrNull(raw / 100000 - 1)
             } else {
-                entries.getOrNull(raw)
+                entries.getOrNull(autotileCellCount + raw)
             } ?: continue
             if (entry.downArrow && layerIndex > 0) continue // defer to lower layer
             return entry to raw
@@ -933,6 +1998,11 @@ class WolfGameEngine(
                 Direction.LEFT -> bits and 0x02 != 0
                 Direction.RIGHT -> bits and 0x04 != 0
                 Direction.UP -> bits and 0x08 != 0
+                // Diagonal entry is blocked when either component side is.
+                Direction.DOWN_LEFT -> bits and 0x03 != 0
+                Direction.DOWN_RIGHT -> bits and 0x05 != 0
+                Direction.UP_LEFT -> bits and 0x0A != 0
+                Direction.UP_RIGHT -> bits and 0x0C != 0
             }
         }
         if (entry.quarterTile) {
@@ -942,6 +2012,14 @@ class WolfGameEngine(
                 Direction.LEFT -> entry.topRightPassable && entry.bottomRightPassable
                 Direction.DOWN -> entry.topLeftPassable && entry.topRightPassable
                 Direction.UP -> entry.bottomLeftPassable && entry.bottomRightPassable
+                Direction.DOWN_LEFT ->
+                    entry.topLeftPassable && entry.topRightPassable && entry.bottomRightPassable
+                Direction.DOWN_RIGHT ->
+                    entry.topLeftPassable && entry.topRightPassable && entry.bottomLeftPassable
+                Direction.UP_LEFT ->
+                    entry.bottomLeftPassable && entry.bottomRightPassable && entry.topRightPassable
+                Direction.UP_RIGHT ->
+                    entry.bottomLeftPassable && entry.bottomRightPassable && entry.topLeftPassable
             }
         }
         return !when (direction) {
@@ -949,6 +2027,10 @@ class WolfGameEngine(
             Direction.DOWN -> entry.downwardsNotPassable
             Direction.LEFT -> entry.leftwardsNotPassable
             Direction.RIGHT -> entry.rightwardsNotPassable
+            Direction.DOWN_LEFT -> entry.downwardsNotPassable || entry.leftwardsNotPassable
+            Direction.DOWN_RIGHT -> entry.downwardsNotPassable || entry.rightwardsNotPassable
+            Direction.UP_LEFT -> entry.upwardsNotPassable || entry.leftwardsNotPassable
+            Direction.UP_RIGHT -> entry.upwardsNotPassable || entry.rightwardsNotPassable
         }
     }
 
@@ -960,7 +2042,8 @@ class WolfGameEngine(
     internal fun eventAt(tileX: Int, tileY: Int): MapFile.MapEvent? {
         val ts = project.tileSize.toDouble()
         return eventActors.firstOrNull {
-            floor(it.actor.pixelX / ts).toInt() == tileX &&
+            !it.departed &&
+                floor(it.actor.pixelX / ts).toInt() == tileX &&
                 floor(it.actor.pixelY / ts).toInt() == tileY
         }?.event
     }
@@ -987,7 +2070,9 @@ class WolfGameEngine(
     private fun fireTriggerAt(tileX: Int, tileY: Int, trigger: Trigger): Boolean {
         if (tileX !in 0 until map.width || tileY !in 0 until map.height) return false
         val ea = eventActors.firstOrNull { ea ->
-            ea.page?.let { triggerMatches(it, trigger) } == true && areaContains(ea, tileX, tileY)
+            !ea.departed &&
+                ea.page?.let { triggerMatches(it, trigger) } == true &&
+                areaContains(ea, tileX, tileY)
         } ?: return false
         firedTriggers.add(FiredTrigger(ea.event.eventId, ea.page!!, trigger))
         return true
@@ -999,11 +2084,11 @@ class WolfGameEngine(
         // Standing tile first (menus place options under the hero), then the
         // faced tile, then through a counter chip to the tile beyond it.
         if (fireTriggerAt(pos.tileX, pos.tileY, Trigger.CONFIRM_KEY)) return
-        val facedX = pos.tileX + dxOf(hero.facing)
-        val facedY = pos.tileY + dyOf(hero.facing)
+        val facedX = pos.tileX + hero.facing.dx
+        val facedY = pos.tileY + hero.facing.dy
         if (fireTriggerAt(facedX, facedY, Trigger.CONFIRM_KEY)) return
         if (isCounterTile(facedX, facedY)) {
-            fireTriggerAt(facedX + dxOf(hero.facing), facedY + dyOf(hero.facing), Trigger.CONFIRM_KEY)
+            fireTriggerAt(facedX + hero.facing.dx, facedY + hero.facing.dy, Trigger.CONFIRM_KEY)
         }
     }
 
@@ -1012,6 +2097,7 @@ class WolfGameEngine(
         // Player touch: entry edge into the trigger area only.
         val nowInside = HashSet<Int>()
         for (ea in eventActors) {
+            if (ea.departed) continue
             val page = ea.page ?: continue
             if (page.triggerCondition == 3 && areaContains(ea, pos.tileX, pos.tileY)) {
                 nowInside.add(ea.event.eventId)
@@ -1031,6 +2117,7 @@ class WolfGameEngine(
     private fun detectStandingTriggers() {
         var autorunQueued = firedTriggers.any { it.trigger == Trigger.AUTORUN }
         for (ea in eventActors) {
+            if (ea.departed) continue
             val page = ea.page ?: continue
             when (page.triggerCondition) {
                 1 -> {
