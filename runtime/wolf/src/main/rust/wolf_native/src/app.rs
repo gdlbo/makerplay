@@ -352,6 +352,16 @@ pub struct AppState {
     pending_map_event_calls: std::collections::VecDeque<i32>,
     stop_non_picture: bool,
     move_during_event: bool,
+    /// Parsed save snapshots shared with frame hosts (save-screen
+    /// field reads), and the database field layout they resolve
+    /// packed database fields against.
+    snapshot_cache: crate::frame_host::SnapshotCache,
+    db_positions: Option<std::sync::Arc<Vec<(usize, Vec<Vec<u32>>)>>>,
+    /// Play time (Sys29, seconds) carried in by a load, plus the
+    /// frame it was carried in at; the live value adds the frames
+    /// since, at the session frame rate.
+    play_seconds_base: i32,
+    play_start_frame: u64,
 }
 
 
@@ -575,6 +585,10 @@ impl AppState {
             pending_map_event_calls: std::collections::VecDeque::new(),
             stop_non_picture: false,
             move_during_event: true,
+            snapshot_cache: Default::default(),
+            db_positions: None,
+            play_seconds_base: 0,
+            play_start_frame: 0,
         }
     }
 
@@ -1372,6 +1386,13 @@ impl AppState {
         self.interpreter.stop_run();
         self.reset_event_queues();
         self.active_map_event = None;
+        self.play_seconds_base = snapshot
+            .variables
+            .get(&crate::interpreter::refs::sys_var_key(29))
+            .copied()
+            .unwrap_or(0)
+            .max(0);
+        self.play_start_frame = self.frames;
         self.interpreter.variables = snapshot.variables;
         self.interpreter.strings = snapshot.strings;
         self.interpreter.random_state = snapshot.random_state;
@@ -1497,7 +1518,16 @@ impl AppState {
             .clone()
             .ok_or("native save directory is not configured")?;
         let snapshot = self.capture_snapshot();
-        crate::save_snapshot::write_slot(&root, slot, &snapshot)
+        crate::save_snapshot::write_slot(&root, slot, &snapshot)?;
+        // The slot file was rewritten; field writes made against
+        // its previous contents no longer shadow it.
+        let name = if slot == 0 {
+            "Save/System.sav".to_string()
+        } else {
+            format!("Save/SaveData{slot:02}.sav")
+        };
+        crate::named_numbers::clear(&root, &name);
+        Ok(())
     }
 
     /// MakerPlay snapshot first, shipped official save as the fallback.
@@ -1564,6 +1594,13 @@ impl AppState {
                 .variables
                 .insert(crate::interpreter::refs::sys_var_key(*number), *value);
         }
+        self.play_seconds_base = parsed
+            .system_variables
+            .get(&29)
+            .copied()
+            .unwrap_or(0)
+            .max(0);
+        self.play_start_frame = self.frames;
         self.interpreter.common_self_store.clear();
         for (id, values) in parsed.common_self_ints.iter().enumerate() {
             let numbers = values
@@ -1969,7 +2006,10 @@ impl AppState {
                                 crate::save_snapshot::write_named(
                                     &root, &name, &snapshot,
                                 )
-                                .map(|()| false)
+                                .map(|()| {
+                                    crate::named_numbers::clear(&root, &name);
+                                    false
+                                })
                             }
                             None => Err(
                                 "native save directory is not configured".into()
@@ -3148,6 +3188,14 @@ impl AppState {
         host.collect_unsupported = self.collect_unsupported;
         host.capture_revision = self.capture_revision;
         host.save_root=self.save_root.clone();
+        host.snapshot_cache = self.snapshot_cache.clone();
+        if self.db_positions.is_none() {
+            self.db_positions = self
+                .interpreter
+                .database()
+                .map(|database| database.field_positions());
+        }
+        host.db_positions = self.db_positions.clone();
         host.current_map_event = self.active_map_event.as_ref().map(|context| context.1);
         if let Some(session) = &self.session {
             host.bounds = session.picture_bounds();
@@ -3190,6 +3238,14 @@ impl AppState {
             vars.insert(sys_var_key(13), foreground);
             vars.insert(sys_var_key(35), i32::from(moving));
             vars.insert(sys_var_key(20), cursor_row);
+            // Sys29 is the play time in seconds; the save screen
+            // reads it back out of the save file.
+            let fps = self.session.as_ref().map_or(60, |session| session.fps()).max(1) as u64;
+            vars.insert(
+                sys_var_key(29),
+                self.play_seconds_base
+                    + (self.frames.saturating_sub(self.play_start_frame) / fps) as i32,
+            );
             vars.insert(sys_var_key(115), 300);
             if let Some((width, height)) = screen {
                 if width > 0 {
