@@ -288,6 +288,10 @@ pub struct AppState {
     map_context: String,
     pub event_scheduler: crate::event_scheduler::EventScheduler,
     selected_choice: i32,
+    /// Blocking signature the window layout was snapshot for; parallel
+    /// basic-system events rewrite Sys1-4 after a window opens, so the
+    /// layout must be captured when it opens, not read live.
+    window_layout_key: String,
     last_refused_touch: Option<(i32, i32)>,
     /// Player-touch (trigger 3) events whose area the hero is inside;
     /// they fire on the entry edge only, once per entry.
@@ -509,6 +513,7 @@ impl AppState {
             map_context: String::new(),
             event_scheduler: crate::event_scheduler::EventScheduler::default(),
             selected_choice: 0,
+            window_layout_key: String::new(),
             last_refused_touch: None,
             inside_player_touch: std::collections::HashSet::new(),
             pending_player_touch: std::collections::VecDeque::new(),
@@ -2470,6 +2475,43 @@ impl AppState {
         self.hero_route_speed = self.hero_actor.move_speed_setting.max(0) as u16;
     }
 
+    /// Snapshots Sys1-4/8/14/26/27 window geometry when a message or
+    /// choice window opens. Parallel basic-system events rewrite those
+    /// variables in the same frame the window appears, so reading them
+    /// live at draw time moves the window to the reset position.
+    fn capture_window_layout(&mut self) {
+        use crate::interpreter::refs::sys_var_key;
+        let key = match self.interpreter.blocking() {
+            Some(crate::interpreter::Blocking::Message(text)) => format!("m:{text}"),
+            Some(crate::interpreter::Blocking::Choices(options)) => {
+                format!("c:{}", options.join("\u{1}"))
+            }
+            _ => String::new(),
+        };
+        if key == self.window_layout_key {
+            return;
+        }
+        self.window_layout_key = key;
+        if self.window_layout_key.is_empty() {
+            return;
+        }
+        let vars = &self.interpreter.variables;
+        let get = |n: i32| vars.get(&sys_var_key(n)).copied().unwrap_or(0);
+        let layout = crate::game_session::WindowLayout {
+            message_x: get(1),
+            message_y: get(2),
+            choice_x: get(3),
+            choice_y: get(4),
+            font_size: get(8),
+            choice_window: get(14),
+            choice_margin_x: get(26),
+            choice_margin_y: get(27),
+        };
+        if let Some(session) = self.session.as_mut() {
+            session.set_window_layout(layout);
+        }
+    }
+
     pub fn step_native(&mut self, events: &[AppEvent]) -> crate::frame_host::LoopHost {
         if let Some(session)=self.session.as_mut() {session.tick_picture_effects();}
         if self.quit_requested { return crate::frame_host::LoopHost::default(); }
@@ -2614,6 +2656,9 @@ impl AppState {
             }
         }
         self.step(&[], &mut host);
+        // Before parallel events tick: they reset Sys1-4 in the frame a
+        // window opens, after the foreground script placed it.
+        self.capture_window_layout();
         host.current_map_event = None;
         let session_replaced = self.apply_save_requests(&mut host);
         self.apply_chip_commands(&mut host);
@@ -2739,10 +2784,14 @@ impl AppState {
             self.stop_non_picture = session.stop_non_picture();
         }
         if active {
+            self.capture_window_layout();
             if let Some(session) = self.session.as_mut() {
                 match self.interpreter.blocking() {
                     Some(crate::interpreter::Blocking::Message(text)) => session.set_message(Some(text.clone())),
-                    Some(crate::interpreter::Blocking::Choices(options)) => session.set_choices(options.clone(), self.selected_choice),
+                    Some(crate::interpreter::Blocking::Choices(options)) => {
+                        session.set_message(None);
+                        session.set_choices(options.clone(), self.selected_choice)
+                    }
                     _ => {
                         session.set_message(None);
                         session.set_choices(Vec::new(), 0);

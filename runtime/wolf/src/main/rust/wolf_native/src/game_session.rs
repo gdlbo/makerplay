@@ -128,6 +128,16 @@ fn strip_text_tags(text: &str) -> String {
                 if name.eq_ignore_ascii_case("space") {
                     out.push(' ');
                 }
+                // Bare single-letter directives (\E edge, \N no edge) run
+                // straight into the text they style: `\EVer1.00` is the
+                // directive plus "Ver1.00", not a directive named EVer1.
+                if chars.peek() != Some(&'[')
+                    && name.len() > 1
+                    && matches!(name.as_bytes()[0], b'E' | b'N')
+                {
+                    out.push_str(&name[1..]);
+                    name.truncate(1);
+                }
                 if chars.peek() == Some(&'[') {
                     chars.next();
                     for next in chars.by_ref() {
@@ -253,6 +263,13 @@ mod picture_cell_tests {
         assert_eq!((empty_shape.width, empty_shape.pixel(0, 0)[3]), (1, 0));
         let clamped = generated_picture("@fill:50000:2:0", None).unwrap();
         assert_eq!(clamped.width, 4096);
+    }
+
+    #[test]
+    fn bare_edge_directive_does_not_eat_the_text_it_styles() {
+        assert_eq!(strip_text_tags("\\f[20]\\EVer1.00"), "Ver1.00");
+        assert_eq!(strip_text_tags("\\Nplain"), "plain");
+        assert_eq!(strip_text_tags("\\c[1]red"), "red");
     }
 
     #[test]
@@ -523,6 +540,22 @@ impl ImageCache {
     }
 }
 
+/// Message/choice window geometry from the system variables scripts set:
+/// Sys1/2 message X/Y, Sys3/4 choice X/Y, Sys8 font size, Sys14 choice
+/// window frame on/off, Sys26/27 choice margins. Zero means unset, and
+/// the generic bottom box geometry applies instead.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct WindowLayout {
+    pub message_x: i32,
+    pub message_y: i32,
+    pub choice_x: i32,
+    pub choice_y: i32,
+    pub font_size: i32,
+    pub choice_window: i32,
+    pub choice_margin_x: i32,
+    pub choice_margin_y: i32,
+}
+
 /// A loaded game, ready to compose frames.
 pub struct GameSession {
     root: PathBuf,
@@ -588,6 +621,7 @@ pub struct GameSession {
     choices: Vec<String>,
     /// Which choice row is highlighted.
     selected_choice: i32,
+    window_layout: WindowLayout,
     /// Extra camera offset from the engine (shake/scroll), in pixels.
     map_transform: [i32;3],
     shake_extra: (i32, i32),
@@ -642,6 +676,7 @@ impl GameSession {
             message: String::new(),
             choices: Vec::new(),
             selected_choice: 0,
+            window_layout: WindowLayout::default(),
             map_transform: [0,0,100],
             shake_extra: (0, 0),
             camera_lock: crate::camera_lock::CameraLock::default(),
@@ -1205,6 +1240,13 @@ impl GameSession {
 
     pub fn choices(&self) -> &[String] {
         &self.choices
+    }
+
+    pub fn set_window_layout(&mut self, layout: WindowLayout) {
+        if self.window_layout != layout {
+            self.window_layout = layout;
+            self.frame_version = self.frame_version.wrapping_add(1);
+        }
     }
 
     /// Pushes a complete scene from an external engine in one call.
@@ -2340,6 +2382,18 @@ impl GameSession {
         let frame_w = image.width as i32;
         let frame_h = image.height as i32;
         if !self.message.is_empty() || !self.choices.is_empty() {
+            let layout = self.window_layout;
+            // Sys8 is the basic font size scripts set before showing a
+            // window; honour it instead of the frame-derived default.
+            if (6..=96).contains(&layout.font_size) {
+                if let Some(font) = self.font.as_ref() {
+                    if (font.size() - layout.font_size as f32).abs() > 0.5 {
+                        if let Some(resized) = font.resized(layout.font_size as f32) {
+                            self.font = Some(resized);
+                        }
+                    }
+                }
+            }
             // Geometry scales with the frame: the 1280x960 layout constants
             // would cover half of a 320x240 screen.
             let scale = (frame_h as f32 / 960.0).clamp(0.25, 1.0);
@@ -2388,8 +2442,30 @@ impl GameSession {
                 Some((left, _, w, _)) => (left, w),
                 None => (margin, frame_w - margin * 2),
             };
-            let text_width = (box_w - pad * 2 - face_inset - right_inset).max(40);
-            let choice_width = (text_width - pad * 2).max(40);
+            // Sys1/2 and Sys3/4 are where scripts place the message and
+            // choice windows; ignoring them put every window in the same
+            // generic bottom box, over whatever the game drew there.
+            let message_pos = if layout.message_x > 0 || layout.message_y > 0 {
+                Some((layout.message_x, layout.message_y))
+            } else {
+                None
+            };
+            let choice_pos = if layout.choice_x != 0 || layout.choice_y != 0 {
+                Some((layout.choice_x, layout.choice_y))
+            } else {
+                None
+            };
+            let text_width = match message_pos {
+                Some((x, _)) => {
+                    let right = native_window.map_or(frame_w - margin, |(left, _, w, _)| left + w);
+                    (right - x - pad - right_inset).max(40)
+                }
+                None => (box_w - pad * 2 - face_inset - right_inset).max(40),
+            };
+            let choice_width = match choice_pos {
+                Some((x, _)) => (frame_w - x - margin).max(40),
+                None => (text_width - pad * 2).max(40),
+            };
             // The box grows upward to fit the wrapped message and every
             // wrapped choice row; a fixed quarter-frame box clipped the
             // last rows of save and title menus.
@@ -2414,7 +2490,11 @@ impl GameSession {
                 }
                 None => (0, Vec::new(), 0.0),
             };
-            let gap = (6.0 * scale).round().max(2.0) as i32;
+            let gap = if layout.choice_margin_y > 0 {
+                layout.choice_margin_y
+            } else {
+                (6.0 * scale).round().max(2.0) as i32
+            };
             let content_h = (line_h * message_lines as f32) as i32
                 + choice_lines
                     .iter()
@@ -2428,22 +2508,80 @@ impl GameSession {
                 Some((_, top, _, _)) => top,
                 None => frame_h - box_h - margin,
             };
-            if native_window.is_none() {
+            // The generic full-width box only stands in when the game
+            // gave no window position of its own; with Sys positions set
+            // it would cover the game's own frame and pictures.
+            let scripted = message_pos.is_some() || choice_pos.is_some();
+            if native_window.is_none() && !scripted {
                 draw_message_box(image, margin, box_y, frame_w - margin * 2, box_h);
             }
             if let Some(font) = self.font.as_mut() {
-                let mut text_y = box_y + (14.0 * scale).round().max(4.0) as i32;
+                let (message_x, mut text_y) = match message_pos {
+                    Some((x, y)) => (x + face_inset, y),
+                    None => (
+                        box_x + pad + face_inset,
+                        box_y + (14.0 * scale).round().max(4.0) as i32,
+                    ),
+                };
                 if !self.message.is_empty() {
                     let style = TextStyle {
                         colour: [255, 255, 255, 255],
                         wrap_width: Some(text_width as f32),
                         ..Default::default()
                     };
-                    text::draw_text(image, font, &strip_text_tags(&self.message), box_x + pad + face_inset, text_y, &style);
+                    text::draw_text(image, font, &strip_text_tags(&self.message), message_x, text_y, &style);
                     // Choices list below the whole wrapped message.
                     text_y += (font.line_height() * message_lines as f32) as i32;
                 }
                 if !self.choices.is_empty() {
+                    let (choice_x, choice_y) = match choice_pos {
+                        Some(pos) => pos,
+                        None if self.message.is_empty() => (
+                            box_x + pad + face_inset,
+                            box_y + (14.0 * scale).round().max(4.0) as i32,
+                        ),
+                        None => (message_x, text_y),
+                    };
+                    let inset_x = if layout.choice_margin_x > 0 {
+                        layout.choice_margin_x
+                    } else {
+                        pad * 2
+                    };
+                    // Sys3 is the choice window's top-centre, not its
+                    // left edge; centre the widest row on it.
+                    let choice_x = if choice_pos.is_some() {
+                        let widest = self
+                            .choices
+                            .iter()
+                            .map(|choice| font.measure(&strip_text_tags(choice)).ceil() as i32)
+                            .max()
+                            .unwrap_or(0);
+                        choice_x - (widest + inset_x) / 2
+                    } else {
+                        choice_x
+                    };
+                    // Sys3/4 of -1 is the engine default: horizontally
+                    // centred (4px left of true centre), vertically centred.
+                    let choice_x = if layout.choice_x <= 0 && choice_pos.is_some() {
+                        let widest = self
+                            .choices
+                            .iter()
+                            .map(|choice| font.measure(&strip_text_tags(choice)).ceil() as i32)
+                            .max()
+                            .unwrap_or(0);
+                        frame_w / 2 - 4 - (widest + inset_x) / 2
+                    } else {
+                        choice_x
+                    };
+                    let mut row_y = if choice_pos.is_some() && layout.choice_y <= 0 {
+                        let total_h: i32 = choice_lines
+                            .iter()
+                            .map(|lines| (font.line_height() * *lines as f32) as i32 + gap)
+                            .sum();
+                        ((frame_h - total_h) / 2).max(margin)
+                    } else {
+                        choice_y
+                    };
                     let selected = self.selected_choice.clamp(0, self.choices.len() as i32 - 1);
                     for (index, choice) in self.choices.iter().enumerate() {
                         let is_selected = index as i32 == selected;
@@ -2458,11 +2596,11 @@ impl GameSession {
                         };
                         // A caret marks the active row, as the original does.
                         if is_selected {
-                            text::draw_text(image, font, ">", box_x + pad + face_inset, text_y, &style);
+                            text::draw_text(image, font, ">", choice_x, row_y, &style);
                         }
-                        text::draw_text(image, font, &strip_text_tags(choice), box_x + pad * 3 + face_inset, text_y, &style);
+                        text::draw_text(image, font, &strip_text_tags(choice), choice_x + inset_x, row_y, &style);
                         let lines = choice_lines.get(index).copied().unwrap_or(1);
-                        text_y += (font.line_height() * lines as f32) as i32 + gap;
+                        row_y += (font.line_height() * lines as f32) as i32 + gap;
                     }
                 }
             }

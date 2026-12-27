@@ -2977,6 +2977,12 @@ class WolfRuntimeBackend(
                 var autotileMapPath: String? = null
                 var mapHasAutotile: Boolean = false
                 var lastUiKey: Any? = null
+                // Window geometry snapshot, taken when a message/choice
+                // window opens: parallel basic-system events rewrite
+                // Sys1-4 in that same frame, so reading them at draw
+                // time moves the window to the reset position.
+                var windowLayoutKey: Any? = null
+                var windowLayout = WolfSceneLoader.WindowLayout()
                 var lastMapKey: Any? = null
                 var lastPictureVersion = -1L
                 var lastFrame: WolfSceneLoader.StaticFrame? = null
@@ -3207,6 +3213,31 @@ class WolfRuntimeBackend(
                         }
                         engine.currentEventId = activeEventId
                         active.tick()
+                        // Before parallel events tick and reset Sys1-4.
+                        run {
+                            val blocking = active.currentBlocking()
+                            val key = when (blocking) {
+                                is WolfInterpreter.Blocking.Message -> "m:" + blocking.text
+                                is WolfInterpreter.Blocking.Choices ->
+                                    "c:" + blocking.options.joinToString("\u0001")
+                                else -> null
+                            }
+                            if (key != windowLayoutKey) {
+                                windowLayoutKey = key
+                                if (key != null) {
+                                    windowLayout = WolfSceneLoader.WindowLayout(
+                                        messageX = readNumberRef(9_000_001),
+                                        messageY = readNumberRef(9_000_002),
+                                        choiceX = readNumberRef(9_000_003),
+                                        choiceY = readNumberRef(9_000_004),
+                                        fontSize = readNumberRef(9_000_008),
+                                        choiceWindow = readNumberRef(9_000_014),
+                                        choiceMarginX = readNumberRef(9_000_026),
+                                        choiceMarginY = readNumberRef(9_000_027),
+                                    )
+                                }
+                            }
+                        }
                         machineRandomState = active.randomState
                         if (active.finished && active.currentBlocking() == null) {
                             if (machineVariables !== active.variables) {
@@ -3612,6 +3643,7 @@ class WolfRuntimeBackend(
                         val composeMsg = msgText
                         val composeChoices = choiceOpts
                         val composeChoiceIndex = choiceIndex
+                        val composeLayout = windowLayout
                         val composeCam = engine.cameraOffset()
                         val composeStates = npcStates
                         val composeFollowers = followerSprites
@@ -3848,6 +3880,7 @@ class WolfRuntimeBackend(
                                 WolfSceneLoader.drawMessageOverlay(
                                     frame, composeMsg, composeChoices,
                                     composeChoiceIndex, faceInset,
+                                    composePics, composeLayout,
                                 )
                                 lastPresentedFrame = frame
                                 lastFrame = frame

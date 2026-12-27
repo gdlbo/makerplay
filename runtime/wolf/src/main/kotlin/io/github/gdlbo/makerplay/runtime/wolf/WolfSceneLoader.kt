@@ -29,6 +29,23 @@ object WolfSceneLoader {
     data class StaticFrame(val rgba: ByteArray, val width: Int, val height: Int)
 
     /**
+     * Window geometry scripts set through Sys1-4/8/14/26/27, snapshot
+     * when a message or choice window opens. Sys1/2 is the message text
+     * top-left, Sys3/4 the choice window top-centre; -1 is the engine
+     * default and 0 means the game set nothing.
+     */
+    data class WindowLayout(
+        val messageX: Int = 0,
+        val messageY: Int = 0,
+        val choiceX: Int = 0,
+        val choiceY: Int = 0,
+        val fontSize: Int = 0,
+        val choiceWindow: Int = 0,
+        val choiceMarginX: Int = 0,
+        val choiceMarginY: Int = 0,
+    )
+
+    /**
      * Map zoom from effect opcode 290 (`[2, frames, 0, 0, centerX, centerY,
      * zoomPercent]`): the map and entity layers scale around
      * ([centerX], [centerY]) in screen pixels, so a world point `p` lands
@@ -953,6 +970,7 @@ object WolfSceneLoader {
         selectedChoice: Int,
         faceInset: Int = 0,
         pictures: List<WolfPictureState.Picture> = emptyList(),
+        layout: WindowLayout = WindowLayout(),
     ) {
         if (messageText.isNullOrEmpty() && choiceOptions.isEmpty()) return
         val bitmap = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
@@ -962,7 +980,7 @@ object WolfSceneLoader {
             )
             drawMessageOverlay(
                 Canvas(bitmap), frame.width, frame.height,
-                messageText, choiceOptions, selectedChoice, faceInset,
+                messageText, choiceOptions, selectedChoice, faceInset, pictures, layout,
             )
             val pixels = IntArray(frame.width * frame.height)
             bitmap.getPixels(pixels, 0, frame.width, 0, 0, frame.width, frame.height)
@@ -981,6 +999,7 @@ object WolfSceneLoader {
         selectedChoice: Int,
         faceInset: Int = 0,
         pictures: List<WolfPictureState.Picture> = emptyList(),
+        layout: WindowLayout = WindowLayout(),
     ) {
         // ----------------------------------------------------
         // Pass 5: In-Frame Dialogue & Choice Windows
@@ -998,7 +1017,12 @@ object WolfSceneLoader {
         val inset = faceInset.coerceIn(0, width / 3).toFloat()
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xFFFFFFFF.toInt()
-            textSize = (height * 28f / 960f).coerceIn(12f, 28f)
+            // Sys8 is the basic font size scripts set before showing a window.
+            textSize = if (layout.fontSize in 6..96) {
+                layout.fontSize.toFloat()
+            } else {
+                (height * 28f / 960f).coerceIn(12f, 28f)
+            }
         }
         val lineH = textPaint.fontSpacing
         // The game's own message-window picture replaces the generic box.
@@ -1014,13 +1038,32 @@ object WolfSceneLoader {
         }
         val boxX = nativeLeft ?: margin
         val boxW = native?.fillWidth?.toFloat() ?: (width - margin * 2)
+        // Sys1/2 and Sys3/4 are where scripts place the message and
+        // choice windows; ignoring them put every window in the same
+        // generic bottom box, over whatever the game drew there.
+        val messagePos = if (layout.messageX > 0 || layout.messageY > 0) {
+            layout.messageX.toFloat() to layout.messageY.toFloat()
+        } else {
+            null
+        }
+        val choicePos = if (layout.choiceX != 0 || layout.choiceY != 0) {
+            layout.choiceX.toFloat() to layout.choiceY.toFloat()
+        } else {
+            null
+        }
+        val messageWrapW = if (messagePos != null) {
+            val right = nativeLeft?.plus(boxW) ?: (width - margin)
+            (right - messagePos.first - pad - inset).coerceAtLeast(40f)
+        } else {
+            boxW - pad * 2 - inset
+        }
         val messageLines = if (messageText.isNullOrEmpty()) {
             emptyList()
         } else {
             wrapOverlayText(
                 WolfText.stripPresentationMarkup(messageText),
                 textPaint,
-                boxW - pad * 2 - inset,
+                messageWrapW,
             )
         }
         val choiceLines = if (!shouldDrawChoices) {
@@ -1030,9 +1073,14 @@ object WolfSceneLoader {
                 wrapOverlayText(
                     WolfText.stripPresentationMarkup(option),
                     textPaint,
-                    boxW - pad * 4,
+                    if (choicePos != null) width - margin * 2 else boxW - pad * 4,
                 )
             }
+        }
+        val rowGap = if (layout.choiceMarginY > 0) {
+            layout.choiceMarginY.toFloat()
+        } else {
+            maxOf(2f, kotlin.math.round(6f * scale))
         }
         val gap = if (messageLines.isNotEmpty() && choiceLines.isNotEmpty()) lineH / 2 else 0f
         val contentH = (messageLines.size + choiceLines.sumOf { it.size }) * lineH + gap
@@ -1047,28 +1095,55 @@ object WolfSceneLoader {
             style = Paint.Style.STROKE
             strokeWidth = maxOf(1f, 3f * scale)
         }
-        if (native == null) {
+        // The generic box only stands in when the game gave no window
+        // position of its own.
+        val scripted = messagePos != null || choicePos != null
+        if (native == null && !scripted) {
             canvas.drawRect(margin, boxY, margin + boxW, boxY + boxH, boxPaint)
             canvas.drawRect(margin, boxY, margin + boxW, boxY + boxH, borderPaint)
         }
-        var textY = boxY + maxOf(4f, kotlin.math.round(14f * scale)) + textPaint.textSize
+        val messageX = messagePos?.first?.plus(inset) ?: (boxX + pad + inset)
+        var textY = (messagePos?.second
+            ?: (boxY + maxOf(4f, kotlin.math.round(14f * scale)))) + textPaint.textSize
         for (line in messageLines) {
-            canvas.drawText(line, boxX + pad + inset, textY, textPaint)
+            canvas.drawText(line, messageX, textY, textPaint)
             textY += lineH
         }
         if (messageLines.isNotEmpty() && choiceLines.isNotEmpty()) textY += gap
-        choiceLines.forEachIndexed { idx, lines ->
-            val selected = idx == selectedChoice
-            val paint = Paint(textPaint).apply {
-                color = if (selected) 0xFFFFE08A.toInt() else 0xFFDCDCE6.toInt()
+        if (choiceLines.isNotEmpty()) {
+            val insetX = if (layout.choiceMarginX > 0) layout.choiceMarginX.toFloat() else pad * 2
+            val widest = choiceOptions.maxOfOrNull {
+                textPaint.measureText(WolfText.stripPresentationMarkup(it))
+            } ?: 0f
+            // Sys3 is the choice window's top-centre, not its left edge;
+            // -1 is the engine default (centred, 4px left of true centre).
+            val choiceX = when {
+                choicePos == null -> boxX + pad
+                layout.choiceX > 0 -> choicePos.first - (widest + insetX) / 2
+                else -> width / 2f - 4f - (widest + insetX) / 2
             }
-            // A caret marks the active row, as the original does.
-            if (selected) canvas.drawText(">", boxX + pad, textY, paint)
-            for (line in lines) {
-                canvas.drawText(line, boxX + pad * 3, textY, paint)
-                textY += lineH
+            var rowY = when {
+                choicePos == null -> textY
+                layout.choiceY > 0 -> choicePos.second + textPaint.textSize
+                else -> {
+                    val totalH = choiceLines.sumOf { it.size } * lineH +
+                        rowGap * choiceLines.size
+                    maxOf(margin, (height - totalH) / 2) + textPaint.textSize
+                }
             }
-            textY += maxOf(2f, kotlin.math.round(6f * scale))
+            choiceLines.forEachIndexed { idx, lines ->
+                val selected = idx == selectedChoice
+                val paint = Paint(textPaint).apply {
+                    color = if (selected) 0xFFFFE08A.toInt() else 0xFFDCDCE6.toInt()
+                }
+                // A caret marks the active row, as the original does.
+                if (selected) canvas.drawText(">", choiceX, rowY, paint)
+                for (line in lines) {
+                    canvas.drawText(line, choiceX + insetX, rowY, paint)
+                    rowY += lineH
+                }
+                rowY += rowGap
+            }
         }
     }
 
@@ -1427,7 +1502,14 @@ object WolfSceneLoader {
         }
         val cleaned = WolfText.stripPresentationMarkup(picture.fileName)
         if (cleaned.isEmpty()) return
-        val fontSize = if (picture.divisionHeight in 6..128) picture.divisionHeight.toFloat() else 24f
+        // \f[n] in the string sets the picture's font size.
+        val markupSize = Regex("""\\[fF]\[(\d+)]""").find(picture.fileName)
+            ?.groupValues?.get(1)?.toIntOrNull()
+        val fontSize = when {
+            markupSize != null && markupSize in 6..128 -> markupSize.toFloat()
+            picture.divisionHeight in 6..128 -> picture.divisionHeight.toFloat()
+            else -> 24f
+        }
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = picture.fillColor ?: 0xFFFFFFFF.toInt()
             textSize = fontSize

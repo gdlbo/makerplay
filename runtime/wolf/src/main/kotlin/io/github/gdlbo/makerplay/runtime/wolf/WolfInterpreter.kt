@@ -1095,8 +1095,9 @@ class WolfInterpreter(
     /**
      * Engine-maintained message system variables: Sys0 carries the `@NN`
      * prefix of the current message (face/window scripts key off it) and
-     * Sys12 is 1 while a message or choice window is up, which is what
-     * the basic system's window common event waits on.
+     * Sys12 is 1 while a message window is up, which is what the basic
+     * system's window common event waits on. A choice alone does not
+     * raise it, or the title menu summons an empty message frame.
      */
     private fun setMessageWindow(text: String?) {
         if (text != null) {
@@ -1141,7 +1142,7 @@ class WolfInterpreter(
         val visible = expanded.withIndex().filter { it.value.isNotBlank() }
         val options = if (visible.isEmpty()) listOf("…") else visible.map { it.value }
         val positions = if (visible.isEmpty()) listOf(0) else visible.map { it.index }
-        setMessageWindow("")
+        setMessageWindow(null)
         blocking = Blocking.Choices(
             options = options,
             optionPositions = positions,

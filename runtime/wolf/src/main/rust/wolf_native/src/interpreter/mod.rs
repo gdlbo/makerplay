@@ -1054,8 +1054,9 @@ impl Interpreter {
 
     /// Engine-maintained message system variables: Sys0 carries the
     /// `@NN` prefix of the current message (face/window scripts key off
-    /// it) and Sys12 is 1 while a message or choice window is up, which
-    /// is what the basic system's window common event waits on.
+    /// it) and Sys12 is 1 while a message window is up, which is what
+    /// the basic system's window common event waits on. A choice alone
+    /// does not raise it, or the title menu summons an empty frame.
     fn set_message_window(&mut self, text: Option<&str>) {
         if let Some(text) = text {
             let mut chars = text.trim_start().chars();
@@ -1118,7 +1119,9 @@ impl Interpreter {
             positions.push(0);
         }
         self.pending_choice_positions = positions;
-        self.set_message_window(Some(""));
+        // Sys12 tracks the message window only; a choice on its own
+        // (title menu) must not summon the basic system's message frame.
+        self.set_message_window(None);
         self.blocking = Some(Blocking::Choices(options.clone()));
         host.on_choices(&options);
     }
