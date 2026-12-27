@@ -3181,8 +3181,17 @@ impl AppState {
             self.map_transform.configure(x,y,zoom,frames);
         }
         self.map_transform.tick();
-        for (flags, duration) in &host.shake_commands {
-            if let Err(error) = self.map_shake.configure(*flags, *duration) {
+        for command in &host.shake_commands {
+            let result = match *command {
+                crate::frame_host::ShakeCommand::Packed { flags, duration } =>
+                    self.map_shake.configure(flags, duration),
+                crate::frame_host::ShakeCommand::Amplitude { dx, dy, duration } => {
+                    let tile = self.session.as_ref().map_or(16, |session| session.tile_size());
+                    self.map_shake.configure_amplitude(dx, dy, duration, tile);
+                    Ok(())
+                }
+            };
+            if let Err(error) = result {
                 if host.error.is_none() { host.error = Some(error); }
             }
         }
@@ -3832,6 +3841,8 @@ impl AppState {
                 range_x: 0,
                 range_y: 0,
                 pattern: self.hero_actor.draw_column(patterns, directions) as i32,
+                shadow: 0,
+                fixed_direction: self.hero_actor.fixed_direction,
             },
         );
         for (index, follower) in self.follower_actors.iter().enumerate() {
@@ -3848,6 +3859,8 @@ impl AppState {
                     range_x: 0,
                     range_y: 0,
                     pattern: follower.draw_column(patterns, directions) as i32,
+                    shadow: 0,
+                    fixed_direction: follower.fixed_direction,
                 },
             );
         }
@@ -3875,14 +3888,15 @@ impl AppState {
                 .active_page(&mut |raw| self.event_variable_value(event.event_id, raw))
                 .ok()
                 .flatten();
-            let (active_page, run_condition, range_x, range_y) = match page {
+            let (active_page, run_condition, range_x, range_y, shadow) = match page {
                 Some((index, page)) => (
                     index as i32 + 1,
                     page.trigger_condition,
                     i32::from(page.range_extension_x),
                     i32::from(page.range_extension_y),
+                    i32::from(page.shadow_graphic_id),
                 ),
-                None => (0, 0, 0, 0),
+                None => (0, 0, 0, 0, 0),
             };
             host.characters.insert(
                 event.event_id,
@@ -3899,6 +3913,8 @@ impl AppState {
                     pattern: state.map_or(0, |state| {
                         state.actor.draw_column(patterns, directions) as i32
                     }),
+                    shadow,
+                    fixed_direction: state.is_some_and(|state| state.actor.fixed_direction),
                 },
             );
         }
@@ -4186,14 +4202,20 @@ impl AppState {
     fn apply_character_ops(&mut self, host: &mut crate::frame_host::LoopHost) {
         use crate::frame_host::CharacterOp;
         self.ensure_event_actors();
+        // Pixel shifts clamp to the map's last tile origin; scripts
+        // move characters freely inside it.
+        let shift_bounds = self.session.as_ref().map(|session| {
+            let (width, height) = session.map_size();
+            let tile = session.tile_size().max(1);
+            ((width - 1).max(0) * tile, (height - 1).max(0) * tile)
+        });
         for operation in std::mem::take(&mut host.character_ops) {
             match operation {
                 CharacterOp::Shift { target: -2, dx, dy } => {
                     if let Some(session) = self.session.as_mut() {
                         // Hero shifts respect tile passability, so a
                         // scripted gravity velocity rests on the ground
-                        // instead of sinking through it. Event shifts
-                        // below stay unclamped: scripts move them freely.
+                        // instead of sinking through it.
                         let tile = session.tile_size().max(1);
                         let (mut px, mut py) = session.hero_pixel_pos();
                         if dx != 0 {
@@ -4212,11 +4234,17 @@ impl AppState {
                                 py += dy;
                             }
                         }
+                        if let Some((max_x, max_y)) = shift_bounds {
+                            px = px.clamp(0, max_x);
+                            py = py.clamp(0, max_y);
+                        }
                         session.set_hero_pixel_pos(px, py);
-                        if dx < 0 {
-                            session.set_hero_row(1);
-                        } else if dx > 0 {
-                            session.set_hero_row(2);
+                        if !self.hero_actor.fixed_direction {
+                            if dx < 0 {
+                                session.set_hero_row(1);
+                            } else if dx > 0 {
+                                session.set_hero_row(2);
+                            }
                         }
                     }
                     self.sync_hero_actor_from_session();
@@ -4226,15 +4254,19 @@ impl AppState {
                     if let Some(follower) = self.follower_actors.get_mut(index) {
                         follower.pixel_x += dx as f32;
                         follower.pixel_y += dy as f32;
+                        if let Some((max_x, max_y)) = shift_bounds {
+                            follower.pixel_x = follower.pixel_x.clamp(0.0, max_x as f32);
+                            follower.pixel_y = follower.pixel_y.clamp(0.0, max_y as f32);
+                        }
                         follower.moving = dx != 0 || dy != 0;
-                        if dx < 0 {
-                            follower.facing = crate::move_route::Direction::Left;
-                        } else if dx > 0 {
-                            follower.facing = crate::move_route::Direction::Right;
-                        } else if dy < 0 {
-                            follower.facing = crate::move_route::Direction::Up;
-                        } else if dy > 0 {
-                            follower.facing = crate::move_route::Direction::Down;
+                        // A shift only turns the character sideways;
+                        // vertical velocity keeps the current facing.
+                        if !follower.fixed_direction {
+                            if dx < 0 {
+                                follower.facing = crate::move_route::Direction::Left;
+                            } else if dx > 0 {
+                                follower.facing = crate::move_route::Direction::Right;
+                            }
                         }
                         self.follower_detached[index] = true;
                     }
@@ -4248,15 +4280,19 @@ impl AppState {
                         Some(state) if !state.departed => {
                             state.actor.pixel_x += dx as f32;
                             state.actor.pixel_y += dy as f32;
+                            if let Some((max_x, max_y)) = shift_bounds {
+                                state.actor.pixel_x =
+                                    state.actor.pixel_x.clamp(0.0, max_x as f32);
+                                state.actor.pixel_y =
+                                    state.actor.pixel_y.clamp(0.0, max_y as f32);
+                            }
                             state.actor.moving = dx != 0 || dy != 0;
-                            if dx < 0 {
-                                state.actor.facing = crate::move_route::Direction::Left;
-                            } else if dx > 0 {
-                                state.actor.facing = crate::move_route::Direction::Right;
-                            } else if dy < 0 {
-                                state.actor.facing = crate::move_route::Direction::Up;
-                            } else if dy > 0 {
-                                state.actor.facing = crate::move_route::Direction::Down;
+                            if !state.actor.fixed_direction {
+                                if dx < 0 {
+                                    state.actor.facing = crate::move_route::Direction::Left;
+                                } else if dx > 0 {
+                                    state.actor.facing = crate::move_route::Direction::Right;
+                                }
                             }
                             self.sync_event_legacy(target);
                         }

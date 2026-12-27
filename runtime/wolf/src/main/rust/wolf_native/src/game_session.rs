@@ -2517,7 +2517,8 @@ impl GameSession {
         }
         0
     }
-    /// True when no chip blocks the cell in any direction.
+    /// True when the cell can be entered from at least one side
+    /// (124 position field 2); a counter tile never can.
     pub fn tile_passable(&self, tile_x: i32, tile_y: i32) -> bool {
         if tile_x < 0 || tile_y < 0 || tile_x >= self.map.width || tile_y >= self.map.height {
             return false;
@@ -2532,6 +2533,13 @@ impl GameSession {
                 let chip = if raw >= 100_000 { raw / 100_000 - 1 } else { raw };
                 if let Some(bits) = self.chip_settings.get(&chip) {
                     return bits & 0x0F != 0x0F;
+                }
+                if entry.quarter_tile {
+                    // Entry needs both quarters of one side passable.
+                    return (entry.top_left_passable && entry.bottom_left_passable)
+                        || (entry.top_right_passable && entry.bottom_right_passable)
+                        || (entry.top_left_passable && entry.top_right_passable)
+                        || (entry.bottom_left_passable && entry.bottom_right_passable);
                 }
                 !(entry.upwards_not_passable
                     && entry.downwards_not_passable

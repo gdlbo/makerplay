@@ -306,8 +306,13 @@ class WolfInterpreter(
     companion object {
         private const val DEBUG_TAG = "WolfRuntime"
 
-        /** Ceiling for the foreground event; large New Game init loops need headroom. */
-        const val MAX_COMMANDS_PER_TICK = 50_000
+        /** Ceiling for the foreground event per tick, at the measured
+         *  WOLF2 rate; the wall-clock guard below yields sooner on a
+         *  slow device so a runaway loop cannot stall the frame. */
+        const val MAX_COMMANDS_PER_TICK = 500_000
+
+        /** Wall-clock ceiling for one tick's command run. */
+        const val MAX_TICK_NANOS = 12_000_000L
 
         /** Parallel pages/CEs must not stall the frame; they resume next tick. */
         const val MAX_PARALLEL_COMMANDS_PER_TICK = 4_000
@@ -665,6 +670,7 @@ class WolfInterpreter(
         // Safety valve: a malformed event whose loop never blocks would
         // otherwise hang the render loop; cap work per tick and bail out.
         var executed = 0
+        val deadline = System.nanoTime() + MAX_TICK_NANOS
         while (!finished && blocking == null) {
             if (frames.isEmpty()) {
                 if (parallelContext || !startNextReservedCommonEvent()) {
@@ -679,7 +685,10 @@ class WolfInterpreter(
                 continue
             }
             execute(frame.commands[frame.pc++])
-            if (++executed > commandBudget) {
+            executed++
+            if (executed > commandBudget ||
+                ((executed and 0xFFF) == 0 && System.nanoTime() >= deadline)
+            ) {
                 // Yield to the next tick instead of aborting the whole event
                 // (party-init loops can be large right after New Game).
                 return
@@ -1507,7 +1516,8 @@ class WolfInterpreter(
         //   assignment:  0 =, 1 +=, 2 -=, 3 *=, 4 /=, 5 %=,
         //                6 lower bound (max), 7 upper bound (min), 8 abs,
         //                9 angle[x10] of slope (a = X, b = Y),
-        //                10 sin[x1000] of angle[x10] a, 11 cos[x1000] of a
+        //                10 sin[x1000] of the calculated angle[x10],
+        //                11 cos[x1000] of it (like 8 abs of the result)
         // Bit 16 with a fifth parameter applies the same operation to
         // that many further consecutive variables: menu scripts scale a
         // whole x/y/width/height block by the coordinate ratio and then
@@ -1552,8 +1562,8 @@ class WolfInterpreter(
             7 -> minOf(current, value)
             8 -> kotlin.math.abs(value)
             9 -> angleOfSlope(a, b)
-            10 -> sinX1000(a)
-            11 -> cosX1000(a)
+            10 -> sinX1000(value)
+            11 -> cosX1000(value)
             else -> value
         }
         if (targetRaw >= 1_000_000_000) {

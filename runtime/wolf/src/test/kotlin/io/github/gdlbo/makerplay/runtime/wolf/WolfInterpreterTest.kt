@@ -1392,6 +1392,8 @@ class WolfInterpreterTest {
                 cmd(121, listOf(7, 600, 0, 0x0A00)), // sin 60.0 x1000
                 cmd(121, listOf(8, 600, 0, 0x0B00)), // cos 60.0 x1000
                 cmd(121, listOf(9, 1, 1, 0xF900)), // angle of slope (1,1) x10
+                cmd(121, listOf(10, 300, 600, 0x0A00)), // sin of 300+600
+                cmd(121, listOf(11, 300, 300, 0x0B00)), // cos of 300+300
             ),
         )
         interpreter.tick()
@@ -1404,6 +1406,9 @@ class WolfInterpreterTest {
         assertEquals(866, interpreter.variables[7])
         assertEquals(500, interpreter.variables[8])
         assertEquals(450, interpreter.variables[9])
+        assertEquals(1000, interpreter.variables[10])
+        assertEquals(500, interpreter.variables[11])
+        assertEquals(500_000, WolfInterpreter.MAX_COMMANDS_PER_TICK)
     }
 
     @Test

@@ -749,6 +749,44 @@ class WolfGameEngineTest {
     }
 
     @Test
+    fun characterFieldsReportTargetAndWalkPatternAndShiftClamps() {
+        val engine = WolfGameEngine(
+            project(), map(layer0 = flatMapLayer { 0 }),
+            initialX = 1, initialY = 1,
+        )
+        assertEquals(-2, engine.characterField(-2, 10))
+        assertEquals(-3, engine.characterField(-3, 10))
+        // Standing pattern is the middle column; a sideways shift
+        // starts the walk cycle at its first column.
+        assertEquals(1, engine.characterField(-2, 16))
+        assertTrue(engine.shiftCharacter(-2, 1, 0))
+        assertEquals(1, engine.characterField(-2, 16))
+        // A follower shift clamps to the last tile origin (3 * 40).
+        assertTrue(engine.shiftCharacter(-3, 10_000, 10_000))
+        assertEquals(3, engine.characterField(-3, 0))
+        assertEquals(3, engine.characterField(-3, 1))
+        assertEquals(6, engine.characterField(-3, 5))
+        assertTrue(engine.shiftCharacter(-3, -10_000, -10_000))
+        assertEquals(0, engine.characterField(-3, 0))
+        assertEquals(4, engine.characterField(-3, 5))
+    }
+
+    @Test
+    fun positionPassableQueryIgnoresNoClip() {
+        val blocked = passability("up", "down", "left", "right")
+        val tilesets = tileset(listOf(passability(), blocked) + List(32) { blocked })
+        val layer0 = flatMapLayer { 0 }.toMutableList().also { it[1 * 4 + 2] = 1 }
+        val engine = WolfGameEngine(
+            project = project(), map = map(layer0 = layer0),
+            tilesets = tilesets, initialX = 1, initialY = 1,
+        )
+        assertEquals(1, engine.positionField(2, 2, 1))
+        engine.noClip = true
+        assertEquals(1, engine.positionField(2, 2, 1))
+        assertEquals(0, engine.positionField(2, 1, 1))
+    }
+
+    @Test
     fun routeInstantStepsUseCallbacksAndResolveVariablesAtExecution() {
         val engine = followerEngine()
         val variables = mutableMapOf(

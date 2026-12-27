@@ -303,7 +303,7 @@ pub fn walk_column(chara_patterns: i32, walk_frames: u64) -> u32 {
 /// (0..=6, 3 standard): the page moves once its idle count passes
 /// `20 * frequency^2` frames at 60 fps, so 0 moves every frame.
 pub fn pause_frames(frequency: i32, fps: i32) -> i32 {
-    let frequency = frequency.max(0);
+    let frequency = frequency.clamp(0, 6);
     20 * frequency * frequency * fps.max(1) / 60
 }
 
@@ -1146,6 +1146,7 @@ mod tests {
         assert_eq!(pause_frames(3, 60), 180);
         assert_eq!(pause_frames(6, 60), 720);
         assert_eq!(pause_frames(3, 30), 90);
+        assert_eq!(pause_frames(99, 60), 720);
     }
 
     #[test]

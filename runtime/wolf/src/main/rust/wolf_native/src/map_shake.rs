@@ -20,6 +20,23 @@ impl MapShake {
         }
         Ok(())
     }
+    /// 290 map-effect form: per-axis pixel amplitudes instead of the
+    /// 280 packed nibbles. Both axes run the same triangular wave;
+    /// a zero amplitude leaves that axis still.
+    pub fn configure_amplitude(&mut self, dx: i32, dy: i32, duration: i32, tile_size: i32) {
+        let tile = tile_size.max(1);
+        for (axis, amplitude) in self.axes.iter_mut().zip([dx, dy]) {
+            // Peak offset is power * 128 and pixels scale it by
+            // tile / 2048, so this power peaks at the amplitude.
+            axis.power = if amplitude == 0 { 0 } else {
+                ((i64::from(amplitude.abs()) * 16 + i64::from(tile) / 2) / i64::from(tile)).max(1) as i32
+            };
+            axis.speed = 64;
+            axis.remaining = if axis.power > 0 { duration.wrapping_add(1) } else { 0 };
+            axis.direction = 1;
+            if axis.power == 0 { axis.offset = 0; }
+        }
+    }
     pub fn tick(&mut self, fps: i32) {
         for axis in &mut self.axes {
             if axis.remaining <= 0 && axis.offset == 0 { continue; }
@@ -51,6 +68,21 @@ mod tests {
         for _ in 0..1000 { shake.tick(60); }
         assert_eq!(shake.pixels(40), (0, 0));
         assert_eq!(shake.axes[1].offset, 0);
+    }
+    #[test]
+    fn amplitude_form_peaks_near_the_pixel_amplitude_on_both_axes() {
+        let mut shake = MapShake::default();
+        shake.configure_amplitude(8, 0, 100000, 32);
+        // power = 8 * 16 / 32 = 4, peak pixels = 4 * 32 / 16 = 8.
+        let mut peak = 0;
+        for _ in 0..200 {
+            shake.tick(60);
+            peak = peak.max(shake.pixels(32).0.abs());
+            assert_eq!(shake.pixels(32).1, 0);
+        }
+        assert!((7..=9).contains(&peak), "peak {peak}");
+        shake.configure_amplitude(0, 0, 10, 32);
+        assert_eq!(shake.pixels(32), (0, 0));
     }
     #[test]
     fn stop_settles_both_axes_without_overwriting_their_offsets() {

@@ -979,6 +979,14 @@ class WolfRuntimeBackend(
                 // Basic-command host state (270 party, 125/126 input, 220 UI).
                 val party = WolfPartyState(project.startingHeroGraphic)
                 val inputState = WolfInputState()
+                // Unsupported command forms already logged once, so a
+                // parallel event re-issuing one cannot flood the log.
+                val loggedUnsupported = HashSet<String>()
+                fun logUnsupportedOnce(message: String) {
+                    if (loggedUnsupported.add(message)) {
+                        android.util.Log.i("WolfRuntime", "unsupported: $message")
+                    }
+                }
                 var saveLoadUi: WolfSaveLoadUi? = null
                 var gameEnded = false
                 var machineRandomState = 0
@@ -2659,6 +2667,15 @@ class WolfRuntimeBackend(
                                 else -> readStringRef(ref)
                             }.takeIf { it.isNotBlank() }
                         }
+                        val partyOptions = command.params.getOrNull(0) ?: 0
+                        val partyOp = partyOptions and 0x0F
+                        if (partyOp >= 5 ||
+                            (partyOp == 4 && ((partyOptions ushr 4) and 0x0F) > 10)
+                        ) {
+                            logUnsupportedOnce(
+                                "party params=${command.params.take(3)}",
+                            )
+                        }
                         if (party.isWarpToHero(command)) engine.warpFollowersToHero()
                         android.util.Log.i(
                             "WolfRuntime",
@@ -2801,13 +2818,18 @@ class WolfRuntimeBackend(
                     }
 
                     override fun onMapEffect(command: EventCommand) {
-                        // 280 MapShake: low nibble is power, next nibble speed.
-                        val options = command.params.getOrNull(0) ?: return
-                        val duration = command.params.getOrNull(1) ?: 0
-                        engine.startShake(
-                            power = (options and 0x0F),
-                            durationFrames = duration,
-                        )
+                        // 280 MapShake: power/speed nibbles, mode above
+                        // them selects the axis (2 stops both).
+                        val options = command.params.getOrNull(0)
+                        val duration = command.params.getOrNull(1)
+                        if (options == null || duration == null ||
+                            !engine.configureMapShake(options, duration)
+                        ) {
+                            logUnsupportedOnce(
+                                "map effect params=${command.params.take(4)}",
+                            )
+                            return
+                        }
                         forceCompose = true
                     }
 
@@ -2830,6 +2852,9 @@ class WolfRuntimeBackend(
                             3 -> engine.unlockScroll() // UnlockScroll
                             4 -> engine.lockScrollX()
                             5 -> engine.lockScrollY()
+                            else -> logUnsupportedOnce(
+                                "scroll params=${command.params.take(4)}",
+                            )
                         }
                         forceCompose = true
                     }
@@ -2864,19 +2889,20 @@ class WolfRuntimeBackend(
                                 // (16/17 and anything above 28) leave
                                 // the picture as drawn; say so in the log.
                                 if (effectType !in 0..15 && effectType !in 18..28) {
-                                    android.util.Log.i(
-                                        "WolfRuntime",
+                                    logUnsupportedOnce(
                                         "picture effect type=$effectType " +
-                                            "params=${command.params.take(7)} not implemented",
+                                            "params=${command.params.take(7)}",
                                     )
                                 }
                                 pictures.applyEffect(command)
                                 syncVideoAfterEffect(command)
                             }
-                            targetKind == 2 && effectType == 1 -> engine.startShake(
-                                power = kotlin.math.abs(command.params.getOrNull(4) ?: 0),
-                                durationFrames = command.params.getOrNull(1) ?: 0,
-                            )
+                            targetKind == 2 && effectType == 1 ->
+                                engine.startMapShakeAmplitude(
+                                    dx = command.params.getOrNull(4) ?: 0,
+                                    dy = command.params.getOrNull(5) ?: 0,
+                                    durationFrames = command.params.getOrNull(1) ?: 0,
+                                )
                             // Character form: [options, duration, target,
                             // range, v1, v2, v3]. Type 7 shifts by pixels
                             // (velocity scripts re-issue it every frame),
@@ -2902,13 +2928,16 @@ class WolfRuntimeBackend(
                                         )
                                     4 -> engine.setCharacterOpacity(target, v1)
                                     7 -> engine.shiftCharacter(target, v1, v2)
-                                    else -> android.util.Log.i(
-                                        "WolfRuntime",
+                                    else -> logUnsupportedOnce(
                                         "character effect type=$effectType " +
-                                            "params=${command.params.take(7)} not implemented",
+                                            "params=${command.params.take(7)}",
                                     )
                                 }
                             }
+                            else -> logUnsupportedOnce(
+                                "effect target=$targetKind type=$effectType " +
+                                    "params=${command.params.take(7)}",
+                            )
                         }
                         forceCompose = true
                     }

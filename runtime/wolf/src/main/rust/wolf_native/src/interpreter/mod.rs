@@ -29,8 +29,12 @@ use refs::{
 };
 use text::{interpolate, Strings, Variables};
 
-/// Ceiling for the foreground event; large New Game init loops need headroom.
-pub const MAX_COMMANDS_PER_TICK: usize = 50_000;
+/// Ceiling for the foreground event per tick, at the measured WOLF2
+/// rate; the wall-clock guard in `run_until_blocked` yields sooner on
+/// a slow device so a runaway loop cannot stall the frame.
+pub const MAX_COMMANDS_PER_TICK: usize = 500_000;
+/// Wall-clock ceiling for one tick's command run.
+pub const MAX_TICK_DURATION: std::time::Duration = std::time::Duration::from_millis(12);
 /// Parallel pages must not stall the frame; they resume next tick.
 pub const MAX_PARALLEL_COMMANDS_PER_TICK: usize = 4_000;
 /// Deepest common-event call chain.
@@ -884,6 +888,7 @@ impl Interpreter {
         // render loop; cap work per tick and yield to the next tick instead of
         // aborting the event.
         let mut executed = 0usize;
+        let deadline = std::time::Instant::now() + MAX_TICK_DURATION;
         while !self.finished && self.blocking.is_none() {
             if self.frames.is_empty() {
                 if self.parallel_context || !self.start_next_reserved_common_event() {
@@ -908,7 +913,9 @@ impl Interpreter {
             self.frames[frame_index].pc += 1;
             self.execute(host, &command);
             executed += 1;
-            if executed > self.command_budget {
+            if executed > self.command_budget
+                || (executed & 0xFFF == 0 && std::time::Instant::now() >= deadline)
+            {
                 return;
             }
         }

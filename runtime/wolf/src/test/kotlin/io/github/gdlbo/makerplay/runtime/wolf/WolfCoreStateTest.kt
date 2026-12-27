@@ -155,6 +155,22 @@ class WolfCoreStateTest {
         assertTrue(chips.overwritten.isEmpty())
     }
 
+    @Test
+    fun chipOperandsResolveVariableReferences() {
+        val chips = WolfChipState()
+        val vars = mapOf(2_000_001 to 20, 2_000_002 to 0x0F, 2_000_003 to 33)
+        val resolve = { raw: Int -> vars[raw] ?: raw }
+        assertTrue(chips.apply(cmd(240, listOf(2_000_001, 2_000_002)), resolve))
+        assertEquals(0x0F, chips.chipSettings[20])
+        assertTrue(
+            chips.apply(
+                cmd(242, listOf(0, 2_000_001, 5, 1, 1, 2_000_003)),
+                resolve,
+            ),
+        )
+        assertEquals(33, chips.chipAt(0, 20, 5, 1))
+    }
+
     // --- input --------------------------------------------------------------
 
     @Test

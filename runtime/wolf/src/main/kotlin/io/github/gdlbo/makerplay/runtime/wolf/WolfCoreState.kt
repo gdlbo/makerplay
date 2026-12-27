@@ -273,11 +273,11 @@ class WolfChipState {
     }
 
     /**
-     * Applies one chip command. [resolveValue] resolves variable references
-     * (241's chipset may be one). Returns true when state changed.
+     * Applies one chip command. [resolveValue] resolves variable
+     * references in every operand. Returns true when state changed.
      */
     fun apply(command: EventCommand, resolveValue: (Int) -> Int): Boolean {
-        val p = command.params
+        val p = command.params.map(resolveValue)
         return when (command.commandType) {
             240 -> {
                 // Change Map Chip Settings. A negative chip is the editor's
@@ -294,7 +294,7 @@ class WolfChipState {
             }
             241 -> {
                 val raw = p.getOrNull(0) ?: return false
-                chipsetOverride = resolveValue(raw).takeIf { it >= 0 }
+                chipsetOverride = raw.takeIf { it >= 0 }
                 true
             }
             242 -> {

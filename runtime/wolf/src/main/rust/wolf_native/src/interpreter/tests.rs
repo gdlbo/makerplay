@@ -1892,7 +1892,7 @@ fn the_opcode_census_counts_executions() {
 
 #[test]
 fn the_default_budget_is_the_documented_constant() {
-    assert_eq!(MAX_COMMANDS_PER_TICK, 50_000);
+    assert_eq!(MAX_COMMANDS_PER_TICK, 500_000);
 }
 
 #[test]
@@ -1915,6 +1915,8 @@ fn set_variable_bounds_angle_and_trig() {
         p(121, &[3, 600, 0, 0x0A00]), // sin(60.0 deg) x1000
         p(121, &[4, 600, 0, 0x0B00]), // cos(60.0 deg) x1000
         p(121, &[5, 1, 1, 0xF900]),  // angle of slope (1,1) x10 = 450
+        p(121, &[6, 300, 600, 0x0A00]), // sin of the calculated 300+600
+        p(121, &[7, 300, 300, 0x0B00]), // cos of the calculated 300+300
     ]);
     run(&mut i, &mut host);
     assert_eq!(i.variables.get(&1), Some(&10));
@@ -1922,6 +1924,8 @@ fn set_variable_bounds_angle_and_trig() {
     assert_eq!(i.variables.get(&3), Some(&866));
     assert_eq!(i.variables.get(&4), Some(&500));
     assert_eq!(i.variables.get(&5), Some(&450));
+    assert_eq!(i.variables.get(&6), Some(&1000));
+    assert_eq!(i.variables.get(&7), Some(&500));
 }
 
 #[test]

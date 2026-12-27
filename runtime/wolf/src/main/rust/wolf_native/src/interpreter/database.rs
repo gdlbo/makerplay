@@ -345,6 +345,9 @@ pub struct Database {
     system: Option<Bank>,
     user: Option<Bank>,
     xy_arrays: HashMap<i32, XyArray>,
+    /// Deployment root CSV imports resolve against; `None` until a
+    /// deployment load sets it, so a bare model imports nothing.
+    import_root: Option<std::path::PathBuf>,
 }
 
 /// Access to the interpreter's variable banks, so database commands can read and
@@ -368,7 +371,14 @@ impl Database {
             system,
             user,
             xy_arrays: HashMap::new(),
+            import_root: None,
         }
+    }
+
+    /// Points CSV imports at a deployment root (the folder holding
+    /// `Data/`), for hosts that build the banks themselves.
+    pub fn set_import_root(&mut self, root: std::path::PathBuf) {
+        self.import_root = Some(root);
     }
 
     pub fn bank(&self, kind: Kind) -> Option<&Bank> {
@@ -574,7 +584,9 @@ impl Database {
         let changeable = load_bank(&basic, "CDataBase");
         let system = load_bank(&basic, "SysDatabase");
         let user = load_bank(&basic, "DataBase");
-        Self::new(changeable, system, user)
+        let mut database = Self::new(changeable, system, user);
+        database.import_root = Some(deployment_root(data_dir));
+        database
     }
 
     /// Strict deployment load for gameplay startup: corrupt banks are
@@ -598,11 +610,13 @@ impl Database {
             }
             load_bank_checked(&basic, stem)
         };
-        Ok(Self::new(
+        let mut database = Self::new(
             Some(bank("CDataBase")?),
             Some(bank("SysDatabase")?),
             Some(bank("DataBase")?),
-        ))
+        );
+        database.import_root = Some(deployment_root(data_dir));
+        Ok(database)
     }
 
     /// Executes a database or XY-array command.
@@ -829,15 +843,22 @@ impl Database {
         } else {
             return;
         };
-        let Some(rows) = read_csv(path) else {
+        let Some(bytes) = self.read_import(path) else {
             return;
         };
+        let rows = parse_csv(&bytes);
+        if rows.is_empty() {
+            return;
+        }
         let Some(bank) = self.bank_mut(kind) else {
             return;
         };
-        // An empty type name means the first type, matching the editor default.
+        // An empty type name addresses the type by index in params[0].
         let index = if type_name.is_empty() {
-            0
+            match command.params.first().copied().filter(|index| *index >= 0) {
+                Some(index) => index as usize,
+                None => return,
+            }
         } else {
             match bank.type_index(&type_name) {
                 Some(i) => i,
@@ -847,7 +868,43 @@ impl Database {
         let Some(t) = bank.type_at_mut(index) else {
             return;
         };
-        replace_from_rows(t, &rows);
+        // A header row naming the type or one of its fields is not data.
+        let header = &rows[0];
+        let body: &[Vec<String>] =
+            if header.iter().any(|cell| cell == &t.name || t.field_index(cell).is_some()) {
+                &rows[1..]
+            } else {
+                &rows
+            };
+        replace_from_rows(t, body);
+    }
+
+    /// Reads a CSV through the deployment source: the path as given,
+    /// then under `Data/`, matching each component case-insensitively
+    /// and never escaping the deployment root.
+    fn read_import(&self, path: &str) -> Option<Vec<u8>> {
+        let root = self.import_root.as_ref()?;
+        let trimmed = path.trim().trim_start_matches('/');
+        let without_data = trimmed
+            .strip_prefix("Data/")
+            .or_else(|| trimmed.strip_prefix("data/"))
+            .unwrap_or(trimmed);
+        let candidates = [
+            trimmed.to_string(),
+            format!("Data/{trimmed}"),
+            format!("Data/{without_data}"),
+        ];
+        let mut seen: Vec<&str> = Vec::new();
+        for candidate in &candidates {
+            if seen.contains(&candidate.as_str()) {
+                continue;
+            }
+            seen.push(candidate);
+            if let Some(bytes) = crate::deployment_files::read_file(root, candidate) {
+                return Some(bytes);
+            }
+        }
+        None
     }
 
     // --- 255 / 256 / 257: XY arrays ----------------------------------------
@@ -1128,20 +1185,32 @@ fn replace_from_rows(t: &mut TypeState, rows: &[Vec<String>]) {
         .collect();
 }
 
-/// Reads and splits a CSV file. Returns `None` when the file is unreadable, which
-/// the original treats as "nothing imported" rather than an error.
-fn read_csv(path: &str) -> Option<Vec<Vec<String>>> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let rows: Vec<Vec<String>> = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(split_csv)
-        .collect();
-    if rows.is_empty() {
-        None
+/// Deployment root for a `Data` directory; a directory not named
+/// `Data` is its own root, so corpus loads keep working.
+fn deployment_root(data_dir: &std::path::Path) -> std::path::PathBuf {
+    if data_dir
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Data"))
+    {
+        data_dir
+            .parent()
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_else(|| data_dir.to_path_buf())
     } else {
-        Some(rows)
+        data_dir.to_path_buf()
     }
+}
+
+/// Splits CSV bytes into rows, dropping a UTF-8 BOM and blank lines.
+fn parse_csv(bytes: &[u8]) -> Vec<Vec<String>> {
+    let text = String::from_utf8_lossy(bytes);
+    text.strip_prefix('\u{feff}')
+        .unwrap_or(&text)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(split_csv)
+        .collect()
 }
 
 /// Splits one CSV line, honouring double-quoted cells with `""` escapes.
@@ -1601,6 +1670,37 @@ mod tests {
             100,
             "the original data must survive a failed import"
         );
+    }
+
+    #[test]
+    fn csv_import_reads_through_the_deployment_with_bom_and_header() {
+        let root = std::env::temp_dir().join(format!("wolf-csv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Data")).unwrap();
+        std::fs::write(
+            root.join("Data/units.csv"),
+            "\u{feff}unit,hp,name\nNewHero,123,NewName\nSecond,7,Two\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("outside.csv"), "Escape,1,X\n").unwrap();
+        let mut db = db_with_sample();
+        db.set_import_root(root.clone());
+        let mut vars = Vars::default();
+        // Empty type name: params[0] is the type index. The path is
+        // deployment-relative and resolves under Data/ case-insensitively.
+        db.execute(&command(251, vec![0], vec!["UNITS.CSV", ""]), &mut vars);
+        let t = db.bank(Kind::User).unwrap().type_at(0).unwrap();
+        assert_eq!(t.entry_names, vec!["NewHero", "Second"]);
+        assert_eq!(t.read_number(0, 0), 123);
+        assert_eq!(t.read_string(1, 1), "Two");
+        // A path escaping the deployment imports nothing.
+        db.execute(
+            &command(251, vec![0], vec!["../outside.csv", ""]),
+            &mut vars,
+        );
+        let t = db.bank(Kind::User).unwrap().type_at(0).unwrap();
+        assert_eq!(t.entry_names, vec!["NewHero", "Second"]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

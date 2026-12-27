@@ -48,6 +48,18 @@ pub struct CharacterSnapshot {
     pub range_x: i32,
     pub range_y: i32,
     pub pattern: i32,
+    /// Active page shadow graphic id (124 field 8); 0 for hero/party.
+    pub shadow: i32,
+    /// Direction lock: a pixel shift must not turn the character.
+    pub fixed_direction: bool,
+}
+
+/// One map-shake request: the 280 packed-flags form or the 290
+/// map-effect per-axis pixel amplitudes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShakeCommand {
+    Packed { flags: i32, duration: i32 },
+    Amplitude { dx: i32, dy: i32, duration: i32 },
 }
 
 /// Tile grids a 124 position query reads, shared across frames until
@@ -114,7 +126,7 @@ pub struct LoopHost {
     pub empty_auto_inputs: u64,
     pub sound_commands: Vec<EventCommand>,
     pub picture_ops: Vec<PictureOp>,
-    pub shake_commands: Vec<(i32, i32)>,
+    pub shake_commands: Vec<ShakeCommand>,
     pub screen_effect_commands: Vec<EventCommand>,
     pub deployment_root: Option<std::path::PathBuf>,
     pub no_target_routes: u64,
@@ -465,14 +477,26 @@ impl LoopHost {
             }
             7 => {
                 let (dx, dy) = (value(4), value(5));
+                let bounds = self.map_snapshot.as_ref().map(|map| {
+                    (
+                        (map.width - 1).max(0) * map.tile_size.max(1),
+                        (map.height - 1).max(0) * map.tile_size.max(1),
+                    )
+                });
                 if let Some(character) = self.characters.get_mut(&key) {
                     character.pixel_x += dx;
                     character.pixel_y += dy;
+                    if let Some((max_x, max_y)) = bounds {
+                        character.pixel_x = character.pixel_x.clamp(0, max_x);
+                        character.pixel_y = character.pixel_y.clamp(0, max_y);
+                    }
                     character.moving = dx != 0 || dy != 0;
-                    if dx < 0 {
-                        character.direction = 4;
-                    } else if dx > 0 {
-                        character.direction = 6;
+                    if !character.fixed_direction {
+                        if dx < 0 {
+                            character.direction = 4;
+                        } else if dx > 0 {
+                            character.direction = 6;
+                        }
                     }
                 }
                 self.character_ops.push(CharacterOp::Shift { target: key, dx, dy });
@@ -937,7 +961,7 @@ impl Host for LoopHost {
             5 => character.direction,
             6 | 28 => screen.0,
             7 | 29 => screen.1,
-            8 => 0,
+            8 => character.shadow,
             9 => map
                 .and_then(|m| m.cell(&m.upper_tags, tile_x, tile_y))
                 .unwrap_or(0),
@@ -1039,7 +1063,10 @@ impl Host for LoopHost {
     }
     fn on_map_effect(&mut self, command: &EventCommand) {
         if command.command_type == 280 && command.params.len() >= 2 {
-            self.shake_commands.push((command.params[0], command.params[1]));
+            self.shake_commands.push(ShakeCommand::Packed {
+                flags: command.params[0],
+                duration: command.params[1],
+            });
         } else {
             self.unsupported(&format!("map effect opcode={} params={:?}", command.command_type, command.params));
         }
@@ -1071,12 +1098,15 @@ impl Host for LoopHost {
         } else if command.params.first().is_some_and(|options| options & 15 == 1) {
             self.character_effect(command);
         } else if command.params.first().is_some_and(|options| options & 15 == 2) {
-            // Map shake (type 1): values are power/interval/count.
+            // Map shake (type 1): values are per-axis pixel amplitudes,
+            // like the character and picture shake forms.
             let kind = (command.params[0] >> 4) & 0xFF;
             if kind == 1 {
-                let power = command.params.get(4).copied().unwrap_or(0).abs();
-                let duration = command.params.get(1).copied().unwrap_or(0);
-                self.shake_commands.push((power, duration));
+                self.shake_commands.push(ShakeCommand::Amplitude {
+                    dx: command.params.get(4).copied().unwrap_or(0),
+                    dy: command.params.get(5).copied().unwrap_or(0),
+                    duration: command.params.get(1).copied().unwrap_or(0),
+                });
             } else {
                 self.unsupported(&format!("map effect params={:?}", command.params));
             }
@@ -1512,7 +1542,7 @@ use crate::wolfformat::event_command::EventCommand;
         });
         host.characters.insert(1, CharacterSnapshot {
             pixel_x: 112, pixel_y: 0, direction: 2, opacity: 0,
-            ..Default::default()
+            shadow: 5, fixed_direction: true, ..Default::default()
         });
         let mut upper_tags = vec![0; 15 * 12];
         upper_tags[3 * 15 + 2] = 7;
@@ -1558,9 +1588,27 @@ use crate::wolfformat::event_command::EventCommand;
         host.on_effect(&effect(vec![177, 0, -2, 0, 1, 0, 0]));
         host.on_effect(&effect(vec![193, 0, -2, 0, 0, 0, 0]));
         assert_eq!(host.characters[&1].opacity, 255);
+        assert_eq!(host.on_character_query(1, 8), Some(5));
+        assert_eq!(host.on_character_query(1, 10), Some(1));
+        // A shift past the map edge clamps, and a direction-locked
+        // character keeps facing down despite the horizontal shift.
+        host.on_effect(&effect(vec![113, 0, 1, 0, 1000, -1000, 0]));
+        assert_eq!(host.characters[&1].pixel_x, 14 * 16);
+        assert_eq!(host.characters[&1].pixel_y, 0);
+        assert_eq!(host.characters[&1].direction, 2);
+        // Both shake forms queue their own model, not packed flags.
+        host.on_map_effect(&EventCommand {
+            command_type: 280, param_count: 3, params: vec![0x144, 30],
+            branch_depth: 0, strings: vec![], route: None,
+        });
+        host.on_effect(&effect(vec![18, 40, 0, 0, 6, -3, 0]));
+        assert_eq!(host.shake_commands, vec![
+            ShakeCommand::Packed { flags: 0x144, duration: 30 },
+            ShakeCommand::Amplitude { dx: 6, dy: -3, duration: 40 },
+        ]);
         assert!(host.error.is_none());
         assert!(host.unsupported_ops.is_empty(), "{:?}", host.unsupported_ops);
-        assert_eq!(host.character_ops.len(), 6);
+        assert_eq!(host.character_ops.len(), 7);
     }
 
     #[test]

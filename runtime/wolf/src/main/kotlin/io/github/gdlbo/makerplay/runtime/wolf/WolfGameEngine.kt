@@ -502,8 +502,7 @@ class WolfGameEngine(
     private var scrollLockedY = false
     private var scrollPixelX = 0
     private var scrollPixelY = 0
-    private var shakeRemaining = 0
-    private var shakePower = 0
+    private val mapShake = WolfMapShake()
     /** Player-touch events the hero currently overlaps (entry-edge detection). */
     private val insidePlayerTouch = HashSet<Int>()
 
@@ -572,7 +571,7 @@ class WolfGameEngine(
         heldDirections.clear()
         scrollLockedX = false
         scrollLockedY = false
-        shakeRemaining = 0
+        mapShake.reset()
         resetEventActors()
         applyParkedEvents()
         onMapReplaced()
@@ -932,7 +931,7 @@ class WolfGameEngine(
                 }
             }
         }
-        if (shakeRemaining > 0) shakeRemaining--
+        mapShake.tick(project.fps)
         for (actor in listOf(hero) + followerActors.toList() + eventActors.map { it.actor }) {
             if (actor.idleAnimation && !actor.moving) {
                 actor.walkFrames += actor.animationFrequency
@@ -1181,6 +1180,23 @@ class WolfGameEngine(
             (if (scrollLockedY) scrollPixelY else followY)
     }
 
+    /** Pattern column as drawn: walk cycle while animated, else the
+     *  set/base column, plus the diagonal block on 8-direction sheets. */
+    private fun drawPatternColumn(actor: Actor): Int {
+        val animated = (actor.moving && actor.moveAnimation) ||
+            (!actor.moving && actor.idleAnimation)
+        val column = if (animated) {
+            WolfSceneLoader.charaWalkColumn(project.charaPatterns, actor.walkFrames)
+        } else {
+            (actor.patternColumn ?: actor.basePatternColumn).coerceAtLeast(0)
+        }
+        return if (actor.facing.isDiagonal && project.charaDirections == 8) {
+            column + if (project.charaPatterns == 5) 5 else 3
+        } else {
+            column
+        }
+    }
+
     /**
      * 124 character field query. Fields: 0/1 tile X/Y, 2/3 precise
      * (half-tile) X/Y, 4 height, 5 direction, 6/7 screen X/Y, 8 shadow,
@@ -1210,7 +1226,7 @@ class WolfGameEngine(
             // A tag-0 chip is transparent for the current-tile-tag query.
             9 -> map.layers.indices.reversed()
                 .firstNotNullOfOrNull { layerTagAt(it, tileX, tileY).takeIf { tag -> tag != 0 } } ?: 0
-            10 -> eventActor?.event?.eventId ?: -2
+            10 -> eventActor?.event?.eventId ?: target
             11 -> if (screenX >= -tile && screenY >= -tile &&
                 screenX < project.screenWidth && screenY < project.screenHeight
             ) 1 else 0
@@ -1218,7 +1234,7 @@ class WolfGameEngine(
             13 -> page?.triggerCondition ?: 0
             14 -> page?.rangeExtensionX ?: 0
             15 -> page?.rangeExtensionY ?: 0
-            16 -> actor.patternColumn ?: page?.graphicCol ?: actor.basePatternColumn
+            16 -> drawPatternColumn(actor)
             17 -> if (actor.moving) 1 else 0
             18 -> actor.opacity
             else -> null
@@ -1233,7 +1249,7 @@ class WolfGameEngine(
     fun positionField(field: Int, tileX: Int, tileY: Int): Int? {
         val tilePassable = tileX in 0 until map.width && tileY in 0 until map.height &&
             listOf(Direction.DOWN, Direction.LEFT, Direction.RIGHT, Direction.UP)
-                .any { walkable(tileX, tileY, it) } &&
+                .any { walkable(tileX, tileY, it, forQuery = true) } &&
             !isCounterTile(tileX, tileY)
         return when (field) {
             // A tag-0 chip is transparent for the uppermost-tag query.
@@ -1357,9 +1373,13 @@ class WolfGameEngine(
         return true
     }
 
-    fun startShake(power: Int, durationFrames: Int) {
-        shakePower = power.coerceIn(0, 16)
-        shakeRemaining = durationFrames.coerceIn(0, 600)
+    /** 280 map shake; false when the mode nibble is not 0, 1 or 2. */
+    fun configureMapShake(flags: Int, durationFrames: Int): Boolean =
+        mapShake.configure(flags, durationFrames)
+
+    /** 290 map-effect shake: per-axis pixel amplitudes. */
+    fun startMapShakeAmplitude(dx: Int, dy: Int, durationFrames: Int) {
+        mapShake.configureAmplitude(dx, dy, durationFrames, project.tileSize)
     }
 
     /** Locks both scroll axes at the current camera, or releases both. */
@@ -1406,8 +1426,7 @@ class WolfGameEngine(
      * Shake applies on both.
      */
     fun cameraOffset(): Pair<Int, Int> {
-        val shakeX = if (shakeRemaining > 0) ((tickCount % 2L) * 2L - 1L).toInt() * shakePower else 0
-        val shakeY = if (shakeRemaining > 0) (((tickCount / 2) % 2L) * 2L - 1L).toInt() * shakePower else 0
+        val (shakeX, shakeY) = mapShake.pixels(project.tileSize)
         return (if (scrollLockedX) scrollPixelX + shakeX else shakeX) to
             (if (scrollLockedY) scrollPixelY + shakeY else shakeY)
     }
@@ -2119,9 +2138,15 @@ class WolfGameEngine(
         return null
     }
 
-    internal fun walkable(tileX: Int, tileY: Int, direction: Direction): Boolean {
+    internal fun walkable(
+        tileX: Int,
+        tileY: Int,
+        direction: Direction,
+        forQuery: Boolean = false,
+    ): Boolean {
         if (tileX < 0 || tileY < 0 || tileX >= map.width || tileY >= map.height) return false
-        if (noClip) return true
+        // The cheat must not change what scripts read as passable.
+        if (noClip && !forQuery) return true
         val (entry, raw) = entryAt(tileX, tileY) ?: return true
         if (entry.counterEnabled) return false
         // 240 settings replace the entry's direction bits wholesale. Chip
