@@ -86,6 +86,11 @@ class WolfPictureStateTest {
         assertEquals(255, state.all().single().opacity)
         repeat(20) { state.advanceEffects() }
         assertEquals(0, state.all().single().effectColourR)
+        // Menu scripts re-send the cursor flicker on every redraw;
+        // re-issuing the same effect must not restart its phase at
+        // the peak and wash the cursor solid white.
+        state.applyEffect(effect)
+        assertEquals(0, state.all().single().effectColourR)
     }
 
     @Test

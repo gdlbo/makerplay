@@ -320,6 +320,14 @@ class WolfInterpreter(
      */
     var choiceMessage: String? = null
         private set
+    /**
+     * A message/choice just closed: hold the next window one frame, so
+     * parallel events see Sys12=0 for a frame before the next window
+     * opens. The basic system's window common event toggles its frame
+     * on speaker changes and only resets on that closed frame;
+     * without the gap alternate dialogs lost their window entirely.
+     */
+    private var windowCloseGap: Boolean = false
     private var lastLoggedBlocking: String? = null
     private var blockHoldTicks: Int = 0
     var finished: Boolean = true
@@ -596,6 +604,7 @@ class WolfInterpreter(
         if (blocking is Blocking.Message) {
             blocking = null
             setMessageWindow(null)
+            windowCloseGap = true
         }
     }
 
@@ -604,6 +613,7 @@ class WolfInterpreter(
         is Blocking.Message -> {
             blocking = null
             setMessageWindow(null)
+            windowCloseGap = true
             true
         }
         is Blocking.Choices -> forceExitChoice()
@@ -670,6 +680,7 @@ class WolfInterpreter(
         choiceMessage = null
         blocking = null
         setMessageWindow(null)
+        windowCloseGap = true
         lastChoiceCancel = cancel
         lastBranchWasChoice = true
         val bodies = extractChoiceBodies()
@@ -716,6 +727,14 @@ class WolfInterpreter(
             if (frame.pc >= frame.commands.size) {
                 popFrame()
                 continue
+            }
+            // Hold the next window for one frame after a close so
+            // parallel events observe Sys12=0 (see windowCloseGap);
+            // other commands after the close run immediately.
+            val next = frame.commands[frame.pc]
+            if (windowCloseGap && (next.commandType == 101 || next.commandType == 102)) {
+                windowCloseGap = false
+                return
             }
             execute(frame.commands[frame.pc++])
             executed++
@@ -1219,6 +1238,7 @@ class WolfInterpreter(
             variables[sysVarKey(12)] = 1
         } else {
             variables[sysVarKey(12)] = 0
+            variables[sysVarKey(0)] = -1
         }
     }
 

@@ -410,7 +410,13 @@ class WolfPictureState {
         for (slot in from..to) {
             val existing = slots[slot] ?: continue
             val updated = when (effectType) {
-                0 -> existing.copy(
+                0 -> if (existing.flashFrames > 0 && existing.flashR == p4 &&
+                    existing.flashG == p5 && existing.flashB == p6 &&
+                    existing.flashTotal == duration.coerceAtLeast(1)
+                ) {
+                    // Re-issued every redraw; restarting pins the peak.
+                    existing
+                } else existing.copy(
                     flashR = p4, flashG = p5, flashB = p6,
                     flashFrames = duration.coerceAtLeast(1),
                     flashTotal = duration.coerceAtLeast(1),
@@ -450,7 +456,15 @@ class WolfPictureState {
                         )
                     }
                 }
-                5, 6 -> existing.copy(
+                5, 6 -> if (existing.pulseDuration == duration && duration > 0 &&
+                    existing.pulseR == p4 && existing.pulseG == p5 &&
+                    existing.pulseB == p6 && existing.pulseSaw == (effectType == 6)
+                ) {
+                    // Menu scripts re-send the cursor flicker on every
+                    // redraw; restarting pins the phase at its peak and
+                    // washes the cursor solid white instead of pulsing.
+                    existing
+                } else existing.copy(
                     pulseR = p4, pulseG = p5, pulseB = p6,
                     pulseDuration = duration,
                     pulsePhase = 0,
@@ -733,7 +747,26 @@ class WolfPictureState {
         duration: Int,
         delay: Int,
     ): Picture {
-        if (duration <= 0 && delay <= 0) return target
+        // Menu scripts re-show the cursor and re-send its flicker on
+        // every redraw; dropping the pulse on a same-sheet re-show
+        // pins it at its peak and washes the cursor solid white.
+        val kept = if (previous != null && previous.fileName == target.fileName) {
+            target.copy(
+                flashR = previous.flashR, flashG = previous.flashG,
+                flashB = previous.flashB, flashFrames = previous.flashFrames,
+                flashTotal = previous.flashTotal,
+                pulseR = previous.pulseR, pulseG = previous.pulseG,
+                pulseB = previous.pulseB, pulseDuration = previous.pulseDuration,
+                pulsePhase = previous.pulsePhase, pulseSaw = previous.pulseSaw,
+                effectColourR = previous.effectColourR,
+                effectColourG = previous.effectColourG,
+                effectColourB = previous.effectColourB,
+            )
+        } else {
+            target
+        }
+        if (duration <= 0 && delay <= 0) return kept
+        val target = kept
         val from = previous ?: target.copy(opacity = 0, correctionOpacity = 0)
         // Endpoints are effective values, so a correction on either
         // side does not jump when the tween starts or lands.
@@ -790,8 +823,25 @@ class WolfPictureState {
         // correction delta rides on top of the base either way, so
         // the fallback is the base; a fresh show has no delta, so it
         // takes the effective value.
-        val keepZoomX = if (process == 1) previous?.zoom else previous?.effectiveZoomX
-        val keepZoomY = if (process == 1) previous?.zoomY else previous?.effectiveZoomY
+        // "Same as before" is the value the slot was heading to, not a
+        // mid-tween sample: a window shown fading in and immediately
+        // moved with keep-opacity otherwise sticks at opacity 0.
+        val tweening = previous != null &&
+            (previous.tweenFramesLeft > 0 || previous.delayFrames > 0)
+        val keepZoomX = when {
+            tweening && process == 1 ->
+                previous!!.tweenZoomTo - previous.correctionZoomX
+            tweening -> previous!!.tweenZoomTo
+            process == 1 -> previous?.zoom
+            else -> previous?.effectiveZoomX
+        }
+        val keepZoomY = when {
+            tweening && process == 1 ->
+                previous!!.tweenZoomYTo - previous.correctionZoomY
+            tweening -> previous!!.tweenZoomYTo
+            process == 1 -> previous?.zoomY
+            else -> previous?.effectiveZoomY
+        }
         val targetZoom = if (zoomMode == 4) {
             keepZoomX ?: 100
         } else {
@@ -805,18 +855,22 @@ class WolfPictureState {
         }
         val targetAngle = sameOr(
             command.params.getOrNull(10),
-            if (process == 1) {
-                previous?.angleTenths ?: 0
-            } else {
-                previous?.effectiveAngleTenths ?: 0
+            when {
+                tweening && process == 1 ->
+                    previous!!.tweenAngleTo - previous.correctionAngleTenths
+                tweening -> previous!!.tweenAngleTo
+                process == 1 -> previous?.angleTenths ?: 0
+                else -> previous?.effectiveAngleTenths ?: 0
             },
         )
         val targetOpacity = normalizeOpacity(
             command.params.getOrNull(6),
-            if (process == 1) {
-                previous?.opacity ?: 255
-            } else {
-                previous?.effectiveOpacity ?: 255
+            when {
+                tweening && process == 1 ->
+                    previous!!.tweenOpacityTo - previous.correctionOpacity
+                tweening -> previous!!.tweenOpacityTo
+                process == 1 -> previous?.opacity ?: 255
+                else -> previous?.effectiveOpacity ?: 255
             },
         )
         val targetPattern = command.params.getOrNull(5)
@@ -1105,7 +1159,9 @@ class WolfPictureState {
     fun resolvePath(source: GameDataSource, fileName: String): String? {
         val cleaned = fileName.removePrefix("/").replace("\\", "/")
             .removePrefix("/")
-        if (cleaned.contains('\\') || cleaned.isEmpty()) {
+        // An empty file name ("ero/") is a script leaving a layer
+        // blank, not a missing sheet.
+        if (cleaned.contains('\\') || cleaned.substringAfterLast('/').isEmpty()) {
             return null
         }
         if (pathCache.containsKey(cleaned)) return pathCache[cleaned]
@@ -1153,6 +1209,16 @@ class WolfPictureState {
                     pathCache[cleaned] = matched
                     return matched
                 }
+            }
+        }
+        // A leading '$' on the file name is a sheet marker some
+        // databases carry; the file on disk may not have it.
+        val base = cleaned.substringAfterLast('/')
+        if (base.startsWith('$')) {
+            val stripped = cleaned.removeSuffix(base) + base.drop(1)
+            resolvePath(source, stripped)?.let {
+                pathCache[cleaned] = it
+                return it
             }
         }
         pathCache[cleaned] = null

@@ -21,6 +21,14 @@ impl ColourPulse {
   pulse
  }
  pub fn is_done(&self)->bool { self.once && self.phase>=i64::from(self.duration) }
+ /// Same effect re-issued (menu scripts redraw and re-send the cursor
+ /// flicker every frame): restarting would pin the phase at its peak
+ /// and wash the cursor solid white instead of pulsing.
+ pub fn same_as(&self, raw:[i32;3], duration:i32, saw:bool, once:bool)->bool {
+  !self.is_done() && !self.triangular && self.once==once && self.saw==saw
+   && self.duration==duration.max(if once {1} else {0})
+   && self.packed==raw.map(|v|(v/2+100).clamp(0,200))
+ }
  pub fn tick(&mut self) {
   if self.duration>0 && !self.is_done() {
    let period=i64::from(self.duration)*if self.saw {1}else{2};
@@ -44,6 +52,17 @@ impl ColourPulse {
   assert_eq!(pulse.offsets(),[-127;3]);
   for _ in 0..60 {pulse.tick();} assert_eq!(pulse.offsets(),[0;3]);
   for _ in 0..60 {pulse.tick();} assert_eq!(pulse.offsets(),[-127;3]);
+ }
+ #[test] fn reissued_pulse_is_recognised_so_its_phase_survives() {
+  let mut p=ColourPulse::new([100,100,100],20,false);
+  assert!(p.same_as([100,100,100],20,false,false));
+  assert!(!p.same_as([50,100,100],20,false,false));
+  assert!(!p.same_as([100,100,100],10,false,false));
+  p.tick();
+  assert!(p.same_as([100,100,100],20,false,false));
+  let flash=ColourPulse::flash([100,0,0],5);
+  assert!(flash.same_as([100,0,0],5,true,true));
+  assert!(!flash.same_as([100,0,0],5,false,false));
  }
  #[test] fn blink_once_rises_and_falls_back_to_neutral() {
   let mut p=ColourPulse::blink_once([100,0,-100],10);

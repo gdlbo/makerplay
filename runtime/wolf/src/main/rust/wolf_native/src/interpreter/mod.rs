@@ -339,6 +339,12 @@ pub struct Interpreter {
     /// directly after a 101 displays both at once instead of waiting
     /// for the message to be dismissed first.
     choice_message: Option<String>,
+    /// A message/choice just closed: hold the next window one frame, so
+    /// parallel events see Sys12=0 for a frame before the next window
+    /// opens. The basic system's window common event toggles its frame
+    /// on speaker changes and only resets on that closed frame;
+    /// without the gap alternate dialogs lost their window entirely.
+    window_close_gap: bool,
     pending_choice_cancel_mode: i32,
     pending_choice_cancel_choice: i32,
     pending_choice_extra: i32,
@@ -394,6 +400,7 @@ impl Interpreter {
             random_state: DEFAULT_RANDOM_SEED,
             pending_choice_positions: Vec::new(),
             choice_message: None,
+            window_close_gap: false,
             pending_choice_cancel_mode: 0,
             pending_choice_cancel_choice: -1,
             pending_choice_extra: 0,
@@ -707,6 +714,7 @@ impl Interpreter {
         if matches!(self.blocking, Some(Blocking::Message(_))) {
             self.blocking = None;
             self.set_message_window(None);
+            self.window_close_gap = true;
         }
     }
 
@@ -716,6 +724,7 @@ impl Interpreter {
             Some(Blocking::Message(_)) => {
                 self.blocking = None;
                 self.set_message_window(None);
+                self.window_close_gap = true;
                 true
             }
             Some(Blocking::Choices(_)) => self.force_exit_choice(),
@@ -828,6 +837,7 @@ impl Interpreter {
         self.choice_message = None;
         self.blocking = None;
         self.set_message_window(None);
+        self.window_close_gap = true;
         self.last_choice_cancel = false;
         self.last_branch_was_choice = true;
         let bodies = self.extract_choice_bodies();
@@ -847,6 +857,7 @@ impl Interpreter {
         self.choice_message = None;
         self.blocking = None;
         self.set_message_window(None);
+        self.window_close_gap = true;
         self.last_choice_cancel = false;
         self.last_branch_was_choice = true;
         let bodies = self.extract_choice_bodies();
@@ -858,6 +869,7 @@ impl Interpreter {
         self.choice_message = None;
         self.blocking = None;
         self.set_message_window(None);
+        self.window_close_gap = true;
         self.last_choice_cancel = cancel;
         self.last_branch_was_choice = true;
         let bodies = self.extract_choice_bodies();
@@ -938,6 +950,13 @@ impl Interpreter {
                 self.pop_frame();
                 continue;
             };
+            // Hold the next window for one frame after a close so
+            // parallel events observe Sys12=0 (see window_close_gap);
+            // other commands after the close run immediately.
+            if self.window_close_gap && matches!(command.command_type, 101 | 102) {
+                self.window_close_gap = false;
+                return;
+            }
             self.frames[frame_index].pc += 1;
             self.execute(host, &command);
             executed += 1;
@@ -1223,6 +1242,7 @@ impl Interpreter {
             self.variables.insert(sys_var_key(12), 1);
         } else {
             self.variables.insert(sys_var_key(12), 0);
+            self.variables.insert(sys_var_key(0), -1);
         }
     }
 

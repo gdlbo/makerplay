@@ -156,6 +156,7 @@ class WolfInterpreterTest {
         assertEquals(1, h.messages.size)
         interpreter.advance()
         interpreter.tick()
+        interpreter.tick()
         assertEquals(2, h.messages.size)
         interpreter.advance()
         interpreter.tick()
@@ -183,6 +184,7 @@ class WolfInterpreterTest {
         assertEquals(listOf(listOf("はい", "いいえ")), h.choices)
         interpreter.choose(1)
         interpreter.tick()
+        interpreter.tick()
         assertEquals(listOf("NO"), h.messages.filter { it == "NO" })
         assertFalse(h.messages.contains("YES"))
     }
@@ -201,6 +203,7 @@ class WolfInterpreterTest {
         )
         interpreter.tick()
         interpreter.choose(index = 5) // out of range → cancel routing
+        interpreter.tick()
         interpreter.tick()
         assertEquals(listOf("CANCELLED"), h.messages)
     }
@@ -419,6 +422,7 @@ class WolfInterpreterTest {
         )
         interpreter.tick()
         interpreter.advance()
+        interpreter.tick()
         interpreter.tick()
         assertEquals(listOf("EQUAL", "AFTER"), h.messages)
     }
@@ -726,6 +730,7 @@ class WolfInterpreterTest {
         interpreter.tick()
         interpreter.advance()
         interpreter.tick()
+        interpreter.tick()
         interpreter.advance()
         assertEquals(listOf("COMMON!", "after"), h.messages)
     }
@@ -913,6 +918,7 @@ class WolfInterpreterTest {
         interpreter.tick()
         interpreter.advance()
         interpreter.tick()
+        interpreter.tick()
         assertEquals(listOf("second", "dynamic"), h.messages)
     }
 
@@ -985,8 +991,10 @@ class WolfInterpreterTest {
         assertEquals(listOf("root"), h.messages)
         interpreter.advance()
         interpreter.tick()
+        interpreter.tick()
         assertEquals(listOf("root", "reserved one"), h.messages)
         interpreter.advance()
+        interpreter.tick()
         interpreter.tick()
         assertEquals(listOf("root", "reserved one", "reserved two"), h.messages)
     }
@@ -1044,6 +1052,7 @@ class WolfInterpreterTest {
         interpreter.tick()
         assertEquals(listOf("5 9 name text name"), h.messages)
         interpreter.advance()
+        interpreter.tick()
         interpreter.tick()
         assertEquals("name-5", interpreter.strings[2])
         assertEquals(listOf(listOf("name", "other")), h.choices)
@@ -1117,8 +1126,10 @@ class WolfInterpreterTest {
         // message at body start blocks, so execute stepwise.
         repeat(4) {
             interpreter.tick()
+            interpreter.tick()
             interpreter.advance()
         }
+        interpreter.tick()
         interpreter.tick()
         assertEquals(listOf("tick", "tick", "tick", "tick", "after"), h.messages.take(5))
     }
@@ -1838,7 +1849,11 @@ class WolfInterpreterTest {
         assertEquals(1, interpreter.variables[WolfInterpreter.sysVarKey(12)])
         interpreter.advance()
         assertEquals(0, interpreter.variables[WolfInterpreter.sysVarKey(12)])
-        assertEquals(12, interpreter.variables[WolfInterpreter.sysVarKey(0)])
+        assertEquals(-1, interpreter.variables[WolfInterpreter.sysVarKey(0)])
+        // One closed frame separates the windows so parallel events
+        // observe Sys12=0 before the choice opens.
+        interpreter.tick()
+        assertEquals(0, interpreter.variables[WolfInterpreter.sysVarKey(12)])
         interpreter.tick()
         assertEquals(1, interpreter.variables[WolfInterpreter.sysVarKey(12)])
         assertTrue(interpreter.cancelChoice())

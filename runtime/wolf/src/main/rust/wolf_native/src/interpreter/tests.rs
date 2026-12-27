@@ -487,6 +487,7 @@ fn message_shows_text_and_blocks_until_advanced() {
 
     i.advance();
     run(&mut i, &mut host);
+    run(&mut i, &mut host);
     assert_eq!(host.messages, vec!["こんにちは", "次"]);
 
     i.advance();
@@ -523,6 +524,7 @@ fn choices_present_options_and_route_to_selected_case() {
 
     i.choose(1);
     run(&mut i, &mut host);
+    run(&mut i, &mut host);
     assert!(host.messages.contains(&"NO".to_string()));
     assert!(!host.messages.contains(&"YES".to_string()));
 }
@@ -539,6 +541,7 @@ fn choice_cancel_case_routes_when_cancelled() {
     ]);
     run(&mut i, &mut host);
     i.choose(5); // out of range: cancel routing
+    run(&mut i, &mut host);
     run(&mut i, &mut host);
     assert_eq!(host.messages, vec!["CANCELLED"]);
 }
@@ -562,6 +565,7 @@ fn choice_cases_are_matched_by_sorted_id_not_ordinal() {
     ]);
     run(&mut i, &mut host);
     i.choose(0);
+    run(&mut i, &mut host);
     run(&mut i, &mut host);
     assert_eq!(host.messages, vec!["NEW"]);
 }
@@ -855,6 +859,7 @@ fn number_condition_takes_branch_when_satisfied() {
     ]);
     run(&mut i, &mut host);
     i.advance();
+    run(&mut i, &mut host);
     run(&mut i, &mut host);
     assert_eq!(host.messages, vec!["EQUAL", "AFTER"]);
 }
@@ -1305,6 +1310,7 @@ fn common_event_by_id_runs_its_commands() {
     run(&mut i, &mut host);
     i.advance();
     run(&mut i, &mut host);
+    run(&mut i, &mut host);
     i.advance();
     assert_eq!(host.messages, vec!["COMMON!", "after"]);
 }
@@ -1504,6 +1510,7 @@ fn name_call_expands_the_name_and_later_duplicates_win() {
     run(&mut i, &mut host);
     i.advance();
     run(&mut i, &mut host);
+    run(&mut i, &mut host);
     assert_eq!(host.messages, vec!["second", "dynamic"]);
 }
 
@@ -1588,8 +1595,10 @@ fn reserved_common_events_run_in_order_after_the_root_event() {
     assert_eq!(host.messages, vec!["root"]);
     i.advance();
     run(&mut i, &mut host);
+    run(&mut i, &mut host);
     assert_eq!(host.messages, vec!["root", "reserved one"]);
     i.advance();
+    run(&mut i, &mut host);
     run(&mut i, &mut host);
     assert_eq!(
         host.messages,
@@ -1681,6 +1690,7 @@ fn message_choice_and_string_assignment_expand_local_tags() {
     assert_eq!(host.messages, vec!["5 9 name text name"]);
     i.advance();
     run(&mut i, &mut host);
+    run(&mut i, &mut host);
     assert_eq!(i.strings.get(&2).map(String::as_str), Some("name-5"));
     assert_eq!(host.choices, vec![vec!["name", "other"]]);
 }
@@ -1735,8 +1745,10 @@ fn loop_times_resolves_a_variable_reference_count() {
     ]);
     for _ in 0..4 {
         run(&mut i, &mut host);
+        run(&mut i, &mut host);
         i.advance();
     }
+    run(&mut i, &mut host);
     run(&mut i, &mut host);
     assert_eq!(
         host.messages.iter().take(5).cloned().collect::<Vec<_>>(),
@@ -2271,6 +2283,13 @@ fn message_prefix_sets_system_face_and_window_variables() {
         i.variables.get(&super::refs::sys_var_key(12)),
         Some(&0)
     );
+    assert_eq!(i.variables.get(&super::refs::sys_var_key(0)), Some(&-1));
+    // The next tick is the closed frame parallel window scripts
+    // reset on; the following message opens after it.
+    run(&mut i, &mut host);
+    assert_eq!(host.messages.len(), 1);
+    run(&mut i, &mut host);
+    assert_eq!(host.messages.len(), 2);
 }
 
 #[test]

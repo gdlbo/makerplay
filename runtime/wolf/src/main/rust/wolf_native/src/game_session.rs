@@ -803,6 +803,9 @@ pub struct GameSession {
     /// Picture sheets that could not be loaded, drained by the host
     /// so a missing sprite is reported instead of silently invisible.
     missing_pictures: Vec<String>,
+    /// Sheets already reported missing: pictures republish every few
+    /// frames, and re-reporting flooded the unsupported census.
+    reported_missing: std::collections::HashSet<String>,
 }
 
 
@@ -1046,6 +1049,7 @@ impl GameSession {
             frozen_base: None,
             last_error: String::new(),
             missing_pictures: Vec::new(),
+            reported_missing: std::collections::HashSet::new(),
         };
         session.reload_tileset()?;
         let font_size = (session.project.screen_height as f32 * 28.0 / 960.0).clamp(12.0, 28.0);
@@ -1204,6 +1208,9 @@ impl GameSession {
     /// angle through to the compositor; divided sheets are cut to the
     /// spec's pattern cell here.
     pub fn start_colour_pulse(&mut self, slot:i32, raw:[i32;3], duration:i32, saw:bool) {
+        if self.colour_pulses.get(&slot).is_some_and(|p| p.same_as(raw, duration, saw, false)) {
+            return;
+        }
         self.colour_pulses.insert(slot,crate::picture_effect::ColourPulse::new(raw,duration,saw));
         self.invalidate();
     }
@@ -1255,6 +1262,9 @@ impl GameSession {
         self.picture_auto_zooms.remove(&slot);
     }
     pub fn start_picture_flash(&mut self, slot: i32, raw: [i32; 3], duration: i32) {
+        if self.colour_pulses.get(&slot).is_some_and(|p| p.same_as(raw, duration, true, true)) {
+            return;
+        }
         self.colour_pulses.insert(slot, crate::picture_effect::ColourPulse::flash(raw, duration));
         self.invalidate();
     }
@@ -1471,11 +1481,24 @@ impl GameSession {
                     None,
                 )
             };
-            let Some(sheet) = self.cache.get(&data, &rel).cloned() else {
+            // A leading '$' on the file name is a sheet marker some
+            // databases carry; the file on disk may not have it.
+            let sheet = self.cache.get(&data, &rel).cloned().or_else(|| {
+                let (dir, base) = rel.rsplit_once('/').unwrap_or(("", &rel));
+                let stripped = base.strip_prefix('$')?;
+                let alt = if dir.is_empty() { stripped.to_string() } else { format!("{dir}/{stripped}") };
+                self.cache.get(&data, &alt).cloned()
+            });
+            let Some(sheet) = sheet else {
                 // A missing optional picture must not end the game.
-                self.last_error = format!("picture sheet {rel} could not be decoded");
-                if !rel.starts_with('@') && !self.missing_pictures.contains(&rel) {
-                    self.missing_pictures.push(rel.clone());
+                // An empty file name ("ero/") is a script leaving a
+                // layer blank, not a missing sheet: skip it quietly.
+                let base = rel.rsplit('/').next().unwrap_or_default();
+                if !base.is_empty() {
+                    self.last_error = format!("picture sheet {rel} could not be decoded");
+                    if !rel.starts_with('@') && self.reported_missing.insert(rel.clone()) {
+                        self.missing_pictures.push(rel.clone());
+                    }
                 }
                 continue;
             };
@@ -2317,11 +2340,7 @@ impl GameSession {
     }
 
     pub fn set_hero(&mut self, tile_x: i32, tile_y: i32) {
-        // Even a same-tile teleport lands on the tile origin and
-        // drops any step in progress.
-        if self.hero != (tile_x, tile_y) || self.hero_target.is_some()
-            || self.hero_pixel != (-1, -1)
-        {
+        if self.hero != (tile_x, tile_y) {
             self.hero = (tile_x, tile_y);
             self.hero_target = None;
             self.hero_pixel = (-1, -1);
@@ -2608,10 +2627,6 @@ impl GameSession {
         (chips, self.entry_at(tile_x, tile_y).map(|(e, _)| e.raw))
     }
     pub fn hero_facing_row(&self) -> u32 { self.hero_row }
-    pub fn hero_sprite_state(&self) -> (u32, u32, u8, bool, bool, usize) {
-        (self.hero_row, self.hero_col, self.hero_opacity, self.hero_visible,
-            self.hero_sheet.is_some(), self.followers.len())
-    }
     pub fn hero_direction(&self) -> i32 { self.hero_direction }
     pub fn set_hero_direction(&mut self, direction: i32) {
         if let Some(facing) = crate::move_route::Direction::from_numpad(direction) {

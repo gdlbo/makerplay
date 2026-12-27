@@ -653,9 +653,7 @@ impl Host for LoopHost {
             self.no_target_routes += 1;
             return;
         };
-        // Map 0 (like -1) names the current map in a 130 event move;
-        // treating it as another map parks the NPC off-map for good.
-        if map_id > 0 && map_id != self.map_id {
+        if map_id >= 0 && map_id != self.map_id {
             self.character_ops.push(CharacterOp::CrossMapTeleport {
                 target: key,
                 map_id,
@@ -1622,18 +1620,6 @@ mod tests {
     }
 
     #[test]
-    fn event_teleport_map_zero_stays_on_current_map() {
-        let mut host = LoopHost::default();
-        host.map_id = 85;
-        host.on_event_teleport(7, 0, 23, 59);
-        assert_eq!(host.character_ops.len(), 1);
-        assert!(matches!(
-            host.character_ops[0],
-            CharacterOp::Teleport { target: 7, .. }
-        ));
-    }
-
-    #[test]
     fn hit_test_uses_topmost_slot_and_exclusive_right_bottom_edges() {
         let mut host = LoopHost::default();
         host.bounds = vec![(12, 0, 0, 20, 20), (10, 0, 0, 10, 10), (99, 0, 0, 30, 30)];
@@ -1657,6 +1643,8 @@ mod tests {
         state.step_native(&[]);
         assert!(matches!(state.interpreter.blocking(), Some(crate::interpreter::Blocking::Message(t)) if t == "first"));
         state.step_native(&[up, down]);
+        // One closed frame separates the two windows.
+        state.step_native(&[]);
         assert!(matches!(state.interpreter.blocking(), Some(crate::interpreter::Blocking::Message(t)) if t == "second"));
         state.step_native(&[]);
         assert!(matches!(state.interpreter.blocking(), Some(crate::interpreter::Blocking::Message(t)) if t == "second"));

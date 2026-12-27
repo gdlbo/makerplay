@@ -835,10 +835,11 @@ impl Database {
             vars.write_number(value_raw, index);
         }
 
-        // Length-style reads: -1 in one operand asks for a count.
-        if field_raw == -1 {
+        // Length-style reads: -1 in one operand asks for that
+        // dimension's count.
+        if entry_raw == -1 {
             vars.write_number(value_raw, entry_count as i32);
-        } else if entry_raw == -1 {
+        } else if field_raw == -1 {
             vars.write_number(value_raw, field_count as i32);
         }
     }
@@ -1139,10 +1140,16 @@ fn resolve_rhs_number(raw: i32, rhs_kind: i32, vars: &dyn VariableAccess) -> i32
 }
 
 fn is_meta(entry_raw: i32, field_raw: i32) -> bool {
+    // A -1 entry/field operand is the count read the basic system's
+    // list builders use (`[type, -1, 0, ...]` loops over every item);
+    // without it the read fell through to entry resolution and the
+    // count stayed 0, so item/skill lists rendered empty.
     entry_raw == SENTINEL_NAME
         || entry_raw == SENTINEL_CLEAR
+        || entry_raw == -1
         || field_raw == SENTINEL_NAME
         || field_raw == SENTINEL_CLEAR
+        || field_raw == -1
 }
 
 /// Database write operator table (the engine's 0x10..0x70 scale).
@@ -1512,16 +1519,16 @@ mod tests {
     }
 
     #[test]
-    fn a_minus_one_field_operand_reads_the_entry_count() {
+    fn a_minus_one_entry_operand_reads_the_entry_count() {
         let mut db = db_with_sample();
         let mut vars = Vars::default();
-        // Reaching the count read requires the meta path, which is entered via a
-        // sentinel operand; the entry operand then names the field to fetch.
+        // The basic system's list builders read the item count as
+        // [type, -1, 0, read|user|name-type, dest] and loop over it.
         db.execute(
             &command(
                 250,
-                vec![0, SENTINEL_NAME, -1, flags(0, 0, MODE_READ, 0), 5],
-                vec![],
+                vec![0, -1, 0, flags(0, 0, MODE_READ, NAME_TYPE), 5],
+                vec!["", "unit"],
             ),
             &mut vars,
         );
@@ -1529,13 +1536,13 @@ mod tests {
     }
 
     #[test]
-    fn a_minus_one_entry_operand_reads_the_field_count() {
+    fn a_minus_one_field_operand_reads_the_field_count() {
         let mut db = db_with_sample();
         let mut vars = Vars::default();
         db.execute(
             &command(
                 250,
-                vec![0, -1, SENTINEL_NAME, flags(0, 0, MODE_READ, 0), 5],
+                vec![0, 0, -1, flags(0, 0, MODE_READ, 0), 5],
                 vec![],
             ),
             &mut vars,

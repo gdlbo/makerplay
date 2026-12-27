@@ -696,11 +696,12 @@ class WolfDatabase private constructor(
             }
             else -> Unit
         }
-        // Common “length” style reads: field == -1 variants appear as 0xFFFFFFFF
-        // in some dumps; expose entry/field counts when value dest is present.
-        if (fieldRaw == -1) {
+        // Length-style reads: -1 in one operand asks for that
+        // dimension's count. The basic system's list builders read
+        // the item count as [type, -1, 0, ...] and loop over it.
+        if (entryRaw == -1) {
             writeNumber(valueRaw, type.entries.size)
-        } else if (entryRaw == -1) {
+        } else if (fieldRaw == -1) {
             writeNumber(valueRaw, type.fieldNames.size)
         }
     }
@@ -794,8 +795,11 @@ class WolfDatabase private constructor(
         }
 
     private fun isMeta(entryRaw: Int, fieldRaw: Int): Boolean =
-        entryRaw == SENTINEL_NAME || entryRaw == SENTINEL_CLEAR ||
-            fieldRaw == SENTINEL_NAME || fieldRaw == SENTINEL_CLEAR
+        // A -1 entry/field operand is the count read; without it the
+        // read fell through to entry resolution and the count stayed
+        // 0, so item/skill lists rendered empty.
+        entryRaw == SENTINEL_NAME || entryRaw == SENTINEL_CLEAR || entryRaw == -1 ||
+            fieldRaw == SENTINEL_NAME || fieldRaw == SENTINEL_CLEAR || fieldRaw == -1
 
     companion object {
         fun empty(): WolfDatabase = WolfDatabase(arrayOfNulls(Kind.entries.size))
