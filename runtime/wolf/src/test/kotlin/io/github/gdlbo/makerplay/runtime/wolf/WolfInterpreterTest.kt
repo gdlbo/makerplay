@@ -1842,22 +1842,27 @@ class WolfInterpreterTest {
                 cmd(420, depth = 1),
                 cmd(0, depth = 1),
                 cmd(499),
+                cmd(101, strings = listOf("@13 again")),
             ),
         )
+        // A message directly followed by a choice opens as one
+        // window: Sys0 carries the speaker prefix, Sys12 is up.
         interpreter.tick()
         assertEquals(12, interpreter.variables[WolfInterpreter.sysVarKey(0)])
+        assertEquals(1, interpreter.variables[WolfInterpreter.sysVarKey(12)])
+        assertTrue(interpreter.cancelChoice())
+        assertEquals(0, interpreter.variables[WolfInterpreter.sysVarKey(12)])
+        assertEquals(-1, interpreter.variables[WolfInterpreter.sysVarKey(0)])
+        // One closed frame separates the windows so parallel events
+        // observe Sys12=0 before the next window opens.
+        interpreter.tick()
+        assertEquals(0, interpreter.variables[WolfInterpreter.sysVarKey(12)])
+        interpreter.tick()
+        assertEquals(13, interpreter.variables[WolfInterpreter.sysVarKey(0)])
         assertEquals(1, interpreter.variables[WolfInterpreter.sysVarKey(12)])
         interpreter.advance()
         assertEquals(0, interpreter.variables[WolfInterpreter.sysVarKey(12)])
         assertEquals(-1, interpreter.variables[WolfInterpreter.sysVarKey(0)])
-        // One closed frame separates the windows so parallel events
-        // observe Sys12=0 before the choice opens.
-        interpreter.tick()
-        assertEquals(0, interpreter.variables[WolfInterpreter.sysVarKey(12)])
-        interpreter.tick()
-        assertEquals(1, interpreter.variables[WolfInterpreter.sysVarKey(12)])
-        assertTrue(interpreter.cancelChoice())
-        assertEquals(0, interpreter.variables[WolfInterpreter.sysVarKey(12)])
     }
 
     @Test

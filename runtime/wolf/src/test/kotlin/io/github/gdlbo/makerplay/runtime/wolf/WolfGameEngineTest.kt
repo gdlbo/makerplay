@@ -357,11 +357,14 @@ class WolfGameEngineTest {
 
     @Test
     fun confirmKeyTriggersAdjacentFacingEvent() {
-        val touchMap = map(layer0 = flatMapLayer { 0 }, events = listOf(event(9, x = 1, y = 0, pages = listOf(page(0)))))
+        // A pictured event is solid, so the hero bumps it and stays
+        // on the adjacent tile facing it.
+        val touchMap = map(layer0 = flatMapLayer { 0 }, events = listOf(event(9, x = 1, y = 0, pages = listOf(page(0, graphicFile = "CharaChip/npc.png")))))
         val engine = WolfGameEngine(project(), touchMap)
-        // Face right toward the adjacent event first.
+        // Face right toward the adjacent event first; the tap step
+        // runs into it and ends against the solid tile.
         engine.setInput(setOf(WolfGameEngine.Direction.RIGHT), false)
-        engine.tick()
+        repeat(30) { engine.tick() }
         engine.drainFiredTriggers()
         engine.setInput(emptySet(), confirmPressed = true)
         engine.tick()

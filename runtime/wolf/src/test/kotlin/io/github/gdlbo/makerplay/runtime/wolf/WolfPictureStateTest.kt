@@ -181,6 +181,8 @@ class WolfPictureStateTest {
             route = null,
         )
         assertTrue(state.apply(move))
+        // The move carries a 5-frame duration, so it tweens there.
+        repeat(5) { state.advanceEffects() }
         picture = state.all().single()
         assertEquals(500, picture.y)
         assertEquals(4, picture.displayType)
