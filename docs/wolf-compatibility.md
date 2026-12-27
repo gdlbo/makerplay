@@ -82,7 +82,8 @@ Format layer (`core/wolfformat`, mirrored in Rust under
 `runtime/wolf/src/main/rust/wolf_native/src/wolfformat`):
 
 - `Game.dat` project settings: title, serial, encryption key string,
-  resolution, tile size, frame rate, hero graphic and move speed
+  resolution, tile size, frame rate, hero graphic and the hero/event
+  move-speed stage tables
 - `CommonEvent.dat`, including v3.5 records and run conditions
 - Pro inner protection on `Game.dat`, `CommonEvent.dat`, the databases
   and `TileSetData.dat` (Pro 3.1, 3.3 and 3.5 generations), the older
@@ -242,14 +243,17 @@ below even when its files parse.
 - Pro event command 1000 subcommands: PNG screenshot, folder creation,
   file copy, file delete (outside `Data/`, as the editor requires),
   full-stop wait, `.wolfx` key set/reset-all work; file paths are
-  confined to the game folder and the save folder. JPG screenshot,
-  restart and gamepad vibration work in the Android (Kotlin) host —
-  restart returns to the title without switching the basic-data
-  folder a `-basic` argument names, and vibration uses the device
-  vibrator — while the native loop reports those three by subcommand
-  name as unsupported. Unknown subcommands are reported with their
-  exact id. The force-interrupt marker is opcode 1002, not a 1000
-  subcommand, and is not implemented. No shipped game available here
+  confined to the game folder and the save folder. Restart boots the
+  game again from the first `-basic`/`-basic2` folder that exists
+  under `Data/` (a directory or a same-name `.wolf` archive), else
+  `BasicData`; maps still come from `MapData` and saves stay. JPG
+  screenshot and gamepad vibration work in the Android (Kotlin) host
+  — vibration uses the device vibrator — while the native loop
+  reports those two by subcommand name as unsupported. Unknown
+  subcommands are reported with their exact id. The force-interrupt
+  marker (opcode 1002) ends the main event's call stack when it runs
+  inside a common event, from a parallel event too. No shipped game
+  available here
   uses opcode 1000, so this rests on the editor's own labels and
   open-source players, not on real-game data. Parsing Pro data does
   not mean every Pro feature works
@@ -258,9 +262,18 @@ below even when its files parse.
   engine, so individual steps (notably the square-hitbox toggle pair
   and the auto-move/jump-to-position forms, which currently warp) may
   differ in edge cases; unknown steps are skipped. Picture effect
-  filters 21-24 (HSV, monotone, blur, invert) render; types 26 and 28
-  have no compositor model yet and leave the picture as drawn, and
-  filters are not stored in saves.
+  conversion filters (HSV, monotone, blur, invert and level
+  correction) render and stack until the conversion reset or an erase;
+  text, shape, window and video pictures take none. The z-order effect
+  reorders pictures inside their slot band (negative slots stay under
+  the map). Resetting effects does not clear conversion filters or the
+  z-order, but colour, zoom, angle and opacity corrections are part of
+  the shown picture values, so a reset cannot undo those. Filters and
+  z-orders are stored in MakerPlay saves; official saves carry no
+  filters, and their z-order is not applied on load, so loading one
+  starts pictures unfiltered at the default z-order. Picture
+  effect types without a model yet (16, 17 and anything above 28)
+  leave the picture as drawn and are logged.
   A map event
   selected through the variable form of 210/211 runs after the current
   event finishes rather than nested inside it, and a reserved (211)
@@ -268,15 +281,19 @@ below even when its files parse.
   captured on the first composed frame after the command, so one frame
   of movement can be included
 - Official save loading is partial, as described above: map-event
-  self variables are applied, but the party following/synchronisation
-  flags are not restored from official saves (MakerPlay snapshots do
-  restore them), the BGM track is the first recorded audio path that
-  exists in the deployment, and newer save layouts beyond the decoded
-  version range are attempted section by section rather than
-  guaranteed. Fully encrypted Pro save files are not read yet, so a
-  shipped Pro save slot shows as empty
-- Inline text images (`\i[...]` icons and `\img[...]` paths) render;
-  `\font[n]` sub-fonts do not, text keeps the main font
+  self variables are applied, the BGM track is the first recorded
+  audio path that exists in the deployment, and newer save layouts
+  beyond the decoded version range are attempted section by section
+  rather than guaranteed. Official saves do not store the party
+  following/synchronisation switches, so loading one resets them to
+  the engine defaults (following on, synchronisation off); MakerPlay
+  snapshots do restore them. Encrypted v3 and Pro save files are
+  read, including the fully encrypted Pro container
+- Inline text images (`\\i[...]` icons and `\\img[...]` paths) render.
+  The main font and `\\font[1..3]` sub-fonts the game names are used
+  when a matching font file ships with the game or is installed on
+  the device; a name with no match keeps the default/main font, as
+  in the original
 - Transition timing/parameter layouts are inferred, not verified
   against a real game: mask reveal order (dark first) and the
   procedural patterns used when a transition entry has no loadable image

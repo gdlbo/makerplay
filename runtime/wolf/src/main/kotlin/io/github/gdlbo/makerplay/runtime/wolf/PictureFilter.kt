@@ -4,10 +4,11 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Irreversible picture conversion (effect 290 types 21-24): applied to
- * the sheet itself, stacks in application order, and lasts until the
- * picture is erased or the conversion reset (type 27) runs. Mirrors the
- * Rust `picture_effect::PictureFilter`.
+ * Irreversible picture conversion (effect 290 types 21-24 and 26):
+ * applied to the sheet itself, stacks in application order, and lasts
+ * until the picture is erased or the conversion reset (type 27) runs.
+ * Text, shape, window and video pictures take none. Mirrors the Rust
+ * `picture_effect::PictureFilter`.
  */
 sealed interface PictureFilter {
     /** Hue shift degrees, saturation delta -255.., brightness delta. */
@@ -21,17 +22,55 @@ sealed interface PictureFilter {
 
     data object Invert : PictureFilter
 
+    /**
+     * Level correction (type 26): each channel maps linearly from
+     * [beforeMin]..[beforeMax] to [afterMin]..[afterMax], all 0..255.
+     * The command carries the fourth value in its duration slot, there
+     * being only three parameter slots.
+     */
+    data class Level(
+        val beforeMin: Int,
+        val beforeMax: Int,
+        val afterMin: Int,
+        val afterMax: Int,
+    ) : PictureFilter
+
     /** Scene-spec encoding, e.g. `21:120:0:0,24`. */
     fun encode(): String = when (this) {
         is Hsv -> "21:$hue:$saturation:$brightness"
         is Monotone -> "22:$hue"
         is Blur -> "23:$radius"
         Invert -> "24"
+        is Level -> "26:$beforeMin:$beforeMax:$afterMin:$afterMax"
     }
 
     companion object {
         fun encodeAll(filters: List<PictureFilter>): String =
             filters.joinToString(",") { it.encode() }
+
+        /** Type 26 from its four parameters, each clamped to a channel level. */
+        fun level(beforeMin: Int, beforeMax: Int, afterMin: Int, afterMax: Int): Level =
+            Level(
+                beforeMin.coerceIn(0, 255),
+                beforeMax.coerceIn(0, 255),
+                afterMin.coerceIn(0, 255),
+                afterMax.coerceIn(0, 255),
+            )
+
+        /** Inverse of [encodeAll]; unknown entries are dropped. */
+        fun decodeAll(encoded: String): List<PictureFilter> =
+            encoded.split(',').mapNotNull { entry ->
+                val fields = entry.trim().split(':')
+                fun num(index: Int): Int = fields.getOrNull(index)?.trim()?.toIntOrNull() ?: 0
+                when (fields.firstOrNull()?.trim()?.toIntOrNull()) {
+                    21 -> Hsv(num(1), num(2), num(3))
+                    22 -> Monotone(num(1))
+                    23 -> Blur(num(1))
+                    24 -> Invert
+                    26 -> level(num(1), num(2), num(3), num(4))
+                    else -> null
+                }
+            }
     }
 }
 
@@ -93,6 +132,30 @@ private fun applyPictureFilter(
                     ((r * 255f).roundToInt().coerceIn(0, 255) shl 16) or
                     ((g * 255f).roundToInt().coerceIn(0, 255) shl 8) or
                     (b * 255f).roundToInt().coerceIn(0, 255)
+            }
+        }
+        is PictureFilter.Level -> {
+            val beforeMin = filter.beforeMin.coerceIn(0, 255)
+            val beforeMax = filter.beforeMax.coerceIn(0, 255)
+            val afterMin = filter.afterMin.coerceIn(0, 255)
+            val afterMax = filter.afterMax.coerceIn(0, 255)
+            // A degenerate input range is a step at beforeMin.
+            val table = IntArray(256) { level ->
+                if (beforeMax <= beforeMin) {
+                    if (level < beforeMin) afterMin else afterMax
+                } else {
+                    val t = ((level - beforeMin).toFloat() /
+                        (beforeMax - beforeMin)).coerceIn(0f, 1f)
+                    (afterMin + t * (afterMax - afterMin)).roundToInt()
+                        .coerceIn(0, 255)
+                }
+            }
+            for (i in pixels.indices) {
+                val px = pixels[i]
+                pixels[i] = (px and 0xFF000000.toInt()) or
+                    (table[(px ushr 16) and 0xFF] shl 16) or
+                    (table[(px ushr 8) and 0xFF] shl 8) or
+                    table[px and 0xFF]
             }
         }
         is PictureFilter.Blur -> {

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::interpreter::database::EntryState;
 use crate::picture::PictureSpec;
+use crate::picture_effect::PictureFilter;
 
 const MAGIC: &[u8; 4] = b"MWS1";
 
@@ -41,6 +42,10 @@ pub struct Snapshot {
     /// Party graphics and following state; `None` in older snapshots,
     /// which keep whatever party the session already has.
     pub party: Option<PartyState>,
+    /// Conversion filter stacks by picture slot. The official save
+    /// format carries no filters, so they live only here; empty in
+    /// older snapshots. Picture z-order rides on `PictureSpec`.
+    pub picture_filters: Vec<(i32, Vec<PictureFilter>)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -383,6 +388,59 @@ fn encode(snapshot: &Snapshot) -> Vec<u8> {
         }
         None => w.flag(false),
     }
+    // Trailing section, absent in older snapshots: conversion filter
+    // stacks by slot, then nonzero picture z-orders by slot. Each
+    // filter is its effect type plus its parameters (21: three, 22/23:
+    // one, 24: none, 26: four).
+    let mut filter_stacks: Vec<_> = snapshot
+        .picture_filters
+        .iter()
+        .filter(|(_, stack)| !stack.is_empty())
+        .collect();
+    filter_stacks.sort_by_key(|(slot, _)| *slot);
+    w.count(filter_stacks.len());
+    for (slot, stack) in filter_stacks {
+        w.i32(*slot);
+        w.count(stack.len());
+        for filter in stack {
+            match filter {
+                PictureFilter::Hsv(hue, saturation, brightness) => {
+                    w.i32(21);
+                    w.i32(*hue);
+                    w.i32(*saturation);
+                    w.i32(*brightness);
+                }
+                PictureFilter::Monotone(hue) => {
+                    w.i32(22);
+                    w.i32(*hue);
+                }
+                PictureFilter::Blur(radius) => {
+                    w.i32(23);
+                    w.i32(*radius);
+                }
+                PictureFilter::Invert => w.i32(24),
+                PictureFilter::Level(before_min, before_max, after_min, after_max) => {
+                    w.i32(26);
+                    w.i32(*before_min);
+                    w.i32(*before_max);
+                    w.i32(*after_min);
+                    w.i32(*after_max);
+                }
+            }
+        }
+    }
+    let mut z_orders: Vec<(i32, i32)> = snapshot
+        .pictures
+        .iter()
+        .filter(|picture| picture.z_order != 0)
+        .map(|picture| (picture.slot, picture.z_order))
+        .collect();
+    z_orders.sort();
+    w.count(z_orders.len());
+    for (slot, z_order) in z_orders {
+        w.i32(slot);
+        w.i32(z_order);
+    }
     w.out
 }
 
@@ -438,6 +496,8 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
             // it is not part of the snapshot format.
             shift_x: 0,
             shift_y: 0,
+            // Restored from the trailing section below when present.
+            z_order: 0,
             duration: 0,
             delay: 0,
             keep_opacity: false,
@@ -575,6 +635,37 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
         party.saved_following = r.flag()?;
         snapshot.party = Some(party);
     }
+    // Trailing section (absent in older snapshots): conversion filter
+    // stacks and nonzero z-orders, both by picture slot.
+    if r.offset < r.bytes.len() {
+        for _ in 0..r.count()? {
+            let slot = r.i32()?;
+            let mut stack = Vec::new();
+            for _ in 0..r.count()? {
+                stack.push(match r.i32()? {
+                    21 => PictureFilter::Hsv(r.i32()?, r.i32()?, r.i32()?),
+                    22 => PictureFilter::Monotone(r.i32()?),
+                    23 => PictureFilter::Blur(r.i32()?),
+                    24 => PictureFilter::Invert,
+                    26 => PictureFilter::level(r.i32()?, r.i32()?, r.i32()?, r.i32()?),
+                    kind => return Err(format!("snapshot picture filter type is {kind}")),
+                });
+            }
+            if !stack.is_empty() {
+                snapshot.picture_filters.push((slot, stack));
+            }
+        }
+        for _ in 0..r.count()? {
+            let (slot, z_order) = (r.i32()?, r.i32()?);
+            if let Some(picture) = snapshot
+                .pictures
+                .iter_mut()
+                .find(|picture| picture.slot == slot)
+            {
+                picture.z_order = z_order;
+            }
+        }
+    }
     Ok(snapshot)
 }
 
@@ -620,6 +711,16 @@ mod tests {
                 picture.display_type = 4;
                 picture.window_size = Some((640, 200));
                 picture
+            }, {
+                let mut picture = PictureSpec::new(
+                    10,
+                    "Data/Picture/sample.png".into(),
+                    32,
+                    48,
+                    0,
+                );
+                picture.z_order = -2;
+                picture
             }],
             event_positions: HashMap::from([(5, (96, 128))]),
             event_opacities: HashMap::from([(5, 128)]),
@@ -652,6 +753,16 @@ mod tests {
                 saved_transparent: true,
                 saved_following: false,
             }),
+            picture_filters: vec![(
+                10,
+                vec![
+                    PictureFilter::Hsv(120, 0, 0),
+                    PictureFilter::Monotone(65),
+                    PictureFilter::Blur(2),
+                    PictureFilter::Invert,
+                    PictureFilter::Level(100, 155, 0, 255),
+                ],
+            )],
         };
         assert_eq!(read_slot(&root, 1).unwrap(), None);
         write_slot(&root, 1, &snapshot).unwrap();

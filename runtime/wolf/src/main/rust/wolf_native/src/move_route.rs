@@ -8,6 +8,7 @@
 //! 46 sound, 47 wait, 48-49 step size, 50-52/56-57 pattern columns,
 //! 53 approach an event, 54 approach a position and 60 warp to one.
 
+pub use crate::wolfformat::gamedat::SpeedTable;
 use crate::wolfformat::event_command::{MoveRoute, RouteStep};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +313,8 @@ pub struct RoutePlayback {
     pub wait_until_done: bool,
     pub pause_after_step_frames: i32,
     pub move_speed: f32,
+    /// Table the speed stage resolves through (hero or event).
+    pub speed_table: SpeedTable,
     pub half_tile_movement: bool,
     /// Map event that issued the route, for self-variable steps.
     pub calling_event: Option<i32>,
@@ -337,7 +340,7 @@ struct JumpState {
 }
 
 impl RoutePlayback {
-    pub fn command(route: &MoveRoute, calling_event: Option<i32>, speed_setting: i32) -> Self {
+    pub fn command(route: &MoveRoute, calling_event: Option<i32>, speed_setting: i32, speed_table: SpeedTable) -> Self {
         Self {
             steps: route.steps.clone(),
             skip_impossible: route.route_options_raw & 0b010 != 0
@@ -346,7 +349,8 @@ impl RoutePlayback {
             command_route: true,
             wait_until_done: route.route_options_raw & 0b100 != 0,
             pause_after_step_frames: 0,
-            move_speed: speed_px(speed_setting),
+            move_speed: speed_table.px(speed_setting),
+            speed_table,
             half_tile_movement: false,
             calling_event,
             calling_map: None,
@@ -360,7 +364,7 @@ impl RoutePlayback {
         }
     }
 
-    pub fn page(route: &MoveRoute, pause_after_step_frames: i32) -> Self {
+    pub fn page(route: &MoveRoute, pause_after_step_frames: i32, speed_table: SpeedTable) -> Self {
         Self {
             steps: route.steps.clone(),
             skip_impossible: route.route_options_raw & 0b010 != 0,
@@ -368,7 +372,8 @@ impl RoutePlayback {
             command_route: false,
             wait_until_done: false,
             pause_after_step_frames,
-            move_speed: speed_px(i32::from(route.move_speed)),
+            move_speed: speed_table.px(i32::from(route.move_speed)),
+            speed_table,
             half_tile_movement: route.behavior_options_raw & 0b100_0000 != 0,
             calling_event: None,
             calling_map: None,
@@ -382,7 +387,7 @@ impl RoutePlayback {
         }
     }
 
-    pub fn single_step(step_type: u8, speed_setting: i32, half_tile_movement: bool) -> Self {
+    pub fn single_step(step_type: u8, speed_setting: i32, half_tile_movement: bool, speed_table: SpeedTable) -> Self {
         Self {
             steps: vec![RouteStep {
                 step_type,
@@ -394,7 +399,8 @@ impl RoutePlayback {
             command_route: false,
             wait_until_done: false,
             pause_after_step_frames: 0,
-            move_speed: speed_px(speed_setting),
+            move_speed: speed_table.px(speed_setting),
+            speed_table,
             half_tile_movement,
             calling_event: None,
             calling_map: None,
@@ -409,9 +415,6 @@ impl RoutePlayback {
     }
 }
 
-pub fn speed_px(setting: i32) -> f32 {
-    (setting.max(1) as f32 * 0.25).max(0.25)
-}
 
 /// Host-side effects a route step cannot apply to the actor alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -817,8 +820,8 @@ pub fn tick_actor(
                 route.index += 1;
             }
             29 => {
-                actor.move_speed_setting = arg(world, 0).clamp(0, 32);
-                route.move_speed = speed_px(actor.move_speed_setting);
+                actor.move_speed_setting = arg(world, 0).clamp(0, 6);
+                route.move_speed = route.speed_table.px(actor.move_speed_setting);
                 route.index += 1;
             }
             30 => {
@@ -975,6 +978,11 @@ mod tests {
         fn random_direction(&mut self) -> Direction { Direction::Right }
     }
 
+    /// Custom table: stage 1 = 2 px/frame, stage 3 = 8, stage 6 = 64.
+    fn table() -> SpeedTable {
+        SpeedTable { stages: [2, 4, 8, 16, 32, 64, 128], adjustment: 9, tile_size: 40 }
+    }
+
     fn route(steps: Vec<(u8, Vec<i32>)>) -> MoveRoute {
         MoveRoute {
             animation_frequency: 3,
@@ -1013,7 +1021,7 @@ mod tests {
 
     #[test]
     fn instant_steps_apply_and_emit_host_effects() {
-        let mut actor = ActorState::new(40.0, 40.0, 1, 4);
+        let mut actor = ActorState::new(40.0, 40.0, 1, 3);
         actor.route = Some(RoutePlayback::command(
             &route(vec![
                 (44, vec![7]),
@@ -1027,7 +1035,8 @@ mod tests {
                 (40, vec![]),
             ]),
             Some(9),
-            4,
+            3,
+            table(),
         ));
         let mut world = World::new();
         let effects = tick_actor(&mut actor, RouteTarget::Hero, &mut world);
@@ -1053,11 +1062,12 @@ mod tests {
 
     #[test]
     fn wait_gates_tile_steps_but_frequency_does_not_gate_a_forced_route() {
-        let mut actor = ActorState::new(40.0, 40.0, 1, 8);
+        let mut actor = ActorState::new(40.0, 40.0, 1, 6);
         actor.route = Some(RoutePlayback::command(
             &route(vec![(47, vec![2]), (30, vec![6]), (2, vec![]), (2, vec![])]),
             None,
-            8,
+            6,
+            table(),
         ));
         let mut world = World::new();
         tick_actor(&mut actor, RouteTarget::Hero, &mut world);
@@ -1073,19 +1083,20 @@ mod tests {
 
     #[test]
     fn consecutive_tile_steps_have_no_idle_frame_between_them() {
-        // Speed setting 4 is 1 px/frame on a 40 px tile: two steps
-        // take exactly 80 frames, moving from the first frame.
-        let mut actor = ActorState::new(40.0, 40.0, 1, 4);
+        // Stage 1 is 2 px/frame on a 40 px tile: two steps take
+        // exactly 40 frames, moving from the first frame.
+        let mut actor = ActorState::new(40.0, 40.0, 1, 1);
         actor.route = Some(RoutePlayback::command(
             &route(vec![(2, vec![]), (2, vec![])]),
             None,
-            4,
+            1,
+            table(),
         ));
         let mut world = World::new();
         tick_actor(&mut actor, RouteTarget::Hero, &mut world);
-        assert_eq!(actor.pixel_x, 41.0);
+        assert_eq!(actor.pixel_x, 42.0);
         assert!(actor.moving);
-        for _ in 0..79 {
+        for _ in 0..39 {
             tick_actor(&mut actor, RouteTarget::Hero, &mut world);
         }
         assert_eq!(actor.pixel_x, 120.0);
@@ -1103,11 +1114,12 @@ mod tests {
 
     #[test]
     fn diagonal_steps_and_turns_face_the_diagonal_block() {
-        let mut actor = ActorState::new(80.0, 80.0, 1, 8);
+        let mut actor = ActorState::new(80.0, 80.0, 1, 6);
         actor.route = Some(RoutePlayback::command(
             &route(vec![(13, vec![])]),
             None,
-            8,
+            6,
+            table(),
         ));
         let mut world = World::new();
         tick_actor(&mut actor, RouteTarget::Hero, &mut world);
@@ -1116,11 +1128,12 @@ mod tests {
         assert_eq!(actor.draw_column(3, 8), 4, "diagonal block, stand pattern");
         assert_eq!(actor.draw_column(3, 4), 1, "no diagonal block on a 4-direction sheet");
 
-        let mut actor = ActorState::new(80.0, 80.0, 1, 8);
+        let mut actor = ActorState::new(80.0, 80.0, 1, 6);
         actor.route = Some(RoutePlayback::command(
             &route(vec![(6, vec![])]),
             None,
-            8,
+            6,
+            table(),
         ));
         for _ in 0..60 {
             tick_actor(&mut actor, RouteTarget::Hero, &mut world);
@@ -1147,11 +1160,12 @@ mod tests {
 
     #[test]
     fn approach_and_warp_steps_use_positions() {
-        let mut actor = ActorState::new(40.0, 40.0, 1, 8);
+        let mut actor = ActorState::new(40.0, 40.0, 1, 6);
         actor.route = Some(RoutePlayback::command(
             &route(vec![(54, vec![3, 1]), (60, vec![4, 4])]),
             None,
-            8,
+            6,
+            table(),
         ));
         let mut world = World::new();
         for _ in 0..40 {
@@ -1163,11 +1177,12 @@ mod tests {
 
     #[test]
     fn variable_operands_resolve_at_step_execution() {
-        let mut actor = ActorState::new(40.0, 40.0, 1, 4);
+        let mut actor = ActorState::new(40.0, 40.0, 1, 3);
         actor.route = Some(RoutePlayback::command(
             &route(vec![(45, vec![2_000_001])]),
             None,
-            4,
+            3,
+            table(),
         ));
         let mut world = World::new();
         world.variables = [(2_000_001, 77)].into_iter().collect();
@@ -1177,12 +1192,13 @@ mod tests {
 
     #[test]
     fn forward_backward_and_rotate_steps() {
-        let mut actor = ActorState::new(80.0, 80.0, 1, 8);
+        let mut actor = ActorState::new(80.0, 80.0, 1, 6);
         actor.facing = Direction::Right;
         actor.route = Some(RoutePlayback::command(
             &route(vec![(19, vec![]), (20, vec![]), (22, vec![]), (23, vec![])]),
             None,
-            8,
+            6,
+            table(),
         ));
         let mut world = World::new();
         for _ in 0..80 {
@@ -1197,11 +1213,12 @@ mod tests {
     fn square_hitbox_blocks_a_half_tile_step() {
         // Square occupant with feet at half (6, 7); the hero half-steps
         // right along half-row 6 and must stop before its column.
-        let mut actor = ActorState::new(40.0, 120.0, 1, 8);
+        let mut actor = ActorState::new(40.0, 120.0, 1, 6);
         actor.route = Some(RoutePlayback::command(
             &route(vec![(48, vec![]), (2, vec![]), (2, vec![]), (2, vec![])]),
             None,
-            8,
+            6,
+            table(),
         ));
         let mut world = World::new();
         world.square_feet = Some((6, 7));
@@ -1213,11 +1230,12 @@ mod tests {
 
     #[test]
     fn jump_arcs_instead_of_teleporting() {
-        let mut actor = ActorState::new(40.0, 40.0, 1, 4);
+        let mut actor = ActorState::new(40.0, 40.0, 1, 3);
         actor.route = Some(RoutePlayback::command(
             &route(vec![(21, vec![2, 0])]),
             None,
-            4,
+            3,
+            table(),
         ));
         let mut world = World::new();
         let mut peak = 0.0f32;
@@ -1237,11 +1255,12 @@ mod tests {
     fn blocked_diagonal_slides_along_the_wall() {
         // Down-right from (1,1) with (2,2) and (2,1) blocked: the
         // vertical component is open, so the actor slides down.
-        let mut actor = ActorState::new(40.0, 40.0, 1, 4);
+        let mut actor = ActorState::new(40.0, 40.0, 1, 3);
         actor.route = Some(RoutePlayback::command(
             &route(vec![(5, vec![])]),
             None,
-            4,
+            3,
+            table(),
         ));
         let mut world = World::new();
         world.blocked = Some((2, 1));
@@ -1253,5 +1272,24 @@ mod tests {
         }
         assert_eq!(actor.pixel_x, 40.0);
         assert!(actor.pixel_y > 40.0, "slid down to {}", actor.pixel_y);
+    }
+    #[test]
+    fn speed_step_selects_a_stage_from_the_route_table() {
+        let mut actor = ActorState::new(40.0, 40.0, 1, 3);
+        actor.route = Some(RoutePlayback::command(
+            &route(vec![(29, vec![1]), (2, vec![])]),
+            None,
+            3,
+            table(),
+        ));
+        let mut world = World::new();
+        tick_actor(&mut actor, RouteTarget::Hero, &mut world);
+        assert_eq!(actor.move_speed_setting, 1);
+        assert_eq!(actor.pixel_x, 42.0, "stage 1 moves 2 px in the first frame");
+        for _ in 0..19 {
+            tick_actor(&mut actor, RouteTarget::Hero, &mut world);
+        }
+        assert_eq!(actor.pixel_x, 80.0);
+        assert!(actor.route.is_none());
     }
 }

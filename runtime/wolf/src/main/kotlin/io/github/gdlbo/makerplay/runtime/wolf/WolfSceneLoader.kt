@@ -306,7 +306,9 @@ object WolfSceneLoader {
                 val canvas = Canvas(bitmap)
                 drawPictures(
                     canvas, bitmap, source, frozenBase.width, frozenBase.height,
-                    pictures.filter { it.slot >= 0 }, onPictureBounds,
+                    pictures.filter { it.slot >= 0 }
+                        .sortedWith(compareBy({ it.zOrder }, { it.slot })), onPictureBounds,
+                    WolfFonts.typefaces(source, project),
                 )
                 drawMessageOverlay(
                     canvas, frozenBase.width, frozenBase.height,
@@ -315,6 +317,7 @@ object WolfSceneLoader {
                     palette = textPalette(source),
                     revealCount = messageReveal,
                     showContinue = showContinue,
+                    typefaces = WolfFonts.typefaces(source, project),
                 )
                 val pixels = IntArray(frozenBase.width * frozenBase.height)
                 bitmap.getPixels(
@@ -415,7 +418,8 @@ object WolfSceneLoader {
         // and show through transparent tile pixels.
         drawPictures(
             canvas, bitmap, source, width, height,
-            pictures.filter { it.slot < 0 }.sortedBy { it.slot }, onPictureBounds,
+            pictures.filter { it.slot < 0 }
+                .sortedWith(compareBy({ it.zOrder }, { it.slot })), onPictureBounds,
         )
 
         // ----------------------------------------------------
@@ -798,7 +802,9 @@ object WolfSceneLoader {
 
         drawPictures(
             canvas, bitmap, source, width, height,
-            pictures.filter { it.slot >= 0 }.sortedBy { it.slot }, onPictureBounds,
+            pictures.filter { it.slot >= 0 }
+                .sortedWith(compareBy({ it.zOrder }, { it.slot })), onPictureBounds,
+            WolfFonts.typefaces(source, project),
         )
 
         drawMessageOverlay(
@@ -808,6 +814,7 @@ object WolfSceneLoader {
             palette = textPalette(source),
             revealCount = messageReveal,
             showContinue = showContinue,
+            typefaces = WolfFonts.typefaces(source, project),
         )
 
         val pixels = IntArray(width * height)
@@ -824,6 +831,7 @@ object WolfSceneLoader {
         height: Int,
         pictures: List<WolfPictureState.Picture>,
         onPictureBounds: ((Int, Int, Int, Int, Int) -> Unit)?,
+        typefaces: List<android.graphics.Typeface?> = emptyList(),
     ) {
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
         // ----------------------------------------------------
@@ -840,9 +848,11 @@ object WolfSceneLoader {
         }
         var picturesDrawn = 0
         var picturesSkipped = 0
-        for (picture in pictures.sortedBy { it.slot }) {
+        // Ascending (zOrder, slot) inside the band: type 28 reorders
+        // pictures without crossing the negative/nonnegative split.
+        for (picture in pictures.sortedWith(compareBy({ it.zOrder }, { it.slot }))) {
             if (picture.isText) {
-                drawTextPicture(canvas, source, picture, width, height, mapCapture)
+                drawTextPicture(canvas, source, picture, width, height, mapCapture, typefaces)
                 picturesDrawn++
                 continue
             }
@@ -880,7 +890,7 @@ object WolfSceneLoader {
             } else {
                 decoded.height
             }
-            // Conversion filters (290 types 21-24) apply to the cut
+            // Conversion filters (290 types 21-24 and 26) apply to the cut
             // sheet before cell division, as in the Rust compositor.
             val sheet = if (picture.filters.isEmpty()) {
                 decoded
@@ -1257,6 +1267,7 @@ object WolfSceneLoader {
         source: GameDataSource? = null,
         revealCount: Int? = null,
         showContinue: Boolean = false,
+        project: GameDat? = null,
     ) {
         if (messageText.isNullOrEmpty() && choiceOptions.isEmpty()) return
         val bitmap = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
@@ -1271,6 +1282,11 @@ object WolfSceneLoader {
                 source?.let { textPalette(it) } ?: emptyList(),
                 revealCount,
                 showContinue,
+                if (source != null && project != null) {
+                    WolfFonts.typefaces(source, project)
+                } else {
+                    emptyList()
+                },
             )
             val pixels = IntArray(frame.width * frame.height)
             bitmap.getPixels(pixels, 0, frame.width, 0, 0, frame.width, frame.height)
@@ -1280,13 +1296,23 @@ object WolfSceneLoader {
         }
     }
 
-    /** Glyph advances for rich layout, measured at each glyph's size. */
-    private fun richMeasure(paint: Paint): (Char, Float) -> Float {
+    /**
+     * Glyph advances for rich layout, measured at each glyph's size
+     * in its `\font[n]` slot face (slot 0, or a slot with no matching
+     * face, measures with the paint's own typeface).
+     */
+    private fun richMeasure(
+        paint: Paint,
+        typefaces: List<android.graphics.Typeface?> = emptyList(),
+    ): (Char, Float, Int) -> Float {
         val baseSize = paint.textSize
-        return { ch, size ->
+        val baseTypeface = paint.typeface
+        return { ch, size, slot ->
             paint.textSize = size
+            paint.typeface = typefaces.getOrNull(slot) ?: baseTypeface
             val advance = paint.measureText(ch.toString())
             paint.textSize = baseSize
+            paint.typeface = baseTypeface
             advance
         }
     }
@@ -1300,6 +1326,7 @@ object WolfSceneLoader {
         basePaint: Paint,
         palette: List<IntArray>,
         revealCount: Int? = null,
+        typefaces: List<android.graphics.Typeface?> = emptyList(),
     ) {
         val baseSize = basePaint.textSize
         val ascentRatio = -basePaint.fontMetrics.ascent / baseSize.coerceAtLeast(1f)
@@ -1308,6 +1335,7 @@ object WolfSceneLoader {
             if (revealCount != null && glyph.revealIndex >= revealCount) continue
             val ch = glyph.ch ?: continue
             paint.textSize = glyph.size
+            paint.typeface = typefaces.getOrNull(glyph.fontSlot) ?: basePaint.typeface
             val fallback = WolfRichText.colourArgb(
                 glyph.colourFallbackIndex, palette, basePaint.color,
             )
@@ -1362,6 +1390,7 @@ object WolfSceneLoader {
         palette: List<IntArray> = emptyList(),
         revealCount: Int? = null,
         showContinue: Boolean = false,
+        typefaces: List<android.graphics.Typeface?> = emptyList(),
     ) {
         // ----------------------------------------------------
         // Pass 5: In-Frame Dialogue & Choice Windows
@@ -1387,7 +1416,8 @@ object WolfSceneLoader {
             }
         }
         val lineH = textPaint.textSize * 1.2f
-        val measure = richMeasure(textPaint)
+        textPaint.typeface = typefaces.getOrNull(0) ?: textPaint.typeface
+        val measure = richMeasure(textPaint, typefaces)
         // The game's own message-window picture replaces the generic box.
         val native = pictures.lastOrNull {
             it.slot >= 10000 && it.opacity > 0 &&
@@ -1478,7 +1508,7 @@ object WolfSceneLoader {
         if (messageLayout != null) {
             drawRichGlyphs(
                 canvas, messageLayout, messageX, textY, textPaint, palette,
-                revealCount,
+                revealCount, typefaces,
             )
             textY += messageLayout.height
             // Continue indicator at the window's bottom-right once the
@@ -1587,6 +1617,7 @@ object WolfSceneLoader {
                 }
                 drawRichGlyphs(
                     canvas, choiceLayout, windowX + insetX, rowY, paint, palette,
+                    typefaces = typefaces,
                 )
                 rowY += rowH + rowGap
             }
@@ -1917,6 +1948,7 @@ object WolfSceneLoader {
         width: Int,
         height: Int,
         capture: Bitmap? = null,
+        typefaces: List<android.graphics.Typeface?> = emptyList(),
     ) {
         if (WolfPictureState.isScreenshot(picture.fileName)) {
             val bitmap = capture ?: return
@@ -1972,9 +2004,10 @@ object WolfSceneLoader {
             color = picture.fillColor ?: 0xFFFFFFFF.toInt()
             textSize = fontSize
             alpha = picture.opacity.coerceIn(0, 255)
+            typeface = typefaces.getOrNull(0) ?: typeface
         }
         val layout = WolfRichText.layout(
-            picture.fileName, fontSize, null, richMeasure(textPaint),
+            picture.fileName, fontSize, null, richMeasure(textPaint, typefaces),
         )
         if (layout.glyphs.isEmpty()) return
         val originX = when (picture.anchor) {
@@ -1996,6 +2029,7 @@ object WolfSceneLoader {
         }
         drawRichGlyphs(
             canvas, layout, originX, originY, textPaint, textPalette(source),
+            typefaces = typefaces,
         )
         canvas.restore()
     }

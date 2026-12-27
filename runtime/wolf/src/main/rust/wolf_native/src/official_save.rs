@@ -1,16 +1,20 @@
 //! Official WOLF `SaveDataNN.sav` reading, mirroring `WolfOfficialSave.kt`.
 //!
-//! The header stays clear and holds a game name plus a file version; the
-//! body is XOR-obfuscated by three MSVC `rand` passes seeded from header
-//! bytes. Sections are walked in file order and a section that fails keeps
-//! whatever it already collected: later sections cannot be located after a
-//! failure (the format has no section markers), so they stay empty and
-//! `errors` names where the walk stopped.
+//! The 20-byte header stays clear. Its flag and mode bytes select the body
+//! container: three MSVC `rand` passes, an MT19937 table over a plain or
+//! LZ4 payload, or the Pro ChaCha20 form over an LZ4 payload. Decryption
+//! returns the header followed by the payload, whose first byte is the
+//! record delimiter before the game name and file version. Sections are
+//! walked in file order and a section that fails keeps whatever it already
+//! collected: later sections cannot be located after a failure (the format
+//! has no section markers), so they stay empty and `errors` names where
+//! the walk stopped.
 
 use std::collections::HashMap;
 
 pub const START_OFFSET: usize = 0x14;
-pub const HIGHEST_SUPPORTED_VERSION: i32 = 0x8E;
+pub const HIGHEST_SUPPORTED_VERSION: i32 = 0xA0;
+pub const HIGHEST_KNOWN_VERSION: i32 = 0xC7;
 const NAME_OFFSET: usize = 0x15;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,11 +218,209 @@ pub fn decode_text(bytes: &[u8]) -> String {
 }
 
 pub fn decrypt(cipher: &[u8]) -> Vec<u8> {
+    if cipher.len() > START_OFFSET && cipher[6] == 0x55 && cipher[8] != 0 {
+        return decrypt_v3(cipher).unwrap_or_else(|_| cipher.to_vec());
+    }
     crypt(cipher, true)
 }
 
 pub fn encrypt(plain: &[u8]) -> Vec<u8> {
     crypt(plain, false)
+}
+
+fn decrypt_v3(cipher: &[u8]) -> Result<Vec<u8>, String> {
+    let mode = cipher[8];
+    let mut data = cipher.to_vec();
+    match mode {
+        1..=3 => {
+            if mode == 3 {
+                swap_v3_spans(&mut data);
+            }
+            xor_mt_table(&mut data, [cipher[0], cipher[1], cipher[5]]);
+        }
+        0xFF => xor_pro_chacha(&mut data),
+        _ => return Err(format!("official save mode is {mode}")),
+    }
+    let body = &data[START_OFFSET..];
+    let payload = if mode == 1 {
+        body.to_vec()
+    } else {
+        expand_lz4_envelope(body)?
+    };
+    if mode != 0xFF && !verify_v3_checksum(cipher, &payload) {
+        return Err("official save checksum does not match".into());
+    }
+    let mut out = Vec::with_capacity(START_OFFSET + payload.len());
+    out.extend_from_slice(&cipher[..START_OFFSET]);
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+fn expand_lz4_envelope(body: &[u8]) -> Result<Vec<u8>, String> {
+    if body.len() < 8 {
+        return Err("official save envelope is truncated".into());
+    }
+    let decompressed = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+    let compressed = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
+    if compressed != body.len() - 8 {
+        return Err("official save envelope sizes do not match".into());
+    }
+    if decompressed > compressed.saturating_mul(255) {
+        return Err("official save envelope expands too far".into());
+    }
+    crate::wolfformat::lz4::decompress(&body[8..], decompressed)
+        .map_err(|error| error.to_string())
+}
+
+fn verify_v3_checksum(header: &[u8], payload: &[u8]) -> bool {
+    let stored = (u16::from(header[4]) << 8) | u16::from(header[7]);
+    v3_checksum(header[9], payload) == stored
+}
+
+fn v3_checksum(salt: u8, payload: &[u8]) -> u16 {
+    let xor = payload.iter().fold(0u16, |acc, byte| acc ^ u16::from(*byte));
+    let salt = u16::from(salt);
+    match salt % 3 {
+        0 => 7u16.wrapping_mul(salt ^ xor).wrapping_add(0x11),
+        1 => (((salt >> 4) | (salt << 4)) ^ xor ^ 0x55).wrapping_add(salt),
+        _ => ((!salt ^ xor).wrapping_add(0x33).wrapping_mul(3)) ^ salt,
+    }
+}
+
+fn swap_v3_spans(data: &mut [u8]) {
+    if data.len() < START_OFFSET {
+        return;
+    }
+    let first = usize::from(data[11]) % 30 + START_OFFSET;
+    let second = usize::from(data[14]) % 40 + 80;
+    if second + 20 > data.len() {
+        return;
+    }
+    for index in 0..20 {
+        data.swap(first + index, second + index);
+    }
+}
+
+fn xor_mt_table(data: &mut [u8], keys: [u8; 3]) {
+    let table = mt_table(keys);
+    for (index, byte) in data.iter_mut().enumerate().skip(START_OFFSET) {
+        *byte ^= table[index % table.len()];
+    }
+}
+
+fn mt_table(keys: [u8; 3]) -> [u8; 128] {
+    let mut seed = (u32::from(keys[0]) << 16) | (u32::from(keys[1]) << 8) | u32::from(keys[2]);
+    seed ^= seed << 13;
+    seed ^= seed >> 17;
+    seed ^= seed << 5;
+    let mut state = [0u32; 624];
+    state[0] = seed;
+    for index in 1..state.len() {
+        state[index] = 1_812_433_253u32
+            .wrapping_mul(state[index - 1] ^ (state[index - 1] >> 30))
+            .wrapping_add(index as u32);
+    }
+    let mut table = [0u8; 128];
+    let mut index = state.len();
+    for slot in &mut table {
+        if index >= state.len() {
+            for i in 0..state.len() {
+                let y = (state[i] & 0x8000_0000) | (state[(i + 1) % state.len()] & 0x7FFF_FFFF);
+                let mut next = state[(i + 397) % state.len()] ^ (y >> 1);
+                if y & 1 != 0 {
+                    next ^= 0x9908_B0DF;
+                }
+                state[i] = next;
+            }
+            index = 0;
+        }
+        let mut y = state[index];
+        index += 1;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9D2C_5680;
+        y ^= (y << 15) & 0xEFC6_0000;
+        y ^= y >> 18;
+        *slot = y as u8;
+    }
+    table
+}
+
+fn pro_material(first: u8, second: u8) -> [u8; 64] {
+    let mut material = [0u8; 64];
+    for (index, slot) in material.iter_mut().enumerate() {
+        let index = index as u8;
+        let mut value = index.wrapping_add(second).wrapping_mul(first ^ 0xAA);
+        value ^= (first | 1).wrapping_mul(index).wrapping_add(second);
+        value = value.wrapping_add(second & first);
+        value = value.rotate_left(u32::from(index % 5));
+        value ^= !index.wrapping_mul(second).wrapping_add(first);
+        *slot = !value;
+    }
+    material
+}
+
+fn xor_pro_chacha(data: &mut [u8]) {
+    let material = pro_material(data[0], data[5]);
+    let key: [u8; 32] = material[..32].try_into().unwrap();
+    let nonce: [u8; 12] = material[42..54].try_into().unwrap();
+    // The stream starts at the body offset, inside the counter-6 block.
+    chacha20_xor(&key, &nonce, 6, START_OFFSET, &mut data[START_OFFSET..]);
+}
+
+fn chacha20_xor(key: &[u8; 32], nonce: &[u8; 12], counter: u32, skip: usize, data: &mut [u8]) {
+    fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        state[a] = state[a].wrapping_add(state[b]);
+        state[d] = (state[d] ^ state[a]).rotate_left(16);
+        state[c] = state[c].wrapping_add(state[d]);
+        state[b] = (state[b] ^ state[c]).rotate_left(12);
+        state[a] = state[a].wrapping_add(state[b]);
+        state[d] = (state[d] ^ state[a]).rotate_left(8);
+        state[c] = state[c].wrapping_add(state[d]);
+        state[b] = (state[b] ^ state[c]).rotate_left(7);
+    }
+
+    let mut counter = counter.wrapping_add((skip / 64) as u32);
+    let mut offset = skip % 64;
+    let mut done = 0usize;
+    while done < data.len() {
+        let mut initial = [0u32; 16];
+        initial[0] = 0x6170_7865;
+        initial[1] = 0x3320_646E;
+        initial[2] = 0x7962_2D32;
+        initial[3] = 0x6B20_6574;
+        for index in 0..8 {
+            initial[4 + index] =
+                u32::from_le_bytes(key[index * 4..index * 4 + 4].try_into().unwrap());
+        }
+        initial[12] = counter;
+        for index in 0..3 {
+            initial[13 + index] =
+                u32::from_le_bytes(nonce[index * 4..index * 4 + 4].try_into().unwrap());
+        }
+        let mut state = initial;
+        for _ in 0..10 {
+            quarter_round(&mut state, 0, 4, 8, 12);
+            quarter_round(&mut state, 1, 5, 9, 13);
+            quarter_round(&mut state, 2, 6, 10, 14);
+            quarter_round(&mut state, 3, 7, 11, 15);
+            quarter_round(&mut state, 0, 5, 10, 15);
+            quarter_round(&mut state, 1, 6, 11, 12);
+            quarter_round(&mut state, 2, 7, 8, 13);
+            quarter_round(&mut state, 3, 4, 9, 14);
+        }
+        let mut stream = [0u8; 64];
+        for index in 0..16 {
+            let word = state[index].wrapping_add(initial[index]);
+            stream[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let take = (64 - offset).min(data.len() - done);
+        for index in 0..take {
+            data[done + index] ^= stream[offset + index];
+        }
+        done += take;
+        counter = counter.wrapping_add(1);
+        offset = 0;
+    }
 }
 
 fn crypt(input: &[u8], decrypt: bool) -> Vec<u8> {
@@ -284,7 +486,7 @@ fn is_name_field(plain: &[u8], offset: usize) -> bool {
         return false;
     }
     let version = u16_at(plain, offset + 2 + length as usize);
-    (1..=HIGHEST_SUPPORTED_VERSION).contains(&version)
+    (1..=HIGHEST_KNOWN_VERSION).contains(&version)
 }
 
 fn find_name_offset(plain: &[u8]) -> Result<usize, String> {
@@ -321,7 +523,7 @@ pub fn parse_partial(plain: &[u8]) -> Result<PartialSave, String> {
     }
     parsed.scene_strings = cursor.all_strings[scene_start..].to_vec();
     if complete {
-        complete = section(&mut parsed, "part3", |c| c.part3(), &mut cursor);
+        complete = section(&mut parsed, "part3", |c| c.part3(version), &mut cursor);
     }
     if complete {
         complete = section(&mut parsed, "part4", |c| c.part4(version), &mut cursor);
@@ -508,6 +710,33 @@ impl<'a> Cursor<'a> {
         Ok(text)
     }
 
+    fn skip_bytes(&mut self, count: usize) -> Result<(), String> {
+        if self.offset + count > self.plain.len() {
+            return Err(format!("official save ended at {}", self.offset));
+        }
+        self.offset += count;
+        Ok(())
+    }
+
+    fn counted_texts(&mut self) -> Result<(), String> {
+        let count = self.u32()?;
+        if count > 100_000 {
+            return Err(format!("official save texts are {count}"));
+        }
+        for _ in 0..count {
+            self.mem(4)?;
+        }
+        Ok(())
+    }
+
+    fn counted_words(&mut self) -> Result<(), String> {
+        let count = self.u32()?;
+        if count > 1_000_000 {
+            return Err(format!("official save words are {count}"));
+        }
+        self.skip_words(count as usize)
+    }
+
     fn skip_words(&mut self, count: usize) -> Result<(), String> {
         for _ in 0..count {
             self.u32()?;
@@ -515,17 +744,43 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
 
+    fn header_maps(&mut self) -> Result<(), String> {
+        for named in [false, true] {
+            let entries = self.u32()?;
+            if entries > 100_000 {
+                return Err(format!("official save header map is {entries}"));
+            }
+            for _ in 0..entries {
+                if named {
+                    self.mem(4)?;
+                } else {
+                    self.u32()?;
+                }
+                let groups = self.u16()?;
+                for _ in 0..groups {
+                    let inner = self.u16()?;
+                    self.skip_words(inner as usize)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn walk_part1(&mut self, version: i32) -> Result<(), String> {
+        if version >= 0x93 {
+            self.header_maps()?;
+        }
         self.map_id = Some(self.s32()?);
         self.u32()?;
         self.u32()?;
         if version >= 0x69 {
             let columns = self.u32()?;
             let rows = self.u32()?;
+            let layers = if version >= 0x93 { self.u32()? } else { 3 };
             let marker = self.u32()?;
             if marker != 0xFFFF_FFFF {
                 self.offset -= 4;
-                let cells = 3u64 * u64::from(columns) * u64::from(rows);
+                let cells = u64::from(layers) * u64::from(columns) * u64::from(rows);
                 if cells > 5_000_000 {
                     return Err(format!("official save grid is {cells}"));
                 }
@@ -563,6 +818,9 @@ impl<'a> Cursor<'a> {
         for _ in 0..records {
             let record = self.part1_record(version)?;
             self.characters.push(record);
+            if version >= 0x9C && self.u8()? != 0 {
+                self.mem(2)?;
+            }
         }
         if version >= 0x72 {
             self.skip_words(11)?;
@@ -605,6 +863,9 @@ impl<'a> Cursor<'a> {
         let raw_y = self.s32()?;
         self.u32()?;
         let erased = self.u8()? != 0;
+        if version >= 0x9E {
+            self.skip_words(2)?;
+        }
         self.u32()?;
         let graphic = self.mem(2)?;
         let opacity = self.s16_at(self.offset).clamp(0, 255);
@@ -651,6 +912,9 @@ impl<'a> Cursor<'a> {
                 return Err(format!("official save text list is {text_count}"));
             }
             for _ in 0..text_count {
+                if version >= 0x93 {
+                    self.u32()?;
+                }
                 texts.push(self.mem(2)?);
             }
             self.u32()?;
@@ -663,6 +927,30 @@ impl<'a> Cursor<'a> {
         }
         if version >= 0x8C {
             self.u32()?;
+        }
+        if version >= 0x93 {
+            if self.s32()? != 4 {
+                return Err("official save character maps are malformed".into());
+            }
+            for _ in 0..4 {
+                let entries = self.u32()?;
+                if entries > 100_000 {
+                    return Err(format!("official save character map is {entries}"));
+                }
+                self.skip_words(entries as usize * 2)?;
+            }
+        }
+        if version >= 0x94 {
+            self.u32()?;
+        }
+        if version >= 0x96 && self.s32()? == 1 {
+            self.skip_words(6)?;
+        }
+        if version >= 0x98 {
+            self.u32()?;
+        }
+        if version >= 0x9D && self.u8()? != 0 {
+            self.skip_words(8)?;
         }
         Ok(CharacterRecord {
             id,
@@ -721,8 +1009,78 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    fn part2_newer(&mut self, version: i32) -> Result<(), String> {
+        self.skip_bytes(2)?;
+        self.skip_words(3)?;
+        let bgs = self.u32()?;
+        if bgs > 100_000 {
+            return Err(format!("official save bgs table is {bgs}"));
+        }
+        self.skip_bytes(bgs as usize * 8)?;
+        self.skip_bytes(44 + 32 + 36 + 34 + 19)?;
+        self.counted_texts()?;
+        self.counted_words()?;
+        self.skip_bytes(44 + 2)?;
+        self.mem(2)?;
+        self.mem(2)?;
+        self.u32()?;
+        for number in 100..=102 {
+            let value = self.s32()?;
+            self.system_variables.insert(number, value);
+        }
+        self.mem(2)?;
+        self.skip_words(4)?;
+        let sounds = self.u32()?;
+        if sounds > 100_000 {
+            return Err(format!("official save bgs sounds are {sounds}"));
+        }
+        for _ in 0..sounds {
+            self.u32()?;
+            self.mem(2)?;
+            self.skip_words(4)?;
+        }
+        self.mem(2)?;
+        self.mem(2)?;
+        self.skip_bytes(2)?;
+        self.mem(2)?;
+        self.mem(2)?;
+        self.mem(2)?;
+        self.skip_bytes(52 + 2 + 128)?;
+        self.mem(4)?;
+        self.counted_texts()?;
+        self.skip_bytes(14 + 256 + 6)?;
+        if version >= 0x92 {
+            let sets = self.u32()?;
+            if sets > 100_000 {
+                return Err(format!("official save string sets are {sets}"));
+            }
+            for _ in 0..sets {
+                self.counted_texts()?;
+            }
+        }
+        if version >= 0x93 {
+            let pairs = self.u32()?;
+            if pairs > 100_000 {
+                return Err(format!("official save string pairs are {pairs}"));
+            }
+            for _ in 0..pairs {
+                self.mem(4)?;
+                self.mem(4)?;
+            }
+            self.skip_bytes(12)?;
+            if version >= 0x9F {
+                self.u32()?;
+            }
+            self.counted_words()?;
+        }
+        Ok(())
+    }
+
     fn part2(&mut self, version: i32) -> Result<(), String> {
         self.capture_system_block(version);
+        if version >= 0x93 {
+            return self.part2_newer(version);
+        }
         self.u8()?;
         self.u8()?;
         self.skip_words(19)?;
@@ -848,7 +1206,7 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
 
-    fn part3(&mut self) -> Result<(), String> {
+    fn part3(&mut self, version: i32) -> Result<(), String> {
         self.random_state = Some(self.s32()?);
         let groups = self.s32()?;
         if groups < 0 {
@@ -926,6 +1284,16 @@ impl<'a> Cursor<'a> {
             }
             self.common_self_strings.push(texts);
         }
+        if version >= 0x95 {
+            let keyed = self.u32()?;
+            if keyed > 1_000_000 {
+                return Err(format!("official save keyed table is {keyed}"));
+            }
+            for _ in 0..keyed {
+                self.u32()?;
+                self.u8()?;
+            }
+        }
         Ok(())
     }
 
@@ -977,6 +1345,16 @@ impl<'a> Cursor<'a> {
         for _ in 0..count {
             self.part5_record(version)?;
         }
+        if version >= 0x93 {
+            let records = self.u32()?;
+            if records > 100_000 {
+                return Err(format!("official save mask records are {records}"));
+            }
+            for _ in 0..records {
+                self.mem(4)?;
+                self.skip_words(3)?;
+            }
+        }
         Ok(())
     }
 
@@ -987,13 +1365,19 @@ impl<'a> Cursor<'a> {
         let anchor = self.u16()?;
         let is_text = self.u8()? != 0;
         self.u8()?;
-        let picture = self.mem(2)?;
+        let picture = self.mem(if version >= 0xA0 { 4 } else { 2 })?;
         let x = self.s32()?;
         let y = self.s32()?;
+        if version >= 0x9A {
+            self.skip_words(2)?;
+        }
         let division_width = self.s32()?;
         let division_height = self.s32()?;
         let pattern = self.s32()?;
         let opacity = self.s32()?;
+        if version >= 0x9B {
+            self.u32()?;
+        }
         let mut extra = Vec::new();
         let mut words = |cursor: &mut Self, count: usize| -> Result<(), String> {
             for _ in 0..count {
@@ -1001,7 +1385,15 @@ impl<'a> Cursor<'a> {
             }
             Ok(())
         };
-        words(self, 12)?;
+        words(self, 5)?;
+        if version >= 0x9B {
+            self.skip_words(2)?;
+        }
+        words(self, 1)?;
+        if version >= 0x9B {
+            self.u32()?;
+        }
+        words(self, 6)?;
         if version >= 0x69 {
             words(self, 18)?;
         }
@@ -1012,6 +1404,9 @@ impl<'a> Cursor<'a> {
             self.u8()?;
             self.u8()?;
             words(self, 8)?;
+            if version >= 0x9A {
+                self.skip_words(8)?;
+            }
         }
         if version >= 0x73 {
             words(self, 4)?;
@@ -1045,6 +1440,15 @@ impl<'a> Cursor<'a> {
                 }
                 words(self, 7)?;
             }
+        }
+        if version >= 0x8F {
+            self.u32()?;
+        }
+        if version >= 0x91 {
+            self.u32()?;
+        }
+        if version >= 0x9D && self.u8()? != 0 {
+            self.skip_words(13)?;
         }
         // Erased records stay in the file for delayed commands; a load
         // does not bring them back.
@@ -1547,4 +1951,88 @@ mod tests {
         assert_ne!(cipher, plain);
         assert_eq!(decrypt(&cipher), plain);
     }
+
+    fn container_payload() -> Vec<u8> {
+        let mut payload = vec![0x19, 7, 0];
+        payload.extend_from_slice(b"Sample\0");
+        payload.extend_from_slice(&0xA0u16.to_le_bytes());
+        payload.extend((0..200).map(|index| ((index * 37) % 251) as u8));
+        payload
+    }
+
+    fn literal_lz4(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        if payload.len() < 15 {
+            out.push((payload.len() as u8) << 4);
+        } else {
+            out.push(0xF0);
+            let mut remaining = payload.len() - 15;
+            while remaining >= 255 {
+                out.push(255);
+                remaining -= 255;
+            }
+            out.push(remaining as u8);
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn lz4_envelope(payload: &[u8]) -> Vec<u8> {
+        let block = literal_lz4(payload);
+        let mut out = Vec::new();
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        out.extend_from_slice(&block);
+        out
+    }
+
+    #[test]
+    fn decrypts_v3_and_pro_containers() {
+        let payload = container_payload();
+        for mode in [1u8, 2, 3] {
+            let mut header = [0u8; START_OFFSET];
+            header[0] = 0x21;
+            header[1] = 0x5C;
+            header[5] = 0x8E;
+            header[6] = 0x55;
+            header[8] = mode;
+            header[9] = 4;
+            header[11] = 7;
+            header[14] = 13;
+            let checksum = v3_checksum(4, &payload);
+            header[4] = (checksum >> 8) as u8;
+            header[7] = checksum as u8;
+            let envelope = if mode == 1 {
+                payload.clone()
+            } else {
+                lz4_envelope(&payload)
+            };
+            header[3] = envelope.iter().fold(0u8, |acc, byte| acc.wrapping_add(*byte));
+            let mut cipher = header.to_vec();
+            cipher.extend_from_slice(&envelope);
+            xor_mt_table(&mut cipher, [0x21, 0x5C, 0x8E]);
+            if mode == 3 {
+                swap_v3_spans(&mut cipher);
+            }
+            let plain = decrypt(&cipher);
+            assert_eq!(&plain[START_OFFSET..], payload.as_slice(), "mode {mode}");
+            let parsed_header = super::header(&plain).unwrap();
+            assert_eq!(parsed_header.game_name, "Sample");
+            assert_eq!(parsed_header.version, 0xA0);
+        }
+
+        let mut pro_header = [0u8; START_OFFSET];
+        pro_header[0] = 0x12;
+        pro_header[5] = 0x34;
+        pro_header[6] = 0x55;
+        pro_header[7] = 0xFF;
+        pro_header[8] = 0xFF;
+        let mut cipher = pro_header.to_vec();
+        cipher.extend_from_slice(&lz4_envelope(&payload));
+        xor_pro_chacha(&mut cipher);
+        let plain = decrypt(&cipher);
+        assert_eq!(&plain[START_OFFSET..], payload.as_slice());
+        assert_eq!(super::header(&plain).unwrap().version, 0xA0);
+    }
+
 }

@@ -18,7 +18,8 @@ import kotlin.random.Random
  * move routes and map transfers. Presentation is driven separately.
  *
  * Time base: one tick = one logical frame at [GameDat.fps]. Move speed
- * setting N maps to N * 0.25 px/frame (editor speed table).
+ * settings are stage indices (0..6, 3 standard) resolved through the
+ * project's hero/event speed tables ([GameDat.heroStagePx]).
  */
 class WolfGameEngine(
     private val project: GameDat,
@@ -36,7 +37,6 @@ class WolfGameEngine(
      */
     var eventSelfReader: ((Int, Int) -> Int?)? = null
     companion object {
-        const val PIXELS_PER_FRAME_PER_SPEED_UNIT = 0.25
 
         /** Page behavior option bits (wolfrpg-map-parser page options). */
         const val BEHAVIOR_IDLE_ANIMATION = 1 shl 0
@@ -233,7 +233,7 @@ class WolfGameEngine(
         var graphicFile: String? = null
         var patternColumn: Int? = null
         var basePatternColumn = 1
-        var moveSpeedSetting = 4
+        var moveSpeedSetting = 3
         var moveFrequency = 0
         var animationFrequency = 3
         var opacity = 255
@@ -274,6 +274,8 @@ class WolfGameEngine(
         val waitUntilDone: Boolean = false,
         var pauseAfterStepFrames: Int,
         var moveSpeed: Double,
+        /** Speed steps resolve through the hero table, not the event one. */
+        val heroSpeedTable: Boolean = false,
         var halfTileMovement: Boolean = false,
     ) {
         var index: Int = 0
@@ -319,7 +321,7 @@ class WolfGameEngine(
     private val followerActors = Array(MAX_FOLLOWERS) {
         Actor(hero.pixelX, hero.pixelY).apply {
             basePatternColumn = project.charaPatterns.coerceIn(3, 5) / 2
-            moveSpeedSetting = project.heroMoveSpeed
+            moveSpeedSetting = 3
         }
     }
     private val followerDetached = BooleanArray(MAX_FOLLOWERS)
@@ -508,7 +510,7 @@ class WolfGameEngine(
 
     init {
         hero.basePatternColumn = project.charaPatterns.coerceIn(3, 5) / 2
-        hero.moveSpeedSetting = project.heroMoveSpeed
+        hero.moveSpeedSetting = 3
         refreshTilesetState()
         resetEventActors()
         resetFollowerTrail()
@@ -588,7 +590,7 @@ class WolfGameEngine(
             actor.graphicEntry = saved.graphicEntry
             actor.graphicFile = saved.graphicFile
             actor.patternColumn = saved.patternColumn
-            actor.moveSpeedSetting = saved.moveSpeedSetting
+            actor.moveSpeedSetting = saved.moveSpeedSetting.coerceIn(0, 6)
             actor.moveFrequency = saved.moveFrequency
             actor.animationFrequency = saved.animationFrequency
             actor.route = null
@@ -774,7 +776,7 @@ class WolfGameEngine(
                     val dx = pixelX - actor.pixelX
                     val dy = pixelY - actor.pixelY
                     val distance = kotlin.math.hypot(dx, dy)
-                    val speed = maxOf(heroSpeed(), routeSpeed(actor.moveSpeedSetting))
+                    val speed = maxOf(heroSpeed(), routeSpeed(actor.moveSpeedSetting, heroTable = true))
                     if (distance <= speed) {
                         actor.pixelX = pixelX
                         actor.pixelY = pixelY
@@ -907,7 +909,18 @@ class WolfGameEngine(
                     }
                 }
             } else if (moveDuringEvent) {
+                // A route that starts this frame also moves this frame.
                 tickAutonomous(ea)
+                val started = ea.actor.route
+                if (started != null) {
+                    tickActorRoute(ea.actor, isHero = false)
+                    if (ea.actor.route == null && !started.commandRoute) {
+                        ea.cooldown = pauseFrames(ea.page!!.route.moveFrequency)
+                        if (!started.repeat && ea.page!!.route.moveRouteMode == 1) {
+                            ea.customRouteDone = true
+                        }
+                    }
+                }
             }
         }
         if (shakeRemaining > 0) shakeRemaining--
@@ -922,11 +935,10 @@ class WolfGameEngine(
         tickCount++
     }
 
-    private fun heroSpeed(): Double =
-        (hero.moveSpeedSetting * PIXELS_PER_FRAME_PER_SPEED_UNIT).coerceAtLeast(0.25)
+    private fun heroSpeed(): Double = project.heroStagePx(hero.moveSpeedSetting)
 
-    private fun routeSpeed(setting: Int): Double =
-        (setting.coerceAtLeast(1) * PIXELS_PER_FRAME_PER_SPEED_UNIT).coerceAtLeast(0.25)
+    private fun routeSpeed(setting: Int, heroTable: Boolean = false): Double =
+        if (heroTable) project.heroStagePx(setting) else project.eventStagePx(setting)
 
     /**
      * Pause between autonomous steps, by move-frequency setting
@@ -945,9 +957,9 @@ class WolfGameEngine(
         waitUntilDone: Boolean,
         skipImpossible: Boolean,
         repeat: Boolean = false,
-        moveSpeedSetting: Int = 0,
+        moveSpeedSetting: Int = -1,
     ) {
-        if (moveSpeedSetting > 0) hero.moveSpeedSetting = moveSpeedSetting
+        if (moveSpeedSetting >= 0) hero.moveSpeedSetting = moveSpeedSetting.coerceIn(0, 6)
         hero.route = RoutePlayback(
             steps = steps,
             skipImpossible = skipImpossible,
@@ -955,7 +967,8 @@ class WolfGameEngine(
             commandRoute = true,
             waitUntilDone = waitUntilDone,
             pauseAfterStepFrames = 0,
-            moveSpeed = routeSpeed(hero.moveSpeedSetting),
+            moveSpeed = routeSpeed(hero.moveSpeedSetting, heroTable = true),
+            heroSpeedTable = true,
             halfTileMovement = hero.halfTileMovement,
         )
     }
@@ -966,10 +979,10 @@ class WolfGameEngine(
         steps: List<MoveRoute.Step>,
         skipImpossible: Boolean,
         repeat: Boolean = false,
-        moveSpeedSetting: Int = 0,
+        moveSpeedSetting: Int = -1,
     ): Boolean {
         val actor = followerActors.getOrNull(index) ?: return false
-        if (moveSpeedSetting > 0) actor.moveSpeedSetting = moveSpeedSetting
+        if (moveSpeedSetting >= 0) actor.moveSpeedSetting = moveSpeedSetting.coerceIn(0, 6)
         followerDetached[index] = true
         actor.route = RoutePlayback(
             steps = steps,
@@ -977,7 +990,8 @@ class WolfGameEngine(
             repeat = repeat,
             commandRoute = true,
             pauseAfterStepFrames = 0,
-            moveSpeed = routeSpeed(actor.moveSpeedSetting),
+            moveSpeed = routeSpeed(actor.moveSpeedSetting, heroTable = true),
+            heroSpeedTable = true,
             halfTileMovement = actor.halfTileMovement,
         )
         followerSlots[index] = followerStateOf(index)
@@ -990,11 +1004,11 @@ class WolfGameEngine(
         steps: List<MoveRoute.Step>,
         skipImpossible: Boolean,
         repeat: Boolean = false,
-        moveSpeedSetting: Int = 0,
+        moveSpeedSetting: Int = -1,
     ): Boolean {
         val ea = eventActors.firstOrNull { it.event.eventId == eventId } ?: return false
         if (ea.departed) return false
-        if (moveSpeedSetting > 0) ea.actor.moveSpeedSetting = moveSpeedSetting
+        if (moveSpeedSetting >= 0) ea.actor.moveSpeedSetting = moveSpeedSetting.coerceIn(0, 6)
         ea.actor.route = RoutePlayback(
             steps = steps,
             skipImpossible = skipImpossible,
@@ -1056,7 +1070,7 @@ class WolfGameEngine(
                 slipThrough = false, aboveHero = false, fixedDirection = false,
                 idleAnimation = false, moveAnimation = true, squareHitbox = false,
                 halfTileMovement = false, graphicEntry = null, graphicFile = null,
-                patternColumn = null, moveSpeedSetting = project.heroMoveSpeed,
+                patternColumn = null, moveSpeedSetting = 3,
                 moveFrequency = 0, animationFrequency = 3,
             )
         }
@@ -1433,9 +1447,7 @@ class WolfGameEngine(
                 ea.actor.graphicFile = null
                 ea.actor.patternColumn = null
                 ea.actor.basePatternColumn = page.graphicCol
-                if (page.route.moveSpeed > 0) {
-                    ea.actor.moveSpeedSetting = page.route.moveSpeed
-                }
+                ea.actor.moveSpeedSetting = page.route.moveSpeed.coerceIn(0, 6)
                 ea.actor.moveFrequency = page.route.moveFrequency
                 ea.actor.animationFrequency = page.route.animationFrequency
                 ea.actor.opacity = page.graphicOpacity.coerceIn(0, 255)
@@ -1708,8 +1720,8 @@ class WolfGameEngine(
                     route.index++
                 }
                 29 -> {
-                    actor.moveSpeedSetting = arg().coerceIn(0, 32)
-                    route.moveSpeed = routeSpeed(actor.moveSpeedSetting)
+                    actor.moveSpeedSetting = arg().coerceIn(0, 6)
+                    route.moveSpeed = routeSpeed(actor.moveSpeedSetting, route.heroSpeedTable)
                     route.index++
                 }
                 30 -> {

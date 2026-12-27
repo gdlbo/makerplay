@@ -27,6 +27,9 @@ import java.io.ByteArrayOutputStream
  *           trailing sections, so the version stays 1.
  * - selves: optional section after extra (common-event and map-event
  *           self-variable banks).
+ * - picfx:  optional section after selves (per-slot conversion filter
+ *           stacks and z-orders; the official save format carries no
+ *           filters, so they live only here).
  */
 object WolfSaveFormat {
 
@@ -59,7 +62,7 @@ object WolfSaveFormat {
         val bannedInputs: List<Int> = emptyList(),
         /** Interpreter random LCG state; 0 = reseed. */
         val randomState: Int = 0,
-        /** Shown pictures, ascending slot. */
+        /** Shown pictures in draw order (band, then z-order, then slot). */
         val pictures: List<WolfPictureState.Picture> = emptyList(),
         /** Screen tone channels (100 = neutral). */
         val toneRed: Int = 100,
@@ -205,6 +208,21 @@ object WolfSaveFormat {
                 writeBank(bank.first, bank.second)
             }
         writeSection(out, selves.toByteArray())
+
+        // Picture filter stacks and z-orders by slot; only pictures
+        // carrying either are listed. Older readers ignore the section
+        // and older saves decode unfiltered at z-order 0.
+        val picfx = ByteArrayOutputStream()
+        val styled = state.pictures
+            .filter { it.filters.isNotEmpty() || it.zOrder != 0 }
+            .sortedBy { it.slot }
+        writeU32(picfx, styled.size.toLong())
+        for (picture in styled) {
+            writeS32(picfx, picture.slot)
+            writeString(picfx, PictureFilter.encodeAll(picture.filters))
+            writeS32(picfx, picture.zOrder)
+        }
+        writeSection(out, picfx.toByteArray())
         return out.toByteArray()
     }
 
@@ -215,7 +233,7 @@ object WolfSaveFormat {
             val official = plain?.let { runCatching { WolfOfficialSave.header(it) }.getOrNull() }
             if (plain != null && official != null &&
                 official.gameName.isNotBlank() &&
-                official.version in 1..WolfOfficialSave.HIGHEST_SUPPORTED_VERSION
+                official.version in 1..WolfOfficialSave.HIGHEST_KNOWN_VERSION
             ) {
                 val point = runCatching { WolfOfficialSave.resumePoint(plain, official) }.getOrNull()
                 val where = if (point == null) "" else " at tile ${point.tileX},${point.tileY}"
@@ -352,6 +370,23 @@ object WolfSaveFormat {
                 mapEvents[path to eventId] = readBank()
             }
             mapEventSelves = mapEvents
+        }
+
+        if (reader.remaining > 0) {
+            val picfx = section(reader)
+            val styled = HashMap<Int, Pair<List<PictureFilter>, Int>>()
+            repeat(picfx.readCount("save picture filter").coerceAtMost(4096)) {
+                val slot = picfx.readS4()
+                val filters = PictureFilter.decodeAll(picfx.readString(true))
+                styled[slot] = filters to picfx.readS4()
+            }
+            if (styled.isNotEmpty()) {
+                pictures = pictures.map { picture ->
+                    styled[picture.slot]?.let { (filters, zOrder) ->
+                        picture.copy(filters = filters, zOrder = zOrder)
+                    } ?: picture
+                }
+            }
         }
 
         return GameState(

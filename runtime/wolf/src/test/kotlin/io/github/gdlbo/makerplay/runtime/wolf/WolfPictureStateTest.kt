@@ -216,23 +216,32 @@ class WolfPictureStateTest {
     fun conversionFiltersStackAndReset() {
         val state = WolfPictureState()
         assertTrue(state.apply(cmd(0x0F, 3, "window.png")))
-        fun effect(type: Int, a: Int, b: Int = 0, c: Int = 0) = EventCommand(
+        fun effect(
+            type: Int, a: Int, b: Int = 0, c: Int = 0, duration: Int = 0,
+        ) = EventCommand(
             paramCount = 8,
             commandType = 290,
-            params = intArrayOf(type shl 4, 0, 3, 3, a, b, c),
+            params = intArrayOf(type shl 4, duration, 3, 3, a, b, c),
             branchDepth = 0,
             strings = emptyList(),
             route = null,
         )
         assertTrue(state.applyEffect(effect(21, 120, 0, 0)))
         assertTrue(state.applyEffect(effect(24, 0)))
+        // Level correction (26) carries its fourth value, afterMax,
+        // in the duration slot.
+        assertTrue(state.applyEffect(effect(26, 100, 155, 0, duration = 255)))
         assertEquals(
-            listOf(PictureFilter.Hsv(120, 0, 0), PictureFilter.Invert),
+            listOf(
+                PictureFilter.Hsv(120, 0, 0),
+                PictureFilter.Invert,
+                PictureFilter.Level(100, 155, 0, 255),
+            ),
             state.all().single().filters,
         )
         // Resetting effects (25) does not clear conversion filters.
         state.applyEffect(effect(25, 0))
-        assertEquals(2, state.all().single().filters.size)
+        assertEquals(3, state.all().single().filters.size)
         // The conversion reset (27) does.
         assertTrue(state.applyEffect(effect(27, 0)))
         assertTrue(state.all().single().filters.isEmpty())
@@ -240,6 +249,61 @@ class WolfPictureStateTest {
         assertTrue(state.applyEffect(effect(22, 65)))
         assertTrue(state.apply(cmd(0x0F, 3, "other.png")))
         assertTrue(state.all().single().filters.isEmpty())
+    }
+
+    @Test
+    fun zOrderReordersWithinTheSlotBandOnly() {
+        val state = WolfPictureState()
+        state.apply(cmd(0x0F, -5, "back.png"))
+        state.apply(cmd(0x0F, 10, "a.png"))
+        state.apply(cmd(0x0F, 21, "b.png"))
+        fun effect(type: Int, slot: Int, a: Int) = EventCommand(
+            paramCount = 8,
+            commandType = 290,
+            params = intArrayOf(type shl 4, 0, slot, slot, a, 0, 0),
+            branchDepth = 0,
+            strings = emptyList(),
+            route = null,
+        )
+        assertEquals(listOf(-5, 10, 21), state.all().map { it.slot })
+        // Raising slot 10 above slot 21 flips their draw order; the
+        // negative band stays under the map whatever its z-order.
+        assertTrue(state.applyEffect(effect(28, 10, 1)))
+        assertTrue(state.applyEffect(effect(28, -5, 99)))
+        assertEquals(listOf(-5, 21, 10), state.all().map { it.slot })
+        assertEquals(1, state.all().last().zOrder)
+        // Resetting effects (25) keeps the z-order; re-showing resets it.
+        state.applyEffect(effect(25, 10, 0))
+        assertEquals(listOf(-5, 21, 10), state.all().map { it.slot })
+        state.apply(cmd(0x0F, 10, "a.png"))
+        assertEquals(listOf(-5, 10, 21), state.all().map { it.slot })
+    }
+
+    @Test
+    fun conversionFiltersSkipTextWindowAndVideoPictures() {
+        val state = WolfPictureState()
+        state.restoreAll(
+            listOf(
+                WolfPictureState.Picture(1, "sample.png", 0, 0),
+                WolfPictureState.Picture(2, "words", 0, 0, isText = true),
+                WolfPictureState.Picture(3, "frame.png", 0, 0, displayType = 4),
+                WolfPictureState.Picture(4, "clip.mp4", 0, 0),
+            ),
+        )
+        val invert = EventCommand(
+            paramCount = 8,
+            commandType = 290,
+            params = intArrayOf(24 shl 4, 0, 1, 4, 0, 0, 0),
+            branchDepth = 0,
+            strings = emptyList(),
+            route = null,
+        )
+        assertTrue(state.applyEffect(invert))
+        val bySlot = state.all().associateBy { it.slot }
+        assertEquals(listOf(PictureFilter.Invert), bySlot.getValue(1).filters)
+        assertTrue(bySlot.getValue(2).filters.isEmpty())
+        assertTrue(bySlot.getValue(3).filters.isEmpty())
+        assertTrue(bySlot.getValue(4).filters.isEmpty())
     }
 
     @Test

@@ -24,6 +24,12 @@ use crate::png::Image;
 pub struct Font {
     /// Raw font bytes, kept alive because `Face` borrows them.
     data: Vec<u8>,
+    /// Face index inside a `.ttc` collection; 0 for a plain font file.
+    face_index: u32,
+    /// Sub-fonts for `\font[1]`..`\font[3]`, when the deployment or the
+    /// system provided a face matching the name `Game.dat` declares.
+    /// A missing slot draws with the main font.
+    sub_fonts: [Option<Box<Font>>; 3],
     /// Pixel size the outlines are rasterized at.
     size: f32,
     /// Advance and ascent/descent, in pixels.
@@ -72,7 +78,13 @@ impl Font {
     }
 
     pub fn from_bytes(data: Vec<u8>, size: f32) -> Result<Self, String> {
-        let face = Face::parse(&data, 0).map_err(|e| format!("font parse: {e}"))?;
+        Self::from_bytes_at(data, size, 0)
+    }
+
+    /// Loads face `face_index` of a font file (`.ttc` collections hold
+    /// several faces; a plain file has only face 0).
+    pub fn from_bytes_at(data: Vec<u8>, size: f32, face_index: u32) -> Result<Self, String> {
+        let face = Face::parse(&data, face_index).map_err(|e| format!("font parse: {e}"))?;
         let units = face.units_per_em() as f32;
         let scale = size / units;
         Ok(Self {
@@ -81,9 +93,65 @@ impl Font {
             line_gap: face.line_gap() as f32 * scale,
             size,
             data,
+            face_index,
+            sub_fonts: [None, None, None],
             glyphs: HashMap::new(),
             variants: HashMap::new(),
         })
+    }
+
+    /// Number of faces in a font file: the collection size for `.ttc`,
+    /// 1 for a plain font, 0 when the bytes are not a font at all.
+    pub fn face_count(data: &[u8]) -> u32 {
+        ttf_parser::fonts_in_collection(data).unwrap_or(1)
+    }
+
+    /// Family/full/PostScript names this face answers to, for matching
+    /// the font names `Game.dat` declares (which are face names, not
+    /// file names).
+    pub fn names(&self) -> Vec<String> {
+        let Ok(face) = Face::parse(&self.data, self.face_index) else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for name in face.names() {
+            if matches!(
+                name.name_id,
+                ttf_parser::name_id::FAMILY
+                    | ttf_parser::name_id::FULL_NAME
+                    | ttf_parser::name_id::TYPOGRAPHIC_FAMILY
+                    | ttf_parser::name_id::POST_SCRIPT_NAME
+            ) {
+                if let Some(text) = name.to_string() {
+                    let text = text.trim().to_string();
+                    if !text.is_empty() && !names.contains(&text) {
+                        names.push(text);
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    /// True when this face is the one `wanted` names (case-insensitive).
+    pub fn matches_name(&self, wanted: &str) -> bool {
+        let wanted = wanted.trim();
+        !wanted.is_empty()
+            && self
+                .names()
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(wanted))
+    }
+
+    /// Installs the sub-font for `\font[slot]` (1..=3).
+    pub fn set_sub_font(&mut self, slot: i32, font: Font) {
+        if (1..=3).contains(&slot) {
+            self.sub_fonts[(slot - 1) as usize] = Some(Box::new(font));
+        }
+    }
+
+    pub fn has_sub_font(&self, slot: i32) -> bool {
+        (1..=3).contains(&slot) && self.sub_fonts[(slot - 1) as usize].is_some()
     }
 
     pub fn size(&self) -> f32 {
@@ -91,7 +159,40 @@ impl Font {
     }
 
     pub fn resized(&self, size: f32) -> Option<Self> {
-        Self::from_bytes(self.data.clone(), size).ok()
+        let mut font = Self::from_bytes_at(self.data.clone(), size, self.face_index).ok()?;
+        for (slot, sub) in self.sub_fonts.iter().enumerate() {
+            if let Some(sub) = sub {
+                font.sub_fonts[slot] = sub.resized(size).map(Box::new);
+            }
+        }
+        Some(font)
+    }
+
+    /// Font for `\font[slot]` at another pixel size, cached like
+    /// [`Font::variant`]. Slot 0, an out-of-range slot, or a slot with
+    /// no matching face draws with the main font.
+    pub fn slot_variant(&mut self, slot: i32, size: f32) -> &mut Font {
+        let has_sub = self.has_sub_font(slot);
+        if has_sub {
+            self.sub_fonts[(slot - 1) as usize]
+                .as_mut()
+                .expect("checked above")
+                .variant(size)
+        } else {
+            self.variant(size)
+        }
+    }
+
+    /// Advance of `c` in the `\font[slot]` face at this font's size.
+    pub fn slot_advance(&mut self, slot: i32, c: char) -> f32 {
+        if self.has_sub_font(slot) {
+            self.sub_fonts[(slot - 1) as usize]
+                .as_mut()
+                .expect("checked above")
+                .advance(c)
+        } else {
+            self.advance(c)
+        }
     }
 
     /// Font at another pixel size, cached: inline `\f[n]` runs redraw
@@ -102,15 +203,18 @@ impl Font {
             return self;
         }
         if !self.variants.contains_key(&key) {
-            let made = Self::from_bytes(self.data.clone(), key as f32)
-                .unwrap_or_else(|_| Self::from_bytes(self.data.clone(), self.size).expect("base font parses"));
+            let made = Self::from_bytes_at(self.data.clone(), key as f32, self.face_index)
+                .unwrap_or_else(|_| {
+                    Self::from_bytes_at(self.data.clone(), self.size, self.face_index)
+                        .expect("base font parses")
+                });
             self.variants.insert(key, Box::new(made));
         }
         self.variants.get_mut(&key).expect("just inserted")
     }
 
     pub fn covers(&self, c: char) -> bool {
-        Face::parse(&self.data, 0)
+        Face::parse(&self.data, self.face_index)
             .map(|face| face.glyph_index(c).is_some())
             .unwrap_or(false)
     }
@@ -152,7 +256,7 @@ impl Font {
     }
 
     fn rasterize(&self, c: char) -> Glyph {
-        let Ok(face) = Face::parse(&self.data, 0) else {
+        let Ok(face) = Face::parse(&self.data, self.face_index) else {
             return Glyph::empty(self.size * 0.5);
         };
         let scale = self.size / face.units_per_em() as f32;
@@ -546,6 +650,8 @@ pub struct PlacedGlyph {
     pub y: f32,
     pub ch: Option<char>,
     pub size: f32,
+    /// `\font[n]` slot: 0 is the main font, 1..=3 the sub-fonts.
+    pub font_slot: i32,
     pub colour: [u8; 4],
     pub edge: bool,
     /// Typewriter order: glyphs sharing an index appear together (ruby).
@@ -591,8 +697,8 @@ fn palette_colour(palette: &[[u8; 3]], index: i32, fallback: [u8; 4]) -> [u8; 4]
 }
 
 enum RichEvent {
-    Glyph { ch: char, size: f32, colour: Option<i32>, edge: bool, spacing: f32 },
-    Ruby { base: String, ruby: String, size: f32, colour: Option<i32>, edge: bool },
+    Glyph { ch: char, size: f32, colour: Option<i32>, edge: bool, spacing: f32, font_slot: i32 },
+    Ruby { base: String, ruby: String, size: f32, colour: Option<i32>, edge: bool, font_slot: i32 },
     Icon { size: f32, path: String },
     Newline,
     AnchorX(f32),
@@ -626,6 +732,7 @@ fn parse_rich(text: &str, base_size: f32) -> (Vec<RichEvent>, Vec<(usize, Messag
     let mut visible = 0usize;
     let mut size = base_size;
     let mut colour: Option<i32> = None;
+    let mut font_slot = 0i32;
     let mut edge = false;
     let mut spacing = 0.0f32;
     let mut i = 0usize;
@@ -667,7 +774,7 @@ fn parse_rich(text: &str, base_size: f32) -> (Vec<RichEvent>, Vec<(usize, Messag
             let next = chars[i + 1];
             match next {
                 '\\' => {
-                    events.push(RichEvent::Glyph { ch: '\\', size, colour, edge, spacing });
+                    events.push(RichEvent::Glyph { ch: '\\', size, colour, edge, spacing, font_slot });
                     visible += 1;
                     at_line_start = false;
                     i += 2;
@@ -718,7 +825,7 @@ fn parse_rich(text: &str, base_size: f32) -> (Vec<RichEvent>, Vec<(usize, Messag
                             let ruby = parts.next().unwrap_or_default().to_string();
                             visible += base.chars().count();
                             at_line_start = false;
-                            events.push(RichEvent::Ruby { base, ruby, size, colour, edge });
+                            events.push(RichEvent::Ruby { base, ruby, size, colour, edge, font_slot });
                         }
                         "i" => {
                             // \i[XXX] is BasicData/iconXXX.png; numbers
@@ -744,8 +851,15 @@ fn parse_rich(text: &str, base_size: f32) -> (Vec<RichEvent>, Vec<(usize, Messag
                                 events.push(RichEvent::Icon { size, path });
                             }
                         }
-                        // \font[n] (sub-font), \self/\v leftovers and unknown
-                        // codes carry no glyphs of their own.
+                        // \font[n] switches to sub-font n; \font[0]
+                        // returns to the main font. Out-of-range slots
+                        // keep the main font, as an unnamed slot does.
+                        "font" => {
+                            let slot = num as i32;
+                            font_slot = if (1..=3).contains(&slot) { slot } else { 0 };
+                        }
+                        // \self/\v leftovers and unknown codes carry
+                        // no glyphs of their own.
                         _ => {}
                     }
                     i = close + 1;
@@ -763,7 +877,7 @@ fn parse_rich(text: &str, base_size: f32) -> (Vec<RichEvent>, Vec<(usize, Messag
             i += 1;
             continue;
         }
-        events.push(RichEvent::Glyph { ch: c, size, colour, edge, spacing });
+        events.push(RichEvent::Glyph { ch: c, size, colour, edge, spacing, font_slot });
         visible += 1;
         at_line_start = false;
         i += 1;
@@ -830,7 +944,9 @@ pub fn rich_layout(
     let base = font.size();
     let ratio = font.line_height() / base.max(1.0);
     let (events, _) = parse_rich(text, base);
-    let advance = |font: &mut Font, ch: char, size: f32| font.advance(ch) * size / base;
+    let advance = |font: &mut Font, ch: char, size: f32, slot: i32| {
+        font.slot_advance(slot, ch) * size / base
+    };
 
     let mut lines: Vec<LineBuf> = Vec::new();
     let mut line = LineBuf {
@@ -887,8 +1003,8 @@ pub fn rich_layout(
                 pen_x = 0.0;
                 y_offset = 0.0;
             }
-            RichEvent::Glyph { ch, size, colour: idx, edge, spacing } => {
-                let adv = (advance(font, ch, size) - spacing).max(0.0);
+            RichEvent::Glyph { ch, size, colour: idx, edge, spacing, font_slot } => {
+                let adv = (advance(font, ch, size, font_slot) - spacing).max(0.0);
                 if let Some(wrap) = wrap_width {
                     if pen_x + adv > wrap && !line.glyphs.is_empty() && pen_x > 0.0 {
                         // Kinsoku carry, as in `wrap`.
@@ -922,7 +1038,7 @@ pub fn rich_layout(
                         ));
                         pen_x = 0.0;
                         for mut g in carry {
-                            let g_adv = g.ch.map_or(g.size, |c| advance(font, c, g.size));
+                            let g_adv = g.ch.map_or(g.size, |c| advance(font, c, g.size, g.font_slot));
                             g.x = pen_x;
                             g.y = line.y;
                             pen_x += g_adv;
@@ -941,6 +1057,7 @@ pub fn rich_layout(
                     y: line.y + y_offset,
                     ch: Some(ch),
                     size,
+                    font_slot,
                     colour: idx.map_or(colour, |n| palette_colour(palette, n, colour)),
                     edge,
                     reveal_index: reveal,
@@ -962,6 +1079,7 @@ pub fn rich_layout(
                         y: line.y + y_offset,
                         ch: None,
                         size,
+                        font_slot: 0,
                         colour,
                         edge: false,
                         reveal_index: reveal - 1,
@@ -973,10 +1091,10 @@ pub fn rich_layout(
                     line.extent = line.extent.max(pen_x);
                 }
             }
-            RichEvent::Ruby { base: base_text, ruby, size, colour: idx, edge } => {
-                let base_w: f32 = base_text.chars().map(|c| advance(font, c, size)).sum();
+            RichEvent::Ruby { base: base_text, ruby, size, colour: idx, edge, font_slot } => {
+                let base_w: f32 = base_text.chars().map(|c| advance(font, c, size, font_slot)).sum();
                 let ruby_size = (size * 0.5).max(6.0);
-                let ruby_w: f32 = ruby.chars().map(|c| advance(font, c, ruby_size)).sum();
+                let ruby_w: f32 = ruby.chars().map(|c| advance(font, c, ruby_size, font_slot)).sum();
                 let cell = base_w.max(ruby_w);
                 line.max_size = line.max_size.max(size);
                 let col = idx.map_or(colour, |n| palette_colour(palette, n, colour));
@@ -987,6 +1105,7 @@ pub fn rich_layout(
                         y: line.y + y_offset,
                         ch: Some(ch),
                         size,
+                        font_slot,
                         colour: col,
                         edge,
                         reveal_index: reveal,
@@ -995,7 +1114,7 @@ pub fn rich_layout(
                         image_height: 0.0,
                     });
                     reveal += 1;
-                    x += advance(font, ch, size);
+                    x += advance(font, ch, size, font_slot);
                 }
                 let ruby_colour = palette_colour(palette, 13, col);
                 let mut rx = pen_x + (cell - ruby_w) / 2.0;
@@ -1005,6 +1124,7 @@ pub fn rich_layout(
                         y: line.y + y_offset - ruby_size * 0.95,
                         ch: Some(ch),
                         size: ruby_size,
+                        font_slot,
                         colour: ruby_colour,
                         edge: false,
                         reveal_index: reveal.saturating_sub(1),
@@ -1012,7 +1132,7 @@ pub fn rich_layout(
                         image_width: 0.0,
                         image_height: 0.0,
                     });
-                    rx += advance(font, ch, ruby_size);
+                    rx += advance(font, ch, ruby_size, font_slot);
                 }
                 pen_x += cell;
                 line.extent = line.extent.max(pen_x);
@@ -1106,7 +1226,7 @@ pub fn draw_rich_text(
             continue;
         }
         let Some(ch) = g.ch else { continue };
-        let variant = font.variant(g.size);
+        let variant = font.slot_variant(g.font_slot, g.size);
         let glyph = variant.glyph(ch).clone();
         if glyph.width == 0 {
             continue;
@@ -1165,6 +1285,38 @@ mod rich_tests {
         let big = rich_layout(&mut font, "abcd", None, [255; 4], &[], &|_| None);
         let small = rich_layout(&mut font, "\\f[10]abcd", None, [255; 4], &[], &|_| None);
         assert!(small.width < big.width * 0.6, "{} vs {}", small.width, big.width);
+    }
+
+    #[test]
+    fn sub_font_switch_changes_the_face_until_font_zero() {
+        let Some(mut font) = font() else { return };
+        let Ok(serif) = Font::load(
+            std::path::Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"),
+            20.0,
+        ) else {
+            return;
+        };
+        assert!(serif.matches_name("DejaVu Serif"));
+        font.set_sub_font(1, serif);
+        let layout = rich_layout(
+            &mut font,
+            "a\\font[1]b\\font[9]c\\font[0]d",
+            None,
+            [255; 4],
+            &[],
+            &|_| None,
+        );
+        let slots: Vec<i32> = layout.glyphs.iter().map(|g| g.font_slot).collect();
+        assert_eq!(slots, vec![0, 1, 0, 0]);
+        assert_eq!(layout.visible_chars, 4);
+        // The serif face measures differently from the sans main font.
+        let plain = rich_layout(&mut font, "WWWW", None, [255; 4], &[], &|_| None);
+        let sub = rich_layout(&mut font, "\\font[1]WWWW", None, [255; 4], &[], &|_| None);
+        assert!((plain.width - sub.width).abs() > 0.5, "{} vs {}", plain.width, sub.width);
+        // Resizing for Sys8 keeps the sub-font installed.
+        let resized = font.resized(24.0).expect("resizes");
+        assert!(resized.has_sub_font(1));
+        assert!(!resized.has_sub_font(2));
     }
 
     #[test]

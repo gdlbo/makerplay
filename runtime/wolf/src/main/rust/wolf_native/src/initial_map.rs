@@ -174,6 +174,15 @@ pub fn pick_initial_map(root: &Path) -> Result<String, String> {
 /// starting position reconciled with the scored candidates, per the
 /// module-level rule.
 pub fn pick_initial_start(root: &Path) -> Result<InitialStart, String> {
+    pick_initial_start_with_basic(root, None)
+}
+
+/// [`pick_initial_start`] with the starting position read from a
+/// `-basic` folder's system database; maps still come from `MapData`.
+pub fn pick_initial_start_with_basic(
+    root: &Path,
+    folder: Option<&str>,
+) -> Result<InitialStart, String> {
     let dir = crate::deployment_files::resolve_dir(root, "Data/MapData")
         .unwrap_or_else(|| root.join("Data/MapData"));
     let mut names: Vec<String> = std::fs::read_dir(&dir)
@@ -201,7 +210,8 @@ pub fn pick_initial_start(root: &Path) -> Result<InitialStart, String> {
             }
         }
     }
-    let position = crate::deployment_files::read_file(root, "Data/BasicData/SysDatabase.dat")
+    let sys_rel = crate::deployment_files::remap_basic_path("Data/BasicData/SysDatabase.dat", folder);
+    let position = crate::deployment_files::read_file(root, &sys_rel)
         .and_then(|bytes| DataBaseDat::parse(&bytes).ok())
         .and_then(|db| starting_position(&db));
     choose(&candidates, position.as_ref()).ok_or_else(|| format!(

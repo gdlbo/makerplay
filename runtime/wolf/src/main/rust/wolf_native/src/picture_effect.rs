@@ -42,9 +42,10 @@ impl ColourPulse {
  }
 }
 
-/// Irreversible picture conversion (effect 290 types 21-24): applied to
-/// the sheet itself, stacks, and lasts until the picture is erased or
-/// the conversion reset runs.
+/// Irreversible picture conversion (effect 290 types 21-24 and 26):
+/// applied to the sheet itself, stacks, and lasts until the picture is
+/// erased or the conversion reset (type 27) runs. Text, shape, window
+/// and video pictures take none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PictureFilter {
     /// Hue shift degrees, saturation delta -255.., brightness delta.
@@ -54,6 +55,23 @@ pub enum PictureFilter {
     /// Box blur radius 1..=16.
     Blur(i32),
     Invert,
+    /// Level correction (type 26): each channel maps linearly from
+    /// `before_min..=before_max` to `after_min..=after_max`, all
+    /// 0..=255. The command carries the fourth value in its duration
+    /// slot, there being only three parameter slots.
+    Level(i32, i32, i32, i32),
+}
+
+impl PictureFilter {
+    /// Type 26 from its four parameters, each clamped to a channel level.
+    pub fn level(before_min: i32, before_max: i32, after_min: i32, after_max: i32) -> Self {
+        Self::Level(
+            before_min.clamp(0, 255),
+            before_max.clamp(0, 255),
+            after_min.clamp(0, 255),
+            after_max.clamp(0, 255),
+        )
+    }
 }
 
 fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
@@ -131,6 +149,33 @@ pub fn apply_picture_filter(image: &mut crate::png::Image, filter: PictureFilter
                 px[2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }
+        PictureFilter::Level(before_min, before_max, after_min, after_max) => {
+            let (before_min, before_max, after_min, after_max) = (
+                before_min.clamp(0, 255),
+                before_max.clamp(0, 255),
+                after_min.clamp(0, 255),
+                after_max.clamp(0, 255),
+            );
+            // A degenerate input range is a step at before_min.
+            let table: [u8; 256] = std::array::from_fn(|level| {
+                let level = level as i32;
+                let mapped = if before_max <= before_min {
+                    if level < before_min { after_min } else { after_max }
+                } else {
+                    let t = ((level - before_min) as f32
+                        / (before_max - before_min) as f32)
+                        .clamp(0.0, 1.0);
+                    (after_min as f32 + t * (after_max - after_min) as f32)
+                        .round() as i32
+                };
+                mapped.clamp(0, 255) as u8
+            });
+            for px in image.rgba.chunks_exact_mut(4) {
+                px[0] = table[px[0] as usize];
+                px[1] = table[px[1] as usize];
+                px[2] = table[px[2] as usize];
+            }
+        }
         PictureFilter::Blur(amount) => {
             let radius = amount.clamp(1, 16);
             let (w, h) = (image.width as i32, image.height as i32);
@@ -192,6 +237,28 @@ mod filter_tests {
         apply_picture_filter(&mut img, PictureFilter::Hsv(0, -255, 0));
         assert_eq!(img.rgba[0], img.rgba[1]);
         assert_eq!(img.rgba[1], img.rgba[2]);
+    }
+
+    #[test]
+    fn level_maps_the_input_range_onto_the_output_range() {
+        // 100..=155 in, 0..=255 out: the ends land on the output ends,
+        // the middle stretches, alpha is kept.
+        let mut img = image(&[
+            [100, 155, 128, 255],
+            [0, 255, 127, 128],
+        ]);
+        apply_picture_filter(&mut img, PictureFilter::level(100, 155, 0, 255));
+        assert_eq!(&img.rgba[..4], &[0, 255, 130, 255]);
+        assert_eq!(&img.rgba[4..8], &[0, 255, 125, 128]);
+        // A degenerate input range steps at before_min, and parameters
+        // clamp to channel levels.
+        let mut img = image(&[[99, 100, 101, 255]]);
+        apply_picture_filter(&mut img, PictureFilter::level(100, 100, -5, 300));
+        assert_eq!(&img.rgba[..4], &[0, 255, 255, 255]);
+        // Identity range leaves the picture alone.
+        let mut img = image(&[[12, 34, 56, 200]]);
+        apply_picture_filter(&mut img, PictureFilter::level(0, 255, 0, 255));
+        assert_eq!(&img.rgba[..4], &[12, 34, 56, 200]);
     }
 
     #[test]

@@ -152,6 +152,63 @@ fn pro_feature_vibration_resolves_numeric_fields() {
 }
 
 #[test]
+fn pro_skip_marker_ends_the_main_stack_inside_a_common_event() {
+    let mut interpreter = Interpreter::new(60);
+    interpreter.set_common_events(HashMap::from([(
+        5,
+        vec![p(1002, &[]), p(121, &[7, 1, 0, 0x100])],
+    )]));
+    interpreter.start(vec![p(210, &[5]), p(121, &[8, 1, 0, 0x100])]);
+    interpreter.tick_default(&mut RecordingHost::new());
+    assert!(interpreter.is_finished());
+    assert!(!interpreter.variables.contains_key(&7));
+    assert!(!interpreter.variables.contains_key(&8));
+}
+
+#[test]
+fn pro_skip_marker_outside_a_common_event_does_nothing() {
+    let mut interpreter = Interpreter::new(60);
+    interpreter.start(vec![p(1001, &[]), p(1002, &[]), p(121, &[7, 1, 0, 0x100])]);
+    let mut host = RecordingHost::new();
+    interpreter.tick_default(&mut host);
+    assert_eq!(interpreter.variables.get(&7), Some(&1));
+    assert!(host.unhandled.is_empty());
+}
+
+#[test]
+fn pro_skip_marker_in_a_parallel_runner_interrupts_a_blocked_main_event() {
+    let mut main = Interpreter::new(60);
+    main.set_common_events(HashMap::from([(
+        5,
+        vec![s(101, &["line"]), p(121, &[7, 1, 0, 0x100])],
+    )]));
+    main.start(vec![p(210, &[5]), p(121, &[8, 1, 0, 0x100])]);
+    main.tick_default(&mut RecordingHost::new());
+    assert!(matches!(main.blocking(), Some(Blocking::Message(_))));
+    let mut child = main.common_runner();
+    child.start(vec![p(1002, &[]), p(121, &[9, 1, 0, 0x100])]);
+    main.tick_common_runner(&mut child, &mut RecordingHost::new(), 100);
+    // The parallel event runs on; the main stack is unwound, window closed.
+    assert_eq!(main.variables.get(&9), Some(&1));
+    assert!(main.is_finished());
+    assert!(main.blocking().is_none());
+    assert!(!main.variables.contains_key(&7));
+    assert!(!main.variables.contains_key(&8));
+}
+
+#[test]
+fn pro_skip_marker_in_a_parallel_runner_spares_a_main_event_outside_common() {
+    let mut main = Interpreter::new(60);
+    main.start(vec![s(101, &["line"]), p(121, &[7, 1, 0, 0x100])]);
+    main.tick_default(&mut RecordingHost::new());
+    let mut child = main.common_runner();
+    child.start(vec![p(1002, &[])]);
+    main.tick_common_runner(&mut child, &mut RecordingHost::new(), 100);
+    assert!(!main.is_finished());
+    assert!(matches!(main.blocking(), Some(Blocking::Message(_))));
+}
+
+#[test]
 fn common_runner_shares_globals_and_preserves_each_stacks_self_bank() {
     let mut main = Interpreter::new(60);
     main.variables.insert(7, 10);

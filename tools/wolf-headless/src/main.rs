@@ -192,12 +192,16 @@ fn copy_loose(from: &Path, to: &Path) -> Result<(), String> {
 
 fn print_probe(summary: &DeploymentSummary) {
     println!(
-        "title={:?} screen={}x{} tile={} fps={} db={}/{}/{} tilesets={} maptree={} common={} ({} commands) maps={} ok, {} failed, {} events{}",
+        "title={:?} screen={}x{} tile={} fps={} hero_speed={} event_speed={} hero_stages={:?} event_stages={:?} db={}/{}/{} tilesets={} maptree={} common={} ({} commands) maps={} ok, {} failed, {} events{}",
         summary.title,
         summary.screen_width,
         summary.screen_height,
         summary.tile_size,
         summary.fps,
+        summary.hero_move_speed,
+        summary.event_move_speed,
+        summary.hero_speed_stages,
+        summary.event_speed_stages,
         summary.database_types,
         summary.character_database_types,
         summary.system_database_types,

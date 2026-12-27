@@ -21,6 +21,8 @@ object WolfRichText {
         /** Null for an `\i[...]` icon slot, which only reserves width. */
         val ch: Char?,
         val size: Float,
+        /** `\font[n]` slot: 0 is the main font, 1..3 the sub-fonts. */
+        val fontSlot: Int = 0,
         /** `\c[n]` palette index, or null for the base colour. */
         val colourIndex: Int?,
         val edge: Boolean,
@@ -98,6 +100,7 @@ object WolfRichText {
             val colour: Int?,
             val edge: Boolean,
             val spacing: Float,
+            val fontSlot: Int,
         ) : RichEvent
 
         data class Ruby(
@@ -106,6 +109,7 @@ object WolfRichText {
             val size: Float,
             val colour: Int?,
             val edge: Boolean,
+            val fontSlot: Int,
         ) : RichEvent
 
         data class Icon(val size: Float) : RichEvent
@@ -129,6 +133,7 @@ object WolfRichText {
         var visible = 0
         var size = baseSize
         var colour: Int? = null
+        var fontSlot = 0
         var edge = false
         var spacing = 0f
         var i = 0
@@ -169,7 +174,7 @@ object WolfRichText {
                 val next = chars[i + 1]
                 when {
                     next == '\\' -> {
-                        events += RichEvent.Glyph('\\', size, colour, edge, spacing)
+                        events += RichEvent.Glyph('\\', size, colour, edge, spacing, fontSlot)
                         visible++
                         atLineStart = false
                         i += 2
@@ -245,15 +250,20 @@ object WolfRichText {
                                 val ruby = arg.substringAfter(',', "")
                                 visible += base.length
                                 atLineStart = false
-                                events += RichEvent.Ruby(base, ruby, size, colour, edge)
+                                events += RichEvent.Ruby(base, ruby, size, colour, edge, fontSlot)
                             }
                             "i", "img" -> {
                                 visible++
                                 atLineStart = false
                                 events += RichEvent.Icon(size)
                             }
-                            // \font[n] (sub-font), \self/\v leftovers and
-                            // unknown codes carry no glyphs of their own.
+                            // \font[n] switches to sub-font n;
+                            // \font[0] returns to the main font.
+                            // Out-of-range slots keep the main font.
+                            "font" -> fontSlot =
+                                if (num.toInt() in 1..3) num.toInt() else 0
+                            // \self/\v leftovers and unknown codes
+                            // carry no glyphs of their own.
                             else -> Unit
                         }
                         i = close + 1
@@ -269,7 +279,7 @@ object WolfRichText {
                 i++
                 continue
             }
-            events += RichEvent.Glyph(c, size, colour, edge, spacing)
+            events += RichEvent.Glyph(c, size, colour, edge, spacing, fontSlot)
             visible++
             atLineStart = false
             i++
@@ -305,14 +315,15 @@ object WolfRichText {
     /**
      * Lays out marked-up text. [wrapWidth] wraps like the message window;
      * null keeps explicit lines only, as string pictures do. [measure]
-     * returns the advance of a character at a pixel size. Line height is
+     * returns the advance of a character at a pixel size in a
+     * `\font[n]` slot (0 = main font). Line height is
      * 1.2em of the line's largest glyph, matching the Rust font metrics.
      */
     fun layout(
         text: String,
         baseSize: Float,
         wrapWidth: Float?,
-        measure: (Char, Float) -> Float,
+        measure: (Char, Float, Int) -> Float,
     ): RichLayout {
         val base = baseSize.coerceAtLeast(1f)
         val ratio = 1.2f
@@ -360,7 +371,7 @@ object WolfRichText {
                 is RichEvent.ShiftY -> yOffset += event.y
                 RichEvent.Newline -> breakLine(keepAlign = false, resetYOffset = true)
                 is RichEvent.Glyph -> {
-                    val adv = (measure(event.ch, event.size) - event.spacing)
+                    val adv = (measure(event.ch, event.size, event.fontSlot) - event.spacing)
                         .coerceAtLeast(0f)
                     if (wrapWidth != null && penX + adv > wrapWidth &&
                         line.glyphs.isNotEmpty() && penX > 0f
@@ -384,7 +395,9 @@ object WolfRichText {
                         }
                         breakLine(keepAlign = true, resetYOffset = false)
                         for (glyph in carry) {
-                            val glyphAdv = glyph.ch?.let { measure(it, glyph.size) }
+                            val glyphAdv = glyph.ch?.let {
+                                measure(it, glyph.size, glyph.fontSlot)
+                            }
                                 ?: glyph.size
                             line.glyphs += glyph.copy(x = penX, y = line.y)
                             penX += glyphAdv
@@ -402,6 +415,7 @@ object WolfRichText {
                         y = line.y + yOffset,
                         ch = event.ch,
                         size = event.size,
+                        fontSlot = event.fontSlot,
                         colourIndex = event.colour,
                         edge = event.edge,
                         revealIndex = reveal,
@@ -427,11 +441,11 @@ object WolfRichText {
                 }
                 is RichEvent.Ruby -> {
                     val baseW = event.base.sumOf {
-                        measure(it, event.size).toDouble()
+                        measure(it, event.size, event.fontSlot).toDouble()
                     }.toFloat()
                     val rubySize = maxOf(event.size * 0.5f, 6f)
                     val rubyW = event.ruby.sumOf {
-                        measure(it, rubySize).toDouble()
+                        measure(it, rubySize, event.fontSlot).toDouble()
                     }.toFloat()
                     val cell = maxOf(baseW, rubyW)
                     line.maxSize = maxOf(line.maxSize, event.size)
@@ -442,12 +456,13 @@ object WolfRichText {
                             y = line.y + yOffset,
                             ch = ch,
                             size = event.size,
+                            fontSlot = event.fontSlot,
                             colourIndex = event.colour,
                             edge = event.edge,
                             revealIndex = reveal,
                         )
                         reveal++
-                        x += measure(ch, event.size)
+                        x += measure(ch, event.size, event.fontSlot)
                     }
                     // Ruby text takes palette entry 13, as in Rust.
                     var rubyX = penX + (cell - rubyW) / 2f
@@ -457,12 +472,13 @@ object WolfRichText {
                             y = line.y + yOffset - rubySize * 0.95f,
                             ch = ch,
                             size = rubySize,
+                            fontSlot = event.fontSlot,
                             colourIndex = 13,
                             edge = false,
                             colourFallbackIndex = event.colour,
                             revealIndex = maxOf(reveal - 1, 0),
                         )
-                        rubyX += measure(ch, rubySize)
+                        rubyX += measure(ch, rubySize, event.fontSlot)
                     }
                     penX += cell
                     line.extent = maxOf(line.extent, penX)

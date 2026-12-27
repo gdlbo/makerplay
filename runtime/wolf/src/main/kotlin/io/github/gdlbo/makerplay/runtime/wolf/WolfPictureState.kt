@@ -119,8 +119,14 @@ class WolfPictureState {
         val pulseDuration: Int = 0,
         val pulsePhase: Int = 0,
         val pulseSaw: Boolean = false,
-        /** Conversion filters (290 types 21-24), in application order. */
+        /** Conversion filters (290 types 21-24 and 26), in application order. */
         val filters: List<PictureFilter> = emptyList(),
+        /**
+         * Effect 290 type 28 drawing order within the slot's band
+         * (negative slots under the map, the rest above it): pictures
+         * draw by ascending (zOrder, slot). A fresh show starts at 0.
+         */
+        val zOrder: Int = 0,
         /** Capture revision for <SCREENSHOT>/<MAP_SCREENSHOT> shows. */
         val captureRevision: Long = 0,
         /** <CUT=...> crop bounds; -1 means no crop. */
@@ -167,11 +173,15 @@ class WolfPictureState {
     /**
      * Pictures in draw order.
      *
-     * The manual states that when several pictures overlap, the larger number is
-     * drawn on top. `slots` is a LinkedHashMap whose order is insertion order, so
-     * it must be sorted by slot id rather than used directly.
+     * Negative slots draw under the map, the rest above it; inside a
+     * band the manual's larger-number-on-top rule applies, reordered by
+     * the type 28 z-order: ascending (zOrder, slot). `slots` is a
+     * LinkedHashMap whose order is insertion order, so it must be
+     * sorted rather than used directly.
      */
-    fun all(): List<Picture> = slots.values.sortedBy { it.slot }
+    fun all(): List<Picture> = slots.values.sortedWith(
+        compareBy({ if (it.slot < 0) 0 else 1 }, { it.zOrder }, { it.slot }),
+    )
 
     /**
      * Screen-space bounds of each picture slot as last drawn, in the game's
@@ -280,6 +290,15 @@ class WolfPictureState {
     }
 
     /**
+     * Whether a conversion filter applies to this picture: the manual
+     * bars string pictures, shapes and video, and a window frame is
+     * not a file sheet either. Shapes ride the text flag.
+     */
+    private fun takesFilter(picture: Picture): Boolean =
+        !picture.isText && picture.displayType != 4 &&
+            !WolfVideo.isVideoFile(picture.fileName)
+
+    /**
      * Applies a picture effect (opcode 290). Full tweening is not modeled yet;
      * when a slot range is present, those pictures are snapped visible so
      * opening fades that start at opacity 0 still reveal their layers.
@@ -292,8 +311,8 @@ class WolfPictureState {
         // 8/9/10 pattern switch once/loop/round-trip, 11 relative
         // position, 12 shift, 13/14/15 zoom/angle/opacity corrections,
         // 18/19/20 video speed/seek/volume (handled by the video
-        // overlay, not picture state), 21-24 conversion filters,
-        // 25 reset effects, 27 conversion reset.
+        // overlay, not picture state), 21-24 and 26 conversion
+        // filters, 25 reset effects, 27 conversion reset, 28 z-order.
         val options = command.params.getOrNull(0) ?: return false
         val target = options and 0x0F
         if (target != 0) return false
@@ -406,22 +425,44 @@ class WolfPictureState {
                     opacity = (existing.opacity + p4).coerceIn(0, 255),
                 )
                 // Conversion filters: irreversible, stack until erase
-                // or conversion reset.
-                21, 22, 23, 24 -> existing.copy(
-                    filters = existing.filters + when (effectType) {
-                        21 -> PictureFilter.Hsv(p4, p5, p6)
-                        22 -> PictureFilter.Monotone(p4)
-                        23 -> PictureFilter.Blur(p4)
-                        else -> PictureFilter.Invert
-                    },
-                )
+                // or conversion reset (27). Text, shape, window and
+                // video pictures take none. Type 26 (level) carries
+                // its fourth value in the duration slot.
+                21, 22, 23, 24, 26 -> if (takesFilter(existing)) {
+                    existing.copy(
+                        filters = existing.filters + when (effectType) {
+                            21 -> PictureFilter.Hsv(p4, p5, p6)
+                            22 -> PictureFilter.Monotone(p4)
+                            23 -> PictureFilter.Blur(p4)
+                            26 -> PictureFilter.level(p4, p5, p6, duration)
+                            else -> PictureFilter.Invert
+                        },
+                    )
+                } else {
+                    existing
+                }
+                // Conversion reset: empties the filter stack, nothing else.
                 27 -> existing.copy(filters = emptyList())
+                // Drawing order within the slot band.
+                28 -> existing.copy(zOrder = p4)
+                // Reset effects: shift, shake, auto zoom, flash/flicker
+                // and pattern switch go back to neutral. The conversion
+                // filters (below this type in the editor's list) and
+                // the z-order stay. Colour/zoom/angle/opacity
+                // corrections are baked into the picture fields, so
+                // they cannot be told apart from the shown values and
+                // stay too.
                 25 -> existing.copy(
                     shiftX = 0, shiftY = 0,
                     shakeFrames = 0,
                     autoZoomDx = 0, autoZoomDy = 0, autoZoomDuration = 0,
                     flashFrames = 0, pulseDuration = 0,
                     effectColourR = 0, effectColourG = 0, effectColourB = 0,
+                    pattern = if (existing.patternCycleStart >= 0) {
+                        existing.patternCycleRestore
+                    } else {
+                        existing.pattern
+                    },
                     patternCycleStart = -1, patternCycleEnd = -1,
                     tweenPatternStep = 0,
                 )

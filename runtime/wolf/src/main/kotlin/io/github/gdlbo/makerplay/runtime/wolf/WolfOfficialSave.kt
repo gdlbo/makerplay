@@ -1,21 +1,28 @@
 package io.github.gdlbo.makerplay.runtime.wolf
 
 /**
- * Header decrypt for official WOLF `SaveDataXX.sav` files.
- *
- * Matches Sinflower WolfSave: three MSVC `srand`/`rand` passes from bytes 0, 3, and 9,
- * XORing from offset 0x14 with steps 1, 2, and 5. The bytes before 0x14 stay clear and
- * hold a UTF-8 game name (u16 length plus bytes, including the trailing NUL) and then a
- * u16 file version. On the Sister saves that name field begins at offset 0x15, after the
- * unencrypted seed bytes and the first encrypted byte.
+ * Container decrypt for official WOLF `SaveDataXX.sav` files, mirroring
+ * `official_save.rs`. The 20-byte header stays clear; its flag and mode
+ * bytes select three MSVC `rand` passes, an MT19937 table over a plain or
+ * LZ4 payload, or the Pro ChaCha20 form over an LZ4 payload. Decryption
+ * returns the header followed by the payload.
  */
 object WolfOfficialSave {
     const val START_OFFSET = 0x14
-    const val HIGHEST_SUPPORTED_VERSION = 0x8E
+    const val HIGHEST_SUPPORTED_VERSION = 0xA0
+    const val HIGHEST_KNOWN_VERSION = 0xC7
     /** Name-length field in SaveData01.sav, SaveData02.sav, and System.sav. */
     const val SISTER_NAME_OFFSET = 0x15
 
-    fun decrypt(cipher: ByteArray): ByteArray = crypt(cipher, decrypt = true)
+    fun decrypt(cipher: ByteArray): ByteArray {
+        if (cipher.size > START_OFFSET &&
+            (cipher[6].toInt() and 0xFF) == 0x55 &&
+            cipher[8].toInt() != 0
+        ) {
+            return runCatching { decryptV3(cipher) }.getOrDefault(cipher)
+        }
+        return crypt(cipher, decrypt = true)
+    }
 
     fun encrypt(plain: ByteArray): ByteArray = crypt(plain, decrypt = false)
 
@@ -48,7 +55,7 @@ object WolfOfficialSave {
         if (blob.last() != 0.toByte()) return false
         if (blob.dropLast(1).any { val v = it.toInt() and 0xFF; v < 32 || v == 127 }) return false
         val version = u16(plain, offset + 2 + length)
-        return version in 1..HIGHEST_SUPPORTED_VERSION
+        return version in 1..HIGHEST_KNOWN_VERSION
     }
 
     data class Header(val gameName: String, val version: Int, val bodyOffset: Int)
@@ -247,7 +254,7 @@ object WolfOfficialSave {
         val sceneStart = cursor.allStrings.size
         if (complete) complete = section("part2") { cursor.part2(header.version) }
         val sceneStrings = cursor.allStrings.drop(sceneStart)
-        if (complete) complete = section("part3") { cursor.part3() }
+        if (complete) complete = section("part3") { cursor.part3(header.version) }
         if (complete) complete = section("part4") { cursor.part4(header.version) }
         if (complete) complete = section("part5") { cursor.part5(header.version) }
         if (complete) {
@@ -448,7 +455,7 @@ object WolfOfficialSave {
     fun normalVariables(plain: ByteArray, header: Header): Map<Int, Int> {
         val cursor = Cursor(plain, savePart2End(plain, header))
         cursor.collectPart3 = true
-        cursor.part3()
+        cursor.part3(header.version)
         val row = cursor.part3IntRows.firstOrNull()
             ?: return emptyMap()
         return row.mapIndexedNotNull { index, value ->
@@ -497,15 +504,17 @@ object WolfOfficialSave {
     }
 
     private fun walkPart1(cursor: Cursor, version: Int) {
+        if (version >= 0x93) cursor.headerMaps()
         cursor.mapId = cursor.s32()
         cursor.u32(); cursor.u32()
         if (version >= 0x69) {
             val columns = cursor.u32()
             val rows = cursor.u32()
+            val layers = if (version >= 0x93) cursor.u32() else 3L
             val marker = cursor.u32()
             if (marker != 0xFFFF_FFFFL) {
                 cursor.rewind(4)
-                val cells = 3L * columns * rows
+                val cells = layers * columns * rows
                 require(cells in 0..5_000_000) { "Official Wolf save grid is $cells" }
                 if (cursor.collectPart1) {
                     cursor.grid = Grid(
@@ -525,7 +534,10 @@ object WolfOfficialSave {
         repeat(countA.toInt()) { cursor.u32() }
         val records = cursor.u32()
         require(records in 0..100_000) { "Official Wolf save record count is $records" }
-        repeat(records.toInt()) { cursor.part1Record(version) }
+        repeat(records.toInt()) {
+            cursor.part1Record(version)
+            if (version >= 0x9C && cursor.u8() != 0) cursor.mem(2)
+        }
         if (version >= 0x72) repeat(11) { cursor.u32() }
         val countB = cursor.u32()
         require(countB in 0..1_000_000) { "Official Wolf save count B is $countB" }
@@ -542,7 +554,7 @@ object WolfOfficialSave {
     /** Offset just after WolfSave `SavePart3::Parse`. The two slot saves differ here. */
     fun savePart3End(plain: ByteArray, header: Header): Int {
         val cursor = Cursor(plain, savePart2End(plain, header))
-        cursor.part3()
+        cursor.part3(header.version)
         return cursor.offset
     }
 
@@ -660,6 +672,30 @@ object WolfOfficialSave {
             offset += size.toInt()
             return text
         }
+        fun skipBytes(count: Int) {
+            require(offset + count <= plain.size) { "Official Wolf save ended at $offset" }
+            offset += count
+        }
+        fun countedTexts() {
+            val count = u32()
+            require(count in 0..100_000) { "Official Wolf save texts are $count" }
+            repeat(count.toInt()) { mem(4) }
+        }
+        fun countedWords() {
+            val count = u32()
+            require(count in 0..1_000_000) { "Official Wolf save words are $count" }
+            repeat(count.toInt()) { u32() }
+        }
+        fun headerMaps() {
+            for (named in booleanArrayOf(false, true)) {
+                val entries = u32()
+                require(entries in 0..100_000) { "Official Wolf save header map is $entries" }
+                repeat(entries.toInt()) {
+                    if (named) mem(4) else u32()
+                    repeat(u16()) { repeat(u16()) { u32() } }
+                }
+            }
+        }
         fun part111() {
             u8()
             val dwords = u8()
@@ -679,6 +715,7 @@ object WolfOfficialSave {
             val rawY = s32()
             u32()
             val erased = u8() != 0
+            if (version >= 0x9E) { u32(); u32() }
             u32()
             val graphic = mem(2)
             val opacity = s16At(offset).coerceIn(0, 255); u16()
@@ -704,11 +741,28 @@ object WolfOfficialSave {
                 require(textCount in 0..100_000) {
                     "Official Wolf save text list is $textCount"
                 }
-                texts = List(textCount) { mem(2) }
+                texts = List(textCount) {
+                    if (version >= 0x93) u32()
+                    mem(2)
+                }
                 u32(); u8(); u32(); u32()
             }
             if (version >= 0x8B) u32()
             if (version >= 0x8C) u32()
+            if (version >= 0x93) {
+                require(s32() == 4) { "Official Wolf save character maps are malformed" }
+                repeat(4) {
+                    val entries = u32()
+                    require(entries in 0..100_000) {
+                        "Official Wolf save character map is $entries"
+                    }
+                    repeat(entries.toInt() * 2) { u32() }
+                }
+            }
+            if (version >= 0x94) u32()
+            if (version >= 0x96 && s32() == 1) repeat(6) { u32() }
+            if (version >= 0x98) u32()
+            if (version >= 0x9D && u8() != 0) repeat(8) { u32() }
             val record = CharacterRecord(
                 id, rawX, rawY, graphic, values, texts, direction, opacity, erased,
             )
@@ -741,8 +795,50 @@ object WolfOfficialSave {
             }
         }
 
+        fun part2Newer(version: Int) {
+            skipBytes(2)
+            repeat(3) { u32() }
+            val bgs = u32()
+            require(bgs in 0..100_000) { "Official Wolf save bgs table is $bgs" }
+            skipBytes(bgs.toInt() * 8)
+            skipBytes(44 + 32 + 36 + 34 + 19)
+            countedTexts()
+            countedWords()
+            skipBytes(44 + 2)
+            mem(2); mem(2)
+            u32()
+            for (number in 100..102) systemVariables[number] = s32()
+            mem(2)
+            repeat(4) { u32() }
+            val sounds = u32()
+            require(sounds in 0..100_000) { "Official Wolf save bgs sounds are $sounds" }
+            repeat(sounds.toInt()) { u32(); mem(2); repeat(4) { u32() } }
+            mem(2); mem(2); skipBytes(2); mem(2); mem(2); mem(2)
+            skipBytes(52 + 2 + 128)
+            mem(4)
+            countedTexts()
+            skipBytes(14 + 256 + 6)
+            if (version >= 0x92) {
+                val sets = u32()
+                require(sets in 0..100_000) { "Official Wolf save string sets are $sets" }
+                repeat(sets.toInt()) { countedTexts() }
+            }
+            if (version >= 0x93) {
+                val pairs = u32()
+                require(pairs in 0..100_000) { "Official Wolf save string pairs are $pairs" }
+                repeat(pairs.toInt()) { mem(4); mem(4) }
+                skipBytes(12)
+                if (version >= 0x9F) u32()
+                countedWords()
+            }
+        }
+
         fun part2(version: Int) {
             captureSystemBlock(version)
+            if (version >= 0x93) {
+                part2Newer(version)
+                return
+            }
             u8(); u8()
             repeat(19) { u32() }
             repeat(3) { u16() }
@@ -801,7 +897,7 @@ object WolfOfficialSave {
             }
         }
 
-        fun part3() {
+        fun part3(version: Int) {
             randomState = s32()
             val groups = s32()
             if (groups < 0) return
@@ -848,6 +944,11 @@ object WolfOfficialSave {
                 val texts = List(width) { mem(4) }
                 if (collectPart3) commonSelfStrings += texts
             }
+            if (version >= 0x95) {
+                val keyed = u32()
+                require(keyed in 0..1_000_000) { "Official Wolf save keyed table is $keyed" }
+                repeat(keyed.toInt()) { u32(); u8() }
+            }
         }
 
         fun part4(version: Int) {
@@ -887,6 +988,13 @@ object WolfOfficialSave {
             if ((count and 0x8000) != 0) return
             require(count <= 10_000) { "Official Wolf save part5 count is $count" }
             repeat(count) { part5Record(version) }
+            if (version >= 0x93) {
+                val records = u32()
+                require(records in 0..100_000) {
+                    "Official Wolf save mask records are $records"
+                }
+                repeat(records.toInt()) { mem(4); repeat(3) { u32() } }
+            }
         }
 
         fun part5Record(version: Int) {
@@ -896,24 +1004,31 @@ object WolfOfficialSave {
             val anchor = u16()
             val isText = u8() != 0
             u8()
-            val picture = mem(2)
+            val picture = mem(if (version >= 0xA0) 4 else 2)
             if (collectPart5Names) part5Names += picture
             val x = s32()
             val y = s32()
+            if (version >= 0x9A) { u32(); u32() }
             val divisionWidth = s32()
             val divisionHeight = s32()
             val pattern = s32()
             val opacity = s32()
+            if (version >= 0x9B) u32()
             val extra = mutableListOf<Int>()
             fun word() {
                 val value = s32()
                 if (collectPart5Pictures) extra += value
             }
-            repeat(12) { word() }
+            repeat(5) { word() }
+            if (version >= 0x9B) { u32(); u32() }
+            word()
+            if (version >= 0x9B) u32()
+            repeat(6) { word() }
             if (version >= 0x69) repeat(18) { word() }
             if (version >= 0x6B) u8()
             if (version >= 0x72) {
                 u8(); u8(); repeat(8) { word() }
+                if (version >= 0x9A) repeat(8) { u32() }
             }
             if (version >= 0x73) {
                 repeat(4) { word() }
@@ -940,6 +1055,9 @@ object WolfOfficialSave {
                     repeat(7) { word() }
                 }
             }
+            if (version >= 0x8F) u32()
+            if (version >= 0x91) u32()
+            if (version >= 0x9D && u8() != 0) repeat(13) { u32() }
             // Append only once the whole record parsed: a truncated tail
             // record must not replace a good picture with half-read fields.
             // Erased records stay in the file for delayed commands; a load
@@ -1032,6 +1150,243 @@ object WolfOfficialSave {
                 ((plain[at + 2].toLong() and 0xFF) shl 16) or
                 ((plain[at + 3].toLong() and 0xFF) shl 24)
             return value.toInt()
+        }
+    }
+
+
+    private fun decryptV3(cipher: ByteArray): ByteArray {
+        val mode = cipher[8].toInt() and 0xFF
+        val data = cipher.copyOf()
+        when (mode) {
+            1, 2, 3 -> {
+                if (mode == 3) swapV3Spans(data)
+                xorMtTable(
+                    data,
+                    intArrayOf(
+                        cipher[0].toInt() and 0xFF,
+                        cipher[1].toInt() and 0xFF,
+                        cipher[5].toInt() and 0xFF,
+                    ),
+                )
+            }
+            0xFF -> xorProChaCha(data)
+            else -> throw IllegalArgumentException("Official Wolf save mode is $mode")
+        }
+        val body = data.copyOfRange(START_OFFSET, data.size)
+        val payload = if (mode == 1) body else expandLz4Envelope(body)
+        require(mode == 0xFF || verifyV3Checksum(cipher, payload)) {
+            "Official Wolf save checksum does not match"
+        }
+        return cipher.copyOfRange(0, START_OFFSET) + payload
+    }
+
+    private fun expandLz4Envelope(body: ByteArray): ByteArray {
+        require(body.size >= 8) { "Official Wolf save envelope is truncated" }
+        fun sizeAt(offset: Int): Long =
+            (body[offset].toLong() and 0xFF) or
+                ((body[offset + 1].toLong() and 0xFF) shl 8) or
+                ((body[offset + 2].toLong() and 0xFF) shl 16) or
+                ((body[offset + 3].toLong() and 0xFF) shl 24)
+        val decompressed = sizeAt(0)
+        val compressed = sizeAt(4)
+        require(compressed == (body.size - 8).toLong()) {
+            "Official Wolf save envelope sizes do not match"
+        }
+        require(decompressed <= compressed * 255 && decompressed <= Int.MAX_VALUE) {
+            "Official Wolf save envelope expands too far"
+        }
+        return lz4Decompress(body.copyOfRange(8, body.size), decompressed.toInt())
+    }
+
+    private fun lz4Decompress(input: ByteArray, outputSize: Int): ByteArray {
+        val output = ByteArray(outputSize)
+        var src = 0
+        var dst = 0
+        while (src < input.size) {
+            val token = input[src++].toInt() and 0xFF
+            var literalLength = token ushr 4
+            if (literalLength == 15) {
+                var length: Int
+                do {
+                    require(src < input.size) { "Truncated LZ4 literals" }
+                    length = input[src++].toInt() and 0xFF
+                    literalLength += length
+                } while (length == 255)
+            }
+            require(src + literalLength <= input.size && dst + literalLength <= output.size) {
+                "Invalid LZ4 literal block"
+            }
+            input.copyInto(output, dst, src, src + literalLength)
+            src += literalLength
+            dst += literalLength
+            if (src == input.size) break
+            require(src + 2 <= input.size) { "Truncated LZ4 match offset" }
+            val offset = (input[src].toInt() and 0xFF) or
+                ((input[src + 1].toInt() and 0xFF) shl 8)
+            src += 2
+            require(offset in 1..dst) { "Invalid LZ4 match offset" }
+            var matchLength = (token and 0xF) + 4
+            if ((token and 0xF) == 15) {
+                var length: Int
+                do {
+                    require(src < input.size) { "Truncated LZ4 match" }
+                    length = input[src++].toInt() and 0xFF
+                    matchLength += length
+                } while (length == 255)
+            }
+            require(dst + matchLength <= output.size) { "Invalid LZ4 match block" }
+            repeat(matchLength) { output[dst + it] = output[dst - offset + it] }
+            dst += matchLength
+        }
+        require(dst == output.size) { "LZ4 payload size mismatch" }
+        return output
+    }
+
+    private fun verifyV3Checksum(header: ByteArray, payload: ByteArray): Boolean {
+        val stored = ((header[4].toInt() and 0xFF) shl 8) or (header[7].toInt() and 0xFF)
+        return v3Checksum(header[9].toInt() and 0xFF, payload) == stored
+    }
+
+    private fun v3Checksum(salt: Int, payload: ByteArray): Int {
+        val xor = payload.fold(0) { acc, byte -> acc xor (byte.toInt() and 0xFF) }
+        return when (salt % 3) {
+            0 -> (7 * (salt xor xor) + 0x11) and 0xFFFF
+            1 -> ((((salt ushr 4) or (salt shl 4)) xor xor xor 0x55) + salt) and 0xFFFF
+            else -> ((((salt.inv() and 0xFFFF) xor xor) + 0x33) * 3 xor salt) and 0xFFFF
+        }
+    }
+
+    private fun swapV3Spans(data: ByteArray) {
+        val first = (data[11].toInt() and 0xFF) % 30 + START_OFFSET
+        val second = (data[14].toInt() and 0xFF) % 40 + 80
+        if (second + 20 > data.size) return
+        repeat(20) { index ->
+            val at = first + index
+            val other = second + index
+            val value = data[at]
+            data[at] = data[other]
+            data[other] = value
+        }
+    }
+
+    private fun xorMtTable(data: ByteArray, keys: IntArray) {
+        val table = mtTable(keys)
+        for (index in START_OFFSET until data.size) {
+            data[index] = (data[index].toInt() xor table[index % table.size]).toByte()
+        }
+    }
+
+    private fun mtTable(keys: IntArray): IntArray {
+        var seed = (keys[0] shl 16) or (keys[1] shl 8) or keys[2]
+        seed = seed xor (seed shl 13)
+        seed = seed xor (seed ushr 17)
+        seed = seed xor (seed shl 5)
+        val state = IntArray(624)
+        state[0] = seed
+        for (index in 1 until state.size) {
+            state[index] = 1812433253 * (state[index - 1] xor (state[index - 1] ushr 30)) + index
+        }
+        val table = IntArray(128)
+        var index = state.size
+        for (slot in table.indices) {
+            if (index >= state.size) {
+                for (i in state.indices) {
+                    val y = (state[i] and Int.MIN_VALUE) or
+                        (state[(i + 1) % state.size] and 0x7FFF_FFFF)
+                    var next = state[(i + 397) % state.size] xor (y ushr 1)
+                    if (y and 1 != 0) next = next xor 0x9908B0DF.toInt()
+                    state[i] = next
+                }
+                index = 0
+            }
+            var y = state[index++]
+            y = y xor (y ushr 11)
+            y = y xor ((y shl 7) and 0x9D2C5680.toInt())
+            y = y xor ((y shl 15) and 0xEFC60000.toInt())
+            y = y xor (y ushr 18)
+            table[slot] = y and 0xFF
+        }
+        return table
+    }
+
+    private fun proMaterial(first: Int, second: Int): ByteArray {
+        val material = ByteArray(64)
+        for (index in material.indices) {
+            var value = ((index + second) and 0xFF) * (first xor 0xAA) and 0xFF
+            value = value xor (((first or 1) * index + second) and 0xFF)
+            value = (value + (second and first)) and 0xFF
+            val rotate = index % 5
+            value = ((value shl rotate) or (value ushr (8 - rotate))) and 0xFF
+            value = value xor ((index * second + first).inv() and 0xFF)
+            material[index] = value.inv().toByte()
+        }
+        return material
+    }
+
+    private fun xorProChaCha(data: ByteArray) {
+        val material = proMaterial(data[0].toInt() and 0xFF, data[5].toInt() and 0xFF)
+        val key = material.copyOfRange(0, 32)
+        val nonce = material.copyOfRange(42, 54)
+        // The stream starts at the body offset, inside the counter-6 block.
+        chacha20Xor(key, nonce, 6, START_OFFSET, data, START_OFFSET)
+    }
+
+    private fun chacha20Xor(
+        key: ByteArray,
+        nonce: ByteArray,
+        startCounter: Int,
+        skip: Int,
+        data: ByteArray,
+        dataOffset: Int,
+    ) {
+        fun word(bytes: ByteArray, offset: Int): Int =
+            (bytes[offset].toInt() and 0xFF) or
+                ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+                ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+                ((bytes[offset + 3].toInt() and 0xFF) shl 24)
+        fun quarterRound(state: IntArray, a: Int, b: Int, c: Int, d: Int) {
+            state[a] += state[b]
+            state[d] = (state[d] xor state[a]).rotateLeft(16)
+            state[c] += state[d]
+            state[b] = (state[b] xor state[c]).rotateLeft(12)
+            state[a] += state[b]
+            state[d] = (state[d] xor state[a]).rotateLeft(8)
+            state[c] += state[d]
+            state[b] = (state[b] xor state[c]).rotateLeft(7)
+        }
+        var counter = startCounter + skip / 64
+        var offset = skip % 64
+        var done = dataOffset
+        while (done < data.size) {
+            val initial = IntArray(16)
+            initial[0] = 0x61707865
+            initial[1] = 0x3320646E
+            initial[2] = 0x79622D32
+            initial[3] = 0x6B206574
+            repeat(8) { initial[4 + it] = word(key, it * 4) }
+            initial[12] = counter
+            repeat(3) { initial[13 + it] = word(nonce, it * 4) }
+            val state = initial.copyOf()
+            repeat(10) {
+                quarterRound(state, 0, 4, 8, 12)
+                quarterRound(state, 1, 5, 9, 13)
+                quarterRound(state, 2, 6, 10, 14)
+                quarterRound(state, 3, 7, 11, 15)
+                quarterRound(state, 0, 5, 10, 15)
+                quarterRound(state, 1, 6, 11, 12)
+                quarterRound(state, 2, 7, 8, 13)
+                quarterRound(state, 3, 4, 9, 14)
+            }
+            val stream = ByteArray(64)
+            repeat(16) { index ->
+                val value = state[index] + initial[index]
+                repeat(4) { stream[index * 4 + it] = (value ushr (it * 8)).toByte() }
+            }
+            val take = minOf(64 - offset, data.size - done)
+            repeat(take) { data[done + it] = (data[done + it].toInt() xor stream[offset + it].toInt()).toByte() }
+            done += take
+            counter++
+            offset = 0
         }
     }
 

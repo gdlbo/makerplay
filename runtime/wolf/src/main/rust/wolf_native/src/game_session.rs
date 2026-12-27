@@ -48,7 +48,8 @@ pub struct FollowerSprite {
     pub height_px: i32,
 }
 
-/// Parses a scene-spec conversion filter stack (`21:h:s:b,22:h,23:r,24`).
+/// Parses a scene-spec conversion filter stack
+/// (`21:h:s:b,22:h,23:r,24,26:beforeMin:beforeMax:afterMin:afterMax`).
 fn parse_picture_filters(encoded: &str) -> Vec<crate::picture_effect::PictureFilter> {
     use crate::picture_effect::PictureFilter;
     encoded
@@ -67,6 +68,7 @@ fn parse_picture_filters(encoded: &str) -> Vec<crate::picture_effect::PictureFil
                 22 => Some(PictureFilter::Monotone(num())),
                 23 => Some(PictureFilter::Blur(num())),
                 24 => Some(PictureFilter::Invert),
+                26 => Some(PictureFilter::level(num(), num(), num(), num())),
                 _ => None,
             }
         })
@@ -375,12 +377,13 @@ mod follower_tests {
         assert_eq!(sprite.height_px, 24);
         assert_eq!(shadow.as_deref(), Some("CharaChip/shadow.png"));
         assert_eq!(
-            parse_picture_filters("21:120:0:0,22:65,23:2,24"),
+            parse_picture_filters("21:120:0:0,22:65,23:2,24,26:100:155:0:255"),
             vec![
                 crate::picture_effect::PictureFilter::Hsv(120, 0, 0),
                 crate::picture_effect::PictureFilter::Monotone(65),
                 crate::picture_effect::PictureFilter::Blur(2),
                 crate::picture_effect::PictureFilter::Invert,
+                crate::picture_effect::PictureFilter::Level(100, 155, 0, 255),
             ]
         );
         assert!(parse_follower("|80|120|2|0|128").is_none());
@@ -683,6 +686,8 @@ pub fn window_graphic_frame(sheet: &Image, divisions: i32, blink_frames: u32) ->
 /// A loaded game, ready to compose frames.
 pub struct GameSession {
     root: PathBuf,
+    /// `-basic` folder the basic data came from; `BasicData` normally.
+    basic_folder: String,
     project: GameDat,
     tilesets: TileSetData,
     map: MapFile,
@@ -800,14 +805,164 @@ pub struct GameSession {
     missing_pictures: Vec<String>,
 }
 
+
+/// Font files directly inside `dir` (`.ttf`/`.ttc`/`.otf`), sorted.
+fn font_files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| {
+                    s.eq_ignore_ascii_case("ttf")
+                        || s.eq_ignore_ascii_case("ttc")
+                        || s.eq_ignore_ascii_case("otf")
+                })
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Font files under `dir`, walking a few levels (host font trees nest
+/// by family). Bounded so a huge tree cannot stall session open.
+fn font_files_under(dir: &Path, depth: usize) -> Vec<PathBuf> {
+    let mut out = font_files_in(dir);
+    if depth == 0 || out.len() > 512 {
+        return out;
+    }
+    let mut subdirs: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    subdirs.sort();
+    for subdir in subdirs {
+        out.extend(font_files_under(&subdir, depth - 1));
+        if out.len() > 512 {
+            break;
+        }
+    }
+    out
+}
+
+/// The face `wanted` names among `paths`: `Game.dat` stores face names,
+/// not file names, so each file's faces are checked by their name
+/// table; a file whose stem spells the name also counts.
+fn find_named_font(paths: &[PathBuf], size: f32, wanted: &str) -> Option<Font> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    for path in paths {
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        for index in 0..Font::face_count(&bytes).min(64) {
+            if let Ok(font) = Font::from_bytes_at(bytes.clone(), size, index) {
+                if font.matches_name(wanted) {
+                    return Some(font);
+                }
+            }
+        }
+        if path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case(wanted))
+        {
+            if let Ok(font) = Font::from_bytes(bytes, size) {
+                return Some(font);
+            }
+        }
+    }
+    None
+}
+
+/// Message font plus the `\font[1..3]` sub-fonts. The editor loads
+/// font files shipped in `Data/` or beside `Game.exe` and otherwise
+/// uses the named system font, falling back to a default face when
+/// the name is unknown; here the fallback is the first deployment or
+/// system font with CJK coverage, and an unmatched sub-font slot
+/// draws with the main font.
+fn load_session_font(
+    root: &Path,
+    data: &Path,
+    project: &crate::wolfformat::gamedat::GameDat,
+    size: f32,
+) -> Option<Font> {
+    let mut deployment = font_files_in(data);
+    deployment.extend(font_files_in(root));
+    let mut system = font_files_in(Path::new("/system/fonts"));
+    system.extend(font_files_under(Path::new("/usr/share/fonts"), 3));
+    let named: Vec<PathBuf> = deployment.iter().chain(system.iter()).cloned().collect();
+
+    let mut main = find_named_font(&named, size, &project.main_font);
+    if main.is_none() {
+        // Unnamed or unmatched main font: prefer a deployment font,
+        // then a system CJK face. A Latin-only font parses fine but
+        // renders Japanese dialogue as blanks, so keep searching for
+        // CJK coverage and only fall back to the first parseable font.
+        let mut candidates = deployment.clone();
+        candidates.extend(system.iter().filter(|path| {
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            name.contains("CJK") || name.contains("JP")
+        }).cloned());
+        candidates.extend([
+            PathBuf::from("/system/fonts/NotoSansCJK-Regular.ttc"),
+            PathBuf::from("/system/fonts/Roboto-Regular.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+        ]);
+        let mut fallback = None;
+        for path in candidates {
+            if let Ok(font) = Font::load(&path, size) {
+                if font.covers('あ') && font.covers('漢') {
+                    main = Some(font);
+                    fallback = None;
+                    break;
+                }
+                if fallback.is_none() {
+                    fallback = Some(font);
+                }
+            }
+        }
+        if main.is_none() {
+            main = fallback;
+        }
+    }
+    let mut main = main?;
+    for (index, name) in project.sub_fonts.iter().enumerate() {
+        if let Some(sub) = find_named_font(&named, size, name) {
+            main.set_sub_font(index as i32 + 1, sub);
+        }
+    }
+    Some(main)
+}
+
 impl GameSession {
     /// Opens a deployment. `root` is the game root (the folder containing `Data`).
     pub fn open(root: &Path, map_name: &str) -> Result<Self, String> {
+        Self::open_with_basic(root, map_name, None)
+    }
+
+    /// Opens a deployment whose basic data (`Game.dat`, tilesets,
+    /// system database, `\i[n]` icons) comes from the `-basic`
+    /// `folder` under `Data/` instead of `BasicData`. Maps and other
+    /// assets still come from their usual folders.
+    pub fn open_with_basic(
+        root: &Path,
+        map_name: &str,
+        folder: Option<&str>,
+    ) -> Result<Self, String> {
         let data = crate::deployment_files::data_dir(root);
-        let project = GameDat::parse(&crate::deployment_files::read_file(root, "Data/BasicData/Game.dat").ok_or("Game.dat: missing")?)
+        let remap = |path: &str| crate::deployment_files::remap_basic_path(path, folder);
+        let project = GameDat::parse(&crate::deployment_files::read_file(root, &remap("Data/BasicData/Game.dat")).ok_or("Game.dat: missing")?)
             .map_err(|e| format!("Game.dat: {e}"))?;
         let tilesets = TileSetData::parse(
-            &crate::deployment_files::read_file(root, "Data/BasicData/TileSetData.dat").ok_or("TileSetData: missing")?,
+            &crate::deployment_files::read_file(root, &remap("Data/BasicData/TileSetData.dat")).ok_or("TileSetData: missing")?,
         )
         .map_err(|e| format!("TileSetData: {e}"))?;
         let map_bytes = crate::deployment_files::read_file(root, &format!("Data/MapData/{map_name}.mps"))
@@ -816,6 +971,7 @@ impl GameSession {
 
         let mut session = Self {
             root: root.to_path_buf(),
+            basic_folder: folder.unwrap_or("BasicData").to_string(),
             project,
             tilesets,
             map,
@@ -874,7 +1030,7 @@ impl GameSession {
             hero_target: None,
             hero_walk_frames: 0,
             hero_animation_frequency: 3,
-            hero_speed_setting: 4,
+            hero_speed_setting: 3,
             hero_opacity: 255,
             hero_visible: true,
             hero_above_hero: false,
@@ -891,61 +1047,9 @@ impl GameSession {
             last_error: String::new(),
             missing_pictures: Vec::new(),
         };
-        session.hero_speed_setting = session.project.hero_move_speed;
         session.reload_tileset()?;
-        // Prefer fonts supplied by the deployment. A missing optional font must
-        // not turn dialogue into a blank box on Android.
-        let mut font_paths: Vec<_> = std::fs::read_dir(&data)
-            .into_iter().flatten().filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().and_then(|s| s.to_str())
-                .map(|s| s.eq_ignore_ascii_case("ttf") || s.eq_ignore_ascii_case("ttc") || s.eq_ignore_ascii_case("otf"))
-                .unwrap_or(false))
-            .collect();
-        font_paths.sort();
-        // OEM builds name the CJK font differently; take any system
-        // font whose name says CJK/JP before the Latin fallbacks.
-        let mut system_cjk: Vec<_> = std::fs::read_dir("/system/fonts")
-            .into_iter().flatten().filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                (name.contains("CJK") || name.contains("JP"))
-                    && (name.ends_with(".ttc") || name.ends_with(".ttf") || name.ends_with(".otf"))
-            })
-            .collect();
-        system_cjk.sort();
-        font_paths.extend(system_cjk);
-        font_paths.extend([
-            PathBuf::from("/system/fonts/NotoSansCJK-Regular.ttc"),
-            PathBuf::from("/system/fonts/Roboto-Regular.ttf"),
-            // Host fallbacks so headless runs render dialogue text instead
-            // of an empty box when the game ships no font.
-            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-            PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
-            PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-            PathBuf::from("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
-        ]);
         let font_size = (session.project.screen_height as f32 * 28.0 / 960.0).clamp(12.0, 28.0);
-        // A Latin-only font parses fine but renders Japanese dialogue
-        // as blanks, so keep searching for CJK coverage and only fall
-        // back to the first parseable font when none covers it.
-        let mut fallback = None;
-        for path in font_paths {
-            if let Ok(font) = Font::load(&path, font_size) {
-                if font.covers('あ') && font.covers('漢') {
-                    session.font = Some(font);
-                    fallback = None;
-                    break;
-                }
-                if fallback.is_none() {
-                    fallback = Some(font);
-                }
-            }
-        }
-        if session.font.is_none() {
-            session.font = fallback;
-        }
+        session.font = load_session_font(root, &data, &session.project, font_size);
         if session.font.is_none() {
             session.last_error = "no usable deployment or system font for dialogue".to_string();
         }
@@ -965,7 +1069,7 @@ impl GameSession {
         // entries 1 and 2. An empty name (Misao) means no window frame;
         // the cursor bar still draws.
         if let Some(bytes) =
-            crate::deployment_files::read_file(root, "Data/BasicData/SysDatabase.dat")
+            crate::deployment_files::read_file(root, &remap("Data/BasicData/SysDatabase.dat"))
         {
             if let Ok(db) = crate::wolfformat::database::DataBaseDat::parse(&bytes) {
                 let entry_image = |session: &mut Self, entry: usize| -> Option<Image> {
@@ -981,8 +1085,11 @@ impl GameSession {
                     if name.is_empty() {
                         return None;
                     }
-                    let rel = strip_data_prefix(&name);
-                    session.cache.get(&data, rel).cloned()
+                    let rel = crate::deployment_files::remap_basic_path(
+                        strip_data_prefix(&name),
+                        folder,
+                    );
+                    session.cache.get(&data, &rel).cloned()
                 };
                 session.choice_window_image = entry_image(&mut session, 1);
                 session.choice_cursor_image = entry_image(&mut session, 2);
@@ -1121,6 +1228,27 @@ impl GameSession {
         }
     }
 
+    /// Conversion filter stacks by slot, for the save snapshot.
+    pub fn picture_filters(
+        &self,
+    ) -> &std::collections::HashMap<i32, Vec<crate::picture_effect::PictureFilter>> {
+        &self.picture_filters
+    }
+
+    /// Replaces every conversion filter stack (save load).
+    pub fn set_picture_filters(
+        &mut self,
+        filters: std::collections::HashMap<
+            i32,
+            Vec<crate::picture_effect::PictureFilter>,
+        >,
+    ) {
+        if self.picture_filters != filters {
+            self.picture_filters = filters;
+            self.invalidate();
+        }
+    }
+
     pub fn clear_picture_effects(&mut self, slot: i32) {
         self.colour_pulses.remove(&slot);
         self.picture_shakes.remove(&slot);
@@ -1254,7 +1382,10 @@ impl GameSession {
                 if images.contains_key(&path) {
                     continue;
                 }
-                let rel = strip_data_prefix(&path).to_string();
+                let rel = crate::deployment_files::remap_basic_path(
+                    strip_data_prefix(&path),
+                    Some(&self.basic_folder),
+                );
                 if let Some(image) = self.cache.get(&data, &rel).cloned() {
                     images.insert(path, image);
                 }
@@ -1328,7 +1459,13 @@ impl GameSession {
                 (strip_data_prefix(&path).to_string(),
                  Some((nums[0], nums[1], nums[2], nums[3])))
             } else {
-                (strip_data_prefix(&name).to_string(), None)
+                (
+                    crate::deployment_files::remap_basic_path(
+                        strip_data_prefix(&name),
+                        Some(&self.basic_folder),
+                    ),
+                    None,
+                )
             };
             let Some(sheet) = self.cache.get(&data, &rel).cloned() else {
                 // A missing optional picture must not end the game.
@@ -1701,13 +1838,16 @@ impl GameSession {
     /// choice=<sel>|<opt>...  choice window
     /// pic=<slot>|<file>|<x>|<y>|<option>[|<columns>|<rows>|<pattern>
     ///     [|<opacity>|<zoomX>|<zoomY>|<angle>
-    ///     [|<colourR>|<colourG>|<colourB>|<displayType>|<fillW>|<fillH>|<filters>]]]
+    ///     [|<colourR>|<colourG>|<colourB>|<displayType>|<fillW>|<fillH>|<filters>|<zOrder>]]]
     /// ev=<file>|<x>|<y>|<row>|<col>|<opacity>[|<pixelX>|<pixelY>|<above>|<r>,<g>,<b>|<blend>[|<heightPx>|<shadowFile>]]
     /// fol=<file>|<pixelX>|<pixelY>|<row>|<col>|<opacity>[|<above>|<r>,<g>,<b>[|<heightPx>|<shadowFile>]]
     ///
-    /// `<filters>` is the conversion stack (effect 290 types 21-24) as
-    /// comma-separated `21:<hue>:<sat>:<bright>`, `22:<hue>`, `23:<radius>`
-    /// and `24` entries; an omitted stack clears the slot's filters.
+    /// `<filters>` is the conversion stack (effect 290 types 21-24 and
+    /// 26) as comma-separated `21:<hue>:<sat>:<bright>`, `22:<hue>`,
+    /// `23:<radius>`, `24` and
+    /// `26:<beforeMin>:<beforeMax>:<afterMin>:<afterMax>` entries,
+    /// followed by the type 28 z-order; an omitted stack clears the
+    /// slot's filters.
     /// ```
     ///
     /// Unknown lines are ignored rather than rejecting the whole update, so a newer
@@ -1947,10 +2087,18 @@ impl GameSession {
     pub fn chara_directions(&self) -> i32 { self.project.chara_directions }
     pub fn move_directions(&self) -> i32 { self.project.move_directions }
     pub fn hero_square_hitbox(&self) -> bool { self.project.hero_square_hitbox }
-    pub fn hero_move_speed(&self) -> i32 { self.project.hero_move_speed }
+    /// Hero move-speed stage (0..6, 3 standard) and the tables stages
+    /// resolve through.
+    pub fn hero_speed_stage(&self) -> i32 { self.hero_speed_setting }
+    pub fn hero_speed_table(&self) -> crate::wolfformat::gamedat::SpeedTable {
+        self.project.hero_speed_table()
+    }
+    pub fn event_speed_table(&self) -> crate::wolfformat::gamedat::SpeedTable {
+        self.project.event_speed_table()
+    }
     pub fn starting_hero_graphic(&self) -> &str { &self.project.starting_hero_graphic }
     pub fn set_hero_speed_setting(&mut self, setting: i32) {
-        self.hero_speed_setting = setting;
+        self.hero_speed_setting = setting.clamp(0, 6);
     }
 
     pub fn set_hero_animation_frequency(&mut self, frequency: i32) {
@@ -2581,10 +2729,8 @@ impl GameSession {
 
     fn tick_hero(&mut self) {
         let Some(target) = self.hero_target else { return };
-        // Editor speed table: setting N = N * 0.25 px/frame at tile 16,
-        // scaled with tile size so a step takes the same frames at 32/40.
         let tile = self.project.tile_size.max(1) as f32;
-        let speed = (self.hero_speed_setting.max(1) as f32 * 0.25 * tile / 16.0).max(0.25);
+        let speed = self.project.hero_speed_table().px(self.hero_speed_setting);
         let (mut px, mut py) = (self.hero_pixel.0 as f32, self.hero_pixel.1 as f32);
         if self.hero_pixel.0 < 0 {
             px = self.hero.0 as f32 * tile;
@@ -2679,6 +2825,10 @@ impl GameSession {
 
     pub fn deployment_root(&self) -> &Path { &self.root }
 
+    /// Folder the basic data came from (`BasicData` unless `-basic`
+    /// switched it); system string 73 reports this name.
+    pub fn basic_folder(&self) -> &str { &self.basic_folder }
+
     pub fn map_events(&self) -> &[crate::wolfformat::map::MapEvent] {
         &self.map.events
     }
@@ -2754,14 +2904,15 @@ impl GameSession {
     }
 
     fn draw_pictures(&self, image: &mut Image, nonnegative: Option<bool>) {
-        // Larger slot draws on top, whatever order the specs arrived in
-        // (a re-shown low slot must not jump over higher ones).
+        // Ascending (z_order, slot) within the band, whatever order the
+        // specs arrived in (a re-shown low slot must not jump over
+        // higher ones, and type 28 reorders inside the band only).
         let mut ordered: Vec<(&PictureDraw, &Option<Image>)> = self
             .pictures
             .iter()
             .zip(self.picture_sheets.iter())
             .collect();
-        ordered.sort_by_key(|(draw, _)| draw.slot);
+        ordered.sort_by_key(|(draw, _)| (draw.z_order, draw.slot));
         for (draw, sheet) in ordered {
             if let Some(nonnegative) = nonnegative {
                 if (draw.slot >= 0) != nonnegative {

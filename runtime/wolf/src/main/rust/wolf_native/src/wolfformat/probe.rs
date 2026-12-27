@@ -20,6 +20,10 @@ pub struct DeploymentSummary {
     pub title: String,
     pub tile_size: i32,
     pub fps: i32,
+    pub hero_speed_stages: [i32; 7],
+    pub event_speed_stages: [i32; 7],
+    pub hero_move_speed: i32,
+    pub event_move_speed: i32,
     pub screen_width: i32,
     pub screen_height: i32,
     pub database_types: usize,
@@ -63,6 +67,10 @@ pub fn probe_deployment(data_dir: &Path) -> DeploymentSummary {
             summary.fps = g.fps;
             summary.screen_width = g.screen_width;
             summary.screen_height = g.screen_height;
+            summary.hero_speed_stages = g.hero_speed_stages;
+            summary.event_speed_stages = g.event_speed_stages;
+            summary.hero_move_speed = g.hero_move_speed;
+            summary.event_move_speed = g.event_move_speed;
         }
         Err(e) => record(&mut summary, "Game.dat", e),
     }

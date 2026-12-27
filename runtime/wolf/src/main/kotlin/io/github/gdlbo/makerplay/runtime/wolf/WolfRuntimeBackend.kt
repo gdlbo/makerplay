@@ -626,8 +626,10 @@ class WolfRuntimeBackend(
                     append('|').append(picture.displayType)
                     append('|').append(if (picture.displayType == 4) picture.fillWidth ?: 0 else 0)
                     append('|').append(if (picture.displayType == 4) picture.fillHeight ?: 0 else 0)
-                    // Conversion filter stack (290 types 21-24).
+                    // Conversion filter stack (290 types 21-24 and 26),
+                    // then the type 28 z-order.
                     append('|').append(PictureFilter.encodeAll(picture.filters))
+                    append('|').append(picture.zOrder)
                 }
                 val shape = WolfPictureState.parseShape(picture.fileName)
                 if (picture.isText) {
@@ -789,7 +791,7 @@ class WolfRuntimeBackend(
         onCheatCatalogChanged: (CheatCatalog) -> Unit = {},
         onEvent: (RuntimeEvent) -> Unit = {},
     ): kotlinx.coroutines.Job? {
-        val project = stored.project ?: return null
+        var project = stored.project ?: return null
         val job = gameLoopScope.launch {
             var activeAudio: WolfAudioPlayer? = null
             try {
@@ -802,30 +804,39 @@ class WolfRuntimeBackend(
             latchedWolfKey.set(0)
             latchedWolfKeyTtl.set(0)
             currentWolfKey.set(0)
-            openDataSource(stored).use { source ->
+            openDataSource(stored).use { rawSource ->
+                // `-basic` restart swaps which folder answers for
+                // BasicData; everything reads through this wrapper.
+                val source = BasicFolderGameDataSource(rawSource)
                 val initialStart = InitialMap.loadStart(source)
-                val initialPath = initialStart.candidate.path
-                val initialMap = initialStart.candidate.map
+                var initialPath = initialStart.candidate.path
+                var initialMap = initialStart.candidate.map
                 var mapPath = initialPath
                 val commonEvents = HashMap<Int, List<EventCommand>>()
                 val commonEventsByName = HashMap<String, List<EventCommand>>()
                 val commonEventsList = ArrayList<CommonEventDat.CommonEvent>()
-                runCatching {
-                    val dat = CommonEventDat.parse(
-                        source.read("Data/BasicData/CommonEvent.dat"),
-                    )
-                    commonEventsList.addAll(dat.events)
-                    dat.events.forEach {
-                        commonEvents[it.id] = it.commands
-                        if (it.title.isNotEmpty()) {
-                            commonEventsByName[it.title] = it.commands
+                fun loadCommonEvents() {
+                    commonEvents.clear()
+                    commonEventsByName.clear()
+                    commonEventsList.clear()
+                    runCatching {
+                        val dat = CommonEventDat.parse(
+                            source.read("Data/BasicData/CommonEvent.dat"),
+                        )
+                        commonEventsList.addAll(dat.events)
+                        dat.events.forEach {
+                            commonEvents[it.id] = it.commands
+                            if (it.title.isNotEmpty()) {
+                                commonEventsByName[it.title] = it.commands
+                            }
                         }
+                    }.onFailure {
+                        logger.error("runtime.commont_events_failed", mapOf("error" to (it.message ?: "unknown")))
                     }
-                }.onFailure {
-                    logger.error("runtime.commont_events_failed", mapOf("error" to (it.message ?: "unknown")))
                 }
+                loadCommonEvents()
                 var map = initialMap
-                val tilesets = io.github.gdlbo.makerplay.wolfformat.TileSetData.parse(
+                var tilesets = io.github.gdlbo.makerplay.wolfformat.TileSetData.parse(
                     source.read("Data/BasicData/TileSetData.dat"),
                 )
                 var interpreter: WolfInterpreter? = null
@@ -846,6 +857,7 @@ class WolfRuntimeBackend(
                 machineVariables[WolfInterpreter.sysVarKey(116)] = project.screenWidth
                 machineVariables[WolfInterpreter.sysVarKey(117)] = project.screenHeight
                 val machineStrings = HashMap<Int, String>()
+                machineStrings[WolfInterpreter.sysVarKey(73)] = "BasicData"
                 val machineCommonSelves =
                     HashMap<Int, Pair<MutableMap<Int, Int>, MutableMap<Int, String>>>()
                 // Map-event self banks by (map path, event id). The live
@@ -923,22 +935,26 @@ class WolfRuntimeBackend(
                 val choiceHoldRepeat = WolfRichText.ChoiceHoldRepeat()
                 // The editor starting position outranks the title-menu
                 // guess when the boot map is the position map.
-                val startTile = initialStart.hero ?: titleMenuStartTile(initialMap)
-                val engine = WolfGameEngine(
-                    project, map, tilesets,
-                    initialX = startTile?.first ?: 0,
-                    initialY = startTile?.second ?: 0,
-                    readVariable = { key ->
-                        interpreter?.variables?.get(key) ?: machineVariables[key] ?: 0
-                    },
-                )
-                engine.eventSelfReader = { eventId, key ->
-                    if (activeEventId == eventId) {
-                        machineVariables[key] ?: 0
-                    } else {
-                        machineMapSelves[mapPath to eventId]?.first?.get(key) ?: 0
+                var startTile = initialStart.hero ?: titleMenuStartTile(initialMap)
+                fun newEngine(): WolfGameEngine {
+                    val created = WolfGameEngine(
+                        project, map, tilesets,
+                        initialX = startTile?.first ?: 0,
+                        initialY = startTile?.second ?: 0,
+                        readVariable = { key ->
+                            interpreter?.variables?.get(key) ?: machineVariables[key] ?: 0
+                        },
+                    )
+                    created.eventSelfReader = { eventId, key ->
+                        if (activeEventId == eventId) {
+                            machineVariables[key] ?: 0
+                        } else {
+                            machineMapSelves[mapPath to eventId]?.first?.get(key) ?: 0
+                        }
                     }
+                    return created
                 }
+                var engine = newEngine()
                 val pictures = WolfPictureState()
                 // Screen tone/transition (151/160-162). Deliberately not
                 // cleared on map replace: fade-to-black, teleport, fade-in
@@ -1405,6 +1421,18 @@ class WolfRuntimeBackend(
                         }
                         forceCompose = true
                     }
+                    override fun onForceInterruptMain() {
+                        // 1002 from a parallel runner unwinds the main
+                        // event only inside a common event; its window
+                        // closes with it.
+                        val main = interpreter
+                        if (main != null && main.inCommonEvent()) {
+                            main.abortMainEvent()
+                            ui.message = null
+                            ui.choices = emptyList()
+                            forceCompose = true
+                        }
+                    }
                     override fun onChoices(options: List<String>) {
                         // Sys7 is the next choice window's initial row
                         // (the title menu sets it to Continue when a
@@ -1772,14 +1800,11 @@ class WolfRuntimeBackend(
                                 }
                             }
                             6 -> {
-                                // Arguments may switch the basic-data
-                                // folder (-basic); that switch is not
-                                // supported, the restart itself is.
                                 android.util.Log.i(
                                     "WolfRuntime",
                                     "pro-restart arguments=$first",
                                 )
-                                onReturnToTitle()
+                                restartWithBasic(first)
                             }
                             9 -> proVibrate(
                                 power = (command.params.getOrNull(1) ?: 0)
@@ -2677,6 +2702,8 @@ class WolfRuntimeBackend(
                         machineVariables[WolfInterpreter.sysVarKey(116)] = project.screenWidth
                         machineVariables[WolfInterpreter.sysVarKey(117)] = project.screenHeight
                         machineStrings.clear()
+                        machineStrings[WolfInterpreter.sysVarKey(73)] =
+                            source.folder ?: "BasicData"
                         machineCommonSelves.clear()
                         machineMapSelves.clear()
                         party.reset(project.startingHeroGraphic)
@@ -2700,6 +2727,51 @@ class WolfRuntimeBackend(
                         engine.setFacing(WolfGameEngine.Direction.DOWN)
                         lastAutosavePath = null
                         forceCompose = true
+                    }
+
+                    /**
+                     * Pro restart: full boot from the first
+                     * `-basic`/`-basic2` folder that exists, else
+                     * `BasicData`. Saves stay. A folder whose basic
+                     * data does not load leaves the game untouched.
+                     */
+                    private fun restartWithBasic(arguments: String) {
+                        val folder = WolfBasicFolder.choose(
+                            rawSource,
+                            WolfBasicFolder.arguments(arguments),
+                        )
+                        val previous = source.folder
+                        source.folder = folder
+                        try {
+                            val newProject = GameDat.parse(
+                                source.read("Data/BasicData/Game.dat"),
+                            )
+                            val newStart = InitialMap.loadStart(source)
+                            val newTilesets =
+                                io.github.gdlbo.makerplay.wolfformat.TileSetData.parse(
+                                    source.read("Data/BasicData/TileSetData.dat"),
+                                )
+                            project = newProject
+                            initialPath = newStart.candidate.path
+                            initialMap = newStart.candidate.map
+                            tilesets = newTilesets
+                            startTile = newStart.hero
+                                ?: titleMenuStartTile(initialMap)
+                            loadCommonEvents()
+                            map = initialMap
+                            mapPath = initialPath
+                            engine = newEngine()
+                        } catch (e: Exception) {
+                            source.folder = previous
+                            android.util.Log.w(
+                                "WolfRuntime",
+                                "pro-restart basic=${folder ?: "BasicData"} failed: ${e.message}",
+                            )
+                            return
+                        }
+                        audio.stopBgm()
+                        screenEffects.reset()
+                        onReturnToTitle()
                     }
 
                     override fun onEndGame() {
@@ -2773,6 +2845,16 @@ class WolfRuntimeBackend(
                                 )
                             }
                             targetKind == 0 -> {
+                                // Types without a compositor model yet
+                                // (16/17 and anything above 28) leave
+                                // the picture as drawn; say so in the log.
+                                if (effectType !in 0..15 && effectType !in 18..28) {
+                                    android.util.Log.i(
+                                        "WolfRuntime",
+                                        "picture effect type=$effectType " +
+                                            "params=${command.params.take(7)} not implemented",
+                                    )
+                                }
                                 pictures.applyEffect(command)
                                 syncVideoAfterEffect(command)
                             }
@@ -4144,6 +4226,7 @@ class WolfRuntimeBackend(
                                     source = source,
                                     revealCount = composeReveal,
                                     showContinue = composeContinue,
+                                    project = project,
                                 )
                                 lastPresentedFrame = frame
                                 lastFrame = frame

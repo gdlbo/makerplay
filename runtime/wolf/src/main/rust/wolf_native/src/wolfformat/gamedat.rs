@@ -13,12 +13,25 @@ pub struct GameDat {
     pub title: String,
     pub serial: String,
     pub encryption_key: String,
+    /// Main font name (string slot 3); empty keeps the engine default.
+    pub main_font: String,
+    /// Sub-font names for `\font[1]`..`\font[3]` (string slots 4-6).
+    pub sub_fonts: [String; 3],
     pub starting_hero_graphic: String,
     pub screen_width: i32,
     pub screen_height: i32,
     pub tile_size: i32,
     pub fps: i32,
     pub hero_move_speed: i32,
+    /// Event move-speed adjustment byte (u8 settings index 15), same
+    /// 4 = 1x .. 8 = 2x, 9 = custom scale as `hero_move_speed`.
+    pub event_move_speed: i32,
+    /// Seven hero/allies move-speed stage values (u16 settings indices
+    /// 1, 3, .. 13); editor defaults are 1, 2, 4, 8, 16, 32, 64.
+    pub hero_speed_stages: [i32; 7],
+    /// Seven event move-speed stage values (u16 settings indices
+    /// 2, 4, .. 14).
+    pub event_speed_stages: [i32; 7],
     /// Character directions in the chip image: 4 or 8 (u8 settings index 1).
     pub chara_directions: i32,
     /// Character animation patterns: 3 or 5 (u8 settings index 7).
@@ -29,7 +42,62 @@ pub struct GameDat {
     pub hero_square_hitbox: bool,
 }
 
+/// Editor default stage values for both hero and event tables.
+pub const DEFAULT_SPEED_STAGES: [i32; 7] = [1, 2, 4, 8, 16, 32, 64];
+
+/// One seven-stage move-speed table plus its adjustment byte.
+///
+/// A stage value is twice the pixels moved per frame: at tile 16 the
+/// manual's values 11..=15 cross a tile in 3 frames, 16..=31 in 2 and
+/// 32 in 1, which is exactly `value / 2` px/frame with the step
+/// snapping to the tile grid. The editor writes stage values already
+/// scaled by tile size (a tile-48 project stores 3, 6, 12, .. 192), so
+/// a custom table (adjustment 9) is used as stored. For the preset
+/// adjustments (4 = 1x .. 8 = 2x) the stored table is not the active
+/// one; the defaults scale with tile size and the adjustment instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpeedTable {
+    pub stages: [i32; 7],
+    pub adjustment: i32,
+    pub tile_size: i32,
+}
+
+impl SpeedTable {
+    /// Pixels per frame for a stage index (0 slowest .. 6 fastest,
+    /// 3 standard).
+    pub fn px(&self, stage: i32) -> f32 {
+        let stage = stage.clamp(0, 6) as usize;
+        let value = if self.adjustment == 9 {
+            let stored = self.stages[stage];
+            if stored > 0 { stored as f32 } else { DEFAULT_SPEED_STAGES[stage] as f32 }
+        } else {
+            DEFAULT_SPEED_STAGES[stage] as f32
+                * self.tile_size.max(1) as f32
+                / 16.0
+                * self.adjustment.clamp(4, 8) as f32
+                / 4.0
+        };
+        (value / 2.0).max(0.05)
+    }
+}
+
 impl GameDat {
+    pub fn hero_speed_table(&self) -> SpeedTable {
+        SpeedTable {
+            stages: self.hero_speed_stages,
+            adjustment: self.hero_move_speed,
+            tile_size: self.tile_size,
+        }
+    }
+
+    pub fn event_speed_table(&self) -> SpeedTable {
+        SpeedTable {
+            stages: self.event_speed_stages,
+            adjustment: self.event_move_speed,
+            tile_size: self.tile_size,
+        }
+    }
+
     pub fn parse(data: &[u8]) -> Result<Self> {
         let candidates = super::pro_protection::unprotect_candidates(
             data,
@@ -80,6 +148,7 @@ impl GameDat {
         }
         let fps = u8_settings.get(4).copied().unwrap_or(60) as i32;
         let hero_move_speed = u8_settings.get(16).copied().unwrap_or(4).clamp(4, 9) as i32;
+        let event_move_speed = u8_settings.get(15).copied().unwrap_or(4).clamp(4, 9) as i32;
         // game_dat.ksy: index 1 = character directions image (4 or 8),
         // index 7 = character animation patterns (3 or 5).
         let chara_directions = if u8_settings.get(1) == Some(&8) { 8 } else { 4 };
@@ -95,6 +164,8 @@ impl GameDat {
         let mut title = String::new();
         let mut serial = String::new();
         let mut encryption_key = String::new();
+        let mut main_font = String::new();
+        let mut sub_fonts: [String; 3] = Default::default();
         let mut starting_hero_graphic = String::new();
         for index in 0..string_count {
             let value = sr.string(v3)?;
@@ -102,6 +173,8 @@ impl GameDat {
                 0 => title = value,
                 1 => serial = value,
                 2 => encryption_key = value,
+                3 => main_font = value,
+                4..=6 => sub_fonts[index - 4] = value,
                 7 => starting_hero_graphic = value,
                 _ => {}
             }
@@ -114,6 +187,8 @@ impl GameDat {
         // screen follows the tile size (16 -> 320x240, 32 -> 640x480).
         let mut width = 0;
         let mut height = 0;
+        let mut hero_speed_stages = DEFAULT_SPEED_STAGES;
+        let mut event_speed_stages = DEFAULT_SPEED_STAGES;
         sr.u32()?; // static randoms section size marker
         sr.u32()?; // unknown
         let u16_count = sr.count("Game.dat u16 settings")?;
@@ -126,6 +201,8 @@ impl GameDat {
         for index in 0..u16_count {
             let value = sr.u16()? as i32;
             match index {
+                1 | 3 | 5 | 7 | 9 | 11 | 13 => hero_speed_stages[(index - 1) / 2] = value,
+                2 | 4 | 6 | 8 | 10 | 12 | 14 => event_speed_stages[(index - 2) / 2] = value,
                 16 => width = value,
                 17 => height = value,
                 _ => {}
@@ -145,12 +222,17 @@ impl GameDat {
             title,
             serial,
             encryption_key,
+            main_font,
+            sub_fonts,
             starting_hero_graphic,
             screen_width: width,
             screen_height: height,
             tile_size,
             fps,
             hero_move_speed,
+            event_move_speed,
+            hero_speed_stages,
+            event_speed_stages,
             chara_directions,
             chara_patterns,
             move_directions,
@@ -236,6 +318,7 @@ mod tests {
         u8s[1] = directions;
         u8s[4] = fps;
         u8s[7] = patterns;
+        u8s[15] = 6;
         u8s[16] = speed;
         v.extend_from_slice(&(u8s.len() as u32).to_le_bytes());
         v.extend_from_slice(&u8s);
@@ -253,6 +336,8 @@ mod tests {
         v.extend_from_slice(&(u16_count as u32).to_le_bytes());
         for index in 0..u16_count {
             let value: u16 = match index {
+                1 | 3 | 5 | 7 | 9 | 11 | 13 => 10 + ((index - 1) / 2) as u16,
+                2 | 4 | 6 | 8 | 10 | 12 | 14 => 20 + ((index - 2) / 2) as u16,
                 16 => w,
                 17 => h,
                 _ => 0,
@@ -268,6 +353,9 @@ mod tests {
         v[0] = "Synthetic WOLF Game";
         v[1] = "RJ01724124";
         v[2] = "KEY";
+        v[3] = "Sample Gothic";
+        v[4] = "Sample Mincho";
+        v[6] = "Sample Round";
         v[7] = "CharaChipA/a_02.png";
         v
     }
@@ -280,6 +368,8 @@ mod tests {
         assert_eq!(g.title, "Synthetic WOLF Game");
         assert_eq!(g.serial, "RJ01724124");
         assert_eq!(g.encryption_key, "KEY");
+        assert_eq!(g.main_font, "Sample Gothic");
+        assert_eq!(g.sub_fonts, ["Sample Mincho", "", "Sample Round"]);
         assert_eq!(g.starting_hero_graphic, "CharaChipA/a_02.png");
         assert_eq!(g.tile_size, 40);
         assert_eq!(g.fps, 60);
@@ -327,6 +417,35 @@ mod tests {
     fn rejects_an_unknown_tile_size() {
         let data = build(37, 60, 4, &names(), 640, 480);
         assert!(GameDat::parse(&data).is_err());
+    }
+
+    #[test]
+    fn parses_speed_stage_tables_and_the_event_adjustment() {
+        let data = build(48, 60, 9, &names(), 1280, 720);
+        let g = GameDat::parse(&data).unwrap();
+        assert_eq!(g.hero_speed_stages, [10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(g.event_speed_stages, [20, 21, 22, 23, 24, 25, 26]);
+        assert_eq!(g.event_move_speed, 6);
+        // Custom adjustment: stored values are used as written.
+        assert_eq!(g.hero_speed_table().px(3), 6.5);
+        assert_eq!(g.event_speed_table().px(0), 2.25, "preset 6 = 1.5x, tile 48 = 3x");
+    }
+
+    #[test]
+    fn speed_stage_pixels_scale_with_tile_size() {
+        let table = |tile, adjustment, stages| SpeedTable { stages, adjustment, tile_size: tile };
+        // Preset 1x: standard stage crosses any tile in 4 frames.
+        assert_eq!(table(16, 4, DEFAULT_SPEED_STAGES).px(3), 4.0);
+        assert_eq!(table(32, 4, DEFAULT_SPEED_STAGES).px(3), 8.0);
+        assert_eq!(table(48, 4, DEFAULT_SPEED_STAGES).px(3), 12.0);
+        // Preset 2x doubles it; stage indices clamp.
+        assert_eq!(table(16, 8, DEFAULT_SPEED_STAGES).px(3), 8.0);
+        assert_eq!(table(16, 4, DEFAULT_SPEED_STAGES).px(99), 32.0);
+        assert_eq!(table(16, 4, DEFAULT_SPEED_STAGES).px(-1), 0.5);
+        // Custom table at tile 48 as the editor writes it: same frames.
+        assert_eq!(table(48, 9, [3, 6, 12, 24, 48, 96, 192]).px(3), 12.0);
+        // A zero custom entry falls back to the default stage value.
+        assert_eq!(table(16, 9, [0; 7]).px(3), 4.0);
     }
 
     #[test]

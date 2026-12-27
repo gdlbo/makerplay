@@ -16,6 +16,10 @@ data class GameDat(
     val serial: String,
     /** Key string used to derive `.wolf` archive encryption keys. */
     val encryptionKey: String,
+    /** Main font name (string slot 3); empty keeps the engine default. */
+    val mainFont: String = "",
+    /** Sub-font names for `\font[1]`..`\font[3]` (string slots 4-6). */
+    val subFonts: List<String> = listOf("", "", ""),
     /** File name of the starting hero character chip (string slot 7). */
     val startingHeroGraphic: String,
     val screenWidth: Int,
@@ -26,6 +30,12 @@ data class GameDat(
     val fps: Int,
     /** Raw hero/allies move speed byte (4 = 1x, up to 8 = 2x, 9 = custom). */
     val heroMoveSpeed: Int,
+    /** Event move-speed adjustment byte (u8 settings index 15), same scale. */
+    val eventMoveSpeed: Int = 4,
+    /** Seven hero/allies stage values (u16 indices 1, 3, .. 13). */
+    val heroSpeedStages: List<Int> = DEFAULT_SPEED_STAGES,
+    /** Seven event stage values (u16 indices 2, 4, .. 14). */
+    val eventSpeedStages: List<Int> = DEFAULT_SPEED_STAGES,
     /** Character directions in the chip image: 4 or 8 (u8 settings index 1). */
     val charaDirections: Int = 4,
     /** Character animation patterns: 3 or 5 (u8 settings index 7). */
@@ -38,7 +48,32 @@ data class GameDat(
     /** Exact stored bytes of [encryptionKey], for archive key derivation. */
     var encryptionKeyBytes: ByteArray = ByteArray(0)
 
+    /** Pixels per frame for a hero move-speed stage (0..6, 3 standard). */
+    fun heroStagePx(stage: Int): Double = stagePx(heroSpeedStages, heroMoveSpeed, stage)
+
+    /** Pixels per frame for an event move-speed stage (0..6, 3 standard). */
+    fun eventStagePx(stage: Int): Double = stagePx(eventSpeedStages, eventMoveSpeed, stage)
+
+    // A stage value is twice the pixels per frame (manual: at tile 16,
+    // values 11..15 cross a tile in 3 frames, 16..31 in 2, 32 in 1).
+    // The editor stores custom values already scaled by tile size, so a
+    // custom table (adjustment 9) is used as written; preset adjustments
+    // (4 = 1x .. 8 = 2x) scale the default table by tile and adjustment.
+    private fun stagePx(stages: List<Int>, adjustment: Int, stage: Int): Double {
+        val index = stage.coerceIn(0, 6)
+        val value = if (adjustment == 9) {
+            stages.getOrElse(index) { 0 }.takeIf { it > 0 }
+                ?: DEFAULT_SPEED_STAGES[index]
+        } else {
+            DEFAULT_SPEED_STAGES[index] * tileSize / 16.0 * adjustment.coerceIn(4, 8) / 4.0
+        }
+        return (value.toDouble() / 2.0).coerceAtLeast(0.05)
+    }
+
     companion object {
+        /** Editor default stage values for both hero and event tables. */
+        val DEFAULT_SPEED_STAGES: List<Int> = listOf(1, 2, 4, 8, 16, 32, 64)
+
         fun parse(data: ByteArray): GameDat {
             var lastError: WolfFormatException? = null
             for (candidate in ProProtection.candidates(data, ProFileKind.GameDat)) {
@@ -89,6 +124,7 @@ data class GameDat(
             // 15 = event move speed, 16 = hero/allies move speed.
             val fpsByte = u8SettingsByte(data, 4)
             val heroMoveSpeedByte = u8SettingsByte(data, 16).coerceIn(4, 9)
+            val eventMoveSpeedByte = u8SettingsByte(data, 15).coerceIn(4, 9)
             // game_dat.ksy: index 1 = character directions image (4 or 8),
             // index 7 = character animation patterns (3 or 5).
             val charaDirections = if (u8SettingsByte(data, 1) == 8) 8 else 4
@@ -105,6 +141,8 @@ data class GameDat(
             var serial = ""
             var encryptionKey = ""
             var encryptionKeyBytes = ByteArray(0)
+            var mainFont = ""
+            val subFonts = mutableListOf("", "", "")
             var startingHeroGraphic = ""
             repeat(stringCount) { index ->
                 val (value, rawBytes) = stringReader.readStringWithBytes(v3)
@@ -115,6 +153,8 @@ data class GameDat(
                         encryptionKey = value
                         encryptionKeyBytes = rawBytes
                     }
+                    3 -> mainFont = value
+                    in 4..6 -> subFonts[index - 4] = value
                     7 -> startingHeroGraphic = value
                 }
             }
@@ -138,9 +178,13 @@ data class GameDat(
             var width = 0
             var height = 0
             var versionWord = 0
+            val heroSpeedStages = DEFAULT_SPEED_STAGES.toMutableList()
+            val eventSpeedStages = DEFAULT_SPEED_STAGES.toMutableList()
             for (i in 0 until u16Count) {
                 val value = afterStrings.readU2()
                 when (i) {
+                    1, 3, 5, 7, 9, 11, 13 -> heroSpeedStages[(i - 1) / 2] = value
+                    2, 4, 6, 8, 10, 12, 14 -> eventSpeedStages[(i - 2) / 2] = value
                     16 -> width = value
                     17 -> height = value
                     18 -> versionWord = value
@@ -159,12 +203,17 @@ data class GameDat(
                 title = title,
                 serial = serial,
                 encryptionKey = encryptionKey,
+                mainFont = mainFont,
+                subFonts = subFonts.toList(),
                 startingHeroGraphic = startingHeroGraphic,
                 screenWidth = width,
                 screenHeight = height,
                 tileSize = tileSize,
                 fps = if (fpsByte == 60) 60 else 30,
                 heroMoveSpeed = heroMoveSpeedByte,
+                eventMoveSpeed = eventMoveSpeedByte,
+                heroSpeedStages = heroSpeedStages,
+                eventSpeedStages = eventSpeedStages,
                 charaDirections = charaDirections,
                 charaPatterns = charaPatterns,
                 moveDirections = moveDirections,

@@ -9,7 +9,8 @@ import org.junit.Test
 class WolfRichTextTest {
 
     // Half-em advance per character, like a fallback metric.
-    private val measure: (Char, Float) -> Float = { _, size -> size * 0.5f }
+    private val measure: (Char, Float, Int) -> Float =
+        { _, size, slot -> size * if (slot == 0) 0.5f else 0.25f }
 
     @Test
     fun axAndRightAlignPutTheValueOverTheLabelLine() {
@@ -42,6 +43,19 @@ class WolfRichTextTest {
             0xFFFFFFFF.toInt(),
             WolfRichText.colourArgb(9, palette, 0xFFFFFFFF.toInt()),
         )
+    }
+
+    @Test
+    fun subFontSwitchChangesTheSlotUntilFontZero() {
+        val layout = WolfRichText.layout(
+            "a\\font[1]b\\font[9]c\\font[0]d", 20f, null, measure,
+        )
+        assertEquals(listOf(0, 1, 0, 0), layout.glyphs.map { it.fontSlot })
+        assertEquals(4, layout.visibleChars)
+        // The sub-font face measures narrower in this fixture.
+        val plain = WolfRichText.layout("WWWW", 20f, null, measure)
+        val sub = WolfRichText.layout("\\font[1]WWWW", 20f, null, measure)
+        assertTrue(sub.width < plain.width)
     }
 
     @Test

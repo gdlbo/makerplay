@@ -321,6 +321,12 @@ pub struct Interpreter {
     pub wolfx_keys: crate::wolfformat::wolfx::WolfxKeys,
     reserved_common_events: std::collections::VecDeque<ReservedCommonEvent>,
     parallel_context: bool,
+    /// Main interpreter has a common event in its stack; published into a
+    /// parallel runner before it ticks so opcode 1002 knows whether there
+    /// is a call to interrupt.
+    main_in_common: bool,
+    /// Opcode 1002 in a parallel runner asked to interrupt the main event.
+    abort_main_requested: bool,
     /// Persistent common-event self variables by common-event id, as
     /// (numbers, strings) in decoded keys. A call loads its event's
     /// slots and writes them back.
@@ -358,6 +364,8 @@ impl Interpreter {
             wolfx_keys: Default::default(),
             reserved_common_events: std::collections::VecDeque::new(),
             parallel_context: false,
+            main_in_common: false,
+            abort_main_requested: false,
             common_self_store: HashMap::new(),
         }
     }
@@ -367,9 +375,20 @@ impl Interpreter {
     /// Loads command dependencies without starting an event. Callers choose the
     /// initial map event only after all deployment data has parsed successfully.
     pub fn load_deployment(&mut self, data_dir: &std::path::Path) -> Result<(), String> {
-        let database = database::Database::load_checked(data_dir)?;
-        let path = crate::deployment_files::resolve_path(data_dir, "BasicData/CommonEvent.dat")
-            .unwrap_or_else(|| data_dir.join("BasicData/CommonEvent.dat"));
+        self.load_deployment_with_basic(data_dir, None)
+    }
+
+    /// [`Interpreter::load_deployment`] reading databases and common
+    /// events from a `-basic` folder instead of `BasicData`.
+    pub fn load_deployment_with_basic(
+        &mut self,
+        data_dir: &std::path::Path,
+        folder: Option<&str>,
+    ) -> Result<(), String> {
+        let database = database::Database::load_checked_with_basic(data_dir, folder)?;
+        let rel = crate::deployment_files::remap_basic_path("BasicData/CommonEvent.dat", folder);
+        let path = crate::deployment_files::resolve_path(data_dir, &rel)
+            .unwrap_or_else(|| data_dir.join(&rel));
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let common = crate::wolfformat::common_event::CommonEventDat::parse(&bytes)
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -454,6 +473,8 @@ impl Interpreter {
     /// Runs a child stack against the live global banks, retaining each stack's
     /// own CSelf state. The database is moved into the runner, never cloned.
     pub fn tick_common_runner(&mut self, runner: &mut Self, host: &mut dyn Host, budget: usize) {
+        runner.main_in_common = self.in_common_event();
+        runner.abort_main_requested = false;
         let main_self = self.snapshot_self_vars();
         let main_strings = self.snapshot_self_strings();
         self.clear_self_vars();
@@ -477,6 +498,27 @@ impl Interpreter {
         self.strings.extend(main_strings);
         runner.variables = child_self;
         runner.strings = child_strings;
+        if runner.abort_main_requested {
+            runner.abort_main_requested = false;
+            self.abort_main_event();
+        }
+    }
+
+    /// True while a common event is anywhere in this runner's call stack.
+    pub fn in_common_event(&self) -> bool {
+        self.frames.iter().any(|frame| frame.common_event_id.is_some())
+    }
+
+    /// Opcode 1002 from a parallel runner: unwind the main event's whole
+    /// stack, but only when it is inside a common event. A blocked
+    /// message/choice window goes with it, so a skip-recovery autorun
+    /// can start on the next tick instead of waiting for input.
+    pub fn abort_main_event(&mut self) {
+        if self.in_common_event() {
+            self.set_message_window(None);
+            self.choice_message = None;
+            self.finish_current_run();
+        }
     }
 
     /// Starts executing an event's command list, resetting any prior run.
@@ -1033,6 +1075,9 @@ impl Interpreter {
             498 => self.loop_end(),
             499 => {}   // branch end: natural flow
             1000 => self.pro_feature(host, command),
+            // Pro runtime initialisation marker: no runtime effect.
+            1001 => {}
+            1002 => self.pro_skip_marker(),
             _ => host.on_unhandled(command),
         }
     }
@@ -1929,6 +1974,21 @@ impl Interpreter {
                 remaining_ticks: frames,
                 deadline_ms: deadline,
             });
+        }
+    }
+
+    /// 1002, the Pro force-interrupt (skip) marker. In the main event it
+    /// ends the whole call stack when a common event is in it, and does
+    /// nothing otherwise. In a parallel runner it only raises the abort
+    /// flag for the main event (applied by `tick_common_runner`) and the
+    /// parallel event itself runs on.
+    fn pro_skip_marker(&mut self) {
+        if self.parallel_context {
+            self.abort_main_requested |= self.main_in_common;
+        } else if self.in_common_event() {
+            self.set_message_window(None);
+            self.choice_message = None;
+            self.finish_current_run();
         }
     }
 

@@ -219,6 +219,12 @@ class WolfInterpreter(
          */
         fun onProFeature(command: EventCommand) {}
 
+        /**
+         * 1002 in a parallel runner: interrupt the main event when it
+         * is inside a common event. The host owns the main runner.
+         */
+        fun onForceInterruptMain() {}
+
         /** Called for opcodes this interpreter does not implement yet. */
         fun onUnhandled(command: EventCommand) {}
     }
@@ -365,6 +371,23 @@ class WolfInterpreter(
 
     fun currentCommonEventId(): Int? =
         frames.asReversed().firstNotNullOfOrNull { it.commonEventId }
+
+    /** True while a common event is anywhere in this runner's stack. */
+    fun inCommonEvent(): Boolean = frames.any { it.commonEventId != null }
+
+    /**
+     * 1002 from a parallel runner: unwind this (main) event's whole
+     * stack, but only inside a common event. A blocked message/choice
+     * window goes with it, so a skip-recovery autorun can start next
+     * tick instead of waiting for input.
+     */
+    fun abortMainEvent() {
+        if (inCommonEvent()) {
+            setMessageWindow(null)
+            choiceMessage = null
+            finishCurrentRun()
+        }
+    }
 
     /** Starts executing an event's command list, resetting any prior run. */
     fun start(commands: List<EventCommand>) {
@@ -869,6 +892,9 @@ class WolfInterpreter(
             498 -> loopEnd()
             499 -> Unit // branch end: natural flow
             1000 -> proFeature(command)
+            // Pro runtime initialisation marker: no runtime effect.
+            1001 -> Unit
+            1002 -> proSkipMarker()
             else -> host.onUnhandled(command)
         }
     }
@@ -1772,6 +1798,20 @@ class WolfInterpreter(
             val ms = frames_ * 1000L / fps.coerceAtLeast(1)
             val deadline = System.nanoTime() / 1_000_000L + ms
             blocking = Blocking.Wait(frames_, deadline)
+        }
+    }
+
+    /**
+     * 1002, the Pro force-interrupt (skip) marker. In the main event
+     * it ends the whole call stack when a common event is in it, and
+     * does nothing otherwise. In a parallel runner it asks the host
+     * to interrupt the main event and itself runs on.
+     */
+    private fun proSkipMarker() {
+        if (parallelContext) {
+            host.onForceInterruptMain()
+        } else {
+            abortMainEvent()
         }
     }
 

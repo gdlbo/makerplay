@@ -118,6 +118,8 @@ class WolfInterpreterTest {
         }
         val proFeatures = mutableListOf<EventCommand>()
         override fun onProFeature(command: EventCommand) { proFeatures.add(command) }
+        var forceInterrupts = 0
+        override fun onForceInterruptMain() { forceInterrupts++ }
         override fun onKeyboardPoll(specific: Int?): Int = when {
             specific != null -> if (specific in heldKeyboard) specific else 0
             else -> heldKeyboard.firstOrNull() ?: 0
@@ -1502,6 +1504,65 @@ class WolfInterpreterTest {
         interpreter.start(listOf(cmd(1000, listOf(9, 2_000_001, 120))))
         interpreter.tick()
         assertEquals(listOf(9, 500, 120), h.proFeatures[0].params.toList())
+    }
+
+    @Test
+    fun proSkipMarkerEndsTheMainStackInsideACommonEvent() {
+        val h = host()
+        val interpreter = WolfInterpreter(
+            h,
+            commonEvents = mapOf(
+                5 to listOf(cmd(1002), cmd(121, listOf(7, 1, 0, 0x100))),
+            ),
+        )
+        interpreter.start(
+            listOf(cmd(210, listOf(5)), cmd(121, listOf(8, 1, 0, 0x100))),
+        )
+        interpreter.tick()
+        assertTrue(interpreter.finished)
+        assertNull(interpreter.variables[7])
+        assertNull(interpreter.variables[8])
+    }
+
+    @Test
+    fun proSkipMarkerOutsideACommonEventDoesNothing() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(cmd(1001), cmd(1002), cmd(121, listOf(7, 1, 0, 0x100))),
+        )
+        interpreter.tick()
+        assertEquals(1, interpreter.variables[7])
+        assertEquals(0, h.unhandled.size)
+        assertEquals(0, h.forceInterrupts)
+    }
+
+    @Test
+    fun proSkipMarkerInAParallelRunnerAsksTheHostToInterruptMain() {
+        val h = host()
+        val main = WolfInterpreter(
+            h,
+            commonEvents = mapOf(
+                5 to listOf(
+                    cmd(101, strings = listOf("line")),
+                    cmd(121, listOf(7, 1, 0, 0x100)),
+                ),
+            ),
+        )
+        main.start(listOf(cmd(210, listOf(5)), cmd(121, listOf(8, 1, 0, 0x100))))
+        main.tick()
+        assertTrue(main.currentBlocking() is WolfInterpreter.Blocking.Message)
+        val parallel = WolfInterpreter(h, parallelContext = true)
+        parallel.start(listOf(cmd(1002), cmd(121, listOf(9, 1, 0, 0x100))))
+        parallel.tick()
+        assertEquals(1, h.forceInterrupts)
+        assertEquals(1, parallel.variables[9])
+        // The host side of the interrupt unwinds the blocked main stack.
+        main.abortMainEvent()
+        assertTrue(main.finished)
+        assertNull(main.currentBlocking())
+        assertNull(main.variables[7])
+        assertNull(main.variables[8])
     }
 
     @Test

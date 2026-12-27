@@ -85,6 +85,12 @@ class WolfSaveFormatTest {
                     effectFrames = 30, tweenOpacityFrom = 0, tweenOpacityTo = 128,
                     tweenZoomFrom = 100, tweenZoomTo = 150, tweenPatternStep = 1,
                     tweenFramesLeft = 7, tweenFramesTotal = 30,
+                    filters = listOf(
+                        PictureFilter.Hsv(120, 0, 0),
+                        PictureFilter.Level(100, 155, 0, 255),
+                        PictureFilter.Invert,
+                    ),
+                    zOrder = -2,
                 ),
                 WolfPictureState.Picture(slot = 3, fileName = "text", x = 0, y = 0, isText = true),
             ),

@@ -120,6 +120,10 @@ pub struct PictureSpec {
     /// Effect 290 draw shift, independent of the picture position.
     pub shift_x: i32,
     pub shift_y: i32,
+    /// Effect 290 type 28 drawing order within the slot's band
+    /// (negative slots under the map, the rest above it): pictures draw
+    /// by ascending `(z_order, slot)`. A fresh show starts at 0.
+    pub z_order: i32,
     /// 処理時間: frames a show/move/erase takes to reach its target
     /// values (params[2] on every process). 0 snaps.
     pub duration: i32,
@@ -151,6 +155,7 @@ impl PictureSpec {
             window_size: None,
             shift_x: 0,
             shift_y: 0,
+            z_order: 0,
             duration: 0,
             delay: 0,
             keep_opacity: false,
@@ -218,7 +223,9 @@ impl PictureSpec {
     }
 
     /// Parses `slot|file|x|y|option[|columns|rows|pattern[|opacity|zoomX|
-    /// zoomY|angle[|colourR|colourG|colourB|displayType[|windowW|windowH]]]]`.
+    /// zoomY|angle[|colourR|colourG|colourB|displayType[|windowW|windowH|
+    /// filters|zOrder]]]]`. The filter stack at index 18 is the caller's
+    /// to read; the z-order after it is read here.
     /// The 5- and 8-field forms are the legacy scene spec and keep working.
     /// The window box must ride along: without it an easy-window frame
     /// (the basic system's 19500 message frame) reaches the compositor
@@ -248,6 +255,7 @@ impl PictureSpec {
                 spec.rows = 1;
             }
         }
+        if parts.len() > 19 { spec.z_order = num(19, 0); }
         Some(spec)
     }
 
@@ -357,6 +365,7 @@ impl PictureSpec {
         draw.colour = self.colour;
         draw.display_type = self.display_type;
         draw.target_size = self.window_size;
+        draw.z_order = self.z_order;
         draw
     }
 }
@@ -612,8 +621,10 @@ impl Tween {
 /// A picture to draw.
 #[derive(Debug, Clone)]
 pub struct PictureDraw {
-    /// Slot id; lower draws first, so higher slots sit on top.
+    /// Slot id; within a z-order, lower draws first.
     pub slot: i32,
+    /// Effect 290 type 28 drawing order; see `PictureSpec::z_order`.
+    pub z_order: i32,
     pub x: i32,
     pub y: i32,
     pub anchor: Anchor,
@@ -641,6 +652,7 @@ impl PictureDraw {
     pub fn new(slot: i32, x: i32, y: i32) -> Self {
         Self {
             slot,
+            z_order: 0,
             x,
             y,
             anchor: Anchor::TopLeft,
@@ -1741,6 +1753,14 @@ mod tests {
         assert_eq!(full.blend(), BLEND_ADD);
         assert_eq!((full.opacity, full.zoom_x, full.zoom_y, full.angle_tenths),
             (64, 150, 50, 900));
+        assert_eq!(full.z_order, 0);
+        // The filter stack sits at index 18 (the caller's to read);
+        // the z-order after it lands on the spec and its draw.
+        let styled = PictureSpec::parse_pipe(&["3", "a.png", "10", "20", "0",
+            "1", "1", "0", "255", "100", "100", "0", "100", "100", "100", "0",
+            "0", "0", "26:100:155:0:255", "-2"]).unwrap();
+        assert_eq!(styled.z_order, -2);
+        assert_eq!(styled.to_draw().z_order, -2);
         assert!(PictureSpec::parse_pipe(&["3", "a.png"]).is_none());
     }
 

@@ -73,12 +73,12 @@ object WolfFixture {
             4, 4, // directions image/move
             0, // guruguru
             fps.toByte(),
-            1, 1, 2,
+            1, 1, // shadow, midi source
             3, // animation patterns
-            0, 0,
-            16, 16, 16, 0, // text paddings
+            0, 0, // movement width, hitbox
+            0, 6, 9, 0, // text paddings, unknown
             0, // anti aliasing
-            6, 6, // move speeds
+            6, 6, // event/hero move speed adjustments
             1, // language japanese
             0, 0, 0, 0, 0, // image scale, inactive, system language...
         )
@@ -92,6 +92,11 @@ object WolfFixture {
         val stringBlock = ByteArrayOutputStream().apply { strings.forEach { write(wolfString(it)) } }.toByteArray()
 
         val u16 = ShortArray(u16Count)
+        // Interleaved hero/event speed stage values at indices 1..14.
+        for (stage in 0..6) {
+            if (u16Count > 1 + stage * 2) u16[1 + stage * 2] = (10 + stage).toShort()
+            if (u16Count > 2 + stage * 2) u16[2 + stage * 2] = (20 + stage).toShort()
+        }
         if (u16Count > 16) u16[16] = width.toShort()
         if (u16Count > 17) u16[17] = height.toShort()
         if (u16Count > 18) u16[18] = 0x0300
@@ -246,6 +251,23 @@ class GameDatTest {
         val dat = GameDat.parse(WolfFixture.gameDat(charaDirections = 7, charaPatterns = 4))
         assertEquals(4, dat.charaDirections)
         assertEquals(3, dat.charaPatterns)
+    }
+
+    @Test
+    fun parsesSpeedStagesAndScalesPresetByTile() {
+        val dat = GameDat.parse(WolfFixture.gameDat(tileSize = 48))
+        assertEquals(listOf(10, 11, 12, 13, 14, 15, 16), dat.heroSpeedStages)
+        assertEquals(listOf(20, 21, 22, 23, 24, 25, 26), dat.eventSpeedStages)
+        assertEquals(6, dat.eventMoveSpeed)
+        assertEquals(6, dat.heroMoveSpeed)
+        // Preset 1.5x at tile 48: standard stage 8 * 3 * 1.5 / 2.
+        assertEquals(18.0, dat.heroStagePx(3), 0.001)
+        // Custom adjustment uses the stored table as written.
+        val custom = dat.copy(heroMoveSpeed = 9)
+        assertEquals(6.5, custom.heroStagePx(3), 0.001)
+        // Tile 16 preset 1x crosses a tile in 4 frames at stage 3.
+        val small = dat.copy(tileSize = 16, heroMoveSpeed = 4)
+        assertEquals(4.0, small.heroStagePx(3), 0.001)
     }
 
     @Test

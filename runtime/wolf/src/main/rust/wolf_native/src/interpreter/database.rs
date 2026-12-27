@@ -563,8 +563,14 @@ impl Database {
     /// still runs, and a database command against the absent bank is a no-op
     /// exactly as it is in the original when the file is unreadable.
     pub fn load(data_dir: &std::path::Path) -> Self {
-        let basic = crate::deployment_files::resolve_dir(data_dir, "BasicData")
-            .unwrap_or_else(|| data_dir.join("BasicData"));
+        Self::load_with_basic(data_dir, None)
+    }
+
+    /// [`Database::load`] from a `-basic` folder instead of `BasicData`.
+    pub fn load_with_basic(data_dir: &std::path::Path, folder: Option<&str>) -> Self {
+        let folder = folder.unwrap_or("BasicData");
+        let basic = crate::deployment_files::resolve_dir(data_dir, folder)
+            .unwrap_or_else(|| data_dir.join(folder));
         let changeable = load_bank(&basic, "CDataBase");
         let system = load_bank(&basic, "SysDatabase");
         let user = load_bank(&basic, "DataBase");
@@ -575,8 +581,17 @@ impl Database {
     /// errors, but a missing bank is an empty one — older deployments
     /// (Misao) ship no user database file at all.
     pub fn load_checked(data_dir: &std::path::Path) -> Result<Self, String> {
-        let basic = crate::deployment_files::resolve_dir(data_dir, "BasicData")
-            .unwrap_or_else(|| data_dir.join("BasicData"));
+        Self::load_checked_with_basic(data_dir, None)
+    }
+
+    /// [`Database::load_checked`] from a `-basic` folder.
+    pub fn load_checked_with_basic(
+        data_dir: &std::path::Path,
+        folder: Option<&str>,
+    ) -> Result<Self, String> {
+        let folder = folder.unwrap_or("BasicData");
+        let basic = crate::deployment_files::resolve_dir(data_dir, folder)
+            .unwrap_or_else(|| data_dir.join(folder));
         let bank = |stem: &str| -> Result<Bank, String> {
             if crate::deployment_files::resolve_path(&basic, &format!("{stem}.dat")).is_none() {
                 return Ok(Bank::new(Vec::new()));

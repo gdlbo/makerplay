@@ -34,6 +34,97 @@ pub fn data_dir(root: &Path) -> std::path::PathBuf {
     resolve_dir(root, "Data").unwrap_or_else(|| root.join("Data"))
 }
 
+
+/// The folders `-basic` and `-basic2` name in launch `arguments`, in
+/// the order they are tried (`-basic` first, wherever each appears).
+/// A value may be quoted; an empty or missing value names nothing.
+/// The Pro restart command (1000 subcommand 6, editor 3.340+) passes
+/// these as its launch-argument string.
+pub fn basic_folder_arguments(arguments: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quoted = false;
+    for c in arguments.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                word.get_or_insert_default();
+            }
+            c if c.is_whitespace() && !quoted => {
+                if let Some(done) = word.take() {
+                    words.push(done);
+                }
+            }
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    if let Some(done) = word.take() {
+        words.push(done);
+    }
+    ["-basic", "-basic2"]
+        .into_iter()
+        .filter_map(|flag| {
+            let at = words.iter().position(|w| w.eq_ignore_ascii_case(flag))?;
+            words.get(at + 1).filter(|value| !value.is_empty()).cloned()
+        })
+        .collect()
+}
+
+/// A `-basic` folder name is one path component under `Data/`: no
+/// separators, drive prefix or parent steps, and not `BasicData`
+/// itself (that is the fallback, not a switch).
+fn valid_basic_folder(name: &str) -> bool {
+    !name.is_empty()
+        && !name.eq_ignore_ascii_case("BasicData")
+        && !name.contains(['/', '\\', ':', '\0'])
+        && name != "."
+        && name != ".."
+}
+
+/// First candidate folder that exists under `Data/` and holds
+/// something, as a directory or a same-name `.wolf` archive. `None`
+/// keeps `BasicData`, as the original does when neither exists.
+pub fn choose_basic_folder(root: &Path, candidates: &[String]) -> Option<String> {
+    candidates.iter().find(|name| {
+        if !valid_basic_folder(name) {
+            return false;
+        }
+        if let Some(dir) = resolve_dir(root, &format!("Data/{name}")) {
+            if std::fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_some()) {
+                return true;
+            }
+        }
+        resolve_path(root, &format!("Data/{name}.wolf")).is_some()
+    }).cloned()
+}
+
+/// `path` with its `BasicData` component swapped for the chosen
+/// `-basic` folder; other paths (maps, pictures, saves) unchanged.
+/// Handles both `Data/BasicData/...` and `BasicData/...` spellings.
+pub fn remap_basic_path(path: &str, folder: Option<&str>) -> String {
+    let Some(folder) = folder.filter(|name| valid_basic_folder(name)) else {
+        return path.to_string();
+    };
+    let normalized = path.replace('\\', "/");
+    let mut parts: Vec<&str> = normalized.split('/').collect();
+    let index = if parts.first().is_some_and(|p| p.eq_ignore_ascii_case("Data"))
+        && parts.get(1).is_some_and(|p| p.eq_ignore_ascii_case("BasicData"))
+    {
+        Some(1)
+    } else if parts.first().is_some_and(|p| p.eq_ignore_ascii_case("BasicData")) {
+        Some(0)
+    } else {
+        None
+    };
+    match index {
+        Some(at) => {
+            parts[at] = folder;
+            parts.join("/")
+        }
+        None => path.to_string(),
+    }
+}
+
 fn resolve(root: &Path, name: &str) -> Result<Option<std::path::PathBuf>, String> {
     let Some(path) = resolve_any(root, name)? else {
         return Ok(None);
@@ -96,6 +187,46 @@ mod tests {
         assert!(read_file(&root, "Data/missing.txt").is_none());
         assert!(read_file(&root, "../outside").is_none());
         for name in ["../outside", "/absolute", "C:/absolute"] { assert!(file_exists(&root, name).is_err()); }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn basic_arguments_name_the_folders_in_try_order() {
+        assert_eq!(
+            basic_folder_arguments(r#"-basic2 "B Data" -x -basic A"#),
+            ["A", "B Data"]
+        );
+        assert!(basic_folder_arguments(r#"-basic "" -basic2"#).is_empty());
+        assert_eq!(basic_folder_arguments("-BASIC Alt"), ["Alt"]);
+    }
+
+    #[test]
+    fn basic_folder_choice_falls_back_and_remaps_only_basic_data() {
+        let root = std::env::temp_dir().join(format!("wolf-basic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Data/Alt")).unwrap();
+        std::fs::write(root.join("Data/Alt/Game.dat"), b"fixture").unwrap();
+        std::fs::create_dir_all(root.join("Data/Empty")).unwrap();
+        let candidates = vec!["Missing".into(), "Empty".into(), "Alt".into()];
+        assert_eq!(choose_basic_folder(&root, &candidates).as_deref(), Some("Alt"));
+        assert_eq!(choose_basic_folder(&root, &["../Alt".into()]), None);
+        assert_eq!(choose_basic_folder(&root, &["BasicData".into()]), None);
+        assert_eq!(
+            remap_basic_path("Data/BasicData/Game.dat", Some("Alt")),
+            "Data/Alt/Game.dat"
+        );
+        assert_eq!(
+            remap_basic_path("basicdata/icon001.png", Some("Alt")),
+            "Alt/icon001.png"
+        );
+        assert_eq!(
+            remap_basic_path("Data/MapData/Map001.mps", Some("Alt")),
+            "Data/MapData/Map001.mps"
+        );
+        assert_eq!(
+            remap_basic_path("Data/BasicData/Game.dat", None),
+            "Data/BasicData/Game.dat"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

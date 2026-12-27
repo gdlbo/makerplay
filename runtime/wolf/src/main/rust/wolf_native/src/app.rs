@@ -41,6 +41,22 @@ struct PatternEffect {
     restore: i32,
 }
 
+/// Whether a conversion filter (290 types 21-24 and 26) applies to
+/// this picture: the manual bars string pictures, shapes and video,
+/// and a window frame is not a file sheet either.
+fn picture_takes_filter(picture: &crate::picture::PictureSpec) -> bool {
+    if picture.display_type == 4
+        || picture.name.starts_with("@text:")
+        || picture.name.starts_with("@shape:")
+    {
+        return false;
+    }
+    let lower = picture.name.to_ascii_lowercase();
+    ![".mp4", ".ogv", ".avi", ".mpg", ".mpeg", ".webm"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
 /// A running show/move/erase tween (処理時間): the spec in
 /// `picture_specs` holds the current interpolated values, this holds
 /// where it started and where it is going. Erase tweens fade opacity
@@ -523,7 +539,7 @@ impl AppState {
             empty_auto_inputs: 0,
             empty_picture_effects: 0,
             no_target_routes: 0,
-            hero_route_speed: 4,
+            hero_route_speed: 3,
             banned_keys: Vec::new(),
             movement_banned_keys: Vec::new(),
             text_input: None,
@@ -607,7 +623,7 @@ impl AppState {
             px as f32,
             py as f32,
             crate::move_route::stand_column(session.chara_patterns()),
-            session.hero_move_speed(),
+            session.hero_speed_stage(),
         );
         self.hero_actor.facing =
             crate::move_route::Direction::from_numpad(session.hero_direction())
@@ -619,7 +635,7 @@ impl AppState {
             follower.pixel_y = py as f32;
             follower.base_pattern_column =
                 crate::move_route::stand_column(session.chara_patterns());
-            follower.move_speed_setting = session.hero_move_speed();
+            follower.move_speed_setting = session.hero_speed_stage();
         }
         let starting = session.starting_hero_graphic().trim().to_string();
         if !starting.is_empty() {
@@ -709,8 +725,22 @@ impl AppState {
     /// Initializes native gameplay dependencies. Rendering-only sessions do not
     /// implicitly start events or require database assets.
     pub fn initialize_gameplay(&mut self, data_dir: &std::path::Path) -> Result<(), String> {
-        self.interpreter.load_deployment(data_dir)?;
+        self.initialize_gameplay_with_basic(data_dir, None)
+    }
+
+    /// [`AppState::initialize_gameplay`] from a `-basic` folder.
+    /// System string 73 names the folder in use.
+    pub fn initialize_gameplay_with_basic(
+        &mut self,
+        data_dir: &std::path::Path,
+        folder: Option<&str>,
+    ) -> Result<(), String> {
+        self.interpreter.load_deployment_with_basic(data_dir, folder)?;
         self.common_runners = crate::common_runners::CommonRunners::new(&self.interpreter);
+        self.interpreter.strings.insert(
+            crate::interpreter::refs::sys_var_key(73),
+            folder.unwrap_or("BasicData").to_string(),
+        );
         self.gameplay_ready = true;
         Ok(())
     }
@@ -1283,6 +1313,33 @@ impl AppState {
                 saved_transparent: self.saved_party_transparent,
                 saved_following: self.saved_party_following,
             }),
+            // Conversion filters live in the session, not the specs;
+            // keep the stacks of pictures still shown.
+            picture_filters: {
+                let mut stacks: Vec<(
+                    i32,
+                    Vec<crate::picture_effect::PictureFilter>,
+                )> = self
+                    .session
+                    .as_ref()
+                    .map(|session| {
+                        session
+                            .picture_filters()
+                            .iter()
+                            .filter(|(slot, stack)| {
+                                !stack.is_empty()
+                                    && self
+                                        .picture_specs
+                                        .iter()
+                                        .any(|picture| picture.slot == **slot)
+                            })
+                            .map(|(slot, stack)| (*slot, stack.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                stacks.sort_by_key(|(slot, _)| *slot);
+                stacks
+            },
         }
     }
 
@@ -1330,6 +1387,11 @@ impl AppState {
         self.picture_specs = snapshot.pictures;
         self.picture_pattern_effects.clear();
         self.picture_tweens.clear();
+        // Replace the filter stacks wholesale: an older snapshot with
+        // none must not inherit the current session's.
+        if let Some(session) = self.session.as_mut() {
+            session.set_picture_filters(snapshot.picture_filters.into_iter().collect());
+        }
         self.event_positions = snapshot.event_positions;
         self.event_opacities = snapshot.event_opacities;
         self.event_directions = snapshot.event_directions;
@@ -1619,6 +1681,12 @@ impl AppState {
             .collect();
         self.picture_pattern_effects.clear();
         self.picture_tweens.clear();
+        // The official format carries no conversion filters (and its
+        // z-order only in a layout newer than the one decoded here),
+        // so restored pictures start unfiltered at z-order 0.
+        if let Some(session) = self.session.as_mut() {
+            session.set_picture_filters(std::collections::HashMap::new());
+        }
         let tile = self
             .session
             .as_ref()
@@ -1713,8 +1781,11 @@ impl AppState {
             // Party transparency is the hero's opacity; followers draw
             // with it.
             self.party_transparent = hero.opacity == 0;
-            self.party_following = true;
         }
+        // Official saves do not store these switches; a load starts from
+        // the engine defaults instead of the pre-load session's.
+        self.party_following = true;
+        self.party_synchro = false;
         self.restore_actor_placement();
         // First saved audio path that exists in the deployment wins; a
         // stale first path must not silence a later, real BGM.
@@ -2027,10 +2098,12 @@ impl AppState {
                     let dx = pixel_x - follower.pixel_x;
                     let dy = pixel_y - follower.pixel_y;
                     let distance = (dx * dx + dy * dy).sqrt();
-                    let speed = crate::move_route::speed_px(
-                        self.hero_actor.move_speed_setting
-                            .max(follower.move_speed_setting),
-                    );
+                    let speed = self.session.as_ref().map_or(4.0, |session| {
+                        session.hero_speed_table().px(
+                            self.hero_actor.move_speed_setting
+                                .max(follower.move_speed_setting),
+                        )
+                    });
                     if distance <= speed {
                         follower.pixel_x = pixel_x;
                         follower.pixel_y = pixel_y;
@@ -2069,7 +2142,7 @@ impl AppState {
         let Some(session) = self.session.as_ref() else { return };
         let tile = session.tile_size();
         let patterns = session.chara_patterns();
-        let speed = session.hero_move_speed();
+        let speed = 3; // standard event stage until a page sets one
         let events: Vec<_> = session.map_events().iter()
             .map(|event| (event.event_id, event.x, event.y)).collect();
         for (event_id, x, y) in events {
@@ -2133,9 +2206,7 @@ impl AppState {
                 actor.graphic_file = None;
                 actor.pattern_column = None;
                 actor.base_pattern_column = i32::from(page.graphic_col);
-                if page.route.move_speed > 0 {
-                    actor.move_speed_setting = i32::from(page.route.move_speed);
-                }
+                actor.move_speed_setting = i32::from(page.route.move_speed).clamp(0, 6);
                 actor.move_frequency = i32::from(page.route.move_frequency);
                 actor.animation_frequency = i32::from(page.route.animation_frequency);
                 actor.opacity = i32::from(page.graphic_opacity);
@@ -2217,12 +2288,24 @@ impl AppState {
                 }
                 crate::move_route::RouteTarget::NoTarget => None,
             };
+            let speed_table = self.session.as_ref().map(|session| {
+                if matches!(target, crate::move_route::RouteTarget::MapEvent(_)) {
+                    session.event_speed_table()
+                } else {
+                    session.hero_speed_table()
+                }
+            });
             match actor {
                 Some(actor) => {
                     let mut playback = crate::move_route::RoutePlayback::command(
                         &route,
                         calling_event,
                         actor.move_speed_setting,
+                        speed_table.unwrap_or(crate::move_route::SpeedTable {
+                            stages: crate::wolfformat::gamedat::DEFAULT_SPEED_STAGES,
+                            adjustment: 4,
+                            tile_size: 16,
+                        }),
                     );
                     playback.half_tile_movement = actor.half_tile_movement;
                     playback.calling_map = Some(self.map_context.clone());
@@ -2234,6 +2317,17 @@ impl AppState {
                 ),
             }
         }
+    }
+
+    fn event_speed_table(&self) -> crate::move_route::SpeedTable {
+        self.session.as_ref().map_or(
+            crate::move_route::SpeedTable {
+                stages: crate::wolfformat::gamedat::DEFAULT_SPEED_STAGES,
+                adjustment: 4,
+                tile_size: 16,
+            },
+            |session| session.event_speed_table(),
+        )
     }
 
     fn tick_routes(&mut self) {
@@ -2415,6 +2509,7 @@ impl AppState {
     fn start_autonomous_routes(&mut self) {
         let Some(session) = self.session.as_ref() else { return };
         let fps = session.fps();
+        let event_speed_table = session.event_speed_table();
         let events = session.map_events().to_vec();
         for event in events {
             let page = {
@@ -2457,7 +2552,7 @@ impl AppState {
                             fps,
                         );
                         let mut playback =
-                            crate::move_route::RoutePlayback::page(&page.route, pause);
+                            crate::move_route::RoutePlayback::page(&page.route, pause, event_speed_table);
                         playback.half_tile_movement = state.actor.half_tile_movement;
                         state.actor.route = Some(playback);
                     }
@@ -2468,6 +2563,7 @@ impl AppState {
                         step_type_of(direction),
                         i32::from(page.route.move_speed),
                         state.actor.half_tile_movement,
+                        event_speed_table,
                     ));
                 }
                 3 => {
@@ -2498,6 +2594,7 @@ impl AppState {
                         step_type_of(direction),
                         i32::from(page.route.move_speed),
                         state.actor.half_tile_movement,
+                        event_speed_table,
                     ));
                 }
                 _ => {}
@@ -3222,7 +3319,9 @@ impl AppState {
                             // centre, 5/6 flicker, 7 auto zoom, 8/9/10
                             // pattern switch once/loop/round-trip,
                             // 11 relative position, 18/19/20 video
-                            // speed/seek/volume, 25 reset effects.
+                            // speed/seek/volume, 21-24 and 26 conversion
+                            // filters, 25 reset effects, 27 conversion
+                            // reset, 28 z-order.
                             let kind = (command.params.first().copied().unwrap_or(0) >> 4) & 0xFF;
                             let duration = command.params.get(1).copied().unwrap_or(0);
                             let value = |index: usize| command.params.get(index).copied().unwrap_or(0);
@@ -3408,22 +3507,36 @@ impl AppState {
                                     host.pictures_changed = true;
                                 }
                                 // Conversion filters: irreversible,
-                                // stack until erase or conversion reset.
-                                21 | 22 | 23 | 24 => {
+                                // stack until erase or conversion reset
+                                // (27). Text, shape, window and video
+                                // pictures take none. Type 26 (level)
+                                // carries its fourth value in the
+                                // duration slot.
+                                21 | 22 | 23 | 24 | 26 => {
                                     use crate::picture_effect::PictureFilter;
                                     let filter = match kind {
                                         21 => PictureFilter::Hsv(value(4), value(5), value(6)),
                                         22 => PictureFilter::Monotone(value(4)),
                                         23 => PictureFilter::Blur(value(4)),
+                                        26 => PictureFilter::level(
+                                            value(4), value(5), value(6), duration,
+                                        ),
                                         _ => PictureFilter::Invert,
                                     };
+                                    let targets: Vec<i32> = self.picture_specs.iter()
+                                        .filter(|picture| (from..=to).contains(&picture.slot))
+                                        .filter(|picture| picture_takes_filter(picture))
+                                        .map(|picture| picture.slot)
+                                        .collect();
                                     if let Some(session) = self.session.as_mut() {
-                                        for slot in &slots {
+                                        for slot in &targets {
                                             session.apply_picture_filter(*slot, filter);
                                         }
                                     }
                                     host.pictures_changed = true;
                                 }
+                                // Conversion reset: empties the filter
+                                // stack, nothing else.
                                 27 => {
                                     if let Some(session) = self.session.as_mut() {
                                         for slot in &slots {
@@ -3432,9 +3545,27 @@ impl AppState {
                                     }
                                     host.pictures_changed = true;
                                 }
+                                // Drawing order within the slot band.
+                                28 => {
+                                    for picture in &mut self.picture_specs {
+                                        if (from..=to).contains(&picture.slot) {
+                                            picture.z_order = value(4);
+                                        }
+                                    }
+                                    host.pictures_changed = true;
+                                }
                                 // Video speed/seek/volume: playback lives
                                 // in the Kotlin overlay, nothing to draw.
                                 18 | 19 | 20 => {}
+                                // Reset effects: tweens, flash/flicker,
+                                // shake, auto zoom, pattern switch and
+                                // draw shift go back to neutral. The
+                                // conversion filters (below this type in
+                                // the editor's list) and the z-order stay.
+                                // Colour/zoom/angle/opacity corrections
+                                // are baked into the picture fields, so
+                                // they cannot be told apart from the
+                                // shown values and stay too.
                                 25 => {
                                     self.picture_tweens.retain(|slot, _| !(from..=to).contains(slot));
                                     if let Some(session) = self.session.as_mut() {
@@ -3442,19 +3573,40 @@ impl AppState {
                                             session.clear_picture_effects(*slot);
                                         }
                                     }
+                                    // A running pattern switch gives the
+                                    // picture its own pattern back.
+                                    let restores: Vec<(i32, i32)> = self
+                                        .picture_pattern_effects
+                                        .iter()
+                                        .filter(|(slot, _)| (from..=to).contains(slot))
+                                        .map(|(slot, effect)| (*slot, effect.restore))
+                                        .collect();
                                     self.picture_pattern_effects.retain(|slot, _| !(from..=to).contains(slot));
                                     for picture in &mut self.picture_specs {
                                         if (from..=to).contains(&picture.slot) {
                                             picture.shift_x = 0;
                                             picture.shift_y = 0;
+                                            if let Some((_, restore)) = restores
+                                                .iter()
+                                                .find(|(slot, _)| *slot == picture.slot)
+                                            {
+                                                picture.pattern = *restore;
+                                            }
                                         }
                                     }
                                     host.pictures_changed = true;
                                 }
-                                // Filters and other types without a
-                                // compositor model yet: leave the
-                                // picture as drawn instead of quitting.
-                                _ => {}
+                                // Types without a compositor model yet
+                                // (16/17 and anything above 28): leave
+                                // the picture as drawn and log it once
+                                // instead of quitting.
+                                _ => {
+                                    let note = format!("picture effect type {kind}");
+                                    if !self.unsupported_ops.contains(&note) {
+                                        eprintln!("wolf unsupported: {note}");
+                                        self.unsupported_ops.push(note);
+                                    }
+                                }
                             }
                         } else { self.empty_picture_effects += 1; }
                     } else if host.error.is_none() { host.error = Some("picture effect is missing slot range".into()); }
@@ -3733,10 +3885,12 @@ impl AppState {
             }
         }
         if let Some(arguments) = host.pro_restart.take() {
-            self.record_unsupported(
-                host,
-                format!("ProFeature subcommand 6 (restart game) arguments {arguments:?}"),
-            );
+            if let Err(error) = self.restart_with_arguments(&arguments) {
+                self.record_unsupported(
+                    host,
+                    format!("ProFeature subcommand 6 (restart game): {error}"),
+                );
+            }
         }
         for (power, time_ms) in std::mem::take(&mut host.pro_vibration) {
             self.record_unsupported(
@@ -3746,6 +3900,47 @@ impl AppState {
                 ),
             );
         }
+    }
+
+    /// Pro restart: a full boot from the first `-basic`/`-basic2`
+    /// folder that exists under `Data/`, else `BasicData`. Saves and
+    /// front-end settings stay; everything the game holds is read
+    /// again. A folder whose basic data does not load leaves the
+    /// running game untouched.
+    fn restart_with_arguments(&mut self, arguments: &str) -> Result<(), String> {
+        let Some(session) = self.session.as_ref() else {
+            return Err("no deployment is open".to_string());
+        };
+        let root = session.deployment_root().to_path_buf();
+        let candidates = crate::deployment_files::basic_folder_arguments(arguments);
+        let folder = crate::deployment_files::choose_basic_folder(&root, &candidates);
+        let start = crate::initial_map::pick_initial_start_with_basic(&root, folder.as_deref())?;
+        let mut session = crate::game_session::GameSession::open_with_basic(
+            &root,
+            &start.map_name,
+            folder.as_deref(),
+        )?;
+        if let Some((tile_x, tile_y)) = start.hero {
+            session.set_hero(tile_x, tile_y);
+        }
+        let viewport = self.input.viewport();
+        let mut fresh = AppState::new(viewport.game_width, viewport.game_height);
+        fresh.input.resize_window(viewport.window_width, viewport.window_height);
+        fresh.save_root = self.save_root.clone();
+        fresh.collect_unsupported = self.collect_unsupported;
+        fresh.unsupported_ops = std::mem::take(&mut self.unsupported_ops);
+        #[cfg(not(any(test, feature = "headless")))]
+        {
+            fresh.audio_mixer = self.audio_mixer.take();
+            if let Some(mixer) = fresh.audio_mixer.as_mut() {
+                mixer.stop_all();
+            }
+        }
+        fresh = fresh.with_session(session);
+        let data_dir = crate::deployment_files::data_dir(&root);
+        fresh.initialize_gameplay_with_basic(&data_dir, folder.as_deref())?;
+        *self = fresh;
+        Ok(())
     }
 
     fn write_pro_screenshot(&self, rel: &str, frame: &Image) {

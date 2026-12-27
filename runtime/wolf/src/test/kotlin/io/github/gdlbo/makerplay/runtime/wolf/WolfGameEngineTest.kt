@@ -25,7 +25,13 @@ class WolfGameEngineTest {
         screenHeight = 600,
         tileSize = tileSize,
         fps = 60,
-        heroMoveSpeed = speed,
+        // Custom table keeps the standard stage at 1 px/frame whatever
+        // the tile size, so movement tests count pixels directly. A
+        // preset speed (other than the 1x default) exercises scaling.
+        heroMoveSpeed = if (speed == 4) 9 else speed,
+        eventMoveSpeed = 9,
+        heroSpeedStages = listOf(2, 2, 2, 2, 4, 4, 4),
+        eventSpeedStages = listOf(2, 2, 2, 2, 4, 4, 4),
     )
 
     private fun passability(vararg notPassable: String): TileSetData.Passability {
@@ -170,17 +176,32 @@ class WolfGameEngineTest {
         engine.setInput(setOf(WolfGameEngine.Direction.RIGHT), confirmPressed = false)
         repeat(8) { engine.tick() }
         assertEquals(WolfGameEngine.Direction.RIGHT, engine.facing)
-        // 8 ticks * (speed 4 -> 1 px/frame) = 8 px.
+        // 8 ticks * (standard stage -> 1 px/frame) = 8 px.
         assertEquals(startX + 8.0, engine.playerPixelX, 0.001)
     }
 
     @Test
     fun fasterSpeedMultiplierCoversMoreGround() {
-        val fast = WolfGameEngine(project(speed = 8), map(layer0 = flatMapLayer { 0 }))
+        // Preset 2x at tile 16: standard stage is 8 px/frame.
+        val fast = WolfGameEngine(
+            project(tileSize = 16, speed = 8), map(layer0 = flatMapLayer { 0 }),
+        )
         fast.setInput(setOf(WolfGameEngine.Direction.RIGHT), false)
-        repeat(8) { fast.tick() }
-        // Speed 8 moves 2 px/frame.
-        assertEquals(16.0, fast.playerPixelX, 0.001)
+        repeat(4) { fast.tick() }
+        assertEquals(32.0, fast.playerPixelX, 0.001)
+    }
+
+    @Test
+    fun presetSpeedScalesWithTileSize() {
+        // Tile 48 at preset 1x: standard stage crosses a tile in
+        // 4 frames, same as tile 16.
+        val engine = WolfGameEngine(
+            project(tileSize = 48, speed = 5).copy(heroMoveSpeed = 4),
+            map(width = 10, height = 10, layer0 = flatMapLayer(10, 10) { 0 }),
+        )
+        engine.setInput(setOf(WolfGameEngine.Direction.RIGHT), false)
+        repeat(4) { engine.tick() }
+        assertEquals(48.0, engine.playerPixelX, 0.001)
     }
 
     private fun followerEngine() = WolfGameEngine(
@@ -474,12 +495,12 @@ class WolfGameEngineTest {
 
     @Test
     fun consecutiveRouteStepsHaveNoIdleFrameBetweenThem() {
-        // Speed setting 4 is 1 px/frame on a 40 px tile: two steps
-        // take exactly 80 frames, moving from the first frame.
+        // Standard stage is 1 px/frame in the fixture table on a 40 px
+        // tile: two steps take exactly 80 frames, moving at once.
         val npc = event(1, 1, 1, listOf(page(
             0, graphicFile = "npc.png",
             route = npcRoute(mode = 1, steps = listOf(routeStep(2), routeStep(2)),
-                speed = 4),
+                speed = 3),
         )))
         val engine = WolfGameEngine(
             project(), map(width = 6, height = 6, layer0 = flatMapLayer(6, 6) { 0 },
