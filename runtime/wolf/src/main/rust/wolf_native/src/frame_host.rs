@@ -668,6 +668,9 @@ impl Host for LoopHost {
         match result {Ok(())=>true,Err(error)=>{self.unsupported(&error);false}}
     }
     fn on_read_save_number(&mut self, name: &str, field:i32) -> i32 {
+        if name.trim().is_empty() {
+            return 0;
+        }
         if let Some(root) = &self.save_root {
             match crate::named_numbers::read_or_none(root, name, field) {
                 Ok(Some(value)) => return value,
@@ -686,6 +689,9 @@ impl Host for LoopHost {
         match result {Ok(())=>true,Err(error)=>{self.unsupported(&error);false}}
     }
     fn on_read_save_string(&mut self, name: &str, field:i32) -> String {
+        if name.trim().is_empty() {
+            return String::new();
+        }
         if let Some(root) = &self.save_root {
             match crate::named_numbers::read_string_or_none(root, name, field) {
                 Ok(Some(value)) => return value,

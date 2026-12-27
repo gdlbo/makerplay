@@ -29,7 +29,7 @@ pub fn normalize_name(name: &str) -> Result<String, String> {
             .split('/')
             .any(|s| s.is_empty() || s == "." || s == ".." || s.contains(':'))
     {
-        return Err("invalid named save path".into());
+        return Err(format!("invalid named save path {name:?}"));
     }
     Ok(cleaned)
 }

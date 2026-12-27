@@ -440,12 +440,12 @@ class WolfGameEngineTest {
     fun autotilePassabilityUsesFileCountPlusBlankSlot() {
         val wall = passability("up", "down", "left", "right")
         // Palette order: blank + 15 autotile cells precede base chips.
-        val entries = List(16) { if (it == 2) wall else passability() } +
+        val entries = List(16) { if (it == 1) wall else passability() } +
             listOf(passability(), passability())
         val ts = TileSetData(v3 = false, tilesets = listOf(
             TileSetData.Tileset("t", "base.png", List(15) { "" }, emptyList(), entries),
         ))
-        // raw 200000 = autotile slot 2, palette entry 2 = wall.
+        // raw 200000 = autotile file 0, palette entry 1 = wall.
         val layer0 = flatMapLayer { 0 }.toMutableList().also { it[1] = 200000 }
         val engine = WolfGameEngine(project(), map(layer0 = layer0), tilesets = ts)
         assertFalse(engine.walkable(1, 0, WolfGameEngine.Direction.RIGHT))

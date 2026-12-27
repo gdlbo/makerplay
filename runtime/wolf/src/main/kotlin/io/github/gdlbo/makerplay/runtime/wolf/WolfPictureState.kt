@@ -531,7 +531,8 @@ class WolfPictureState {
                 slots[slot] = existing.copy(
                     x = x,
                     y = y,
-                    anchor = (packed ushr 12) and 0xF,
+                    // Anchor code 0 in a move means "same as before".
+                    anchor = ((packed ushr 12) and 0xF).takeIf { it != 0 } ?: existing.anchor,
                     opacity = opacity,
                     zoom = command.params.getOrNull(9)?.takeIf { it in 0..1000 } ?: existing.zoom,
                     angleTenths = command.params.getOrNull(10) ?: existing.angleTenths,
@@ -635,6 +636,14 @@ class WolfPictureState {
                     cutBottom = cut?.getOrNull(3) as? Int ?: -1,
                     divisionWidth = command.params.getOrNull(3)?.coerceIn(1, 64) ?: 1,
                     divisionHeight = command.params.getOrNull(4)?.coerceIn(1, 64) ?: 1,
+                    // Window pictures pass their pixel box in the division
+                    // operands; a real sheet division never exceeds 64.
+                    fillWidth = command.params.getOrNull(3)
+                        ?.takeIf { it > 64 || (command.params.getOrNull(4) ?: 0) > 64 }
+                        ?.coerceIn(1, 8192),
+                    fillHeight = command.params.getOrNull(4)
+                        ?.takeIf { it > 64 || (command.params.getOrNull(3) ?: 0) > 64 }
+                        ?.coerceIn(1, 8192),
                     // Engine sub_9988E0 indexes its frame table with pattern - 1.
                     // Keep Picture.pattern zero-based for both compositors.
                     pattern = command.params.getOrNull(5)?.coerceAtLeast(1)?.minus(1) ?: 0,
@@ -650,7 +659,13 @@ class WolfPictureState {
                     colourB = command.params.getOrNull(17)?.takeIf { it != -1_000_000 }
                         ?: PictureBlend.COLOUR_NEUTRAL,
                     blendMode = PictureOptions.decode(packed).blendMode,
-                    displayType = documentedDisplayType(packed),
+                    displayType = if ((command.params.getOrNull(3) ?: 0) > 64 ||
+                        (command.params.getOrNull(4) ?: 0) > 64
+                    ) {
+                        4
+                    } else {
+                        documentedDisplayType(packed)
+                    },
                 )
                 revision++
                 true

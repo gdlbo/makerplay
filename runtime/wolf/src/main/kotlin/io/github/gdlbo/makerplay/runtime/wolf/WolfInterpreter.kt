@@ -1029,7 +1029,7 @@ class WolfInterpreter(
 
     private fun jumpToLabel(command: EventCommand) {
         val targetParam = command.params.firstOrNull()
-        val targetString = command.strings.firstOrNull()?.takeIf { it.isNotBlank() }
+        val targetString = command.strings.firstOrNull()?.takeIf { it.isNotBlank() }?.let { expandText(it) }
         if (targetParam == null && targetString == null) return
         fun matches(candidate: EventCommand): Boolean {
             if (candidate.commandType != 212) return false

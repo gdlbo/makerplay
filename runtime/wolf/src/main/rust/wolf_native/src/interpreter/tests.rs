@@ -1434,6 +1434,21 @@ fn jump_to_label_matches_by_string() {
 }
 
 #[test]
+fn jump_to_label_interpolates_the_label_name() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.variables.insert(super::refs::self_var_key(40), 2);
+    i.start(vec![
+        cmd(213, vec![], vec![r"back\cself[40]"], 0),
+        s(101, &["skipped"]),
+        cmd(212, vec![], vec!["back2"], 0),
+        s(101, &["landed"]),
+    ]);
+    run(&mut i, &mut host);
+    assert_eq!(host.messages, vec!["landed"]);
+}
+
+#[test]
 fn key_wait_poll_stores_the_pressed_key() {
     let mut host = RecordingHost::new();
     host.key_poll_result = 6;

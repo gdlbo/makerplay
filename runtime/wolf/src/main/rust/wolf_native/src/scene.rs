@@ -41,26 +41,19 @@ pub struct SceneTileset<'a> {
 }
 
 impl<'a> SceneTileset<'a> {
-    /// Index of the first autotile passability entry.
-    pub fn autotile_base(&self) -> usize {
-        self.tileset
-            .tile_passability
-            .len()
-            .saturating_sub(self.tileset.auto_tile_files.len() + 1)
-    }
-
     /// Passability entry for a raw layer word, base chip or autotile.
+    /// Palette order is blank slot, autotile files, then base chips, and
+    /// an autotile word encodes its slot as raw / 100000 - 1.
     pub fn passability(&self, raw: i32) -> Option<&crate::wolfformat::tileset::Passability> {
         if raw < 0 {
             return None;
         }
         if raw < AUTOTILE_THRESHOLD {
-            self.tileset.tile_passability.get(raw as usize)
+            let base = crate::wolfformat::tileset::autotile_cell_count(self.tileset);
+            self.tileset.tile_passability.get(base + raw as usize)
         } else {
             let index = raw / AUTOTILE_THRESHOLD - 1;
-            self.tileset
-                .tile_passability
-                .get(self.autotile_base() + index as usize)
+            self.tileset.tile_passability.get(index as usize)
         }
     }
 
@@ -501,15 +494,15 @@ mod tests {
         }
     }
 
-    /// Tileset with `base_chips` base entries then 32 autotile entries
-    /// (31 files plus the reserved blank slot).
+    /// Tileset with 32 autotile entries (blank slot plus 31 files) then
+    /// `base_chips` base entries, matching the palette order.
     fn tileset(base_chips: usize, star_for: Option<usize>) -> TileSetData {
         let mut passability_list = Vec::new();
-        for _ in 0..base_chips {
-            passability_list.push(passability(false));
-        }
         for i in 0..32 {
             passability_list.push(passability(star_for == Some(i)));
+        }
+        for _ in 0..base_chips {
+            passability_list.push(passability(false));
         }
         TileSetData {
             v3: true,
@@ -589,14 +582,15 @@ mod tests {
     }
 
     #[test]
-    fn the_autotile_base_offset_is_passability_minus_files_plus_blank() {
+    fn autotile_words_map_to_the_blank_first_palette() {
         let ts = tileset(296, Some(0));
         let tiles = scene(&ts, solid_image(8, 8, [0, 0, 0, 0]), Vec::new());
-        assert_eq!(tiles.autotile_base(), 296);
-        // Autotile 1 (raw 100000) maps to entry 296.
+        // Blank autotile (raw 100000) maps to palette entry 0.
         assert!(tiles.passability(100_000).is_some());
         assert_eq!(tiles.passability(100_000).unwrap().star, true);
-        // A base chip maps to its own index, not offset.
+        // File 0 (raw 200000) maps to entry 1, not the next file's entry.
+        assert_eq!(tiles.passability(200_000).unwrap().star, false);
+        // A base chip maps past the 32 autotile entries.
         assert_eq!(tiles.passability(5).unwrap().star, false);
     }
 
@@ -619,7 +613,7 @@ mod tests {
 
         // Layer 0 uses chip 1 (ground); layer 1 uses chip 2, marked star.
         let mut ts = tileset(8, None);
-        ts.tilesets[0].tile_passability[2] = passability(true);
+        ts.tilesets[0].tile_passability[32 + 2] = passability(true);
         let tiles = scene(&ts, base, Vec::new());
 
         let mut map = empty_map(1, 1);
@@ -875,7 +869,7 @@ mod tests {
         let mut ts = tileset(8, None);
         let mut tri = passability(false);
         tri.triangle = true;
-        ts.tilesets[0].tile_passability[2] = tri;
+        ts.tilesets[0].tile_passability[32 + 2] = tri;
         let tiles = scene(&ts, solid_image(320, 320, [9, 9, 9, 255]), Vec::new());
         let mut map = empty_map(1, 1);
         map.layers[1][0] = 2;
@@ -890,13 +884,13 @@ mod tests {
     }
 
     #[test]
-    fn v2_tileset_autotile_base_uses_fifteen_files_plus_blank() {
-        // v2: 15 autotile files, 16 passability entries after the base chips.
-        let mut passability_list: Vec<Passability> =
-            (0..8).map(|_| passability(false)).collect();
+    fn v2_tileset_autotile_palette_uses_fifteen_files_plus_blank() {
+        // v2: 15 autotile files, 16 palette entries before the base chips.
+        let mut passability_list: Vec<Passability> = Vec::new();
         for i in 0..16 {
             passability_list.push(passability(i == 0));
         }
+        passability_list.extend((0..8).map(|_| passability(false)));
         let ts = TileSetData {
             v3: false,
             revision: 209,
@@ -909,7 +903,7 @@ mod tests {
             }],
         };
         let tiles = scene(&ts, solid_image(8, 8, [0, 0, 0, 0]), Vec::new());
-        assert_eq!(tiles.autotile_base(), 8);
         assert_eq!(tiles.passability(100_000).unwrap().star, true);
+        assert_eq!(tiles.passability(200_000).unwrap().star, false);
     }
 }

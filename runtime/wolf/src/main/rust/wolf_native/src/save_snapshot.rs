@@ -351,6 +351,7 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
             pattern: r.i32()?,
             colour: (r.i32()?, r.i32()?, r.i32()?),
             display_type: r.i32()?,
+            window_size: None,
             // Picture pixel shift is a per-frame effect scripts re-issue;
             // it is not part of the snapshot format.
             shift_x: 0,

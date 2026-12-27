@@ -580,8 +580,8 @@ fn run(opts: &Options) -> i32 {
             .iter()
             .map(|spec| {
                 format!(
-                    "picture slot={} name={:?} at {},{}",
-                    spec.slot, spec.name, spec.x, spec.y
+                    "picture slot={} name={:?} at {},{} option={} window={:?}",
+                    spec.slot, spec.name, spec.x, spec.y, spec.option, spec.window_size
                 )
             })
             .collect();

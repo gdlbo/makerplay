@@ -821,6 +821,7 @@ class WolfRuntimeBackend(
                 // loads seed every subsequently created interpreter.
                 val machineVariables = HashMap<Int, Int>()
                 // Common 9M system vars used by fade squares for screen size.
+                machineVariables[WolfInterpreter.sysVarKey(115)] = 300
                 machineVariables[WolfInterpreter.sysVarKey(116)] = project.screenWidth
                 machineVariables[WolfInterpreter.sysVarKey(117)] = project.screenHeight
                 val machineStrings = HashMap<Int, String>()
@@ -2616,6 +2617,7 @@ class WolfRuntimeBackend(
                         stopAllRunners()
                         saveLoadUi = null
                         machineVariables.clear()
+                        machineVariables[WolfInterpreter.sysVarKey(115)] = 300
                         machineVariables[WolfInterpreter.sysVarKey(116)] = project.screenWidth
                         machineVariables[WolfInterpreter.sysVarKey(117)] = project.screenHeight
                         machineStrings.clear()

@@ -941,7 +941,7 @@ impl Interpreter {
             }
             202 => self.blocking = Some(Blocking::MoveWait(command.clone())),
             212 => {} // label marker, resolved by 213 scans
-            213 => self.jump_to_label(command),
+            213 => self.jump_to_label(host, command),
             210 => self.call_common_event_by_id(host, command, false),
             211 => self.call_common_event_by_id(host, command, true),
             220 => {
@@ -1723,13 +1723,14 @@ impl Interpreter {
         }
     }
 
-    fn jump_to_label(&mut self, command: &EventCommand) {
+    fn jump_to_label(&mut self, host: &mut dyn Host, command: &EventCommand) {
         let target_param = command.params.first().copied();
+        // Label names interpolate like message text ("戻り先\cself[40]").
         let target_string = command
             .strings
             .first()
             .filter(|s| !s.trim().is_empty())
-            .cloned();
+            .map(|s| self.expand_text(host, s));
         if target_param.is_none() && target_string.is_none() {
             return;
         }

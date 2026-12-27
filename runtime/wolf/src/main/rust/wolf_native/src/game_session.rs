@@ -245,8 +245,14 @@ mod picture_cell_tests {
         let image = generated_picture("@fill:3:2:-2146360781", None).unwrap();
         assert_eq!((image.width, image.height), (3, 2));
         assert_eq!(image.pixel(2, 1), [0x11, 0x22, 0x33, 0x80]);
-        assert!(generated_picture("@fill:0:2:0", None).is_err());
-        assert!(generated_picture("@fill:50000:2:0", None).is_err());
+        // Empty gauges reach zero size in battle and menu scripts; that
+        // is an invisible picture, not a fatal error.
+        let empty = generated_picture("@fill:0:2:0", None).unwrap();
+        assert_eq!((empty.width, empty.height, empty.pixel(0, 0)[3]), (1, 1, 0));
+        let empty_shape = generated_picture("@shape:square:0:40", None).unwrap();
+        assert_eq!((empty_shape.width, empty_shape.pixel(0, 0)[3]), (1, 0));
+        let clamped = generated_picture("@fill:50000:2:0", None).unwrap();
+        assert_eq!(clamped.width, 4096);
     }
 
     #[test]
@@ -353,14 +359,25 @@ fn generated_picture(spec: &str, font: Option<&mut Font>) -> Result<Image, Strin
         let descriptor = parts.next().ok_or("invalid shape picture")?;
         let shape = picture::Shape::from_descriptor(descriptor)
             .ok_or("unknown shape picture")?;
+        // A zero-sized shape is an empty gauge, not an error: battle and
+        // menu scripts drive the width from a value that can reach zero.
+        if width == 0 || height == 0 {
+            return Ok(Image::new(1, 1));
+        }
+        let width = width.clamp(-4096, 4096);
+        let height = height.clamp(-4096, 4096);
         return shape.rasterise(width, height).ok_or_else(|| "invalid shape size".to_string());
     }
     if let Some(value) = spec.strip_prefix("@fill:") {
         let values: Vec<i32> = value.split(':').map(str::parse).collect::<Result<_, _>>()
             .map_err(|_| "invalid fill picture".to_string())?;
-        if values.len() != 3 || !(1..=4096).contains(&values[0]) || !(1..=4096).contains(&values[1]) {
+        if values.len() != 3 {
             return Err("invalid fill picture dimensions".into());
         }
+        if values[0] == 0 || values[1] == 0 {
+            return Ok(Image::new(1, 1));
+        }
+        let values = [values[0].clamp(1, 4096), values[1].clamp(1, 4096), values[2]];
         let colour = values[2] as u32;
         let pixel = [(colour >> 16) as u8, (colour >> 8) as u8, colour as u8, (colour >> 24) as u8];
         let mut image = Image::new(values[0] as u32, values[1] as u32);
@@ -975,8 +992,10 @@ impl GameSession {
                         self.cache.images.insert(name.clone(), Some(image));
                     }
                     Err(error) => {
-                        self.last_error = error.clone();
-                        return Err(error);
+                        // A generated picture that cannot rasterise is
+                        // skipped like a missing sheet, not fatal.
+                        self.last_error = error;
+                        self.cache.images.insert(name.clone(), None);
                     }
                 }
             }
@@ -1686,7 +1705,7 @@ impl GameSession {
         }
         let tileset = &self.tilesets.tilesets[self.tileset_index];
         let index = if raw >= 100_000 {
-            (raw / 100_000) as usize
+            (raw / 100_000 - 1) as usize
         } else {
             crate::wolfformat::tileset::autotile_cell_count(tileset) + raw as usize
         };
@@ -1829,7 +1848,7 @@ impl GameSession {
                 continue;
             }
             let entry = if raw >= 100_000 {
-                tileset.tile_passability.get((raw / 100_000) as usize)
+                tileset.tile_passability.get((raw / 100_000 - 1) as usize)
             } else {
                 tileset.tile_passability.get(autotile_cells + raw as usize)
             };
@@ -2326,34 +2345,103 @@ impl GameSession {
             let scale = (frame_h as f32 / 960.0).clamp(0.25, 1.0);
             let margin = (24.0 * scale).round().max(6.0) as i32;
             let pad = (16.0 * scale).round().max(6.0) as i32;
-            let box_h = frame_h / 4;
-            let box_y = frame_h - box_h - margin;
             // A face graphic drawn by the game's own common event sits
-            // over the left of the window; inset the text past it
-            // instead of drawing over the portrait.
-            let face_inset = self
-                .pictures
-                .iter()
-                .zip(self.picture_sheets.iter())
-                .filter(|(draw, _)| draw.slot >= 10_000 && draw.x < frame_w / 2)
-                .filter_map(|(_, sheet)| sheet.as_ref())
-                .filter(|sheet| sheet.height as i32 > frame_h / 3)
-                .map(|sheet| (sheet.width as i32).min(frame_w / 3))
-                .max()
-                .unwrap_or(0);
-            draw_message_box(image, margin, box_y, frame_w - margin * 2, box_h);
+            // over one side of the window; inset the text past its drawn
+            // bounds instead of drawing over the portrait. A portrait on
+            // the right narrows the wrap width instead of shifting text.
+            let (mut face_inset, mut right_inset) = (0, 0);
+            // The game's own message-window picture replaces the generic
+            // box; drawing both buries the native frame.
+            let mut native_window: Option<(i32, i32, i32, i32)> = None;
+            for (draw, sheet) in self.pictures.iter().zip(self.picture_sheets.iter()) {
+                let Some(sheet) = sheet else { continue };
+                if draw.slot < 10_000 || draw.opacity <= 0 {
+                    continue;
+                }
+                if let Some((w, h)) = draw.target_size {
+                    if w > frame_w / 2 && draw.y > frame_h / 2 {
+                        let (left, top) = draw.anchor.top_left(draw.x, draw.y, w, h);
+                        native_window = Some((left, top, w, h));
+                    }
+                    continue;
+                }
+                let dw = sheet.width as i32 * draw.zoom_x.max(0) / 100;
+                let dh = sheet.height as i32 * draw.zoom_y.max(0) / 100;
+                if dh <= frame_h / 3 || dw <= 0 {
+                    continue;
+                }
+                let (left, top) = draw.anchor.top_left(draw.x, draw.y, dw, dh);
+                if top + dh < frame_h / 2 {
+                    continue;
+                }
+                if left < frame_w / 3 {
+                    face_inset = face_inset.max(
+                        (left + dw - margin - pad).clamp(0, frame_w / 3),
+                    );
+                } else if left > frame_w / 2 {
+                    right_inset = right_inset.max(
+                        (frame_w - margin - pad - left).clamp(0, frame_w / 3),
+                    );
+                }
+            }
+            let (box_x, box_w) = match native_window {
+                Some((left, _, w, _)) => (left, w),
+                None => (margin, frame_w - margin * 2),
+            };
+            let text_width = (box_w - pad * 2 - face_inset - right_inset).max(40);
+            let choice_width = (text_width - pad * 2).max(40);
+            // The box grows upward to fit the wrapped message and every
+            // wrapped choice row; a fixed quarter-frame box clipped the
+            // last rows of save and title menus.
+            let (message_lines, choice_lines, line_h) = match self.font.as_mut() {
+                Some(font) => {
+                    let message_lines = if self.message.is_empty() {
+                        0
+                    } else {
+                        text::wrap(font, &strip_text_tags(&self.message), Some(text_width as f32))
+                            .len()
+                    };
+                    let choice_lines: Vec<usize> = self
+                        .choices
+                        .iter()
+                        .map(|choice| {
+                            text::wrap(font, &strip_text_tags(choice), Some(choice_width as f32))
+                                .len()
+                                .max(1)
+                        })
+                        .collect();
+                    (message_lines, choice_lines, font.line_height())
+                }
+                None => (0, Vec::new(), 0.0),
+            };
+            let gap = (6.0 * scale).round().max(2.0) as i32;
+            let content_h = (line_h * message_lines as f32) as i32
+                + choice_lines
+                    .iter()
+                    .map(|lines| (line_h * *lines as f32) as i32 + gap)
+                    .sum::<i32>()
+                + pad * 2;
+            let box_h = (frame_h / 4)
+                .max(content_h)
+                .min(frame_h - margin * 2);
+            let box_y = match native_window {
+                Some((_, top, _, _)) => top,
+                None => frame_h - box_h - margin,
+            };
+            if native_window.is_none() {
+                draw_message_box(image, margin, box_y, frame_w - margin * 2, box_h);
+            }
             if let Some(font) = self.font.as_mut() {
                 let mut text_y = box_y + (14.0 * scale).round().max(4.0) as i32;
                 if !self.message.is_empty() {
                     let style = TextStyle {
                         colour: [255, 255, 255, 255],
-                        wrap_width: Some((frame_w - margin * 2 - pad * 2 - face_inset) as f32),
+                        wrap_width: Some(text_width as f32),
                         ..Default::default()
                     };
-                    text::draw_text(image, font, &strip_text_tags(&self.message), margin + pad + face_inset, text_y, &style);
-                    // The message occupies the upper part of the box; choices list
-                    // below it, which is how the original lays out a choice window.
-                    text_y += (font.line_height() * 2.0) as i32;
+                    text::draw_text(image, font, &strip_text_tags(&self.message), box_x + pad + face_inset, text_y, &style);
+                    // Choices list below the whole wrapped message.
+                    text_y += (font.line_height() * message_lines as f32) as i32;
                 }
                 if !self.choices.is_empty() {
                     let selected = self.selected_choice.clamp(0, self.choices.len() as i32 - 1);
@@ -2365,15 +2453,16 @@ impl GameSession {
                             } else {
                                 [220, 220, 230, 255]
                             },
-                            wrap_width: Some((frame_w - margin * 2 - pad * 4) as f32),
+                            wrap_width: Some(choice_width as f32),
                             ..Default::default()
                         };
                         // A caret marks the active row, as the original does.
                         if is_selected {
-                            text::draw_text(image, font, ">", margin + pad, text_y, &style);
+                            text::draw_text(image, font, ">", box_x + pad + face_inset, text_y, &style);
                         }
-                        text::draw_text(image, font, &strip_text_tags(choice), margin + pad * 3, text_y, &style);
-                        text_y += font.line_height() as i32 + (6.0 * scale).round().max(2.0) as i32;
+                        text::draw_text(image, font, &strip_text_tags(choice), box_x + pad * 3 + face_inset, text_y, &style);
+                        let lines = choice_lines.get(index).copied().unwrap_or(1);
+                        text_y += (font.line_height() * lines as f32) as i32 + gap;
                     }
                 }
             }

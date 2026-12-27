@@ -289,6 +289,13 @@ pub struct AppState {
     pub event_scheduler: crate::event_scheduler::EventScheduler,
     selected_choice: i32,
     last_refused_touch: Option<(i32, i32)>,
+    /// Player-touch (trigger 3) events whose area the hero is inside;
+    /// they fire on the entry edge only, once per entry.
+    inside_player_touch: std::collections::HashSet<i32>,
+    pending_player_touch: std::collections::VecDeque<(
+        i32,
+        Vec<crate::wolfformat::event_command::EventCommand>,
+    )>,
     ui_press_edges: u64,
     picture_specs: Vec<crate::picture::PictureSpec>,
     pub session: Option<GameSession>,
@@ -503,6 +510,8 @@ impl AppState {
             event_scheduler: crate::event_scheduler::EventScheduler::default(),
             selected_choice: 0,
             last_refused_touch: None,
+            inside_player_touch: std::collections::HashSet::new(),
+            pending_player_touch: std::collections::VecDeque::new(),
             ui_press_edges: 0,
             picture_specs: Vec::new(),
             session: None,
@@ -658,6 +667,8 @@ impl AppState {
             self.native_event_specs.clear();
             self.native_follower_specs.clear();
             self.pending_map_event_calls.clear();
+            self.inside_player_touch.clear();
+            self.pending_player_touch.clear();
             self.event_scheduler.reset();
             self.sync_hero_actor_from_session();
             self.reset_follower_trail();
@@ -973,15 +984,25 @@ impl AppState {
         let dir = (dx != 0 || dy != 0).then_some((0, dx, dy));
         let confirm = self.input.is_key_down(KEY_OK) && !self.banned_keys.contains(&KEY_OK);
         let _ = KEY_CANCEL;
-        let Some(session) = self.session.as_mut() else { return };
-        if session.hero_is_moving() {
+        if let Some((event_id, commands)) = self.pending_player_touch.pop_front() {
+            self.start_map_event(event_id, commands);
+            return;
+        }
+        let (hero_tile, hero_direction, hero_moving) = match &self.session {
+            Some(session) => (session.hero_tile(), session.hero_direction(), session.hero_is_moving()),
+            None => return,
+        };
+        if hero_moving {
             return;
         }
         if let Some((_, dx, dy)) = dir {
+            let Some(session) = self.session.as_mut() else { return };
             match session.try_move_hero(dx, dy) {
                 Ok(dest) => {
                     self.last_refused_touch = None;
-                    self.fire_trigger(dest, &[3, 4]);
+                    if !self.detect_player_touch(dest) {
+                        self.fire_trigger(dest, &[4]);
+                    }
                 }
                 Err(dest) => {
                     if self.last_refused_touch != Some(dest) {
@@ -991,9 +1012,11 @@ impl AppState {
                     self.fire_trigger(dest, &[4]);
                 }
             }
+        } else if !confirm && self.detect_player_touch(hero_tile) {
+            // Entry edge while standing (teleport landing, page change).
         } else if confirm {
-            let (hx, hy) = session.hero_tile();
-            let (dx, dy) = crate::move_route::Direction::from_numpad(session.hero_direction())
+            let (hx, hy) = hero_tile;
+            let (dx, dy) = crate::move_route::Direction::from_numpad(hero_direction)
                 .unwrap_or(crate::move_route::Direction::Down)
                 .delta();
             // Action events fire in front, or under the hero for
@@ -1005,6 +1028,38 @@ impl AppState {
         }
     }
 
+    fn start_map_event(
+        &mut self,
+        event_id: i32,
+        commands: Vec<crate::wolfformat::event_command::EventCommand>,
+    ) {
+        self.store_event_self_bank();
+        self.install_event_self_bank(event_id);
+        self.interpreter.start(commands);
+    }
+
+    /// Player touch fires on the entry edge into each trigger-3 area,
+    /// once per entry, in event order; overlapping areas queue instead
+    /// of shadowing each other. Returns whether one started.
+    fn detect_player_touch(&mut self, tile: (i32, i32)) -> bool {
+        let inside: Vec<(i32, Vec<crate::wolfformat::event_command::EventCommand>)> =
+            self.trigger_events_at(tile, &[3]);
+        let now_inside: std::collections::HashSet<i32> =
+            inside.iter().map(|(id, _)| *id).collect();
+        for (event_id, commands) in inside {
+            if !self.inside_player_touch.contains(&event_id) {
+                self.pending_player_touch.push_back((event_id, commands));
+            }
+        }
+        self.inside_player_touch = now_inside;
+        if let Some((event_id, commands)) = self.pending_player_touch.pop_front() {
+            self.start_map_event(event_id, commands);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Starts the first event at `tile` whose active page trigger is in
     /// `triggers` (0 action, 3 player touch, 4 event touch), honouring
     /// page range extension. Returns whether one fired.
@@ -1012,13 +1067,27 @@ impl AppState {
         if !self.interpreter.is_finished() {
             return false;
         }
-        let Some(session) = &self.session else { return false };
+        match self.trigger_events_at(tile, triggers).into_iter().next() {
+            Some((event_id, commands)) => {
+                self.start_map_event(event_id, commands);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn trigger_events_at(
+        &self,
+        tile: (i32, i32),
+        triggers: &[i32],
+    ) -> Vec<(i32, Vec<crate::wolfformat::event_command::EventCommand>)> {
+        let Some(session) = &self.session else { return Vec::new() };
         let variables = self.interpreter.variables.clone();
         let banks = &self.event_self_banks;
         let map = self.map_context.clone();
         let actors = &self.event_actors;
         let tile_size = session.tile_size();
-        let found = session.map_events().iter().find_map(|event| {
+        session.map_events().iter().filter_map(|event| {
             if actors.get(&event.event_id).is_some_and(|state| state.departed) {
                 return None;
             }
@@ -1043,16 +1112,7 @@ impl AppState {
             let in_range = (tile.0 - event_x).abs() <= i32::from(page.range_extension_x)
                 && (tile.1 - event_y).abs() <= i32::from(page.range_extension_y);
             in_range.then(|| (event.event_id, page.commands.clone()))
-        });
-        match found {
-            Some((event_id, commands)) => {
-                self.store_event_self_bank();
-                self.install_event_self_bank(event_id);
-                self.interpreter.start(commands);
-                true
-            }
-            None => false,
-        }
+        }).collect()
     }
 
     // --- save / load ----------------------------------------------------
@@ -2526,7 +2586,12 @@ impl AppState {
         self.fill_character_snapshot(&mut host);
         // Engine-maintained system variables scripts gate on: Sys13 is
         // 1 while a foreground event runs, Sys35 while the hero moves
-        // between tiles. Sys0/Sys12 are set by the message path.
+        // between tiles, Sys115 is the engine version (300 = Pro; the
+        // basic system's auto-initialisation takes its dead old-engine
+        // branch below 220 and never sets the coordinate scale, so
+        // every battle/menu picture lands at 0,0) and Sys116/117 are
+        // the screen size that scale is derived from. Sys0/Sys12 are
+        // set by the message path.
         {
             use crate::interpreter::refs::sys_var_key;
             let foreground = i32::from(!self.interpreter.is_finished());
@@ -2534,9 +2599,19 @@ impl AppState {
                 .session
                 .as_ref()
                 .is_some_and(|session| session.hero_is_moving());
+            let screen = self.session.as_ref().map(|session| session.screen_size());
             let vars = &mut self.interpreter.variables;
             vars.insert(sys_var_key(13), foreground);
             vars.insert(sys_var_key(35), i32::from(moving));
+            vars.insert(sys_var_key(115), 300);
+            if let Some((width, height)) = screen {
+                if width > 0 {
+                    vars.insert(sys_var_key(116), width);
+                }
+                if height > 0 {
+                    vars.insert(sys_var_key(117), height);
+                }
+            }
         }
         self.step(&[], &mut host);
         host.current_map_event = None;

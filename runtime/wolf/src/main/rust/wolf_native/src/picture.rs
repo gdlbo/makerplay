@@ -111,6 +111,9 @@ pub struct PictureSpec {
     pub colour: (i32, i32, i32),
     /// 4 = easy window (9-slice); other values draw normally.
     pub display_type: i32,
+    /// Easy-window target box in pixels, from the division operands
+    /// when they carry a size instead of a sheet division.
+    pub window_size: Option<(i32, i32)>,
     /// Effect 290 draw shift, independent of the picture position.
     pub shift_x: i32,
     pub shift_y: i32,
@@ -130,6 +133,7 @@ impl PictureSpec {
             pattern: 0,
             colour: (COLOUR_NEUTRAL, COLOUR_NEUTRAL, COLOUR_NEUTRAL),
             display_type: if (0..=4).contains(&low) { low } else { 0 },
+            window_size: None,
             shift_x: 0,
             shift_y: 0,
         }
@@ -160,6 +164,17 @@ impl PictureSpec {
         if let Some(v) = get(10) { spec.angle_tenths = v; }
         if let Some(v) = get(3) { spec.columns = v.clamp(1, 64); }
         if let Some(v) = get(4) { spec.rows = v.clamp(1, 64); }
+        // Window pictures pass their pixel box in the division operands
+        // (message window 1200x210 from a 60x60 tile); a real sheet
+        // division never exceeds 64.
+        if let (Some(w), Some(h)) = (get(3), get(4)) {
+            if w > 64 || h > 64 {
+                spec.window_size = Some((w.clamp(1, 8192), h.clamp(1, 8192)));
+                spec.display_type = 4;
+                spec.columns = 1;
+                spec.rows = 1;
+            }
+        }
         if let Some(v) = get(5) { spec.pattern = v.max(1) - 1; }
         let colour = |i: usize| get(i).filter(|v| *v != -1_000_000).unwrap_or(COLOUR_NEUTRAL);
         spec.colour = (colour(15), colour(16), colour(17));
@@ -222,8 +237,15 @@ impl PictureSpec {
             self.y = incoming.y;
         }
         // Keep the shown picture's display/process bits; take anchor, blend
-        // and zoom mode from the move.
-        self.option = (self.option & 0xFF) | (incoming.option & !0xFF);
+        // and zoom mode from the move. Anchor code 0 in a move means
+        // "same as before", like blend 15.
+        let anchor_bits = if (incoming.option >> 12) & 0xF == 0 {
+            self.option & 0xF000
+        } else {
+            incoming.option & 0xF000
+        };
+        self.option = (self.option & 0xFF) | (incoming.option & !0xFFFF) | anchor_bits
+            | (incoming.option & 0xF00);
         self.opacity = incoming.opacity;
         self.zoom_x = incoming.zoom_x;
         self.zoom_y = incoming.zoom_y;
@@ -240,6 +262,7 @@ impl PictureSpec {
         draw.angle_tenths = self.angle_tenths;
         draw.colour = self.colour;
         draw.display_type = self.display_type;
+        draw.target_size = self.window_size;
         draw
     }
 }
@@ -1652,6 +1675,24 @@ mod tests {
         assert_eq!((shown.columns, shown.pattern), (2, 1));
         assert_eq!((shown.opacity, shown.zoom_x, shown.angle_tenths), (90, 200, 900));
         assert_eq!(shown.anchor(), Anchor::Center);
+    }
+
+    #[test]
+    fn window_picture_carries_its_pixel_box_and_move_keeps_anchor() {
+        let mut shown = PictureSpec::from_params(
+            &[4160, 19500, 5, 1010, 210, 1, 255, 760, 840, 100, 0],
+            "window.png".into());
+        assert_eq!(shown.window_size, Some((1010, 210)));
+        assert_eq!(shown.display_type, 4);
+        assert_eq!(shown.anchor(), Anchor::Center);
+        // Move with anchor code 0 keeps the shown anchor.
+        let incoming = PictureSpec::from_params(
+            &[4198145, 19500, 5, 0, 0, -1_000_000, -1_000_000, 760, 600, -1_000_000, 0],
+            String::new());
+        shown.apply_move(&incoming);
+        assert_eq!((shown.x, shown.y), (760, 600));
+        assert_eq!(shown.anchor(), Anchor::Center);
+        assert_eq!(shown.to_draw().target_size, Some((1010, 210)));
     }
 
     #[test]

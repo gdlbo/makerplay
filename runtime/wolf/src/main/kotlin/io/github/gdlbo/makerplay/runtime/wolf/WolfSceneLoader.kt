@@ -272,7 +272,7 @@ object WolfSceneLoader {
                 )
                 drawMessageOverlay(
                     canvas, frozenBase.width, frozenBase.height,
-                    messageText, choiceOptions, selectedChoice,
+                    messageText, choiceOptions, selectedChoice, pictures = pictures,
                 )
                 val pixels = IntArray(frozenBase.width * frozenBase.height)
                 bitmap.getPixels(
@@ -392,7 +392,7 @@ object WolfSceneLoader {
                     val pass = if (raw < 100000) {
                         passabilityList.getOrNull(autotileCells + raw)
                     } else {
-                        passabilityList.getOrNull(raw / 100000)
+                        passabilityList.getOrNull(raw / 100000 - 1)
                     }
                     if ((starOf(raw) ?: pass?.star) == true || pass?.triangle == true) continue
                 }
@@ -662,7 +662,7 @@ object WolfSceneLoader {
                     val pass = if (raw < 100000) {
                         passabilityList.getOrNull(autotileCells + raw)
                     } else {
-                        passabilityList.getOrNull(raw / 100000)
+                        passabilityList.getOrNull(raw / 100000 - 1)
                     }
                     if ((starOf(raw) ?: pass?.star) != true && pass?.triangle != true) continue
                 }
@@ -712,7 +712,7 @@ object WolfSceneLoader {
 
         drawPictures(canvas, bitmap, source, width, height, pictures, onPictureBounds)
 
-        drawMessageOverlay(canvas, width, height, messageText, choiceOptions, selectedChoice)
+        drawMessageOverlay(canvas, width, height, messageText, choiceOptions, selectedChoice, pictures = pictures)
 
         val pixels = IntArray(width * height)
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
@@ -952,6 +952,7 @@ object WolfSceneLoader {
         choiceOptions: List<String>,
         selectedChoice: Int,
         faceInset: Int = 0,
+        pictures: List<WolfPictureState.Picture> = emptyList(),
     ) {
         if (messageText.isNullOrEmpty() && choiceOptions.isEmpty()) return
         val bitmap = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
@@ -979,6 +980,7 @@ object WolfSceneLoader {
         choiceOptions: List<String>,
         selectedChoice: Int,
         faceInset: Int = 0,
+        pictures: List<WolfPictureState.Picture> = emptyList(),
     ) {
         // ----------------------------------------------------
         // Pass 5: In-Frame Dialogue & Choice Windows
@@ -999,7 +1001,19 @@ object WolfSceneLoader {
             textSize = (height * 28f / 960f).coerceIn(12f, 28f)
         }
         val lineH = textPaint.fontSpacing
-        val boxW = width - margin * 2
+        // The game's own message-window picture replaces the generic box.
+        val native = pictures.lastOrNull {
+            it.slot >= 10000 && it.opacity > 0 &&
+                (it.fillWidth ?: 0) > width / 2 && it.y > height / 2
+        }
+        val nativeLeft = native?.let {
+            it.x - (it.fillWidth!! * PictureAnchor.fromCode(it.anchor).xFactor).toFloat()
+        }
+        val nativeTop = native?.let {
+            it.y - ((it.fillHeight ?: 0) * PictureAnchor.fromCode(it.anchor).yFactor).toFloat()
+        }
+        val boxX = nativeLeft ?: margin
+        val boxW = native?.fillWidth?.toFloat() ?: (width - margin * 2)
         val messageLines = if (messageText.isNullOrEmpty()) {
             emptyList()
         } else {
@@ -1026,18 +1040,20 @@ object WolfSceneLoader {
         // long choice list needs more room than that.
         val boxH = maxOf(height / 4f, contentH + pad * 2)
             .coerceAtMost((height - margin * 2).coerceAtLeast(0f))
-        val boxY = height - boxH - margin
+        val boxY = nativeTop ?: (height - boxH - margin)
         val boxPaint = Paint().apply { color = 0xD0101824.toInt() }
         val borderPaint = Paint().apply {
             color = 0xFFE8D080.toInt()
             style = Paint.Style.STROKE
             strokeWidth = maxOf(1f, 3f * scale)
         }
-        canvas.drawRect(margin, boxY, margin + boxW, boxY + boxH, boxPaint)
-        canvas.drawRect(margin, boxY, margin + boxW, boxY + boxH, borderPaint)
+        if (native == null) {
+            canvas.drawRect(margin, boxY, margin + boxW, boxY + boxH, boxPaint)
+            canvas.drawRect(margin, boxY, margin + boxW, boxY + boxH, borderPaint)
+        }
         var textY = boxY + maxOf(4f, kotlin.math.round(14f * scale)) + textPaint.textSize
         for (line in messageLines) {
-            canvas.drawText(line, margin + pad + inset, textY, textPaint)
+            canvas.drawText(line, boxX + pad + inset, textY, textPaint)
             textY += lineH
         }
         if (messageLines.isNotEmpty() && choiceLines.isNotEmpty()) textY += gap
@@ -1047,9 +1063,9 @@ object WolfSceneLoader {
                 color = if (selected) 0xFFFFE08A.toInt() else 0xFFDCDCE6.toInt()
             }
             // A caret marks the active row, as the original does.
-            if (selected) canvas.drawText(">", margin + pad, textY, paint)
+            if (selected) canvas.drawText(">", boxX + pad, textY, paint)
             for (line in lines) {
-                canvas.drawText(line, margin + pad * 3, textY, paint)
+                canvas.drawText(line, boxX + pad * 3, textY, paint)
                 textY += lineH
             }
             textY += maxOf(2f, kotlin.math.round(6f * scale))

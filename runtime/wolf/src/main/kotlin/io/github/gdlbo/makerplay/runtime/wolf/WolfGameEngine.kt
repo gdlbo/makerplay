@@ -1089,7 +1089,7 @@ class WolfGameEngine(
         if (raw < 0) return 0
         val tileset = tilesets.tilesets
             .getOrNull(chipState.chipsetOverride ?: map.tilesetId) ?: return 0
-        val index = if (raw >= 100000) raw / 100000 else autotileCellCount + raw
+        val index = if (raw >= 100000) raw / 100000 - 1 else autotileCellCount + raw
         return tileset.tagNumbers.getOrNull(index) ?: 0
     }
 
@@ -1974,7 +1974,7 @@ class WolfGameEngine(
             // pattern 4444 (104444) is a real passable overlay.
             if ((layerIndex > 0 && raw == 0) || raw in 100000 until 200000) continue
             val entry = if (raw >= 100000) {
-                entries.getOrNull(raw / 100000)
+                entries.getOrNull(raw / 100000 - 1)
             } else {
                 entries.getOrNull(autotileCellCount + raw)
             } ?: continue
