@@ -4604,8 +4604,7 @@ class WolfRuntimeBackend(
 
     /** Picks the right data source: plain files, or encrypted .wolf archives. */
     internal fun openDataSource(stored: WolfNativeSession): GameDataSource {
-        val hasArchives = stored.gameRoot.walkTopDown()
-            .any { it.isFile && it.extension.equals("wolf", true) }
+        val hasArchives = hasWolfArchives(stored.gameRoot)
         return if (hasArchives) {
             WolfArchiveGameDataSource(stored.gameRoot)
         } else {
@@ -4623,8 +4622,14 @@ class WolfRuntimeBackend(
             GameDataSource.open(root)
         }
         source.use { ds ->
-            val bytes = runCatching { ds.read(GameDataSource.GAME_DAT) }
-                .getOrElse { ds.read(GameDataSource.DATA_GAME_DAT) }
+            val bytes = listOf(
+                GameDataSource.DATA_GAME_DAT,
+                GameDataSource.GAME_DAT,
+                GameDataSource.DATA_RPG_DAT,
+                GameDataSource.RPG_DAT,
+            ).firstNotNullOfOrNull { path ->
+                runCatching { ds.read(path) }.getOrNull()
+            } ?: throw WolfFormatException("Game.dat is missing")
             GameDat.parse(bytes)
         }
     } catch (e: WolfFormatException) {
@@ -4632,7 +4637,12 @@ class WolfRuntimeBackend(
     }
 
     private fun hasWolfArchives(root: File): Boolean =
-        root.walkTopDown().any { it.isFile && it.extension.equals("wolf", true) }
+        root.walkTopDown().any { it.isFile && it.extension.equals("wolf", true) } ||
+            // 1.x deployments: one root archive named after the game.
+            root.listFiles()?.any {
+                it.isFile && it.extension.equals("data", true) &&
+                    !it.nameWithoutExtension.equals("Game", true)
+            } == true
 
     /** Rejects non-WOLF roots early so misrouted MV/MZ games fail loudly here. */
     internal fun validateWolfDeployment(root: File) {
@@ -4642,7 +4652,10 @@ class WolfRuntimeBackend(
         // Game.exe is optional (some distributions omit it); the data files
         // are the authoritative WOLF signature, matching the detector.
         val hasGameData = LooseGamePaths.resolve(root, GAME_DATA)?.isFile == true ||
-            LooseGamePaths.resolve(root, DATA_BASIC_GAME_DATA)?.isFile == true
+            LooseGamePaths.resolve(root, DATA_BASIC_GAME_DATA)?.isFile == true ||
+            LooseGamePaths.resolve(root, "Data/BasicData/RPG.dat")?.isFile == true ||
+            LooseGamePaths.resolve(root, "Data/RPG.dat")?.isFile == true ||
+            hasWolfArchives(root)
         if (!hasGameData) {
             throw IllegalArgumentException(
                 "The imported game is not a WOLF RPG deployment.",
