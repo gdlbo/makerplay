@@ -1683,7 +1683,7 @@ class WolfRuntimeBackend(
                             if (eventId == null || eventId < 0) return
                             val destPath = resolveMapPathForId(mapId)
                             when {
-                                mapId < 0 || destPath == mapPath ->
+                                mapId <= 0 || destPath == mapPath ->
                                     engine.teleportEvent(eventId, tileX, tileY)
                                 destPath != null ->
                                     engine.teleportEventToMap(

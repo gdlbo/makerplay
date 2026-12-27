@@ -568,6 +568,7 @@ class WolfGameEngine(
         hero.pixelX = clampedX * ts
         hero.pixelY = clampedY * ts
         hero.route = null
+        cancelHeroStep()
         hero.slipThrough = false
         hero.aboveHero = false
         hero.fixedDirection = false
@@ -884,20 +885,58 @@ class WolfGameEngine(
         confirmPressedThisTick = confirmPressed
     }
 
+    /** Free-movement step in progress: releasing the key mid-step
+     * still completes it, and the next tap starts the next tile. */
+    private var heroStepTargetX: Double? = null
+    private var heroStepTargetY: Double? = null
+    private var heroStepDirX = 0
+    private var heroStepDirY = 0
+
+    private fun cancelHeroStep() {
+        heroStepTargetX = null
+        heroStepTargetY = null
+        heroStepDirX = 0
+        heroStepDirY = 0
+    }
+
     /** Advances exactly one logical frame. */
     fun tick() {
         if (pendingTransfer != null) return
         advanceRouteAndEffects(sampleTrail = false)
         val routeBlocksInput = hero.route?.let { it.commandRoute && it.waitUntilDone } == true
-        if (!routeBlocksInput && heldDirections.isNotEmpty()) {
+        if (routeBlocksInput) cancelHeroStep()
+        if (!routeBlocksInput && heroStepTargetX == null && heldDirections.isNotEmpty()) {
             val direction = inputDirection(heldDirections)
             hero.facing = direction.resolveStepFacing(hero.facing, project.charaDirections == 8)
-            val diagonal = direction.dx != 0 && direction.dy != 0
-            tryMove(
-                hero, isHero = true, dirX = direction.dx, dirY = direction.dy,
-                distance = heroSpeed() * if (diagonal) 0.7071 else 1.0,
+            val ts = project.tileSize.toDouble()
+            heroStepDirX = direction.dx
+            heroStepDirY = direction.dy
+            heroStepTargetX = kotlin.math.round(hero.pixelX / ts) * ts + direction.dx * ts
+            heroStepTargetY = kotlin.math.round(hero.pixelY / ts) * ts + direction.dy * ts
+        }
+        if (!routeBlocksInput && heroStepTargetX != null) {
+            val diagonal = heroStepDirX != 0 && heroStepDirY != 0
+            val remaining = maxOf(
+                abs(heroStepTargetX!! - hero.pixelX),
+                abs(heroStepTargetY!! - hero.pixelY),
             )
-        } else if (!routeBlocksInput) {
+            val distance = minOf(
+                heroSpeed() * if (diagonal) 0.7071 else 1.0,
+                remaining,
+            )
+            if (distance <= 0.001 ||
+                tryMove(hero, isHero = true, heroStepDirX, heroStepDirY, distance) <= 0.0
+            ) {
+                // Blocked steps end where they stand instead of
+                // retrying against the wall every frame.
+                cancelHeroStep()
+                hero.moving = false
+            } else if (abs(heroStepTargetX!! - hero.pixelX) <= 0.001 &&
+                abs(heroStepTargetY!! - hero.pixelY) <= 0.001
+            ) {
+                cancelHeroStep()
+            }
+        } else if (!routeBlocksInput && heldDirections.isEmpty()) {
             checkActionTrigger()
         }
         sampleFollowerTrail()
@@ -979,6 +1018,7 @@ class WolfGameEngine(
         moveSpeedSetting: Int = -1,
     ) {
         if (moveSpeedSetting >= 0) hero.moveSpeedSetting = moveSpeedSetting.coerceIn(0, 6)
+        cancelHeroStep()
         hero.route = RoutePlayback(
             steps = steps,
             skipImpossible = skipImpossible,
@@ -1026,7 +1066,9 @@ class WolfGameEngine(
         moveSpeedSetting: Int = -1,
     ): Boolean {
         val ea = eventActors.firstOrNull { it.event.eventId == eventId } ?: return false
-        if (ea.departed) return false
+        // A route addressed to a parked event means the script expects
+        // it on this map; bring it back instead of dropping both.
+        ea.departed = false
         if (moveSpeedSetting >= 0) ea.actor.moveSpeedSetting = moveSpeedSetting.coerceIn(0, 6)
         ea.actor.route = RoutePlayback(
             steps = steps,
@@ -1052,6 +1094,7 @@ class WolfGameEngine(
         hero.pixelX = tileX.coerceIn(0, (map.width - 1).coerceAtLeast(0)) * ts
         hero.pixelY = tileY.coerceIn(0, (map.height - 1).coerceAtLeast(0)) * ts
         hero.route = null
+        cancelHeroStep()
         hero.moving = false
         hero.heightPx = 0.0
         resetFollowerTrail()

@@ -2294,7 +2294,13 @@ impl AppState {
                 }
                 crate::move_route::RouteTarget::MapEvent(event_id) => {
                     match self.event_actors.get_mut(&event_id) {
-                        Some(state) if !state.departed => Some(&mut state.actor),
+                        // A route addressed to a parked event means the
+                        // script expects it on this map; bring it back
+                        // instead of dropping the route and the NPC.
+                        Some(state) => {
+                            state.departed = false;
+                            Some(&mut state.actor)
+                        }
                         _ => None,
                     }
                 }
@@ -2443,6 +2449,7 @@ impl AppState {
             random_state: self.route_random_state,
         };
         let hero_before = (self.hero_actor.pixel_x, self.hero_actor.pixel_y);
+        let hero_had_route = self.hero_actor.route.is_some();
         let mut effects = crate::move_route::tick_actor(
             &mut self.hero_actor,
             crate::move_route::RouteTarget::Hero,
@@ -2513,7 +2520,7 @@ impl AppState {
             }
         }
         self.apply_route_effects(effects);
-        self.sync_hero_actor_to_session();
+        self.sync_hero_actor_to_session(hero_had_route);
         if hero_jump {
             self.reset_follower_trail();
         }
@@ -2823,7 +2830,10 @@ impl AppState {
         }
     }
 
-    fn sync_hero_actor_to_session(&mut self) {
+    /// `route_owned` gates position/pattern: free movement is owned by
+    /// the session step, and writing the actor pixel back would cancel
+    /// that step after one frame.
+    fn sync_hero_actor_to_session(&mut self, route_owned: bool) {
         let patterns = self.session.as_ref().map_or(3, |session| session.chara_patterns());
         let directions = self.session.as_ref().map_or(4, |session| session.chara_directions());
         let column = self.hero_actor.draw_column(patterns, directions);
@@ -2832,12 +2842,14 @@ impl AppState {
             None => self.hero_graphic_name.clone(),
         };
         if let Some(session) = self.session.as_mut() {
-            session.set_hero_pixel_pos(
-                self.hero_actor.pixel_x.round() as i32,
-                self.hero_actor.pixel_y.round() as i32,
-            );
-            session.set_hero_direction(self.hero_actor.facing.numpad());
-            session.set_hero_col(column);
+            if route_owned {
+                session.set_hero_pixel_pos(
+                    self.hero_actor.pixel_x.round() as i32,
+                    self.hero_actor.pixel_y.round() as i32,
+                );
+                session.set_hero_direction(self.hero_actor.facing.numpad());
+                session.set_hero_col(column);
+            }
             session.set_hero_opacity(self.hero_actor.opacity.clamp(0, 255) as u8);
             session.set_hero_speed_setting(self.hero_actor.move_speed_setting);
             session.set_hero_animation_frequency(self.hero_actor.animation_frequency);
@@ -5299,9 +5311,22 @@ impl AppState {
                 (*id, slots)
             }).filter(|(_, slots)| !slots.is_empty()).collect();
         common_self.sort();
-        format!("frames={} map={:?} pc={} blocked={:?} finished={} pictures={:?}\nvariables={variables:?} common_self={common_self:?}\n{}\n{}\nrecent foreground commands:\n{}",
+        let departed: Vec<i32> = self.event_actors.iter()
+            .filter(|(_, state)| state.departed).map(|(id, _)| *id).collect();
+        let mut event_detail: Vec<_> = self.event_actors.iter()
+            .map(|(id, state)| (*id, state.page_index, state.actor.opacity,
+                state.actor.graphic_file.clone(), state.departed))
+            .collect();
+        event_detail.sort_by_key(|detail| detail.0);
+        format!("frames={} map={:?} pc={} blocked={:?} finished={} pictures={:?}\nhero={:?} hero_pixel={:?} hero_sprite={:?} hero_actor_opacity={} hero_graphic={:?} applied_graphic={:?} party={:?} following={} transparent={} departed={departed:?} events={:?} event_detail={event_detail:?}\nvariables={variables:?} common_self={common_self:?}\n{}\n{}\nrecent foreground commands:\n{}",
             self.frames,self.session.as_ref().map(|s|s.map_name()),self.interpreter.current_pc(),
             self.interpreter.blocking(),self.interpreter.is_finished(),self.picture_specs,
+            self.session.as_ref().map(|s| s.hero_tile()),
+            self.session.as_ref().map(|s| s.hero_pixel_pos()),
+            self.session.as_ref().map(|s| s.hero_sprite_state()),
+            self.hero_actor.opacity, self.hero_actor.graphic_file, self.applied_hero_graphic,
+            self.party_members, self.party_following, self.party_transparent,
+            self.event_pixel_positions(),
             self.common_runners.diagnostics(),self.map_runners.diagnostics(),self.interpreter.recent_commands())
     }
 
@@ -5821,6 +5846,43 @@ mod tests {
         let parked = &s.parked_events["Map007"][&3];
         assert_eq!((parked.0, parked.1), (4, 5));
         assert!(s.event_pixel_positions().is_empty());
+    }
+
+    #[test]
+    fn route_to_parked_event_brings_it_back() {
+        let mut s = state();
+        s.event_actors.insert(
+            7,
+            EventActorState {
+                actor: crate::move_route::ActorState::new(80.0, 40.0, 1, 4),
+                page_index: Some(0),
+                cooldown: 0,
+                custom_route_done: false,
+                departed: true,
+            },
+        );
+        let mut host = crate::frame_host::LoopHost::default();
+        host.route_requests.push((
+            crate::move_route::RouteTarget::MapEvent(7),
+            crate::wolfformat::event_command::MoveRoute {
+                animation_frequency: 3,
+                move_speed: 3,
+                move_frequency: 3,
+                move_route_mode: 0,
+                behavior_options_raw: 3,
+                route_options_raw: 2,
+                steps: vec![crate::wolfformat::event_command::RouteStep {
+                    step_type: 2,
+                    args_u4: Vec::new(),
+                    args_u1: vec![0],
+                }],
+            },
+            None,
+        ));
+        s.queue_route_requests(&mut host);
+        assert!(!s.event_actors[&7].departed);
+        assert!(s.event_actors[&7].actor.route.is_some());
+        assert!(host.unsupported_ops.is_empty());
     }
 
     #[test]

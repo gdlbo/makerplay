@@ -181,6 +181,32 @@ class WolfGameEngineTest {
     }
 
     @Test
+    fun tapCompletesOneTileAndNextTapStepsAgain() {
+        val engine = followerEngine()
+        engine.setInput(setOf(WolfGameEngine.Direction.RIGHT), false)
+        engine.tick()
+        engine.setInput(emptySet(), false)
+        repeat(60) { engine.tick() }
+        assertEquals(80.0, engine.playerPixelX, 0.001)
+        engine.setInput(setOf(WolfGameEngine.Direction.RIGHT), false)
+        engine.tick()
+        engine.setInput(emptySet(), false)
+        repeat(60) { engine.tick() }
+        assertEquals(120.0, engine.playerPixelX, 0.001)
+    }
+
+    @Test
+    fun releasingHoldMidStepStillCompletesThatTileOnly() {
+        val engine = followerEngine()
+        engine.setInput(setOf(WolfGameEngine.Direction.RIGHT), false)
+        repeat(5) { engine.tick() }
+        engine.setInput(emptySet(), false)
+        repeat(80) { engine.tick() }
+        assertEquals(80.0, engine.playerPixelX, 0.001)
+        assertFalse(engine.heroMoving)
+    }
+
+    @Test
     fun fasterSpeedMultiplierCoversMoreGround() {
         // Preset 2x at tile 16: standard stage is 8 px/frame.
         val fast = WolfGameEngine(

@@ -2317,7 +2317,11 @@ impl GameSession {
     }
 
     pub fn set_hero(&mut self, tile_x: i32, tile_y: i32) {
-        if self.hero != (tile_x, tile_y) {
+        // Even a same-tile teleport lands on the tile origin and
+        // drops any step in progress.
+        if self.hero != (tile_x, tile_y) || self.hero_target.is_some()
+            || self.hero_pixel != (-1, -1)
+        {
             self.hero = (tile_x, tile_y);
             self.hero_target = None;
             self.hero_pixel = (-1, -1);
@@ -2604,6 +2608,10 @@ impl GameSession {
         (chips, self.entry_at(tile_x, tile_y).map(|(e, _)| e.raw))
     }
     pub fn hero_facing_row(&self) -> u32 { self.hero_row }
+    pub fn hero_sprite_state(&self) -> (u32, u32, u8, bool, bool, usize) {
+        (self.hero_row, self.hero_col, self.hero_opacity, self.hero_visible,
+            self.hero_sheet.is_some(), self.followers.len())
+    }
     pub fn hero_direction(&self) -> i32 { self.hero_direction }
     pub fn set_hero_direction(&mut self, direction: i32) {
         if let Some(facing) = crate::move_route::Direction::from_numpad(direction) {
