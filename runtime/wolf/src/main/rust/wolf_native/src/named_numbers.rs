@@ -125,6 +125,34 @@ pub fn write_string(root: &Path, name: &str, field: i32, value: &str) -> Result<
     write_record(&path, &bytes)
 }
 
+/// True when any field record exists for this save file.
+pub fn exists(root: &Path, name: &str) -> bool {
+    let Ok(cleaned) = normalize_name(name) else {
+        return false;
+    };
+    let encoded = cleaned
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    std::fs::read_dir(root.join(encoded))
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false)
+}
+
+/// Drops every field record for this save file. A whole-slot save
+/// rewrites the file, so field writes made against the previous
+/// contents must not shadow the new snapshot.
+pub fn clear(root: &Path, name: &str) {
+    let Ok(cleaned) = normalize_name(name) else {
+        return;
+    };
+    let encoded = cleaned
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let _ = std::fs::remove_dir_all(root.join(encoded));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

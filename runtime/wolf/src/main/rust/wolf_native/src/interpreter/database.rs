@@ -426,6 +426,38 @@ impl Database {
         Some(type_state.read_string(((rest / 100) % 10_000) as usize, field))
     }
 
+    /// True when a packed database operand addresses a string field.
+    pub fn is_string_ref(&self, raw: i32) -> bool {
+        let Some((kind, rest)) = decode_ref(raw) else {
+            return false;
+        };
+        self.bank(kind)
+            .and_then(|bank| bank.type_at((rest / 1_000_000) as usize))
+            .is_some_and(|type_state| type_state.is_string_field((rest % 100) as usize))
+    }
+
+    /// Field layout of every bank, for reading packed database
+    /// fields out of a save snapshot or an official save: bank index
+    /// (as in `snapshot_rows`), then per type the pool positions.
+    pub fn field_positions(&self) -> std::sync::Arc<Vec<(usize, Vec<Vec<u32>>)>> {
+        std::sync::Arc::new(
+            [Kind::Changeable, Kind::System, Kind::User]
+                .into_iter()
+                .filter_map(|kind| {
+                    self.bank(kind).map(|bank| {
+                        (
+                            kind.index(),
+                            bank.types
+                                .iter()
+                                .map(|type_state| type_state.positions.clone())
+                                .collect(),
+                        )
+                    })
+                })
+                .collect(),
+        )
+    }
+
     /// Writes a packed database operand (see `read_ref`).
     pub fn write_ref(&mut self, raw: i32, value: i32) -> bool {
         let Some((kind, rest)) = decode_ref(raw) else {

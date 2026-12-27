@@ -334,6 +334,82 @@ class WolfDatabase private constructor(
         return type.readString((rest / 100) % 10_000, field)
     }
 
+    /** True when a packed database operand addresses a string field. */
+    fun isStringRef(raw: Int): Boolean {
+        val (kind, rest) = decodeRef(raw) ?: return false
+        val type = bank(kind)?.typeAt(rest / 1_000_000) ?: return false
+        return type.isStringField(rest % 100)
+    }
+
+    /**
+     * Packed database field as a save snapshot holds it: the pristine
+     * load with the snapshot's changed cells over it. The save screen
+     * reads member names, faces and levels out of the slot this way.
+     */
+    fun readSavedNumber(snapshot: Snapshot, raw: Int): Int? {
+        val (kind, rest) = decodeRef(raw) ?: return null
+        val typeIndex = rest / 1_000_000
+        val entry = (rest / 100) % 10_000
+        val field = rest % 100
+        val type = pristine[kind.ordinal]?.typeAt(typeIndex) ?: return null
+        if (!type.isNumberField(field)) return null
+        val slot = type.poolIndex(field)
+        snapshot.cells.lastOrNull {
+            it.bank == kind.ordinal && it.type == typeIndex &&
+                it.entry == entry && it.slot == slot && it.text == null
+        }?.let { return it.number }
+        return type.entries.getOrNull(entry)?.numbers?.getOrNull(slot) ?: 0
+    }
+
+    /** String form of [readSavedNumber]. */
+    fun readSavedString(snapshot: Snapshot, raw: Int): String? {
+        val (kind, rest) = decodeRef(raw) ?: return null
+        val typeIndex = rest / 1_000_000
+        val entry = (rest / 100) % 10_000
+        val field = rest % 100
+        val type = pristine[kind.ordinal]?.typeAt(typeIndex) ?: return null
+        if (!type.isStringField(field)) return null
+        val slot = type.poolIndex(field)
+        snapshot.cells.lastOrNull {
+            it.bank == kind.ordinal && it.type == typeIndex &&
+                it.entry == entry && it.slot == slot && it.text != null
+        }?.let { return it.text }
+        return type.entries.getOrNull(entry)?.strings?.getOrNull(slot) ?: ""
+    }
+
+    /**
+     * Packed changeable-database field out of an official save's
+     * rows, resolved against the live field layout.
+     */
+    fun readOfficialNumber(
+        rows: List<List<WolfOfficialSave.SavedDatabaseRow>>,
+        raw: Int,
+    ): Int? {
+        if (raw !in 1_100_000_000 until 1_200_000_000) return null
+        val rest = raw - 1_100_000_000
+        val type = bank(Kind.CHANGEABLE)?.typeAt(rest / 1_000_000) ?: return null
+        val field = rest % 100
+        if (!type.isNumberField(field)) return null
+        return rows.getOrNull(rest / 1_000_000)
+            ?.getOrNull((rest / 100) % 10_000)
+            ?.numbers?.getOrNull(type.poolIndex(field)) ?: 0
+    }
+
+    /** String form of [readOfficialNumber]. */
+    fun readOfficialString(
+        rows: List<List<WolfOfficialSave.SavedDatabaseRow>>,
+        raw: Int,
+    ): String? {
+        if (raw !in 1_100_000_000 until 1_200_000_000) return null
+        val rest = raw - 1_100_000_000
+        val type = bank(Kind.CHANGEABLE)?.typeAt(rest / 1_000_000) ?: return null
+        val field = rest % 100
+        if (!type.isStringField(field)) return null
+        return rows.getOrNull(rest / 1_000_000)
+            ?.getOrNull((rest / 100) % 10_000)
+            ?.strings?.getOrNull(type.poolIndex(field)) ?: ""
+    }
+
     fun writeRef(raw: Int, value: Int): Boolean {
         val (kind, rest) = decodeRef(raw) ?: return false
         val type = bank(kind)?.typeAt(rest / 1_000_000) ?: return false

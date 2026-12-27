@@ -2607,6 +2607,47 @@ impl Interpreter {
 
     // --- save / load --------------------------------------------------------
 
+    /// Save file a field-form 221/222 addresses. params[1] is a
+    /// filename string variable, a slot-number variable (the basic
+    /// system's load screen probes Sys24 through its CSelf slot
+    /// number), or a literal slot number (gallery flags read slot
+    /// 45). Slot 0 is the system file.
+    fn save_target_name(&mut self, command: &EventCommand) -> String {
+        let Some(target_ref) = command.params.get(1).copied() else {
+            return String::new();
+        };
+        if !is_variable_ref(target_ref) {
+            return slot_save_name(target_ref);
+        }
+        let name = self
+            .strings
+            .get(&decode_string_ref(target_ref))
+            .or_else(|| self.strings.get(&decode_variable_ref(target_ref)))
+            .cloned()
+            .unwrap_or_default();
+        if !name.trim().is_empty() {
+            return name;
+        }
+        // Only the field form (params[2] present) addresses a slot
+        // by number; the two-parameter existence/named-save form
+        // holds a filename, and an empty one addresses nothing.
+        if command.params.len() < 3 {
+            return String::new();
+        }
+        slot_save_name(self.var_value(target_ref))
+    }
+
+    /// True when a save field holds text: a string-variable field, or
+    /// a packed database reference to a string field (the save screen
+    /// reads member names and face graphics that way into CSelf).
+    fn save_field_is_string(&self, field: i32) -> bool {
+        is_string_ref(field)
+            || self
+                .database
+                .as_ref()
+                .is_some_and(|db| db.is_string_ref(field))
+    }
+
     fn load_or_probe(&mut self, host: &mut dyn Host, command: &EventCommand) {
         // Title/New Game scripts issue field/file 221 probes; only a full-slot
         // load may replace the live map.
@@ -2619,33 +2660,36 @@ impl Interpreter {
             }
             return;
         }
-        // Field probe: params[0] = result var, params[1] = filename string.
-        let dest = command.params.first().copied();
-        let name_ref = command.params.get(1).copied();
-        if let (Some(dest), Some(name_ref)) = (dest, name_ref) {
-            let name = self
-                .strings
-                .get(&decode_string_ref(name_ref))
-                .or_else(|| self.strings.get(&decode_variable_ref(name_ref)))
-                .cloned()
-                .unwrap_or_default();
-            if let Some(raw_field)=command.params.get(2).copied() {
-                let field=if command.params.get(3).is_some_and(|flags|flags&1!=0) {self.var_value(raw_field)} else {raw_field};
-                if is_string_ref(dest) || is_string_ref(field) {
-                    let value = if name.trim().is_empty() {
-                        String::new()
-                    } else {
-                        host.on_read_save_string(&name, field)
-                    };
-                    self.strings.insert(decode_string_ref(dest), value);
-                } else {
-                    let value=host.on_read_save_number(&name,field);
-                    self.variables.insert(decode_variable_ref(dest),value);
-                }
+        // Field probe: params[0] = result var, params[1] = save target.
+        let Some(dest) = command.params.first().copied() else {
+            return;
+        };
+        let name = self.save_target_name(command);
+        if let Some(raw_field) = command.params.get(2).copied() {
+            let field = if command.params.get(3).is_some_and(|flags| flags & 1 != 0) {
+                self.var_value(raw_field)
             } else {
-                let exists = !name.trim().is_empty() && host.on_file_exists(&name);
-                self.variables.insert(decode_variable_ref(dest), if exists { 1 } else { 0 });
+                raw_field
+            };
+            if is_string_ref(dest) || self.save_field_is_string(field) {
+                let value = if name.trim().is_empty() {
+                    String::new()
+                } else {
+                    host.on_read_save_string(&name, field)
+                };
+                self.strings.insert(decode_string_ref(dest), value);
+            } else {
+                let value = if name.trim().is_empty() {
+                    0
+                } else {
+                    host.on_read_save_number(&name, field)
+                };
+                self.variables.insert(decode_variable_ref(dest), value);
             }
+        } else {
+            let exists = !name.trim().is_empty() && host.on_file_exists(&name);
+            self.variables
+                .insert(decode_variable_ref(dest), if exists { 1 } else { 0 });
         }
     }
 
@@ -2654,30 +2698,45 @@ impl Interpreter {
             host.on_save(self.save_load_slot(command));
             return;
         }
-        if let Some(name_ref) = command.params.get(1).copied() {
-            let name = self
-                .strings
-                .get(&decode_string_ref(name_ref))
-                .or_else(|| self.strings.get(&decode_variable_ref(name_ref)))
-                .cloned()
-                .unwrap_or_default();
-            if !name.trim().is_empty() {
-                if let Some(raw_field)=command.params.get(2).copied() {
-                    let field=if command.params.get(3).is_some_and(|flags|flags&1!=0) {self.var_value(raw_field)} else {raw_field};
-                    let value_ref = command.params[0];
-                    if is_string_ref(value_ref) || is_string_ref(field) {
-                        let value = self
-                            .strings
-                            .get(&decode_string_ref(value_ref))
-                            .cloned()
-                            .unwrap_or_default();
-                        host.on_write_save_string(&name, field, &value);
-                    } else {
-                        let value=self.var_value(value_ref);
-                        host.on_write_save_number(&name,field,value);
-                    }
-                } else {host.on_save_file(&name);}
+        let name = self.save_target_name(command);
+        if name.trim().is_empty() {
+            return;
+        }
+        if let Some(raw_field) = command.params.get(2).copied() {
+            let field = if command.params.get(3).is_some_and(|flags| flags & 1 != 0) {
+                self.var_value(raw_field)
+            } else {
+                raw_field
+            };
+            let value_ref = command.params[0];
+            if is_string_ref(value_ref)
+                || self.save_field_is_string(field)
+                || self.save_field_is_string(value_ref)
+            {
+                let value = if self.save_field_is_string(value_ref) && !is_string_ref(value_ref) {
+                    self.database
+                        .as_ref()
+                        .and_then(|db| db.read_string_ref(value_ref))
+                        .unwrap_or_default()
+                } else {
+                    self.strings
+                        .get(&decode_string_ref(value_ref))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                host.on_write_save_string(&name, field, &value);
+            } else {
+                // The value operand is a literal for plain numbers
+                // (gallery flags write 1), a reference otherwise.
+                let value = if is_variable_ref(value_ref) {
+                    self.var_value(value_ref)
+                } else {
+                    value_ref
+                };
+                host.on_write_save_number(&name, field, value);
             }
+        } else {
+            host.on_save_file(&name);
         }
     }
 
@@ -3305,6 +3364,16 @@ fn trailing_save_number(name: &str) -> Option<i32> {
     }
 }
 
+/// Canonical save-file name for a slot number; slot 0 is the system
+/// file, negative slots address nothing.
+fn slot_save_name(slot: i32) -> String {
+    match slot {
+        0 => "Save/System.sav".to_string(),
+        1..=999 => format!("Save/SaveData{slot:02}.sav"),
+        _ => String::new(),
+    }
+}
+
 /// True when a 221/222 command loads or saves a whole slot rather than one field.
 fn is_full_slot_load(command: &EventCommand) -> bool {
     let p = &command.params;
@@ -3314,6 +3383,13 @@ fn is_full_slot_load(command: &EventCommand) -> bool {
     let Some(second) = p.get(1).copied() else {
         return true;
     };
+    // The field form always carries params[2] (the field) and
+    // params[3] (flags); a whole-slot save/load is one or two
+    // parameters. Reading a literal slot's field (slot 45 gallery
+    // flags) must not turn into a whole-slot load of the dest var.
+    if p.len() >= 3 {
+        return false;
+    }
     // Name-based / field loads used by title scripts: dest+filename string var,
     // or a system-var filename in the 1.6M range.
     if (2_000_000..=2_999_999).contains(&dest) && (3_000_000..=3_999_999).contains(&second) {

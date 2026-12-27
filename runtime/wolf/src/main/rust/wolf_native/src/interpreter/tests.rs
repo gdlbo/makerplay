@@ -1230,6 +1230,45 @@ fn a_choice_right_after_a_message_shows_both_at_once() {
 }
 
 #[test]
+fn save_field_forms_address_slots_by_number_and_literal() {
+    #[derive(Default)]
+    struct Fields(HashMap<(String, i32), i32>);
+    impl Host for Fields {
+        fn on_write_save_number(&mut self, name: &str, field: i32, value: i32) -> bool {
+            self.0.insert((name.into(), field), value);
+            true
+        }
+        fn on_read_save_number(&mut self, name: &str, field: i32) -> i32 {
+            *self.0.get(&(name.into(), field)).unwrap_or(&0)
+        }
+    }
+    let mut i = interpreter();
+    // The basic system's load screen probes Sys24 through the CSelf
+    // holding the slot number; gallery flags use a literal slot.
+    i.variables.insert(-1_000_012, 1);
+    let mut host = Fields::default();
+    host.0.insert(("Save/SaveData01.sav".into(), 9_000_024), 1);
+    host.0.insert(("Save/SaveData45.sav".into(), 1_152_005_000), 7);
+    i.start(vec![
+        // The save screen builds the packed database field it probes
+        // with a literal left operand (packed bit 2).
+        p(121, &[1_600_062, 1_100_000_000, 0, 4]),
+        p(121, &[1_600_062, 1_000_000, 1_600_012, 8452]),
+        p(221, &[1_600_013, 1_600_012, 9_000_024, 0]),
+        p(221, &[1_600_050, 45, 1_152_005_000, 0]),
+        p(222, &[1, 45, 1_152_000_000, 0]),
+    ]);
+    i.tick_default(&mut host);
+    assert_eq!(i.variables.get(&-1_000_062), Some(&1_101_000_000));
+    assert_eq!(i.variables.get(&-1_000_013), Some(&1));
+    assert_eq!(i.variables.get(&-1_000_050), Some(&7));
+    assert_eq!(
+        host.0.get(&("Save/SaveData45.sav".into(), 1_152_000_000)),
+        Some(&1)
+    );
+}
+
+#[test]
 fn named_save_files_map_to_their_slot_number() {
     let mut host = RecordingHost::new();
     let mut i = interpreter();

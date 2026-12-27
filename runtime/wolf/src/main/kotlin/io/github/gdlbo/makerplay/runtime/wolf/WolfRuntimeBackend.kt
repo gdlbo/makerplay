@@ -1010,6 +1010,15 @@ class WolfRuntimeBackend(
                 }
                 val savesRoot = File(stored.gameRoot, "MakerPlaySaves")
                 val saveManager = WolfGameSaveManager(savesRoot)
+                // Parsed slot snapshots for save-screen field reads,
+                // keyed by slot name with the file stamp they came from:
+                // the screen reads many fields per slot.
+                val slotStateCache =
+                    HashMap<String, Pair<Pair<Long, Long>, WolfSaveFormat.GameState>>()
+                // Play time (Sys29, seconds) carried in by a load,
+                // plus the engine tick it was carried in at.
+                var playSecondsBase = 0
+                var playStartTick = 0L
                 val audio = WolfAudioPlayer().also { activeAudio = it }
                 val soundPreloadCache = WolfSoundPreloadCache()
                 // A video whose picture cannot play (corrupt OGV, or
@@ -1745,6 +1754,14 @@ class WolfRuntimeBackend(
                             File(root, "MakerPlaySaves"),
                         )
                         if (dirs.any { File(it, saveRel).isFile }) return true
+                        if (WolfNamedSaveFields.exists(stored.gameRoot, name)) return true
+                        // A numbered slot probe answers for that slot:
+                        // its MakerPlay snapshot or a shipped official
+                        // file, not for any other slot.
+                        saveDataSlot(name)?.let { slot ->
+                            return saveManager.has(slotSaveName(slot)) ||
+                                officialSaveName(slot) != null
+                        }
                         // The title's Continue branch probes for its own save
                         // slots (SaveData01.sav / file1.sav / ...) before it
                         // opens the load UI. A MakerPlay snapshot lives under a
@@ -1784,6 +1801,7 @@ class WolfRuntimeBackend(
                                 val slot = auto.groupValues[1].toIntOrNull() ?: 1
                                 onSave(slot)
                             }
+                            WolfNamedSaveFields.clear(stored.gameRoot, name)
                             android.util.Log.i("WolfRuntime", "save-file $saveRel path=$mapPath")
                             true
                         }.getOrDefault(false)
@@ -1804,6 +1822,16 @@ class WolfRuntimeBackend(
                         )) {
                             val file = LooseGamePaths.resolve(dir, saveRel) ?: File(dir, saveRel)
                             if (file.isFile && file.delete()) deleted = true
+                        }
+                        if (WolfNamedSaveFields.exists(stored.gameRoot, name)) {
+                            WolfNamedSaveFields.clear(stored.gameRoot, name)
+                            deleted = true
+                        }
+                        saveDataSlot(name)?.let { slot ->
+                            val slotName = slotSaveName(slot)
+                            val file = File(savesRoot, "$slotName.mkpsave")
+                            if (file.isFile && file.delete()) deleted = true
+                            slotStateCache.remove(slotName)
                         }
                         return deleted
                     }
@@ -2094,20 +2122,33 @@ class WolfRuntimeBackend(
                         }
                     }
 
-                    override fun onReadSaveNumber(name: String, field: Int): Int =
+                    override fun onReadSaveNumber(name: String, field: Int): Int {
+                        // Field writes against this file shadow its
+                        // saved contents.
                         WolfNamedSaveFields.readOrNull(stored.gameRoot, name, field)
-                            ?: officialSaveField(name)?.normalVariables
-                                ?.get(field - 2_000_000)
-                            ?: 0
+                            ?.let { return it }
+                        // The MakerPlay snapshot is the save the player
+                        // made; a shipped official file only answers
+                        // when there is none.
+                        slotStateFor(name)?.let { state ->
+                            return snapshotNumber(state, field) ?: 0
+                        }
+                        val parsed = officialSaveField(name) ?: return 0
+                        return officialNumber(parsed, field) ?: 0
+                    }
 
                     override fun onWriteSaveNumber(name: String, field: Int, value: Int): Boolean =
                         WolfNamedSaveFields.write(stored.gameRoot, name, field, value)
 
-                    override fun onReadSaveString(name: String, field: Int): String =
+                    override fun onReadSaveString(name: String, field: Int): String {
                         WolfNamedSaveFields.readStringOrNull(stored.gameRoot, name, field)
-                            ?: officialSaveField(name)?.stringVariables
-                                ?.get(field - 3_000_000)
-                            .orEmpty()
+                            ?.let { return it }
+                        slotStateFor(name)?.let { state ->
+                            return snapshotString(state, field).orEmpty()
+                        }
+                        val parsed = officialSaveField(name) ?: return ""
+                        return officialString(parsed, field).orEmpty()
+                    }
 
                     override fun onWriteSaveString(
                         name: String,
@@ -2115,6 +2156,103 @@ class WolfRuntimeBackend(
                         value: String,
                     ): Boolean =
                         WolfNamedSaveFields.writeString(stored.gameRoot, name, field, value)
+
+                    /** Slot number behind a `SaveDataNN.sav` name, when it has one. */
+                    private fun saveDataSlot(name: String): Int? {
+                        val base = name.replace("\\", "/").substringAfterLast('/')
+                        val digits = base.removePrefix("SaveData")
+                            .removePrefix("savedata")
+                            .removeSuffix(".sav").removeSuffix(".SAV")
+                        if (digits.isEmpty() || !digits.all { it.isDigit() }) return null
+                        return digits.toIntOrNull()
+                    }
+
+                    /**
+                     * MakerPlay snapshot behind a save-file name: a
+                     * numbered slot, or the system file (slot 0).
+                     * Named AUTO/Manual files share their slot snapshot
+                     * through the onSaveFile mirror.
+                     */
+                    private fun slotStateFor(name: String): WolfSaveFormat.GameState? {
+                        val slot = saveDataSlot(name) ?: run {
+                            val normalized = WolfNamedSaveFields.normalizeName(name)
+                            if (normalized.equals("Save/System.sav", ignoreCase = true)) {
+                                0
+                            } else {
+                                val auto = Regex(
+                                    """(?:AUTO|Manual)(\d+)\.sav""",
+                                    RegexOption.IGNORE_CASE,
+                                ).find(name.substringAfterLast('/'))
+                                auto?.groupValues?.getOrNull(1)?.toIntOrNull()
+                                    ?: return null
+                            }
+                        }
+                        val slotName = slotSaveName(slot)
+                        val stamp = saveManager.stamp(slotName) ?: return null
+                        slotStateCache[slotName]?.let { (cachedStamp, state) ->
+                            if (cachedStamp == stamp) return state
+                        }
+                        val state = runCatching { saveManager.load(slotName) }
+                            .getOrNull() ?: return null
+                        slotStateCache[slotName] = stamp to state
+                        return state
+                    }
+
+                    private fun snapshotNumber(
+                        state: WolfSaveFormat.GameState,
+                        field: Int,
+                    ): Int? = when (field) {
+                        // Sys24 in a save file is the occupied flag
+                        // the basic system's save/load screen gates
+                        // on; the engine writes it as 1 into every
+                        // save it makes.
+                        9_000_024 -> 1
+                        in 9_000_000..9_000_999 ->
+                            state.variables[WolfInterpreter.sysVarKey(field - 9_000_000)]
+                        in 2_000_000..2_999_999 -> state.variables[field - 2_000_000]
+                        in 1_600_000..1_699_999 ->
+                            state.variables[-1_000_000 - (field - 1_600_000)]
+                        in 1_000_000_000..Int.MAX_VALUE ->
+                            ensureDatabase().readSavedNumber(state.database, field)
+                        else -> null
+                    }
+
+                    private fun snapshotString(
+                        state: WolfSaveFormat.GameState,
+                        field: Int,
+                    ): String? = when (field) {
+                        in 3_000_000..3_999_999 -> state.strings[field - 3_000_000]
+                        in 1_600_000..1_699_999 ->
+                            state.strings[-1_000_000 - (field - 1_600_000)]
+                        in 1_000_000_000..Int.MAX_VALUE ->
+                            ensureDatabase().readSavedString(state.database, field)
+                        else -> null
+                    }
+
+                    private fun officialNumber(
+                        parsed: WolfOfficialSave.PartialSave,
+                        field: Int,
+                    ): Int? = when (field) {
+                        9_000_024 -> 1
+                        in 9_000_000..9_000_999 ->
+                            parsed.systemVariables[field - 9_000_000]
+                        in 2_000_000..2_999_999 ->
+                            parsed.normalVariables[field - 2_000_000]
+                        in 1_100_000_000 until 1_200_000_000 ->
+                            ensureDatabase().readOfficialNumber(parsed.userRows, field)
+                        else -> null
+                    }
+
+                    private fun officialString(
+                        parsed: WolfOfficialSave.PartialSave,
+                        field: Int,
+                    ): String? = when (field) {
+                        in 3_000_000..3_999_999 ->
+                            parsed.stringVariables[field - 3_000_000]
+                        in 1_100_000_000 until 1_200_000_000 ->
+                            ensureDatabase().readOfficialString(parsed.userRows, field)
+                        else -> null
+                    }
 
                     /**
                      * Shipped official save behind a named field, so unlock
@@ -2156,6 +2294,17 @@ class WolfRuntimeBackend(
                                 slotSaveName(slot),
                                 snapshotGameState(),
                             )
+                            // The slot file was rewritten; field
+                            // writes made against its previous
+                            // contents no longer shadow it.
+                            WolfNamedSaveFields.clear(
+                                stored.gameRoot,
+                                if (slot == 0) {
+                                    "Save/System.sav"
+                                } else {
+                                    "Save/SaveData%02d.sav".format(slot)
+                                },
+                            )
                             // Mirror an existence marker into the game's Data/Save
                             // so its own load screen probes pass (AUTO{n}/Manual{n}).
                             runCatching {
@@ -2178,6 +2327,10 @@ class WolfRuntimeBackend(
                         if (!saveManager.has(name)) return loadOfficialSlot(slot)
                         return runCatching {
                             val state = saveManager.load(name)
+                            playSecondsBase = (
+                                state.variables[WolfInterpreter.sysVarKey(29)] ?: 0
+                                ).coerceAtLeast(0)
+                            playStartTick = engine.tickCount
                             android.util.Log.i("WolfRuntime", "load slot=$slot path=${state.mapPath}")
                             machineVariables.clear(); machineVariables.putAll(state.variables)
                             machineStrings.clear(); machineStrings.putAll(state.strings)
@@ -2309,6 +2462,9 @@ class WolfRuntimeBackend(
                                     WolfInterpreter.sysVarKey(number), value,
                                 )
                             }
+                            playSecondsBase =
+                                (parsed.systemVariables[29] ?: 0).coerceAtLeast(0)
+                            playStartTick = engine.tickCount
                             machineCommonSelves.clear()
                             parsed.commonSelfInts.forEachIndexed { id, values ->
                                 val numbers = HashMap<Int, Int>()
@@ -3426,6 +3582,11 @@ class WolfRuntimeBackend(
                         } else {
                             -1
                         }
+                    // Sys29 is the play time in seconds; the save
+                    // screen reads it back out of the save file.
+                    machineVariables[WolfInterpreter.sysVarKey(29)] =
+                        playSecondsBase + ((engine.tickCount - playStartTick) /
+                            project.fps.coerceAtLeast(1)).toInt()
                     if (!uiOpen && active != null && !active.finished) {
                         // Advance routes before interpreter MoveWait polls idle state.
                         engine.advanceRouteAndEffects()
@@ -4603,7 +4764,8 @@ class WolfRuntimeBackend(
 
     /** Picks the right data source: plain files, or encrypted .wolf archives. */
     internal fun openDataSource(stored: WolfNativeSession): GameDataSource {
-        val hasArchives = hasWolfArchives(stored.gameRoot)
+        val hasArchives = stored.gameRoot.walkTopDown()
+            .any { it.isFile && it.extension.equals("wolf", true) }
         return if (hasArchives) {
             WolfArchiveGameDataSource(stored.gameRoot)
         } else {
@@ -4621,14 +4783,8 @@ class WolfRuntimeBackend(
             GameDataSource.open(root)
         }
         source.use { ds ->
-            val bytes = listOf(
-                GameDataSource.DATA_GAME_DAT,
-                GameDataSource.GAME_DAT,
-                GameDataSource.DATA_RPG_DAT,
-                GameDataSource.RPG_DAT,
-            ).firstNotNullOfOrNull { path ->
-                runCatching { ds.read(path) }.getOrNull()
-            } ?: throw WolfFormatException("Game.dat is missing")
+            val bytes = runCatching { ds.read(GameDataSource.GAME_DAT) }
+                .getOrElse { ds.read(GameDataSource.DATA_GAME_DAT) }
             GameDat.parse(bytes)
         }
     } catch (e: WolfFormatException) {
@@ -4636,12 +4792,7 @@ class WolfRuntimeBackend(
     }
 
     private fun hasWolfArchives(root: File): Boolean =
-        root.walkTopDown().any { it.isFile && it.extension.equals("wolf", true) } ||
-            // 1.x deployments: one root archive named after the game.
-            root.listFiles()?.any {
-                it.isFile && it.extension.equals("data", true) &&
-                    !it.nameWithoutExtension.equals("Game", true)
-            } == true
+        root.walkTopDown().any { it.isFile && it.extension.equals("wolf", true) }
 
     /** Rejects non-WOLF roots early so misrouted MV/MZ games fail loudly here. */
     internal fun validateWolfDeployment(root: File) {
@@ -4651,10 +4802,7 @@ class WolfRuntimeBackend(
         // Game.exe is optional (some distributions omit it); the data files
         // are the authoritative WOLF signature, matching the detector.
         val hasGameData = LooseGamePaths.resolve(root, GAME_DATA)?.isFile == true ||
-            LooseGamePaths.resolve(root, DATA_BASIC_GAME_DATA)?.isFile == true ||
-            LooseGamePaths.resolve(root, "Data/BasicData/RPG.dat")?.isFile == true ||
-            LooseGamePaths.resolve(root, "Data/RPG.dat")?.isFile == true ||
-            hasWolfArchives(root)
+            LooseGamePaths.resolve(root, DATA_BASIC_GAME_DATA)?.isFile == true
         if (!hasGameData) {
             throw IllegalArgumentException(
                 "The imported game is not a WOLF RPG deployment.",

@@ -29,6 +29,11 @@ class WolfNamedSaveFieldsTest {
                 WolfNamedSaveFields.read(root, "Data/Save/System.sav", 2_000_000),
             )
             assertNull( WolfNamedSaveFields.readOrNull(root, "Save/System.sav", 7))
+            assertTrue(WolfNamedSaveFields.exists(root, "Save/System.sav"))
+            assertFalse(WolfNamedSaveFields.exists(root, "Save/SaveData01.sav"))
+            WolfNamedSaveFields.clear(root, "Save/System.sav")
+            assertFalse(WolfNamedSaveFields.exists(root, "Save/System.sav"))
+            assertNull(WolfNamedSaveFields.readOrNull(root, "Save/System.sav", 2_000_000))
         } finally {
             root.deleteRecursively()
         }

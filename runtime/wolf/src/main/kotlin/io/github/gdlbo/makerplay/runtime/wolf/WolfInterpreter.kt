@@ -855,13 +855,10 @@ class WolfInterpreter(
                     // event does not resume. A missing slot just continues.
                     if (host.onLoad(saveLoadSlot(command))) stopRun()
                 } else {
-                    // Field probe: params[0]=result var, params[1]=filename string.
+                    // Field probe: params[0]=result var, params[1]=save target.
                     val dest = command.params.getOrNull(0)
-                    val nameRef = command.params.getOrNull(1)
-                    if (dest != null && nameRef != null) {
-                        val name = strings[decodeStringRef(nameRef)]
-                            ?: strings[decodeVariableRef(nameRef)]
-                            .orEmpty()
+                    if (dest != null) {
+                        val name = saveTargetName(command)
                         val rawField = command.params.getOrNull(2)
                         val field = rawField?.let {
                             if ((command.params.getOrNull(3) ?: 0) and 1 != 0) {
@@ -870,7 +867,7 @@ class WolfInterpreter(
                                 it
                             }
                         }
-                        if (field != null && (isStringRef(dest) || isStringRef(field))) {
+                        if (field != null && (isStringRef(dest) || saveFieldIsString(field))) {
                             strings[decodeStringRef(dest)] = if (name.isBlank()) {
                                 ""
                             } else {
@@ -890,36 +887,40 @@ class WolfInterpreter(
                 if (isFullSlotLoad(command)) {
                     host.onSave(saveLoadSlot(command))
                 } else {
-                    val nameRef = command.params.getOrNull(1)
-                    if (nameRef != null) {
-                        val name = strings[decodeStringRef(nameRef)]
-                            ?: strings[decodeVariableRef(nameRef)]
-                            .orEmpty()
-                        if (name.isNotBlank()) {
-                            val rawField = command.params.getOrNull(2)
-                            if (rawField != null) {
-                                val field = if ((command.params.getOrNull(3) ?: 0) and 1 != 0) {
-                                    varValue(rawField)
-                                } else {
-                                    rawField
-                                }
-                                val valueRef = command.params[0]
-                                if (isStringRef(valueRef) || isStringRef(field)) {
-                                    host.onWriteSaveString(
-                                        name,
-                                        field,
-                                        strings[decodeStringRef(valueRef)].orEmpty(),
-                                    )
-                                } else {
-                                    host.onWriteSaveNumber(
-                                        name,
-                                        field,
-                                        varValue(valueRef),
-                                    )
-                                }
+                    val name = saveTargetName(command)
+                    if (name.isNotBlank()) {
+                        val rawField = command.params.getOrNull(2)
+                        if (rawField != null) {
+                            val field = if ((command.params.getOrNull(3) ?: 0) and 1 != 0) {
+                                varValue(rawField)
                             } else {
-                                host.onSaveFile(name)
+                                rawField
                             }
+                            val valueRef = command.params[0]
+                            if (isStringRef(valueRef) || saveFieldIsString(field) ||
+                                saveFieldIsString(valueRef)
+                            ) {
+                                val value = if (saveFieldIsString(valueRef) &&
+                                    !isStringRef(valueRef)
+                                ) {
+                                    host.database()?.readStringRef(valueRef).orEmpty()
+                                } else {
+                                    strings[decodeStringRef(valueRef)].orEmpty()
+                                }
+                                host.onWriteSaveString(name, field, value)
+                            } else {
+                                // The value operand is a literal for plain
+                                // numbers (gallery flags write 1), a
+                                // reference otherwise.
+                                val value = if (valueRef >= 1_000_000) {
+                                    varValue(valueRef)
+                                } else {
+                                    valueRef
+                                }
+                                host.onWriteSaveNumber(name, field, value)
+                            }
+                        } else {
+                            host.onSaveFile(name)
                         }
                     }
                 }
@@ -2359,12 +2360,52 @@ class WolfInterpreter(
         return saveSlot(command)
     }
 
+    /**
+     * Save file a field-form 221/222 addresses. params[1] is a
+     * filename string variable, a slot-number variable (the basic
+     * system's load screen probes Sys24 through its CSelf slot
+     * number), or a literal slot number (gallery flags read slot
+     * 45). Slot 0 is the system file.
+     */
+    private fun saveTargetName(command: EventCommand): String {
+        val targetRef = command.params.getOrNull(1) ?: return ""
+        if (targetRef < 1_000_000) return slotSaveName(targetRef)
+        val name = strings[decodeStringRef(targetRef)]
+            ?: strings[decodeVariableRef(targetRef)]
+            .orEmpty()
+        if (name.isNotBlank()) return name
+        // Only the field form (params[2] present) addresses a slot
+        // by number; the two-parameter existence/named-save form
+        // holds a filename, and an empty one addresses nothing.
+        return if (command.params.size < 3) "" else slotSaveName(varValue(targetRef))
+    }
+
+    private fun slotSaveName(slot: Int): String = when (slot) {
+        0 -> "Save/System.sav"
+        in 1..999 -> "Save/SaveData%02d.sav".format(slot)
+        else -> ""
+    }
+
+    /**
+     * True when a save field holds text: a string-variable field, or
+     * a packed database reference to a string field (the save screen
+     * reads member names and face graphics that way into CSelf).
+     */
+    private fun saveFieldIsString(field: Int): Boolean =
+        isStringRef(field) || host.database()?.isStringRef(field) == true
+
     /** True when 221 should load a whole save slot rather than one file field. */
     private fun isFullSlotLoad(command: EventCommand): Boolean {
         val p = command.params
         if (p.isEmpty()) return true
         val dest = p[0]
         val second = p.getOrNull(1) ?: return true
+        // The field form always carries params[2] (the field) and
+        // params[3] (flags); a whole-slot save/load is one or two
+        // parameters. Reading a literal slot's field (slot 45
+        // gallery flags) must not turn into a whole-slot load of
+        // the dest var.
+        if (p.size >= 3) return false
         // Name-based / field loads used by title scripts: dest+filename string var,
         // or system-var filename in the 1.6M range (Save/System.sav holders).
         if (dest in 2_000_000..2_999_999 && second in 3_000_000..3_999_999) return false

@@ -648,6 +648,44 @@ class WolfInterpreterTest {
     }
 
     @Test
+    fun saveFieldFormsAddressSlotsByNumberAndLiteral() {
+        val fields = HashMap<Pair<String, Int>, Int>()
+        val h = object : WolfInterpreter.Host {
+            override fun onMessage(text: String) = Unit
+            override fun onChoices(options: List<String>) = Unit
+            override fun onWriteSaveNumber(name: String, field: Int, value: Int): Boolean {
+                fields[name to field] = value
+                return true
+            }
+            override fun onReadSaveNumber(name: String, field: Int): Int =
+                fields[name to field] ?: 0
+        }
+        val interpreter = WolfInterpreter(h)
+        // The basic system's load screen probes Sys24 through the
+        // CSelf holding the slot number; gallery flags use a
+        // literal slot.
+        interpreter.variables[-1_000_012] = 1
+        fields["Save/SaveData01.sav" to 9_000_024] = 1
+        fields["Save/SaveData45.sav" to 1_152_005_000] = 7
+        interpreter.start(
+            listOf(
+                // The save screen builds the packed database field it
+                // probes with a literal left operand (packed bit 2).
+                cmd(121, params = listOf(1_600_062, 1_100_000_000, 0, 4)),
+                cmd(121, params = listOf(1_600_062, 1_000_000, 1_600_012, 8452)),
+                cmd(221, params = listOf(1_600_013, 1_600_012, 9_000_024, 0)),
+                cmd(221, params = listOf(1_600_050, 45, 1_152_005_000, 0)),
+                cmd(222, params = listOf(1, 45, 1_152_000_000, 0)),
+            ),
+        )
+        interpreter.tick()
+        assertEquals(1_101_000_000, interpreter.variables[-1_000_062])
+        assertEquals(1, interpreter.variables[-1_000_013])
+        assertEquals(7, interpreter.variables[-1_000_050])
+        assertEquals(1, fields["Save/SaveData45.sav" to 1_152_000_000])
+    }
+
+    @Test
     fun nameEntryBlocksUntilSubmitted() {
         val h = object : WolfInterpreter.Host {
             override fun onMessage(text: String) = Unit

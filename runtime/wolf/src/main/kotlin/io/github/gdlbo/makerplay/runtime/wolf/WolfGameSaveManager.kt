@@ -33,6 +33,12 @@ class WolfGameSaveManager(private val savesRoot: File) {
 
     fun has(slot: String): Boolean = slotFile(slot).isFile
 
+    /** Length and modification time of a slot file, for cache checks. */
+    fun stamp(slot: String): Pair<Long, Long>? {
+        val file = slotFile(slot)
+        return if (file.isFile) file.length() to file.lastModified() else null
+    }
+
     private fun slotFile(slot: String): File {
         val safe = slot.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
         val target = File(savesRoot, "$safe.mkpsave")

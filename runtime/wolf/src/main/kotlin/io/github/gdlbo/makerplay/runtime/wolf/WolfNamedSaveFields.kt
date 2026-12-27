@@ -83,6 +83,28 @@ internal object WolfNamedSaveFields {
         return cleaned
     }
 
+    /** True when any field record exists for this save file. */
+    fun exists(root: File, name: String): Boolean {
+        val dir = fieldDir(root, name) ?: return false
+        return dir.listFiles()?.isNotEmpty() == true
+    }
+
+    /**
+     * Drops every field record for this save file. A whole-slot save
+     * rewrites the file, so field writes made against the previous
+     * contents must not shadow the new snapshot.
+     */
+    fun clear(root: File, name: String) {
+        fieldDir(root, name)?.deleteRecursively()
+    }
+
+    private fun fieldDir(root: File, name: String): File? {
+        val cleaned = normalizeName(name) ?: return null
+        val encoded = cleaned.toByteArray(Charsets.UTF_8)
+            .joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        return File(File(root, "MakerPlaySaves"), "named/$encoded")
+    }
+
     private fun writeAtomic(file: File, bytes: ByteArray): Boolean = runCatching {
         file.parentFile?.mkdirs()
         val tmp = File(file.parentFile, file.name + ".pending")
@@ -96,13 +118,8 @@ internal object WolfNamedSaveFields {
 
     private fun fieldFile(root: File, name: String, field: Int, extension: String): File? {
         if (field < 0) return null
-        val cleaned = normalizeName(name) ?: return null
-        val encoded = cleaned.toByteArray(Charsets.UTF_8)
-            .joinToString("") { "%02x".format(it.toInt() and 0xFF) }
-        return File(
-            File(File(root, "MakerPlaySaves"), "named/$encoded"),
-            "$field.$extension",
-        )
+        val dir = fieldDir(root, name) ?: return null
+        return File(dir, "$field.$extension")
     }
 
     private const val MAX_STRING_BYTES = 64 * 1024
