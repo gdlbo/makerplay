@@ -1,10 +1,12 @@
 package io.github.gdlbo.makerplay.runtime.api
 
 /**
- * Contract between the Kotlin runtime hosting layer and the native WOLF RPG
- * interpreter (C++ core in `:runtime:wolf`). The native side owns the game
- * loop, game state, and rendering; Kotlin owns lifecycle, Compose hosting,
- * virtual controls, and persistence plumbing.
+ * Contract between the Kotlin runtime hosting layer and the native WOLF
+ * library (`:runtime:wolf`). The Kotlin backend owns the game loop and
+ * game state; this bridge carries lifecycle, input, frame presentation
+ * and diagnostics for a native session handle. Saves are not part of
+ * it: the Kotlin runtime writes MakerPlay saves itself, and the Rust
+ * loop keeps its own snapshot format for its save slots.
  *
  * The contract is deliberately narrow: plain values and byte arrays cross the
  * JNI boundary. Native code never blocks the Android main thread except inside
@@ -63,14 +65,6 @@ interface WolfNativeBridge {
 
     /** Reports the logical input state for this frame (see core:input). */
     fun setInputState(handle: Long, actions: IntArray, pressedAxes: FloatArray)
-
-    // --- Save / load ---------------------------------------------------------------
-
-    /** Serializes interpreter state (variables, switches, party, position, pictures, events). */
-    fun serializeSave(handle: Long, slot: String): ByteArray?
-
-    /** Restores previously serialized state. Returns false when the slot is absent or corrupt. */
-    fun restoreSave(handle: Long, slot: String, payload: ByteArray): Boolean
 
     // --- Diagnostics ---------------------------------------------------------------
 

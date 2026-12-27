@@ -12,18 +12,24 @@ import io.github.gdlbo.makerplay.wolfformat.EventCommand
  * additive `(value - 100) * 2.55` correction pictures use
  * ([PictureBlend.engineColourChannel]), so 0 is black and 200 is white.
  *
- * 160 selects the transition (mask id plus timing, the layout the Rust
- * decoder established from `GamePro.exe` sub_A1F130: duration in params[2]
- * when present, otherwise the low half of params[1], whose 0x10000 bit is
- * the editor's wait flag, not a direction switch), 161 captures the frame
- * currently on screen, and 162 blends from that capture to the live frame
- * over the selected duration. A non-negative mask id names an entry of
- * system database type 11; the host resolves it to a [MaskSource] and
- * pixels reveal in mask-luminance order, dark first, with a soft edge.
- * A missing entry image falls back to a procedural pattern picked by the
- * entry name, then by id. Mask -1 crossfades, mask -2 reuses the
- * previously selected mask, and executing without a capture blends in
- * from black. Mirrors Rust `screen_effect.rs`.
+ * 160 selects the transition: mask type in params[0], frame count in
+ * the low 16 bits of params[1] with its 0x10000 bit as the editor's
+ * wait flag, and the transfer mode in params[2] when present, where 2
+ * goes through black (capture to black, then black to the live frame,
+ * two phases of the same length). 161 captures the frame currently on
+ * screen and 162 executes. One phase lasts `frames + 1` ticks on WOLF2
+ * data and exactly `frames` (at least 1) on WOLF3 data. The executing
+ * event locks for the whole transition with the wait flag, for the
+ * to-black phase without it via black, and not at all otherwise; the
+ * interpreter applies that lock from [TransitionConfig.eventLockTicks].
+ * A non-negative mask id names an entry of system database type 11;
+ * the host resolves it to a [MaskSource] and pixels reveal by the
+ * mask's red level (256 levels, bright first) with a 64-level soft
+ * edge. A missing entry image falls back to a procedural pattern
+ * picked by the entry name, then by id. Mask -1 crossfades, selecting
+ * mask -2 leaves the current selection untouched, and executing
+ * without a capture blends in from black. Mirrors Rust
+ * `screen_effect.rs`.
  *
  * The exact 151 parameter layout is not recorded in this codebase, so
  * [decodeTone] accepts the shapes the surrounding commands use —
@@ -53,7 +59,33 @@ class WolfScreenEffectState {
         override fun hashCode(): Int = 31 * width + height
     }
 
-    data class TransitionConfig(val maskId: Int, val durationFrames: Int, val flag: Boolean)
+    data class TransitionConfig(
+        val maskId: Int,
+        /** Frame count from the low 16 bits of params[1]. */
+        val durationFrames: Int,
+        /** The 0x10000 wait flag of params[1]. */
+        val flag: Boolean,
+        /** Transfer mode from params[2]; 2 goes through black. */
+        val mode: Int = 0,
+    ) {
+        val viaBlack: Boolean get() = mode == 2
+
+        /** Ticks one phase lasts: WOLF2 one past the frame count,
+         *  WOLF3 exactly the frame count, at least one tick. */
+        fun phaseTicks(wolf3: Boolean): Int =
+            if (wolf3) maxOf(durationFrames, 1) else durationFrames + 1
+
+        /** Ticks the whole transition is on screen. */
+        fun totalTicks(wolf3: Boolean): Int =
+            phaseTicks(wolf3) * if (viaBlack) 2 else 1
+
+        /** Ticks the executing event stays locked. */
+        fun eventLockTicks(wolf3: Boolean): Int = when {
+            flag -> totalTicks(wolf3)
+            viaBlack -> phaseTicks(wolf3)
+            else -> 0
+        }
+    }
 
     /** Host resolution of one mask id: registered image plus entry name. */
     data class MaskSource(val image: Snapshot?, val entryName: String)
@@ -63,7 +95,7 @@ class WolfScreenEffectState {
         HORIZONTAL_WIPE, VERTICAL_WIPE, VERTICAL_STRIPES, HORIZONTAL_STRIPES,
         CHECKER, RADIAL, DIAGONAL, DIAMOND;
 
-        /** Reveal threshold 0..255 at a pixel: low reveals first. */
+        /** Mask red level 0..255 at a pixel: high reveals first. */
         fun threshold(x: Int, y: Int, width: Int, height: Int): Int {
             val fx = if (width > 1) x.toFloat() / (width - 1) else 0f
             val fy = if (height > 1) y.toFloat() / (height - 1) else 0f
@@ -85,7 +117,7 @@ class WolfScreenEffectState {
                 DIAGONAL -> (fx + fy) / 2f
                 DIAMOND -> kotlin.math.abs(fx - 0.5f) + kotlin.math.abs(fy - 0.5f)
             }
-            return (value.coerceIn(0f, 1f) * 255f).toInt()
+            return 255 - (value.coerceIn(0f, 1f) * 255f).toInt()
         }
 
         companion object {
@@ -128,7 +160,7 @@ class WolfScreenEffectState {
     private sealed interface TransitionMask {
         data object Fade : TransitionMask
         data class Pattern(val pattern: MaskPattern) : TransitionMask
-        class Image(val luminance: ByteArray, val width: Int, val height: Int) : TransitionMask
+        class Image(val red: ByteArray, val width: Int, val height: Int) : TransitionMask
 
         /** Threshold at a pixel, or null for a plain crossfade. */
         fun threshold(x: Int, y: Int, width: Int, height: Int): Int? = when (this) {
@@ -138,7 +170,7 @@ class WolfScreenEffectState {
                 val sx = x * this.width / maxOf(width, 1)
                 val sy = y * this.height / maxOf(height, 1)
                 val index = sy * this.width + sx
-                if (index in luminance.indices) luminance[index].toInt() and 0xFF else 0
+                if (index in red.indices) red[index].toInt() and 0xFF else 0
             }
         }
 
@@ -150,16 +182,13 @@ class WolfScreenEffectState {
                     if (image != null && image.width > 0 && image.height > 0 &&
                         image.rgba.size >= image.width * image.height * 4
                     ) {
-                        val luminance = ByteArray(image.width * image.height)
-                        for (i in luminance.indices) {
-                            val j = i * 4
-                            val lum = ((image.rgba[j].toInt() and 0xFF) * 299 +
-                                (image.rgba[j + 1].toInt() and 0xFF) * 587 +
-                                (image.rgba[j + 2].toInt() and 0xFF) * 114) / 1000
-                            luminance[i] =
-                                (lum * (image.rgba[j + 3].toInt() and 0xFF) / 255).toByte()
+                        // The mask is its red channel: 256 levels,
+                        // bright reveals first.
+                        val red = ByteArray(image.width * image.height)
+                        for (i in red.indices) {
+                            red[i] = image.rgba[i * 4]
                         }
-                        return Image(luminance, image.width, image.height)
+                        return Image(red, image.width, image.height)
                     }
                     MaskPattern.fromEntryName(source.entryName)?.let { return Pattern(it) }
                     val lower = source.entryName.lowercase()
@@ -174,6 +203,10 @@ class WolfScreenEffectState {
 
     /** Decoded 151 request. */
     data class ToneRequest(val tone: Tone, val frames: Int, val flash: Boolean)
+
+    /** WOLF3 data runs a phase for exactly the frame count; WOLF2
+     *  data one tick longer. The host sets this from Game.dat. */
+    var wolf3: Boolean = true
 
     var tone: Tone = Tone.NEUTRAL
         private set
@@ -198,6 +231,8 @@ class WolfScreenEffectState {
     private var prepared: Boolean = false
     private var transitionFramesLeft: Int = 0
     private var transitionFramesTotal: Int = 0
+    private var transitionPhaseTicks: Int = 0
+    private var transitionViaBlack: Boolean = false
 
     val isAnimating: Boolean
         @Synchronized get() =
@@ -226,16 +261,11 @@ class WolfScreenEffectState {
             }
             160 -> {
                 val decoded = decodeTransition(command.params) ?: return true
-                val maskId = if (decoded.maskId == MASK_REUSE) {
-                    transitionConfig?.maskId ?: MASK_FADE
-                } else {
-                    decoded.maskId
+                // Type -2 does not overwrite the current selection.
+                if (decoded.maskId != MASK_REUSE) {
+                    mask = TransitionMask.resolve(decoded.maskId, maskSource)
+                    transitionConfig = decoded
                 }
-                // Reuse keeps the already resolved mask shape.
-                if (decoded.maskId != MASK_REUSE || mask == null) {
-                    mask = TransitionMask.resolve(maskId, maskSource)
-                }
-                transitionConfig = decoded.copy(maskId = maskId)
             }
             161 -> {
                 snapshot = capture()
@@ -313,6 +343,8 @@ class WolfScreenEffectState {
         prepared = false
         transitionFramesLeft = 0
         transitionFramesTotal = 0
+        transitionPhaseTicks = 0
+        transitionViaBlack = false
         transitionConfig = null
         version++
     }
@@ -329,13 +361,25 @@ class WolfScreenEffectState {
         val currentTone: Tone
         val from: Snapshot?
         val currentMask: TransitionMask?
-        val transitionAlpha: Int // 0..255 transition progress, -1 = none
+        val transitionAlpha: Int // 0..255 phase progress, -1 = none
+        val toBlack: Boolean
         synchronized(this) {
             currentTone = tone
-            from = snapshot
             currentMask = mask
+            // Via black runs two phases: capture to black, then black
+            // to the live frame. A direct transition is the second
+            // phase alone, from the capture (or black) to live.
+            val elapsed = transitionFramesTotal - transitionFramesLeft
+            val phase = maxOf(transitionPhaseTicks, 1)
+            toBlack = transitionViaBlack && elapsed < phase
+            from = if (transitionViaBlack && !toBlack) null else snapshot
             transitionAlpha = if (transitionFramesLeft > 0 && transitionFramesTotal > 0) {
-                (transitionFramesTotal - transitionFramesLeft) * 255 / transitionFramesTotal
+                val phaseElapsed = if (transitionViaBlack && !toBlack) {
+                    elapsed - phase
+                } else {
+                    elapsed
+                }
+                phaseElapsed * 255 / phase
             } else {
                 -1
             }
@@ -374,7 +418,9 @@ class WolfScreenEffectState {
                     }
                     for (channel in 0..2) {
                         val heldValue = if (src >= 0) from!!.rgba[src + channel].toInt() and 0xFF else 0
-                        val liveValue = rgba[i + channel].toInt() and 0xFF
+                        // The to-black phase reveals black, not the
+                        // live frame underneath.
+                        val liveValue = if (toBlack) 0 else rgba[i + channel].toInt() and 0xFF
                         rgba[i + channel] = ((heldValue * held + liveValue * live) / 255).toByte()
                     }
                     i += 4
@@ -404,19 +450,22 @@ class WolfScreenEffectState {
     }
 
     private fun startTransition() {
-        val duration = transitionConfig?.durationFrames ?: 0
-        if (duration <= 0) {
-            // Instant: the live frame replaces the capture immediately.
+        val config = transitionConfig
+        if (config == null) {
             snapshot = null
             prepared = false
             transitionFramesLeft = 0
             transitionFramesTotal = 0
+            transitionPhaseTicks = 0
+            transitionViaBlack = false
             return
         }
         if (!prepared) snapshot = null // fade in from black
         prepared = false
-        transitionFramesTotal = duration
-        transitionFramesLeft = duration
+        transitionPhaseTicks = config.phaseTicks(wolf3)
+        transitionViaBlack = config.viaBlack
+        transitionFramesTotal = config.totalTicks(wolf3)
+        transitionFramesLeft = transitionFramesTotal
     }
 
     companion object {
@@ -427,19 +476,21 @@ class WolfScreenEffectState {
         /** System database type holding the transition entries. */
         const val TRANSITION_TYPE_INDEX: Int = 11
 
-        /** Width of the soft reveal edge, in luminance steps. */
-        private const val MASK_SOFT_EDGE: Int = 32
+        /** Width of the soft reveal edge, in mask red levels. */
+        private const val MASK_SOFT_EDGE: Int = 64
 
         /**
-         * Live-frame weight 0..255 for one pixel. [progress] is 0..255
-         * over the transition; threshold 0 reveals first, 255 last, and
-         * both endpoints are exact.
+         * Live-frame weight 0..255 for one pixel. [progress] is the
+         * phase opacity 0..255 and [red] the mask level 0..255: the
+         * reveal threshold sweeps `(255 - progress) * 5 / 4 - 63` and
+         * the weight gains 4 per level past it, a 64-level soft edge.
+         * Bright mask pixels cross first.
          */
-        fun maskWeight(progress: Int, threshold: Int): Int {
+        fun maskWeight(progress: Int, red: Int): Int {
             val p = progress.coerceIn(0, 255)
-            val t = threshold.coerceIn(0, 255)
-            return ((p * 255 - t * (255 - MASK_SOFT_EDGE)) / MASK_SOFT_EDGE)
-                .coerceIn(0, 255)
+            val r = red.coerceIn(0, 255)
+            val threshold = (255 - p) * 5 / 4 - (MASK_SOFT_EDGE - 1)
+            return ((r - threshold) * 4).coerceIn(0, 255)
         }
 
         private fun lerp(from: Int, to: Int, done: Int, total: Int): Int =
@@ -483,17 +534,18 @@ class WolfScreenEffectState {
         }
 
         /**
-         * Decodes 160 parameters with the Rust decoder's layout. A lone
-         * mask word is accepted as an instant transition rather than
-         * failing the event.
+         * Decodes 160 parameters: type, packed wait/frames, optional
+         * transfer mode. A lone mask word selects the type with no
+         * timing rather than failing the event.
          */
         fun decodeTransition(params: IntArray): TransitionConfig? {
             if (params.isEmpty()) return null
             if (params.size == 1) return TransitionConfig(params[0], 0, false)
             return TransitionConfig(
                 maskId = params[0],
-                durationFrames = frames(params.getOrElse(2) { params[1] and 0xFFFF }),
+                durationFrames = params[1] and 0xFFFF,
                 flag = params[1] and 0x10000 != 0,
+                mode = params.getOrElse(2) { 0 },
             )
         }
     }

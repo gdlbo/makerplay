@@ -41,8 +41,8 @@ object WolfArchiveNative {
     /**
      * Decodes audio bytes with the Rust decoders to WAV bytes: Ogg/Vorbis,
      * Ogg/Opus, MP3, FLAC, AAC, AIFF, MIDI, and an OGV's audio track
-     * (Android has no Theora decoder, so MediaPlayer drops the sound with
-     * the picture). Null when undecodable, WMA included.
+     * (played next to the Theora picture, or alone when the picture
+     * cannot decode). Null when undecodable, WMA included.
      */
     fun decodeAudioWav(data: ByteArray, extension: String): ByteArray? =
         if (isAvailable) nativeDecodeAudioWav(data, extension) else null

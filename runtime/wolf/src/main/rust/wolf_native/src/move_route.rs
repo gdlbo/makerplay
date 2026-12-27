@@ -7,6 +7,9 @@
 //! and frequencies, 32-43 option toggles, 44 graphic, 45 opacity,
 //! 46 sound, 47 wait, 48-49 step size, 50-52/56-57 pattern columns,
 //! 53 approach an event, 54 approach a position and 60 warp to one.
+//! Steps outside that set (55, 58, 59, 61 and up) have no model yet:
+//! playback skips them but reports each one to the host, like an
+//! unhandled opcode, instead of dropping it silently.
 
 pub use crate::wolfformat::gamedat::SpeedTable;
 use crate::wolfformat::event_command::{MoveRoute, RouteStep};
@@ -419,6 +422,8 @@ impl RoutePlayback {
 /// Host-side effects a route step cannot apply to the actor alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteEffect {
+    /// A step type with no playback model; skipped, host logs it once.
+    UnknownStep { step_type: u8, args: Vec<i32> },
     Graphic { target: RouteTarget, entry: i32 },
     Sound { entry: i32 },
     Variable {
@@ -920,7 +925,13 @@ pub fn tick_actor(
                 actor.moving = false;
                 route.index += 1;
             }
-            _ => route.index += 1,
+            _ => {
+                effects.push(RouteEffect::UnknownStep {
+                    step_type: step.step_type,
+                    args: step.args_u4.clone(),
+                });
+                route.index += 1;
+            }
         }
         if route.remaining_px > 0.0 {
             advance_movement(actor, route, target, world);
@@ -1057,6 +1068,31 @@ mod tests {
         assert_eq!(actor.pattern_column, Some(2), "step 52 selects pattern column 2");
         assert!(!actor.move_animation);
         assert!(actor.fixed_direction && actor.slip_through && actor.above_hero);
+        assert!(actor.route.is_none());
+    }
+
+    #[test]
+    fn unknown_steps_are_skipped_and_reported() {
+        let mut actor = ActorState::new(40.0, 40.0, 1, 3);
+        actor.route = Some(RoutePlayback::command(
+            &route(vec![(55, vec![1]), (58, vec![]), (59, vec![2, 3]), (61, vec![]), (45, vec![90])]),
+            None,
+            3,
+            table(),
+        ));
+        let mut world = World::new();
+        let effects = tick_actor(&mut actor, RouteTarget::Hero, &mut world);
+        assert_eq!(
+            effects,
+            vec![
+                RouteEffect::UnknownStep { step_type: 55, args: vec![1] },
+                RouteEffect::UnknownStep { step_type: 58, args: vec![] },
+                RouteEffect::UnknownStep { step_type: 59, args: vec![2, 3] },
+                RouteEffect::UnknownStep { step_type: 61, args: vec![] },
+            ]
+        );
+        // The known step after them still applies.
+        assert_eq!(actor.opacity, 90);
         assert!(actor.route.is_none());
     }
 

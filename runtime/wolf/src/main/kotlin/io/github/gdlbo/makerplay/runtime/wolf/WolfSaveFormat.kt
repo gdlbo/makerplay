@@ -72,6 +72,7 @@ object WolfSaveFormat {
         val transitionMaskId: Int = -1,
         val transitionFrames: Int = 0,
         val transitionFlag: Boolean = false,
+        val transitionMode: Int = 0,
         /** Party members stashed by the save-members special; null = none. */
         val partySavedMembers: List<String>? = null,
         val partySavedTransparent: Boolean = false,
@@ -177,6 +178,8 @@ object WolfSaveFormat {
             writeS32(extra, audio.frequencyPercent)
             writeS32(extra, audio.positionMs)
         }
+        // Appended after the audio list; older saves end before it.
+        writeS32(extra, state.transitionMode)
         writeSection(out, extra.toByteArray())
 
         // Selves section after extra; older readers ignore trailing
@@ -223,6 +226,27 @@ object WolfSaveFormat {
             writeS32(picfx, picture.zOrder)
         }
         writeSection(out, picfx.toByteArray())
+
+        // Picture correction deltas (290 types 1/4/13/14/15) by slot;
+        // only pictures carrying any are listed. The picture records
+        // above hold the show/move base values. Older readers ignore
+        // the section and older saves decode with neutral corrections.
+        val piccorr = ByteArrayOutputStream()
+        val corrected = state.pictures
+            .filter { it.hasCorrections }
+            .sortedBy { it.slot }
+        writeU32(piccorr, corrected.size.toLong())
+        for (picture in corrected) {
+            writeS32(piccorr, picture.slot)
+            listOf(
+                picture.correctionColourR, picture.correctionColourG,
+                picture.correctionColourB, picture.correctionDx,
+                picture.correctionDy, picture.correctionZoomX,
+                picture.correctionZoomY, picture.correctionAngleTenths,
+                picture.correctionOpacity,
+            ).forEach { writeS32(piccorr, it) }
+        }
+        writeSection(out, piccorr.toByteArray())
         return out.toByteArray()
     }
 
@@ -305,6 +329,7 @@ object WolfSaveFormat {
         var transitionMaskId = -1
         var transitionFrames = 0
         var transitionFlag = false
+        var transitionMode = 0
         var partySavedMembers: List<String>? = null
         var partySavedTransparent = false
         var partySavedFollowing = true
@@ -339,6 +364,7 @@ object WolfSaveFormat {
                     positionMs = extra.readS4(),
                 )
             }
+            if (extra.remaining >= 4) transitionMode = extra.readS4()
         }
 
         var commonSelves: Map<Int, Pair<Map<Int, Int>, Map<Int, String>>> = emptyMap()
@@ -389,6 +415,29 @@ object WolfSaveFormat {
             }
         }
 
+        if (reader.remaining > 0) {
+            val piccorr = section(reader)
+            val corrections = HashMap<Int, IntArray>()
+            repeat(piccorr.readCount("save picture correction").coerceAtMost(4096)) {
+                val slot = piccorr.readS4()
+                corrections[slot] = IntArray(9) { piccorr.readS4() }
+            }
+            if (corrections.isNotEmpty()) {
+                pictures = pictures.map { picture ->
+                    corrections[picture.slot]?.let { v ->
+                        picture.copy(
+                            correctionColourR = v[0], correctionColourG = v[1],
+                            correctionColourB = v[2], correctionDx = v[3],
+                            correctionDy = v[4], correctionZoomX = v[5],
+                            correctionZoomY = v[6],
+                            correctionAngleTenths = v[7],
+                            correctionOpacity = v[8],
+                        )
+                    } ?: picture
+                }
+            }
+        }
+
         return GameState(
             title = title,
             mapPath = mapPath,
@@ -413,6 +462,7 @@ object WolfSaveFormat {
             transitionMaskId = transitionMaskId,
             transitionFrames = transitionFrames,
             transitionFlag = transitionFlag,
+            transitionMode = transitionMode,
             partySavedMembers = partySavedMembers,
             partySavedTransparent = partySavedTransparent,
             partySavedFollowing = partySavedFollowing,

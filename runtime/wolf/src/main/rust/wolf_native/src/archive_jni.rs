@@ -1,4 +1,5 @@
-//! JNI exports for `WolfArchiveNative`: deployment `.wolf` archives and MIDI.
+//! JNI exports for `WolfArchiveNative` (deployment `.wolf` archives,
+//! audio decoding) and `WolfTheoraNative` (OGV video sessions).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -165,8 +166,8 @@ pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfArchiveNa
 
 /// Decodes audio bytes with the Rust decoders (Ogg/Vorbis, Ogg/Opus, MP3,
 /// FLAC, AAC, AIFF, MIDI, and an OGV's audio track) to 16-bit WAV bytes
-/// for the Kotlin `MediaPlayer` path, which has no Theora/AIFF decoder
-/// and drops an OGV's sound with its picture. Null when undecodable
+/// for the Kotlin `MediaPlayer` path, which has no AIFF decoder and
+/// cannot play an OGV's sound track on its own. Null when undecodable
 /// (WMA included); the caller logs and degrades.
 #[no_mangle]
 pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfArchiveNative_nativeDecodeAudioWav<
@@ -205,4 +206,139 @@ pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfArchiveNa
         .ok()
         .and_then(|audio| crate::audio::encode_wav16(&audio));
     to_jbyte_array(&env, wav)
+}
+
+/// Open Theora video sessions for `WolfTheoraNative`, by handle. Only
+/// one video picture plays at a time, but a replaced show may close
+/// after its successor opened, so sessions are keyed, not a singleton.
+fn theora_sessions() -> &'static Mutex<HashMap<i64, crate::theora_video::TheoraVideo>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<i64, crate::theora_video::TheoraVideo>>> =
+        OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn theora_insert(video: crate::theora_video::TheoraVideo) -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
+    let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    theora_sessions().lock().unwrap().insert(handle, video);
+    handle
+}
+
+/// Opens OGV bytes from an archive entry; 0 when there is no decodable
+/// Theora stream (the caller then falls back to the audio track alone).
+#[no_mangle]
+pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfTheoraNative_nativeOpenBytes<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    data: JByteArray<'local>,
+) -> i64 {
+    let bytes = env.convert_byte_array(&data).unwrap_or_default();
+    crate::theora_video::TheoraVideo::open_bytes(bytes)
+        .map(theora_insert)
+        .unwrap_or(0)
+}
+
+/// File form of `nativeOpenBytes`, streaming a loose OGV from disk.
+#[no_mangle]
+pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfTheoraNative_nativeOpenFile<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    path: JString<'local>,
+) -> i64 {
+    let path = jstring_to_string(&mut env, &path);
+    crate::theora_video::TheoraVideo::open_file(Path::new(&path))
+        .map(theora_insert)
+        .unwrap_or(0)
+}
+
+/// Fills `out` with width, height, fps numerator, fps denominator,
+/// duration ms (-1 when unknown) and frame duration ms.
+#[no_mangle]
+pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfTheoraNative_nativeInfo<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: i64,
+    out: jni::objects::JLongArray<'local>,
+) -> bool {
+    let sessions = theora_sessions().lock().unwrap();
+    let Some(video) = sessions.get(&handle) else {
+        return false;
+    };
+    let info = [
+        i64::from(video.width()),
+        i64::from(video.height()),
+        i64::from(video.fps_numerator()),
+        i64::from(video.fps_denominator()),
+        video.duration_ms().unwrap_or(-1),
+        video.frame_duration_ms(),
+    ];
+    env.set_long_array_region(&out, 0, &info).is_ok()
+}
+
+/// Decodes the next frame as packed RGBA into `buffer` (sized
+/// width*height*4 by the caller) and returns its presentation time in
+/// milliseconds, -1 at the end of the stream (buffer keeps the last
+/// frame), or -2 on a decode error.
+#[no_mangle]
+pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfTheoraNative_nativeNextFrame<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: i64,
+    buffer: JByteArray<'local>,
+) -> i64 {
+    let mut sessions = theora_sessions().lock().unwrap();
+    let Some(video) = sessions.get_mut(&handle) else {
+        return -2;
+    };
+    match video.next_frame() {
+        Ok(Some(frame)) => {
+            let rgba = video.rgba();
+            // jbyte is i8; the byte layout is the same.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(rgba.as_ptr().cast::<i8>(), rgba.len()) };
+            if env.set_byte_array_region(&buffer, 0, bytes).is_err() {
+                return -2;
+            }
+            frame.pts_ms
+        }
+        Ok(None) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// Seeks so the next frame is the one due at `ms`; false on error.
+#[no_mangle]
+pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfTheoraNative_nativeSeek<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: i64,
+    ms: i64,
+) -> bool {
+    let mut sessions = theora_sessions().lock().unwrap();
+    sessions
+        .get_mut(&handle)
+        .is_some_and(|video| video.seek_ms(ms).is_ok())
+}
+
+/// Closes a session opened by `nativeOpenBytes`/`nativeOpenFile`.
+#[no_mangle]
+pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfTheoraNative_nativeClose<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: i64,
+) {
+    theora_sessions().lock().unwrap().remove(&handle);
 }

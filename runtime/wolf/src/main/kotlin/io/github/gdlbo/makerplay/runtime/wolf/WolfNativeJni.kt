@@ -87,16 +87,6 @@ class WolfNativeJni : WolfNativeBridge {
         if (isAvailable) nativeSetInputState(handle, actions, pressedAxes)
     }
 
-    override fun serializeSave(handle: Long, slot: String): ByteArray? {
-        if (!isAvailable) return null
-        return nativeSerializeSave(handle, slot)
-    }
-
-    override fun restoreSave(handle: Long, slot: String, payload: ByteArray): Boolean {
-        if (!isAvailable) return false
-        return nativeRestoreSave(handle, slot, payload)
-    }
-
     override fun diagnosticsSnapshot(handle: Long): WolfNativeDiagnostics {
         if (!isAvailable) return WolfNativeDiagnostics()
         val values = nativeDiagnosticsSnapshot(handle)
@@ -135,9 +125,6 @@ class WolfNativeJni : WolfNativeBridge {
 
     private external fun nativeSetInputState(handle: Long, actions: IntArray, axes: FloatArray)
 
-    private external fun nativeSerializeSave(handle: Long, slot: String): ByteArray?
-
-    private external fun nativeRestoreSave(handle: Long, slot: String, payload: ByteArray): Boolean
 
     private external fun nativeDiagnosticsSnapshot(handle: Long): DoubleArray?
 

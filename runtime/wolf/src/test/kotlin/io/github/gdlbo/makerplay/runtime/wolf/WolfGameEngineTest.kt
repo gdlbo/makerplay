@@ -667,6 +667,11 @@ class WolfGameEngineTest {
         assertTrue(engine.shakeCharacter(3, 2, 10, 3))
         assertTrue(engine.setCharacterToggle(-2, 11, 1))
         assertTrue(engine.setCharacterToggle(-2, 12, 0))
+        assertTrue(engine.heroIdleAnimation)
+        assertFalse(engine.heroMoveAnimation)
+        // Type 8 is a stored switch, as in the Rust host.
+        assertTrue(engine.setCharacterToggle(-2, 8, 1))
+        assertTrue(engine.setCharacterToggle(3, 8, 0))
     }
 
     @Test
@@ -783,6 +788,33 @@ class WolfGameEngineTest {
         assertEquals(2, engine.heroPatternColumn)
         assertFalse(engine.heroMoveAnimation)
         assertTrue(engine.heroAboveHero)
+        assertTrue(engine.routesIdle())
+    }
+
+    @Test
+    fun unknownRouteStepsAreSkippedAndReportedOncePerType() {
+        val engine = followerEngine()
+        val reported = mutableListOf<Pair<Int, List<Int>>>()
+        engine.routeUnknownStepHandler = { type, args -> reported += type to args }
+        engine.queueHeroRoute(
+            steps = listOf(
+                routeStep(55, 1),
+                routeStep(58),
+                routeStep(59, 2, 3),
+                routeStep(61),
+                routeStep(55, 9),
+                routeStep(45, 90),
+            ),
+            waitUntilDone = true,
+            skipImpossible = true,
+        )
+        engine.advanceRouteAndEffects()
+        assertEquals(
+            listOf(55 to listOf(1), 58 to emptyList(), 59 to listOf(2, 3), 61 to emptyList()),
+            reported,
+        )
+        // The known step after them still applies.
+        assertEquals(90, engine.characterField(-2, 18))
         assertTrue(engine.routesIdle())
     }
 

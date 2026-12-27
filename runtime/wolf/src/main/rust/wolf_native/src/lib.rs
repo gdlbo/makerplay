@@ -11,6 +11,7 @@ pub mod screen_effect;
 pub mod map_shake;
 pub mod map_transform;
 pub mod audio;
+pub mod theora_video;
 pub mod midi;
 pub mod sound_command;
 pub mod audio_output;
@@ -36,7 +37,9 @@ mod renderer;
 pub mod sdl;
 pub mod sdl_event;
 pub mod text;
-#[cfg(all(not(test), not(feature = "headless")))]
+// Compiled in host tests too: it has no SDL/GLES dependency, and the
+// JNI signatures would otherwise only be checked by an Android build.
+#[cfg(any(test, not(feature = "headless")))]
 mod archive_jni;
 #[cfg(all(not(test), not(feature = "headless")))]
 mod jni_bridge;

@@ -177,8 +177,6 @@ class WolfRuntimeBackendTest {
         override fun renderFrame(handle: Long, width: Int, height: Int) = Unit
         override fun setStaticFrame(handle: Long, rgba: ByteArray, width: Int, height: Int) = Unit
         override fun setInputState(handle: Long, actions: IntArray, pressedAxes: FloatArray) = Unit
-        override fun serializeSave(handle: Long, slot: String): ByteArray? = null
-        override fun restoreSave(handle: Long, slot: String, payload: ByteArray): Boolean = false
         override fun diagnosticsSnapshot(
             handle: Long,
         ): io.github.gdlbo.makerplay.runtime.api.WolfNativeDiagnostics =

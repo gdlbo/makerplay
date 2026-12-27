@@ -41,19 +41,47 @@ class WolfVideoTest {
             ),
             WolfVideo.fallbackNames("Picture/op_loop.ogv"),
         )
+        // OGV ranks with the decodable formats now that the runtime
+        // decodes Theora itself.
         assertEquals(
-            listOf("op.webm", "op.mpeg", "op.mpg", "op.avi", "op.ogv"),
+            listOf("op.webm", "op.ogv", "op.mpeg", "op.mpg", "op.avi"),
             WolfVideo.fallbackNames("op.mp4"),
         )
     }
 
     @Test
-    fun ogvAviAndMpgPreferDecodableFallback() {
-        assertTrue(WolfVideo.prefersFallback("op.ogv"))
+    fun aviAndMpgPreferDecodableFallbackButOgvPlaysAsNamed() {
+        assertFalse("Theora decodes in the runtime", WolfVideo.prefersFallback("op.ogv"))
         assertTrue(WolfVideo.prefersFallback("Picture\\OP.AVI"))
         assertTrue(WolfVideo.prefersFallback("op.mpg"))
         assertFalse(WolfVideo.prefersFallback("op.mp4"))
         assertFalse(WolfVideo.prefersFallback("op.webm"))
+    }
+
+    @Test
+    fun ogvContainerRoutesToTheoraDecoder() {
+        val oggHead = byteArrayOf('O'.code.toByte(), 'g'.code.toByte(),
+            'g'.code.toByte(), 'S'.code.toByte(), 0)
+        val mp4Head = byteArrayOf(0, 0, 0, 24, 'f'.code.toByte())
+        assertTrue(WolfVideo.isOgv("Picture/op.ogv"))
+        assertTrue(WolfVideo.isOgv("Picture\\OP.OGV"))
+        assertFalse(WolfVideo.isOgv("op.mp4"))
+        assertTrue(WolfVideo.routesToTheora("op.ogv", oggHead))
+        // A renamed MP4 keeps the content-sniffing MediaPlayer path.
+        assertFalse(WolfVideo.routesToTheora("op.ogv", mp4Head))
+        assertFalse(WolfVideo.routesToTheora("op.ogv", ByteArray(0)))
+        assertFalse(WolfVideo.routesToTheora("op.mp4", oggHead))
+    }
+
+    @Test
+    fun theoraClockAnchorsPositionToSpeed() {
+        assertEquals(2000L, WolfVideo.mediaPositionMs(1000L, 5000L, 6000L, 1f))
+        assertEquals(3000L, WolfVideo.mediaPositionMs(1000L, 5000L, 6000L, 2f))
+        assertEquals(1500L, WolfVideo.mediaPositionMs(1000L, 5000L, 6000L, 0.5f))
+        assertEquals("speed 0 holds position",
+            1000L, WolfVideo.mediaPositionMs(1000L, 5000L, 9000L, null))
+        assertEquals("wall clock never runs backwards",
+            1000L, WolfVideo.mediaPositionMs(1000L, 5000L, 4000L, 1f))
     }
 
     @Test

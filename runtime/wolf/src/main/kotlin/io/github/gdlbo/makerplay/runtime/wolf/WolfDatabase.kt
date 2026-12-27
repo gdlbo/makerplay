@@ -7,7 +7,7 @@ import io.github.gdlbo.makerplay.wolfformat.GameDataSource
 
 /**
  * Mutable runtime view of the three standard database files plus helpers for
- * opcode 250 (and no-op stubs for the import family).
+ * opcode 250 and the import family (251 CSV import and friends).
  *
  * Flag packing for params[3] (little-endian bytes), confirmed against
  * `GamePro.exe` in docs/wolf-ida-vm-reference.md (case 250 of sub_9E20C0 and

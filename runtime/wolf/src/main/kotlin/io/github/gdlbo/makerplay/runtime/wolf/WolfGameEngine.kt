@@ -340,6 +340,15 @@ class WolfGameEngine(
     /** Writes a raw variable reference from a route variable step. */
     var routeVariableWriter: (Int, Int) -> Unit = { _, _ -> }
 
+    /**
+     * A route step type with no playback model (55, 58, 59, 61 and
+     * up): skipped, reported here once per type per engine, like
+     * onUnhandled for opcodes. Args are the raw step operands.
+     */
+    var routeUnknownStepHandler: (Int, List<Int>) -> Unit = { _, _ -> }
+
+    private val reportedUnknownRouteSteps = HashSet<Int>()
+
     /** Identity of the loaded map, used to park cross-map event moves. */
     var currentMapKey: String? = null
 
@@ -1312,7 +1321,11 @@ class WolfGameEngine(
         return true
     }
 
-    /** 290 toggles: flicker/auto-flash colour; animation toggles are stored. */
+    /**
+     * 290 toggles: flicker/auto-flash colour (2/3), the type-8 switch
+     * (stored, like the Rust host's toggle map), and the animation
+     * toggles (11 idle, 12 move), which drive the actor flags.
+     */
     fun setCharacterToggle(
         target: Int,
         kind: Int,
@@ -1322,6 +1335,8 @@ class WolfGameEngine(
     ): Boolean {
         val actor = effectActor(target) ?: return false
         actor.effectToggles[kind] = value
+        if (kind == 11) actor.idleAnimation = value != 0
+        if (kind == 12) actor.moveAnimation = value != 0
         if (kind == 2 || kind == 3) {
             if (rgb == Triple(0, 0, 0) || duration <= 0) {
                 actor.flickerDuration = 0
@@ -1799,7 +1814,12 @@ class WolfGameEngine(
                     else startTileStep(actor, route, direction)
                 }
                 60 -> { warpActor(actor, arg(0), arg(1)); route.index++ }
-                else -> route.index++
+                else -> {
+                    if (reportedUnknownRouteSteps.add(step.type)) {
+                        routeUnknownStepHandler(step.type, step.argsU4.toList())
+                    }
+                    route.index++
+                }
             }
             if (route.jump != null) return
             if (route.remainingPx > 0.0) {

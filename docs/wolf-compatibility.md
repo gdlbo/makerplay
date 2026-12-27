@@ -116,7 +116,10 @@ Runtime (`runtime/wolf`):
   (speed percent, seek in milliseconds, volume percent) drive the
   video overlay
 - Maps: all tile layers render (layer 1 star/triangle chips and layers
-  above draw over sprites), autotiles animate, and passability is resolved
+  above draw over sprites), autotiles animate (one frame every 20
+  ticks, the official 3 fps cadence up to WOLF 3.5; 3.5 maps keep a
+  16-tick cadence until their rate is measured), and passability is
+  resolved
   across layers (upper layers, down-arrow deferral, counter and
   quarter-tile chips). NPCs move autonomously (custom route, random,
   toward hero), opcode 201 routes target the hero, party followers or map
@@ -151,30 +154,41 @@ Runtime (`runtime/wolf`):
   modulation, volume, expression, pan and sustain apply continuously over
   each note)
 - Video pictures through the Picture command, played over the game
-  surface with Android's MediaPlayer, loose (including outside `Data/`)
-  or from `.wolf` archives. WOLF's own formats are `mpg`/`avi`/`ogv`/
-  `mp4`; `mpeg` and `webm` are attempted as well. `_loop.` names loop,
-  re-showing a video restarts it, erasing its slot stops it, moving it
-  repositions the running player, and a finished video keeps its last
-  frame until erased, as in WOLF. Actual codec coverage is the device's:
-  H.264 MP4 and WebM play on typical devices, while OGV (Theora), AVI and
-  MPG only play where a device codec exists. A same-name MP4/WebM file
-  is preferred over a named OGV/AVI/MPG and stands in for a missing
-  video; when an OGV's picture cannot play, its Vorbis/Opus audio track
-  still plays alone, decoded in the runtime. A video that cannot play
-  at all is dropped (the game stays visible) rather than freezing the
-  screen
+  surface, loose (including outside `Data/`) or from `.wolf` archives.
+  WOLF's own formats are `mpg`/`avi`/`ogv`/`mp4`; `mpeg` and `webm`
+  are attempted as well. `_loop.` names loop, re-showing a video
+  restarts it, erasing its slot stops it, moving it repositions the
+  running player, and a finished video keeps its last frame until
+  erased, as in WOLF. OGV (Theora, the format the editor recommends)
+  decodes in the runtime, picture and Vorbis/Opus audio track
+  together, since Android has no Theora codec; frames above
+  2560x1440 are refused and such a file plays its audio track alone.
+  The other formats use Android's MediaPlayer, so their coverage is
+  the device's: H.264 MP4 and WebM play on typical devices, while AVI
+  and MPG only play where a device codec exists. A same-name MP4/WebM
+  file is preferred over a named AVI/MPG and stands in for a missing
+  video; when a video's picture cannot play, its audio track still
+  plays alone when it decodes in the runtime. A video that cannot
+  play at all is dropped (the game stays visible) rather than
+  freezing the screen
 - Screen tone, flash and transitions: a transition wipes through the
-  mask image registered for its type in the system database (dark areas
-  reveal first), with a procedural pattern or a plain fade when no
-  image loads; tone and
-  transitions apply to the scene under the message/choice box, not to
-  the box itself
+  mask image registered for its type in the system database (the
+  mask's red level sets the reveal order, bright areas first, with a
+  soft edge), with a procedural pattern or a plain fade when no image
+  loads. The frame count and wait flag pack into one word; a phase
+  runs the frame count on WOLF3 data and one tick longer on WOLF2,
+  the through-black transfer mode runs two phases, and the executing
+  event waits for the whole transition only when the wait flag is set
+  (through black without it, it waits until the screen is black).
+  Tone and transitions apply to the scene under the message/choice
+  box, not to the box itself
 - Basic event commands: messages and choices (including blank-option
   hiding, cancel cases and left/right key cases), variable calculation
   (divide/remainder/bitwise AND/random/angle/sin/cos and the bound
-  assignments), party graphics (leader and followers trailing the hero,
-  transparency, following on/off, warp to hero and walk-animation sync),
+  assignments), party graphics (members are 1-based, member 1 is the
+  leader; insert/replace/remove by member, followers trailing the
+  hero, transparency, following on/off, warp to hero and
+  walk-animation sync),
   map chip settings/switching/overwriting for the current map, input ban
   and automatic input, return to title and game end. Auto-start and
   parallel common events honour their run-condition operator, including
@@ -236,9 +250,9 @@ below even when its files parse.
   `Game.dat` encryption key, or derivable from a sibling Pro key archive
   cannot be read. Pro inner protection is unprotected for the known
   generations; a future generation would need its own decoding
-- Video pictures use platform codecs only: there is no bundled
-  Theora/H.264/MPEG decoder. Picture blend modes/rotation do not apply
-  to the video overlay, and only one video picture plays at a time
+- Video pictures other than OGV use platform codecs only: there is
+  no bundled H.264/MPEG decoder. Picture blend modes/rotation do not
+  apply to the video overlay, and only one video picture plays at a time
 - WOLF 1.x games are not recognised
 - Pro event command 1000 subcommands: PNG screenshot, folder creation,
   file copy, file delete (outside `Data/`, as the editor requires),
@@ -294,7 +308,8 @@ below even when its files parse.
   when a matching font file ships with the game or is installed on
   the device; a name with no match keeps the default/main font, as
   in the original
-- Transition timing/parameter layouts are inferred, not verified
-  against a real game: mask reveal order (dark first) and the
-  procedural patterns used when a transition entry has no loadable image
-  may differ from the original
+- Transition procedural patterns used when a transition entry has no
+  loadable image are invented shapes and may differ from the
+  original; the 3.5 autotile cadence, the choice-cursor alpha pulse
+  and any pause-icon rate beyond the current 6-tick (100 ms at 60 fps)
+  frame cycle are unmeasured

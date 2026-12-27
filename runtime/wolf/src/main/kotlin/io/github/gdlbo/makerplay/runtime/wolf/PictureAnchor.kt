@@ -21,9 +21,8 @@ package io.github.gdlbo.makerplay.runtime.wolf
  * manual lists that the Rust enum omits (centre-top and centre-bottom), and the
  * nibble histogram over this deployment shows exactly 0..6 in use
  * (`0:574 1:297 2:13 3:51 4:7 5:15 6:3`). The assignment below follows the
- * manual's own listing order after removing the five confirmed entries.
- * Recorded as an open item in docs/wolf-task3-evidence.md rather than presented
- * as verified.
+ * manual's own listing order after removing the five confirmed entries,
+ * so 5/6 stay inferred rather than verified.
  */
 enum class PictureAnchor(val code: Int) {
     TOP_LEFT(0),

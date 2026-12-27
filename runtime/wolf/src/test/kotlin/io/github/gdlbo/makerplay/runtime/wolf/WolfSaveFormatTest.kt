@@ -3,6 +3,7 @@ package io.github.gdlbo.makerplay.runtime.wolf
 import io.github.gdlbo.makerplay.wolfformat.BoundedReader
 import io.github.gdlbo.makerplay.wolfformat.WolfFormatException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -91,6 +92,9 @@ class WolfSaveFormatTest {
                         PictureFilter.Invert,
                     ),
                     zOrder = -2,
+                    correctionColourR = 10, correctionColourG = -20,
+                    correctionDx = 3, correctionZoomX = 50,
+                    correctionAngleTenths = 450, correctionOpacity = -55,
                 ),
                 WolfPictureState.Picture(slot = 3, fileName = "text", x = 0, y = 0, isText = true),
             ),
@@ -124,6 +128,40 @@ class WolfSaveFormatTest {
             ),
         )
         assertEquals(extra, WolfSaveFormat.decode(WolfSaveFormat.encode(extra)))
+    }
+
+    @Test
+    fun preCorrectionSaveDecodesWithNeutralCorrections() {
+        // A save written before the correction section ends after the
+        // filter section: seven length-prefixed sections in all.
+        val withPicture = state.copy(
+            pictures = listOf(
+                WolfPictureState.Picture(
+                    slot = 12, fileName = "a.png", x = 10, y = -4,
+                    filters = listOf(PictureFilter.Invert), zOrder = -2,
+                    correctionZoomX = 50, correctionOpacity = -55,
+                ),
+            ),
+        )
+        val encoded = WolfSaveFormat.encode(withPicture)
+        var offset = WolfSaveFormat.MAGIC.size + 4
+        repeat(7) {
+            val size = (encoded[offset].toInt() and 0xFF) or
+                ((encoded[offset + 1].toInt() and 0xFF) shl 8) or
+                ((encoded[offset + 2].toInt() and 0xFF) shl 16) or
+                ((encoded[offset + 3].toInt() and 0xFF) shl 24)
+            offset += 4 + size
+        }
+        val decoded = WolfSaveFormat.decode(encoded.copyOfRange(0, offset))
+        val picture = decoded.pictures.single()
+        assertEquals(listOf(PictureFilter.Invert), picture.filters)
+        assertEquals(-2, picture.zOrder)
+        assertFalse(picture.hasCorrections)
+        // The full encoding round-trips the deltas.
+        assertEquals(
+            withPicture,
+            WolfSaveFormat.decode(WolfSaveFormat.encode(withPicture)),
+        )
     }
 
     @Test

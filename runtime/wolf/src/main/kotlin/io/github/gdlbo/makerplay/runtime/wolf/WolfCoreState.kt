@@ -14,10 +14,14 @@ import io.github.gdlbo.makerplay.wolfformat.EventCommand
  * Parameter layouts follow the wolfrpg-map-parser structures (the same source
  * the interpreter's other decodings cite):
  * - 270: params[0] packs operation (low nibble), special operation (next
- *   nibble) and a graphics-is-variable flag (bit 8); params[1] is the member
- *   index for remove/insert/replace, itself possibly a variable reference;
- *   the graphic is strings[0], or a variable
- *   reference in params[2] when the flag is set.
+ *   nibble) and a graphics-is-variable flag (bit 8); params[1] is the
+ *   1-based member for remove/insert/replace (member 1 is the leader,
+ *   below 1 also names the leader), itself possibly a variable
+ *   reference; the graphic is strings[0], or a variable reference in
+ *   params[2] when the flag is set. Insert puts the graphic at the
+ *   member's position, so the party-init loop inserting members
+ *   1, 2, 3 in order builds the party in order. Mirrors the Rust
+ *   host's party commands.
  * - 240: params = [chip, options]; option bits are the tileset passability
  *   bits (1 no-down, 2 no-left, 4 no-right, 8 no-up, 16 above-hero/star,
  *   64 half-transparent, 128 counter, 512 match-lower-layer).
@@ -121,10 +125,12 @@ class WolfPartyState(initialGraphic: String? = null) {
             else -> command.strings.firstOrNull()
         }?.takeIf { it.isNotBlank() }
 
+        // 1-based member to 0-based slot; below 1 is the leader.
+        val index = maxOf(member, 1) - 1
         return when (operation) {
             OP_REMOVE -> {
-                if (member in members.indices) {
-                    members.removeAt(member)
+                if (index in members.indices) {
+                    members.removeAt(index)
                     if (members.isEmpty()) members += null
                     true
                 } else {
@@ -132,23 +138,18 @@ class WolfPartyState(initialGraphic: String? = null) {
                 }
             }
             OP_INSERT -> {
-                if (members.count { it != null } >= MAX_MEMBERS && graphic != null) {
-                    false
-                } else {
-                    val at = member.coerceIn(0, members.size)
-                    members.add(at, graphic)
-                    trimToMax()
-                    true
-                }
+                val at = index.coerceIn(0, members.size)
+                members.add(at, graphic)
+                trimToMax()
+                true
             }
             OP_REPLACE -> {
-                val at = member.coerceAtLeast(0)
-                while (members.size <= at && members.size < MAX_MEMBERS) members += null
-                if (at < members.size) {
-                    members[at] = graphic
-                    true
-                } else {
+                if (index >= MAX_MEMBERS) {
                     false
+                } else {
+                    while (members.size <= index) members += null
+                    members[index] = graphic
+                    true
                 }
             }
             OP_REMOVE_GRAPHIC -> {
@@ -160,17 +161,24 @@ class WolfPartyState(initialGraphic: String? = null) {
                     removed
                 }
             }
-            OP_SPECIAL -> applySpecial(special)
+            OP_SPECIAL -> applySpecial(special, member)
             else -> false
         }
     }
 
-    private fun applySpecial(special: Int): Boolean = when (special) {
+    private fun applySpecial(special: Int, member: Int): Boolean = when (special) {
         SPECIAL_PUSH_TO_FRONT -> {
-            val kept = members.filterNotNull()
-            members.clear()
-            members += kept
-            if (members.isEmpty()) members += null
+            // Push the named member to the front; with no member
+            // named, compact the blanks out instead.
+            val index = maxOf(member, 1) - 1
+            if (member >= 2 && index in members.indices) {
+                members.add(0, members.removeAt(index))
+            } else if (member < 2) {
+                val kept = members.filterNotNull()
+                members.clear()
+                members += kept
+                if (members.isEmpty()) members += null
+            }
             true
         }
         SPECIAL_ERASE_ALL -> {

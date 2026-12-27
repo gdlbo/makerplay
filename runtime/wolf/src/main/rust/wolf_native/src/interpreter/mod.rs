@@ -331,6 +331,12 @@ pub struct Interpreter {
     /// (numbers, strings) in decoded keys. A call loads its event's
     /// slots and writes them back.
     pub common_self_store: HashMap<i32, (HashMap<i32, i32>, HashMap<i32, String>)>,
+    /// WOLF3 data (phase = frames) against WOLF2 (phase = frames + 1)
+    /// for transition timing; set from the deployment when loaded.
+    pub wolf3: bool,
+    /// Last 160 transition selection, for the 162 event lock. Type -2
+    /// does not overwrite it.
+    transition_config: Option<crate::screen_effect::TransitionConfig>,
 }
 
 impl Interpreter {
@@ -367,6 +373,8 @@ impl Interpreter {
             main_in_common: false,
             abort_main_requested: false,
             common_self_store: HashMap::new(),
+            wolf3: true,
+            transition_config: None,
         }
     }
 
@@ -392,6 +400,7 @@ impl Interpreter {
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let common = crate::wolfformat::common_event::CommonEventDat::parse(&bytes)
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        self.wolf3 = common.v3;
         self.set_database(database);
         self.set_common_event_definitions(common.events);
         Ok(())
@@ -955,9 +964,29 @@ impl Interpreter {
                 for param in &mut resolved.params {
                     if is_variable_ref(*param) { *param = self.var_value(*param); }
                 }
+                if command.command_type == 160 {
+                    if let Ok(config) =
+                        crate::screen_effect::TransitionConfig::decode(&resolved.params)
+                    {
+                        if config.mask_id != crate::screen_effect::MASK_REUSE {
+                            self.transition_config = Some(config);
+                        }
+                    }
+                }
                 host.on_screen_effect(&resolved);
             }
-            161 | 162 => host.on_screen_effect(command),
+            161 => host.on_screen_effect(command),
+            162 => {
+                host.on_screen_effect(command);
+                // Event lock: whole transition with the wait flag,
+                // the to-black phase without it via black, else none.
+                let lock = self
+                    .transition_config
+                    .map_or(0, |config| config.event_lock_ticks(self.wolf3));
+                if lock > 0 {
+                    self.begin_wait_ticks(lock);
+                }
+            }
             170 => self.begin_loop(command, None),
             171 => self.break_loop(),
             172 | 173 => self.break_event(command.command_type),
@@ -1967,6 +1996,10 @@ impl Interpreter {
         // Cap covers a movie-length Wait (60 s at 60 fps is 3600 frames)
         // while still bounding a malformed duration.
         let frames = self.operand_value(raw).clamp(0, 36_000);
+        self.begin_wait_ticks(frames);
+    }
+
+    fn begin_wait_ticks(&mut self, frames: i32) {
         if frames > 0 {
             let ms = (frames as u64) * 1000 / self.fps.max(1) as u64;
             let deadline = now_ms() + ms;

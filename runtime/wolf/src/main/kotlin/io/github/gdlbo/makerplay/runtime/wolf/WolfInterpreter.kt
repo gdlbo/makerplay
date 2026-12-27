@@ -44,6 +44,13 @@ class WolfInterpreter(
     var parallelContext: Boolean = parallelContext
         private set
 
+    /** WOLF3 data (transition phase = frames) against WOLF2
+     *  (phase = frames + 1); the host sets this from Game.dat. */
+    var wolf3: Boolean = true
+
+    /** Last 160 transition selection, for the 162 event lock. */
+    private var transitionConfig: WolfScreenEffectState.TransitionConfig? = null
+
     fun setParallelContext(parallel: Boolean) {
         parallelContext = parallel
     }
@@ -731,8 +738,27 @@ class WolfInterpreter(
             150, 152 -> emitPicture(command)
             // Tone/transition parameters may be variable references in any
             // position (fade common events pass the duration that way).
-            151, 160 -> host.onScreenEffect(resolveAllRefs(command))
-            161, 162 -> host.onScreenEffect(command)
+            151, 160 -> {
+                val resolved = resolveAllRefs(command)
+                if (command.commandType == 160) {
+                    val decoded = WolfScreenEffectState.decodeTransition(resolved.params)
+                    // Type -2 does not overwrite the current selection.
+                    if (decoded != null &&
+                        decoded.maskId != WolfScreenEffectState.MASK_REUSE
+                    ) {
+                        transitionConfig = decoded
+                    }
+                }
+                host.onScreenEffect(resolved)
+            }
+            161 -> host.onScreenEffect(command)
+            162 -> {
+                host.onScreenEffect(command)
+                // Event lock: whole transition with the wait flag, the
+                // to-black phase without it via black, else none.
+                val lock = transitionConfig?.eventLockTicks(wolf3) ?: 0
+                if (lock > 0) beginWaitTicks(lock)
+            }
             170 -> beginLoop(command, remaining = null)
             171 -> breakLoop()
             172, 173 -> {
@@ -1794,10 +1820,14 @@ class WolfInterpreter(
         // variable read, and still gets the cap instead of vanishing.
         val frames_ = (if (raw >= 10_000_000) raw else operandValue(raw))
             .coerceIn(0, MAX_WAIT_FRAMES)
-        if (frames_ > 0) {
-            val ms = frames_ * 1000L / fps.coerceAtLeast(1)
+        beginWaitTicks(frames_)
+    }
+
+    private fun beginWaitTicks(frames: Int) {
+        if (frames > 0) {
+            val ms = frames * 1000L / fps.coerceAtLeast(1)
             val deadline = System.nanoTime() / 1_000_000L + ms
-            blocking = Blocking.Wait(frames_, deadline)
+            blocking = Blocking.Wait(frames, deadline)
         }
     }
 

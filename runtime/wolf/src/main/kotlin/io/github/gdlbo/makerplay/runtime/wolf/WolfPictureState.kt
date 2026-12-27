@@ -134,18 +134,53 @@ class WolfPictureState {
         val cutTop: Int = -1,
         val cutRight: Int = -1,
         val cutBottom: Int = -1,
+        /**
+         * Opcode-290 correction deltas (types 1, 4, 13, 14, 15), kept
+         * apart from the show/move values above so the type-25 reset
+         * can drop them and land back on exactly what the last
+         * show/move set. A fresh show starts neutral; a move keeps
+         * them over its new base. All additive: effective = base +
+         * delta (colour/opacity clamped).
+         */
+        val correctionColourR: Int = 0,
+        val correctionColourG: Int = 0,
+        val correctionColourB: Int = 0,
+        /** Type 4 zoom-about-a-centre position shift. */
+        val correctionDx: Int = 0,
+        val correctionDy: Int = 0,
+        val correctionZoomX: Int = 0,
+        val correctionZoomY: Int = 0,
+        val correctionAngleTenths: Int = 0,
+        val correctionOpacity: Int = 0,
     ) {
+        /** Position with the type-4 correction, before the draw shift. */
+        val effectiveX: Int get() = x + correctionDx
+        val effectiveY: Int get() = y + correctionDy
+        val effectiveOpacity: Int get() = (opacity + correctionOpacity).coerceIn(0, 255)
+        val effectiveZoomX: Int get() = zoom + correctionZoomX
+        val effectiveZoomY: Int get() = zoomY + correctionZoomY
+        val effectiveAngleTenths: Int get() = angleTenths + correctionAngleTenths
+        val effectiveColourR: Int get() = (colourR + correctionColourR).coerceIn(0, 200)
+        val effectiveColourG: Int get() = (colourG + correctionColourG).coerceIn(0, 200)
+        val effectiveColourB: Int get() = (colourB + correctionColourB).coerceIn(0, 200)
+        /** Whether any 290 correction delta is live. */
+        val hasCorrections: Boolean
+            get() = correctionColourR != 0 || correctionColourG != 0 ||
+                correctionColourB != 0 || correctionDx != 0 || correctionDy != 0 ||
+                correctionZoomX != 0 || correctionZoomY != 0 ||
+                correctionAngleTenths != 0 || correctionOpacity != 0
+
         /** Draw position including effect shift and shake. */
         // The sign alternates from the start, whatever the parity
         // of the shake duration.
         private val shakeSign: Int
             get() = if ((shakeTotal - shakeFrames) % 2 == 0) 1 else -1
-        val drawX: Int get() = x + shiftX +
+        val drawX: Int get() = effectiveX + shiftX +
             if (shakeFrames > 0) shakeDx * shakeSign else 0
-        val drawY: Int get() = y + shiftY +
+        val drawY: Int get() = effectiveY + shiftY +
             if (shakeFrames > 0) shakeDy * shakeSign else 0
-        val drawZoomX: Int get() = zoom + autoZoomOffset(autoZoomDx)
-        val drawZoomY: Int get() = zoomY + autoZoomOffset(autoZoomDy)
+        val drawZoomX: Int get() = effectiveZoomX + autoZoomOffset(autoZoomDx)
+        val drawZoomY: Int get() = effectiveZoomY + autoZoomOffset(autoZoomDy)
         private fun autoZoomOffset(swing: Int): Int {
             if (autoZoomDuration <= 0 || swing == 0) return 0
             val triangle = if (autoZoomPhase < autoZoomDuration) {
@@ -299,9 +334,10 @@ class WolfPictureState {
             !WolfVideo.isVideoFile(picture.fileName)
 
     /**
-     * Applies a picture effect (opcode 290). Full tweening is not modeled yet;
-     * when a slot range is present, those pictures are snapped visible so
-     * opening fades that start at opacity 0 still reveal their layers.
+     * Applies a picture effect (opcode 290) to every shown picture in
+     * the slot range. Show/move/erase tweening lives in [apply] and
+     * [advanceEffects]; corrections here are deltas over the shown
+     * values, dropped again by the type-25 reset.
      */
     fun applyEffect(command: EventCommand): Boolean {
         // 290: [options, duration, slotFrom, slotTo, a, b, c]
@@ -337,9 +373,12 @@ class WolfPictureState {
                     effectColourR = p4, effectColourG = p5, effectColourB = p6,
                 )
                 1 -> existing.copy(
-                    colourR = (existing.colourR + p4).coerceIn(0, 200),
-                    colourG = (existing.colourG + p5).coerceIn(0, 200),
-                    colourB = (existing.colourB + p6).coerceIn(0, 200),
+                    correctionColourR = (existing.effectiveColourR + p4)
+                        .coerceIn(0, 200) - existing.colourR,
+                    correctionColourG = (existing.effectiveColourG + p5)
+                        .coerceIn(0, 200) - existing.colourG,
+                    correctionColourB = (existing.effectiveColourB + p6)
+                        .coerceIn(0, 200) - existing.colourB,
                 )
                 2 -> existing.copy(shiftX = p4, shiftY = p5)
                 3 -> existing.copy(
@@ -356,11 +395,14 @@ class WolfPictureState {
                     if (rate <= 0) {
                         existing
                     } else {
-                        val old = existing.zoom.coerceAtLeast(1)
+                        val old = existing.effectiveZoomX.coerceAtLeast(1)
                         existing.copy(
-                            x = cx + (existing.x - cx) * rate / old,
-                            y = cy + (existing.y - cy) * rate / old,
-                            zoom = rate, zoomY = rate,
+                            correctionDx = cx + (existing.effectiveX - cx) * rate / old -
+                                existing.x,
+                            correctionDy = cy + (existing.effectiveY - cy) * rate / old -
+                                existing.y,
+                            correctionZoomX = rate - existing.zoom,
+                            correctionZoomY = rate - existing.zoomY,
                         )
                     }
                 }
@@ -417,12 +459,15 @@ class WolfPictureState {
                 )
                 12 -> existing.copy(shiftX = p4, shiftY = p5)
                 13 -> existing.copy(
-                    zoom = existing.zoom * p4 / 100,
-                    zoomY = existing.zoomY * p4 / 100,
+                    correctionZoomX = existing.effectiveZoomX * p4 / 100 - existing.zoom,
+                    correctionZoomY = existing.effectiveZoomY * p4 / 100 - existing.zoomY,
                 )
-                14 -> existing.copy(angleTenths = existing.angleTenths + p4 * 10)
+                14 -> existing.copy(
+                    correctionAngleTenths = existing.correctionAngleTenths + p4 * 10,
+                )
                 15 -> existing.copy(
-                    opacity = (existing.opacity + p4).coerceIn(0, 255),
+                    correctionOpacity = (existing.effectiveOpacity + p4)
+                        .coerceIn(0, 255) - existing.opacity,
                 )
                 // Conversion filters: irreversible, stack until erase
                 // or conversion reset (27). Text, shape, window and
@@ -445,15 +490,19 @@ class WolfPictureState {
                 27 -> existing.copy(filters = emptyList())
                 // Drawing order within the slot band.
                 28 -> existing.copy(zOrder = p4)
-                // Reset effects: shift, shake, auto zoom, flash/flicker
-                // and pattern switch go back to neutral. The conversion
-                // filters (below this type in the editor's list) and
-                // the z-order stay. Colour/zoom/angle/opacity
-                // corrections are baked into the picture fields, so
-                // they cannot be told apart from the shown values and
-                // stay too.
+                // Reset effects: shift, shake, auto zoom, flash/flicker,
+                // pattern switch and the colour/zoom/angle/opacity
+                // corrections go back to neutral, landing on the last
+                // show/move values. The conversion filters (below this
+                // type in the editor's list) and the z-order stay;
+                // filters clear only on type 27.
                 25 -> existing.copy(
                     shiftX = 0, shiftY = 0,
+                    correctionColourR = 0, correctionColourG = 0,
+                    correctionColourB = 0,
+                    correctionDx = 0, correctionDy = 0,
+                    correctionZoomX = 0, correctionZoomY = 0,
+                    correctionAngleTenths = 0, correctionOpacity = 0,
                     shakeFrames = 0,
                     autoZoomDx = 0, autoZoomDy = 0, autoZoomDuration = 0,
                     flashFrames = 0, pulseDuration = 0,
@@ -579,13 +628,19 @@ class WolfPictureState {
                     from + ((to - from).toLong() * done / picture.tweenFramesTotal).toInt()
                 }
                 eraseDone = left == 0 && picture.tweenEraseAfter
+                // Tween endpoints are effective (on-screen) values; the
+                // stored base is effective minus the correction delta.
                 picture = picture.copy(
-                    x = lerp(picture.tweenXFrom, picture.tweenXTo),
-                    y = lerp(picture.tweenYFrom, picture.tweenYTo),
-                    opacity = lerp(picture.tweenOpacityFrom, picture.tweenOpacityTo),
-                    zoom = lerp(picture.tweenZoomFrom, picture.tweenZoomTo),
-                    zoomY = lerp(picture.tweenZoomYFrom, picture.tweenZoomYTo),
-                    angleTenths = lerp(picture.tweenAngleFrom, picture.tweenAngleTo),
+                    x = lerp(picture.tweenXFrom, picture.tweenXTo) - picture.correctionDx,
+                    y = lerp(picture.tweenYFrom, picture.tweenYTo) - picture.correctionDy,
+                    opacity = lerp(picture.tweenOpacityFrom, picture.tweenOpacityTo) -
+                        picture.correctionOpacity,
+                    zoom = lerp(picture.tweenZoomFrom, picture.tweenZoomTo) -
+                        picture.correctionZoomX,
+                    zoomY = lerp(picture.tweenZoomYFrom, picture.tweenZoomYTo) -
+                        picture.correctionZoomY,
+                    angleTenths = lerp(picture.tweenAngleFrom, picture.tweenAngleTo) -
+                        picture.correctionAngleTenths,
                     tweenFramesLeft = left,
                     tweenEraseAfter = picture.tweenEraseAfter && left > 0,
                     effectFrames = left,
@@ -614,21 +669,25 @@ class WolfPictureState {
         delay: Int,
     ): Picture {
         if (duration <= 0 && delay <= 0) return target
-        val from = previous ?: target.copy(opacity = 0)
+        val from = previous ?: target.copy(opacity = 0, correctionOpacity = 0)
+        // Endpoints are effective values, so a correction on either
+        // side does not jump when the tween starts or lands.
         return target.copy(
-            x = from.x,
-            y = from.y,
-            opacity = from.opacity,
-            zoom = from.zoom,
-            zoomY = from.zoomY,
-            angleTenths = from.angleTenths,
+            x = from.effectiveX - target.correctionDx,
+            y = from.effectiveY - target.correctionDy,
+            opacity = from.effectiveOpacity - target.correctionOpacity,
+            zoom = from.effectiveZoomX - target.correctionZoomX,
+            zoomY = from.effectiveZoomY - target.correctionZoomY,
+            angleTenths = from.effectiveAngleTenths - target.correctionAngleTenths,
             delayFrames = delay.coerceIn(0, 10_000),
-            tweenXFrom = from.x, tweenXTo = target.x,
-            tweenYFrom = from.y, tweenYTo = target.y,
-            tweenOpacityFrom = from.opacity, tweenOpacityTo = target.opacity,
-            tweenZoomFrom = from.zoom, tweenZoomTo = target.zoom,
-            tweenZoomYFrom = from.zoomY, tweenZoomYTo = target.zoomY,
-            tweenAngleFrom = from.angleTenths, tweenAngleTo = target.angleTenths,
+            tweenXFrom = from.effectiveX, tweenXTo = target.effectiveX,
+            tweenYFrom = from.effectiveY, tweenYTo = target.effectiveY,
+            tweenOpacityFrom = from.effectiveOpacity,
+            tweenOpacityTo = target.effectiveOpacity,
+            tweenZoomFrom = from.effectiveZoomX, tweenZoomTo = target.effectiveZoomX,
+            tweenZoomYFrom = from.effectiveZoomY, tweenZoomYTo = target.effectiveZoomY,
+            tweenAngleFrom = from.effectiveAngleTenths,
+            tweenAngleTo = target.effectiveAngleTenths,
             tweenFramesLeft = duration.coerceIn(1, 10_000),
             tweenFramesTotal = duration.coerceIn(1, 10_000),
             tweenEraseAfter = false,
@@ -662,20 +721,38 @@ class WolfPictureState {
             if (it == PictureBlend.SAME) previous?.blendMode ?: PictureBlend.NORMAL else it
         }
         val zoomMode = (packed ushr 20) and 0xF
+        // "Same as before" keeps the shown value. On a move the
+        // correction delta rides on top of the base either way, so
+        // the fallback is the base; a fresh show has no delta, so it
+        // takes the effective value.
+        val keepZoomX = if (process == 1) previous?.zoom else previous?.effectiveZoomX
+        val keepZoomY = if (process == 1) previous?.zoomY else previous?.effectiveZoomY
         val targetZoom = if (zoomMode == 4) {
-            previous?.zoom ?: 100
+            keepZoomX ?: 100
         } else {
-            command.params.getOrNull(9)?.takeIf { it in 0..1000 } ?: previous?.zoom ?: 100
+            command.params.getOrNull(9)?.takeIf { it in 0..1000 } ?: keepZoomX ?: 100
         }
         val targetZoomY = when {
-            zoomMode == 4 -> previous?.zoomY ?: targetZoom
+            zoomMode == 4 -> keepZoomY ?: targetZoom
             zoomMode == 3 -> command.params.getOrNull(18)?.takeIf { it in 0..1000 }
-                ?: previous?.zoomY ?: targetZoom
+                ?: keepZoomY ?: targetZoom
             else -> targetZoom
         }
-        val targetAngle = sameOr(command.params.getOrNull(10), previous?.angleTenths ?: 0)
+        val targetAngle = sameOr(
+            command.params.getOrNull(10),
+            if (process == 1) {
+                previous?.angleTenths ?: 0
+            } else {
+                previous?.effectiveAngleTenths ?: 0
+            },
+        )
         val targetOpacity = normalizeOpacity(
-            command.params.getOrNull(6), previous?.opacity ?: 255,
+            command.params.getOrNull(6),
+            if (process == 1) {
+                previous?.opacity ?: 255
+            } else {
+                previous?.effectiveOpacity ?: 255
+            },
         )
         val targetPattern = command.params.getOrNull(5)
             ?.takeIf { it != -1_000_000 }?.coerceAtLeast(1)?.minus(1)
@@ -687,8 +764,8 @@ class WolfPictureState {
         // A relative show (bit 16) offsets from where the slot already
         // sits, so an attack sheet at (0, 0) stays on the character.
         val showRelative = process == 0 && ((packed ushr 16) and 0x01) != 0
-        val showOffsetX = if (showRelative) previous?.x ?: 0 else 0
-        val showOffsetY = if (showRelative) previous?.y ?: 0 else 0
+        val showOffsetX = if (showRelative) previous?.effectiveX ?: 0 else 0
+        val showOffsetY = if (showRelative) previous?.effectiveY ?: 0 else 0
         return when {
             // Process 3 clears the pending processing queue; the picture
             // stays. Erasing it here made windows vanish before redraw.
@@ -736,13 +813,21 @@ class WolfPictureState {
                         // Fade out, then remove (advanceEffects).
                         slots[target] = existing.copy(
                             delayFrames = eraseDelay,
-                            tweenXFrom = existing.x, tweenXTo = existing.x,
-                            tweenYFrom = existing.y, tweenYTo = existing.y,
-                            tweenOpacityFrom = existing.opacity, tweenOpacityTo = 0,
-                            tweenZoomFrom = existing.zoom, tweenZoomTo = existing.zoom,
-                            tweenZoomYFrom = existing.zoomY, tweenZoomYTo = existing.zoomY,
-                            tweenAngleFrom = existing.angleTenths,
-                            tweenAngleTo = existing.angleTenths,
+                            // Fold the opacity correction so the fade
+                            // really reaches 0 instead of the delta.
+                            correctionOpacity = 0,
+                            tweenXFrom = existing.effectiveX,
+                            tweenXTo = existing.effectiveX,
+                            tweenYFrom = existing.effectiveY,
+                            tweenYTo = existing.effectiveY,
+                            tweenOpacityFrom = existing.effectiveOpacity,
+                            tweenOpacityTo = 0,
+                            tweenZoomFrom = existing.effectiveZoomX,
+                            tweenZoomTo = existing.effectiveZoomX,
+                            tweenZoomYFrom = existing.effectiveZoomY,
+                            tweenZoomYTo = existing.effectiveZoomY,
+                            tweenAngleFrom = existing.effectiveAngleTenths,
+                            tweenAngleTo = existing.effectiveAngleTenths,
                             tweenFramesLeft = eraseDuration.coerceAtLeast(1),
                             tweenFramesTotal = eraseDuration.coerceAtLeast(1),
                             tweenEraseAfter = true,

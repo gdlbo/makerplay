@@ -385,6 +385,11 @@ object WolfSceneLoader {
         val viewRight = if (mapZoom.isIdentity) width else viewEdge(mapZoom.centerX, width) + 2
         val viewBottom = if (mapZoom.isIdentity) height else viewEdge(mapZoom.centerY, height) + 2
 
+        // Autotile cadence: up to WOLF 3.5 the official rate is
+        // 3 fps, one frame every 20 ticks at 60 fps; 3.5 maps
+        // (revision 0x65+, the LZ4-packed framing) keep the previous
+        // 16-tick cadence until their rate is measured.
+        val autotilePeriod = if (map.revision >= 0x65) 16L else 20L
         val passabilityList = tileset.tilePassability
         // Palette order: blank cell and autotile slots first (v2: 15 files,
         // v3: 31 files), then the base chips.
@@ -461,6 +466,7 @@ object WolfSceneLoader {
                         dstY = tileMapY,
                         tileSize = tileSize,
                         tickCount = tickCount,
+                        autotilePeriod = autotilePeriod,
                         paint = paint,
                     )
                 } else {
@@ -565,7 +571,7 @@ object WolfSceneLoader {
                         canvas = canvas, source = source, tileset = tileset,
                         baseTileset = baseTileset, raw = page.graphicChipId,
                         dstX = evX, dstY = evY, tileSize = tileSize,
-                        tickCount = tickCount, paint = paint,
+                        tickCount = tickCount, autotilePeriod = autotilePeriod, paint = paint,
                     )
                     paint.alpha = prevAlpha
                 })
@@ -776,6 +782,7 @@ object WolfSceneLoader {
                         dstY = tileMapY,
                         tileSize = tileSize,
                         tickCount = tickCount,
+                        autotilePeriod = autotilePeriod,
                         paint = paint,
                     )
                 } else {
@@ -914,7 +921,7 @@ object WolfSceneLoader {
             // ignored once the picture is rotated is applied by effectiveZoom().
             val transform = PictureTransform.fromCommand(
                 zoomPercent = picture.drawZoomX,
-                angleTenths = picture.angleTenths,
+                angleTenths = picture.effectiveAngleTenths,
                 zoomYPercent = picture.drawZoomY,
             )
             val (zoomX, zoomY) = transform.effectiveZoom()
@@ -932,7 +939,7 @@ object WolfSceneLoader {
                 anchor = PictureAnchor.fromCode(picture.anchor),
             )
             val prevAlpha = paint.alpha
-            paint.alpha = picture.opacity.coerceIn(0, 255)
+            paint.alpha = picture.effectiveOpacity.coerceIn(0, 255)
 
             // お手軽ウィンドウ (easy window): a 9-slice, where the corners keep
             // their scale and the edges/centre stretch to the target box. The
@@ -990,13 +997,13 @@ object WolfSceneLoader {
             // adding it to the channel (sub_990570), so the offset must be the
             // converted delta, not the raw parameter.
             val tintR = PictureBlend.engineColourChannel(
-                picture.colourR + picture.effectColourR,
+                picture.effectiveColourR + picture.effectColourR,
             )
             val tintG = PictureBlend.engineColourChannel(
-                picture.colourG + picture.effectColourG,
+                picture.effectiveColourG + picture.effectColourG,
             )
             val tintB = PictureBlend.engineColourChannel(
-                picture.colourB + picture.effectColourB,
+                picture.effectiveColourB + picture.effectColourB,
             )
             if (tintR != 0 || tintG != 0 || tintB != 0) {
                 val matrix = android.graphics.ColorMatrix().apply {
@@ -1561,12 +1568,12 @@ object WolfSceneLoader {
                     val ownFrame = pictures.any { picture ->
                         val fillW = picture.fillWidth ?: 0
                         val fillH = picture.fillHeight ?: 0
-                        if (picture.opacity <= 0 || fillW <= 0 || fillH <= 0) {
+                        if (picture.effectiveOpacity <= 0 || fillW <= 0 || fillH <= 0) {
                             false
                         } else {
-                            val left = picture.x -
+                            val left = picture.drawX -
                                 fillW * PictureAnchor.fromCode(picture.anchor).xFactor
-                            val top = picture.y -
+                            val top = picture.drawY -
                                 fillH * PictureAnchor.fromCode(picture.anchor).yFactor
                             left < windowX + windowW && left + fillW > windowX &&
                                 top < windowY + windowH && top + fillH > windowY
@@ -1634,6 +1641,7 @@ object WolfSceneLoader {
         dstY: Int,
         tileSize: Int,
         tickCount: Long,
+        autotilePeriod: Long,
         paint: Paint,
     ) {
         // Autotile ID 1 is the reserved blank (sub_9D34E0); image 0 is ID 2.
@@ -1658,6 +1666,7 @@ object WolfSceneLoader {
             dstY = dstY,
             tileSize = tileSize,
             tickCount = tickCount,
+            autotilePeriod = autotilePeriod,
             paint = paint,
         )
     }
@@ -1684,6 +1693,7 @@ object WolfSceneLoader {
         dstY: Int,
         tileSize: Int,
         tickCount: Long,
+        autotilePeriod: Long,
         paint: Paint,
     ) {
         val frame = tileSize
@@ -1693,7 +1703,11 @@ object WolfSceneLoader {
 
         // Horizontally animated sheets hold several frames side by side.
         val frameCount = (bitmap.width / frame).coerceAtLeast(1)
-        val frameIndex = if (frameCount > 1) ((tickCount / 16) % frameCount).toInt() else 0
+        val frameIndex = if (frameCount > 1) {
+            ((tickCount / autotilePeriod) % frameCount).toInt()
+        } else {
+            0
+        }
         val srcBaseX = frameIndex * frame
 
         val modes = intArrayOf(
@@ -1817,7 +1831,7 @@ object WolfSceneLoader {
         val frame = shape.endsWith("-frame")
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = picture.fillColor ?: 0xFF000000.toInt()
-            alpha = picture.opacity.coerceIn(0, 255)
+            alpha = picture.effectiveOpacity.coerceIn(0, 255)
             style = if (frame || shape.startsWith("line:")) {
                 Paint.Style.STROKE
             } else {
@@ -1838,13 +1852,13 @@ object WolfSceneLoader {
                         .coerceIn(0, 255)
                 }
                 val from = (0xFF shl 24) or
-                    (corrected(values[0], picture.colourR, picture.effectColourR) shl 16) or
-                    (corrected(values[1], picture.colourG, picture.effectColourG) shl 8) or
-                    corrected(values[2], picture.colourB, picture.effectColourB)
+                    (corrected(values[0], picture.effectiveColourR, picture.effectColourR) shl 16) or
+                    (corrected(values[1], picture.effectiveColourG, picture.effectColourG) shl 8) or
+                    corrected(values[2], picture.effectiveColourB, picture.effectColourB)
                 val to = (0xFF shl 24) or
-                    (corrected(values[3], picture.colourR, picture.effectColourR) shl 16) or
-                    (corrected(values[4], picture.colourG, picture.effectColourG) shl 8) or
-                    corrected(values[5], picture.colourB, picture.effectColourB)
+                    (corrected(values[3], picture.effectiveColourR, picture.effectColourR) shl 16) or
+                    (corrected(values[4], picture.effectiveColourG, picture.effectColourG) shl 8) or
+                    corrected(values[5], picture.effectiveColourB, picture.effectColourB)
                 paint.shader = if (shape.startsWith("grady")) {
                     android.graphics.LinearGradient(
                         left, top, left, bottom, from, to,
@@ -1860,9 +1874,9 @@ object WolfSceneLoader {
             }
         }
         canvas.save()
-        if (picture.angleTenths % 3600 != 0) {
+        if (picture.effectiveAngleTenths % 3600 != 0) {
             canvas.rotate(
-                picture.angleTenths / 10f,
+                picture.effectiveAngleTenths / 10f,
                 picture.drawX.toFloat(), picture.drawY.toFloat(),
             )
         }
@@ -1967,12 +1981,12 @@ object WolfSceneLoader {
                 anchor = PictureAnchor.fromCode(picture.anchor),
             )
             val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
-                alpha = picture.opacity.coerceIn(0, 255)
+                alpha = picture.effectiveOpacity.coerceIn(0, 255)
             }
             canvas.save()
-            if (picture.angleTenths % 3600 != 0) {
+            if (picture.effectiveAngleTenths % 3600 != 0) {
                 canvas.rotate(
-                    picture.angleTenths / 10f,
+                    picture.effectiveAngleTenths / 10f,
                     picture.drawX.toFloat(), picture.drawY.toFloat(),
                 )
             }
@@ -2003,7 +2017,7 @@ object WolfSceneLoader {
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = picture.fillColor ?: 0xFFFFFFFF.toInt()
             textSize = fontSize
-            alpha = picture.opacity.coerceIn(0, 255)
+            alpha = picture.effectiveOpacity.coerceIn(0, 255)
             typeface = typefaces.getOrNull(0) ?: typeface
         }
         val layout = WolfRichText.layout(
@@ -2011,19 +2025,19 @@ object WolfSceneLoader {
         )
         if (layout.glyphs.isEmpty()) return
         val originX = when (picture.anchor) {
-            1 -> picture.x - layout.width / 2f
-            3, 4 -> picture.x - layout.width
-            else -> picture.x.toFloat()
+            1 -> picture.drawX - layout.width / 2f
+            3, 4 -> picture.drawX - layout.width
+            else -> picture.drawX.toFloat()
         }
         val originY = when (picture.anchor) {
-            1 -> picture.y - layout.height / 2f
-            2, 4 -> picture.y - layout.height
-            else -> picture.y.toFloat()
+            1 -> picture.drawY - layout.height / 2f
+            2, 4 -> picture.drawY - layout.height
+            else -> picture.drawY.toFloat()
         }
         canvas.save()
-        if (picture.angleTenths % 3600 != 0) {
+        if (picture.effectiveAngleTenths % 3600 != 0) {
             canvas.rotate(
-                picture.angleTenths / 10f,
+                picture.effectiveAngleTenths / 10f,
                 picture.drawX.toFloat(), picture.drawY.toFloat(),
             )
         }

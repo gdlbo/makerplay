@@ -175,6 +175,10 @@ pub struct LoopHost {
     pub capture_revision: u64,
     pub stop_non_picture: Option<bool>,
     pub move_during_event: Option<bool>,
+    /// Opcode 174 issued this frame: the app resets to the title.
+    pub return_to_title: bool,
+    /// Opcode 175 issued this frame: the app stops the game.
+    pub end_game: bool,
     pub map_event_calls: Vec<(i32, bool)>,
 }
 
@@ -415,8 +419,8 @@ impl LoopHost {
     /// 290 character form: [options, duration, target, range, v1, v2, v3].
     /// Types: 0 flash, 1 shake, 2 flicker switch, 3 auto-flash switch,
     /// 4 opacity, 7 position shift in pixels (applied at once; scripts
-    /// re-issue it every frame with velocity values), 11/12 animation
-    /// toggles. Shift/opacity update the snapshot immediately.
+    /// re-issue it every frame with velocity values), 8 switch, 11/12
+    /// animation toggles. Shift/opacity update the snapshot immediately.
     fn character_effect(&mut self, command: &EventCommand) {
         let p = &command.params;
         let kind = (p.first().copied().unwrap_or(0) >> 4) & 0xFF;
@@ -987,14 +991,14 @@ impl Host for LoopHost {
         // 11/12 separate X/Y zoom. Scripts gate slot loops on 9 and
         // store 11 as the picture's zoom, so those two must not drift.
         Some(match field {
-            0 => spec.map(|p| p.x).unwrap_or(0),
-            1 => spec.map(|p| p.y).unwrap_or(0),
+            0 => spec.map(|p| p.effective_x()).unwrap_or(0),
+            1 => spec.map(|p| p.effective_y()).unwrap_or(0),
             2 => bounds.map(|(_, l, _, r, _)| r - l).unwrap_or(0),
             3 => bounds.map(|(_, _, t, _, b)| b - t).unwrap_or(0),
             4 => spec.map(|p| p.pattern + 1).unwrap_or(0),
-            5 => spec.map(|p| p.opacity).unwrap_or(0),
-            6 => spec.map(|p| p.angle_tenths).unwrap_or(0),
-            7 => spec.map(|p| p.zoom_x).unwrap_or(0),
+            5 => spec.map(|p| p.effective_opacity()).unwrap_or(0),
+            6 => spec.map(|p| p.effective_angle_tenths()).unwrap_or(0),
+            7 => spec.map(|p| p.effective_zoom_x()).unwrap_or(0),
             8 => {
                 let hover = match (self.cursor, bounds) {
                     (Some((x, y)), Some((_, l, t, r, b))) => {
@@ -1010,8 +1014,8 @@ impl Host for LoopHost {
                 Some(p) if p.name.starts_with("@text:") => 1,
                 _ => -1,
             },
-            11 => spec.map(|p| p.zoom_x).unwrap_or(0),
-            12 => spec.map(|p| p.zoom_y).unwrap_or(0),
+            11 => spec.map(|p| p.effective_zoom_x()).unwrap_or(0),
+            12 => spec.map(|p| p.effective_zoom_y()).unwrap_or(0),
             _ => return None,
         })
     }
@@ -1083,8 +1087,8 @@ impl Host for LoopHost {
     fn on_chip_change(&mut self, command: &EventCommand) {
         self.chip_commands.push(command.clone());
     }
-    fn on_return_to_title(&mut self) { self.unsupported("return to title"); }
-    fn on_end_game(&mut self) { self.unsupported("end game"); }
+    fn on_return_to_title(&mut self) { self.return_to_title = true; }
+    fn on_end_game(&mut self) { self.end_game = true; }
     fn on_choices(&mut self, _: &[String]) {} // AppState publishes interpreter blocking state.
     fn on_picture_at(&mut self, x: i32, y: i32, first: i32, count: i32) -> i32 {
         if count <= 0 { return -1; }
@@ -1593,13 +1597,32 @@ use crate::wolfformat::event_command::EventCommand;
         assert_eq!((host.pictures[0].x, host.pictures[0].shift_x), (100, 5));
         assert_eq!(host.pictures[0].to_draw().x, 105);
         // Colour correction add (type 1) clamps to the 0..200 range.
+        // Corrections are deltas over the show values, not baked in.
         state.interpreter.start(vec![effect(vec![16, 0, 9, 9, 150, -150, 0])]);
         let host = state.step_native(&[]);
-        assert_eq!(host.pictures[0].colour, (200, 0, 100));
+        assert_eq!(host.pictures[0].colour, (100, 100, 100));
+        assert_eq!(host.pictures[0].effective_colour(), (200, 0, 100));
         // Zoom (type 4) about a centre scales position and zoom.
         state.interpreter.start(vec![effect(vec![64, 0, 9, 9, 0, 0, 200])]);
         let host = state.step_native(&[]);
-        assert_eq!((host.pictures[0].x, host.pictures[0].zoom_x), (200, 200));
+        assert_eq!((host.pictures[0].x, host.pictures[0].zoom_x), (100, 100));
+        assert_eq!(
+            (host.pictures[0].effective_x(), host.pictures[0].effective_zoom_x()),
+            (200, 200)
+        );
+        // Zoom/angle/opacity corrections (13/14/15) stack as deltas.
+        state.interpreter.start(vec![
+            effect(vec![208, 0, 9, 9, 150, 0, 0]),
+            effect(vec![224, 0, 9, 9, 45, 0, 0]),
+            effect(vec![240, 0, 9, 9, -55, 0, 0]),
+            // A conversion filter and a z-order, which reset keeps.
+            effect(vec![384, 0, 9, 9, 0, 0, 0]),
+            effect(vec![448, 0, 9, 9, 3, 0, 0]),
+        ]);
+        let host = state.step_native(&[]);
+        assert_eq!(host.pictures[0].effective_zoom_x(), 300);
+        assert_eq!(host.pictures[0].effective_angle_tenths(), 450);
+        assert_eq!(host.pictures[0].effective_opacity(), 200);
         // Relative position (type 11) adds to the shift.
         state.interpreter.start(vec![effect(vec![176, 0, 9, 9, 2, 1, 0])]);
         let host = state.step_native(&[]);
@@ -1608,16 +1631,68 @@ use crate::wolfformat::event_command::EventCommand;
         state.interpreter.start(vec![effect(vec![288, 0, 9, 9, 150, 40, 0])]);
         let host = state.step_native(&[]);
         assert!(host.error.is_none(), "{:?}", host.error);
-        // Reset effects (type 25) drops the shift.
+        // Reset effects (type 25) drops the shift and every correction,
+        // landing back on the show values; the z-order stays.
         state.interpreter.start(vec![effect(vec![400, 0, 9, 9, 0, 0, 0])]);
         let host = state.step_native(&[]);
-        assert_eq!(host.pictures[0].shift_x, 0);
+        let spec = &host.pictures[0];
+        assert_eq!(spec.shift_x, 0);
+        assert!(!spec.has_corrections());
+        assert_eq!(
+            (
+                spec.effective_x(),
+                spec.effective_y(),
+                spec.effective_zoom_x(),
+                spec.effective_angle_tenths(),
+                spec.effective_opacity(),
+            ),
+            (100, 50, 100, 0, 255)
+        );
+        assert_eq!(spec.effective_colour(), (100, 100, 100));
+        assert_eq!(spec.z_order, 3);
         // Screenshot shows get fresh capture revisions.
         state.interpreter.start(vec![picture(10, "<SCREENSHOT>", 0),
             picture(11, "<MAP_SCREENSHOT>", 0)]);
         let host = state.step_native(&[]);
         assert!(host.pictures.iter().any(|p| p.name.starts_with("@screenshot:")));
         assert!(host.pictures.iter().any(|p| p.name.starts_with("@map-screenshot:")));
+    }
+
+    #[test]
+    fn return_to_title_resets_state_and_end_game_quits() {
+        let mut state = crate::app::AppState::new(320, 240);
+        state.interpreter.start(vec![picture(9, "a.png", 0)]);
+        let host = state.step_native(&[]);
+        assert_eq!(host.pictures.len(), 1);
+        state.interpreter.variables.insert(123, 9);
+        let command = |command_type: i32| EventCommand {
+            command_type, param_count: 1, params: vec![],
+            branch_depth: 0, strings: vec![], route: None,
+        };
+        // 174: pictures and variables reset, the loop keeps running
+        // so the title events can start again.
+        state.interpreter.start(vec![command(174)]);
+        let host = state.step_native(&[]);
+        assert!(host.error.is_none(), "{:?}", host.error);
+        assert!(host.pictures.is_empty());
+        assert!(host.pictures_changed);
+        assert!(!state.quit_requested());
+        assert!(!state.interpreter.variables.contains_key(&123));
+        assert_eq!(
+            state.interpreter.variables.get(&crate::interpreter::refs::sys_var_key(115)),
+            Some(&300)
+        );
+        state.interpreter.start(vec![picture(10, "title.png", 0)]);
+        let host = state.step_native(&[]);
+        assert_eq!(host.pictures.iter().map(|p| p.slot).collect::<Vec<_>>(), vec![10]);
+        // 175: the game ends; later frames do nothing.
+        state.interpreter.start(vec![command(175)]);
+        let host = state.step_native(&[]);
+        assert!(host.error.is_none(), "{:?}", host.error);
+        assert!(state.quit_requested());
+        state.interpreter.start(vec![picture(11, "late.png", 0)]);
+        let host = state.step_native(&[]);
+        assert!(host.pictures.is_empty());
     }
 
     #[test]

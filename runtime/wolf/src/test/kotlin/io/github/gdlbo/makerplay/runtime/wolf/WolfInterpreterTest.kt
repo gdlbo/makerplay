@@ -1220,6 +1220,56 @@ class WolfInterpreterTest {
     }
 
     @Test
+    fun transitionExecuteLocksTheEventPerWaitFlagAndMode() {
+        // Wait flag: locked for the whole 3-frame phase.
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.start(
+            listOf(
+                cmd(160, params = listOf(-1, 0x10000 or 3)),
+                cmd(162),
+                cmd(140, params = listOf(1)),
+            ),
+        )
+        interpreter.tick()
+        assertTrue("locked at execute", h.sounds.isEmpty())
+        repeat(2) { interpreter.tick() }
+        assertTrue("still locked after 2 ticks", h.sounds.isEmpty())
+        interpreter.tick()
+        assertEquals("resumes after 3 ticks", 1, h.sounds.size)
+
+        // No wait flag, direct: no lock.
+        val h2 = host()
+        val direct = WolfInterpreter(h2)
+        direct.start(
+            listOf(
+                cmd(160, params = listOf(-1, 30)),
+                cmd(162),
+                cmd(140, params = listOf(1)),
+            ),
+        )
+        direct.tick()
+        assertEquals(1, h2.sounds.size)
+
+        // No wait flag via black (mode 2): locked for the first phase.
+        val h3 = host()
+        val black = WolfInterpreter(h3)
+        black.start(
+            listOf(
+                cmd(160, params = listOf(-1, 2, 2)),
+                cmd(162),
+                cmd(140, params = listOf(1)),
+            ),
+        )
+        black.tick()
+        assertTrue(h3.sounds.isEmpty())
+        black.tick()
+        assertTrue(h3.sounds.isEmpty())
+        black.tick()
+        assertEquals(1, h3.sounds.size)
+    }
+
+    @Test
     fun setVariableExCharacterQueryReadsTargetField() {
         val h = host()
         val interpreter = WolfInterpreter(h)

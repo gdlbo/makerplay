@@ -28,7 +28,8 @@ object WolfAudioMath {
  * Which same-base-name file plays when a game names one format but the
  * deployment ships another. MediaPlayer decodes Ogg/Vorbis and Ogg/Opus
  * (Android 5+; the app requires Android 12+), MP3, WAV, AAC/M4A and FLAC;
- * AIFF and an OGV's audio track go through the Rust decoders to WAV.
+ * AIFF and an OGV's audio track go through the Rust decoders to WAV;
+ * the OGV picture itself decodes in Rust too (see WolfTheoraController).
  * WMA has no decoder on Android or in the runtime, so a `.wma` name
  * ranks below every decodable sibling and only plays when its content
  * was renamed from a decodable format.

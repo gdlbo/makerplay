@@ -319,11 +319,57 @@ class WolfPictureStateTest {
             route = null,
         )
         assertTrue(state.applyEffect(effect(13, 150)))
-        assertEquals(150, state.all().single().zoom)
+        assertEquals(100, state.all().single().zoom)
+        assertEquals(150, state.all().single().effectiveZoomX)
         assertTrue(state.applyEffect(effect(14, 45)))
-        assertEquals(450, state.all().single().angleTenths)
+        assertEquals(450, state.all().single().effectiveAngleTenths)
         assertTrue(state.applyEffect(effect(15, -55)))
-        assertEquals(200, state.all().single().opacity)
+        assertEquals(200, state.all().single().effectiveOpacity)
+    }
+
+    @Test
+    fun resetEffectsDropsCorrectionsButKeepsFiltersAndZOrder() {
+        val state = WolfPictureState()
+        assertTrue(state.apply(cmd(0x0F, 3, "window.png", x = 100, y = 50)))
+        fun effect(type: Int, a: Int, b: Int = 0, c: Int = 0) = EventCommand(
+            paramCount = 8,
+            commandType = 290,
+            params = intArrayOf(type shl 4, 0, 3, 3, a, b, c),
+            branchDepth = 0,
+            strings = emptyList(),
+            route = null,
+        )
+        // Colour (1), zoom about a centre (4), zoom/angle/opacity
+        // corrections (13/14/15), a filter (24) and a z-order (28).
+        state.applyEffect(effect(1, 150, -150, 0))
+        state.applyEffect(effect(4, 0, 0, 200))
+        state.applyEffect(effect(13, 150))
+        state.applyEffect(effect(14, 45))
+        state.applyEffect(effect(15, -55))
+        state.applyEffect(effect(24, 0))
+        state.applyEffect(effect(28, 3))
+        val corrected = state.all().single()
+        assertEquals(200, corrected.effectiveX)
+        assertEquals(300, corrected.effectiveZoomX)
+        assertEquals(200, corrected.effectiveColourR)
+        assertEquals(0, corrected.effectiveColourG)
+        assertEquals(450, corrected.effectiveAngleTenths)
+        assertEquals(200, corrected.effectiveOpacity)
+        // Reset (25) lands back on the show values; filter and
+        // z-order stay until the conversion reset (27) / re-show.
+        assertTrue(state.applyEffect(effect(25, 0)))
+        val reset = state.all().single()
+        assertFalse(reset.hasCorrections)
+        assertEquals(100, reset.effectiveX)
+        assertEquals(50, reset.effectiveY)
+        assertEquals(100, reset.effectiveZoomX)
+        assertEquals(100, reset.effectiveColourR)
+        assertEquals(0, reset.effectiveAngleTenths)
+        assertEquals(255, reset.effectiveOpacity)
+        assertEquals(listOf(PictureFilter.Invert), reset.filters)
+        assertEquals(3, reset.zOrder)
+        assertTrue(state.applyEffect(effect(27, 0)))
+        assertTrue(state.all().single().filters.isEmpty())
     }
 
     @Test

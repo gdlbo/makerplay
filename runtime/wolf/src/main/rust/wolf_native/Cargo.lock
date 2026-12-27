@@ -234,6 +234,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
+name = "ogg_nrp"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "105082f2ae42dd9deccf45ed56dbded39960d5cf84214e0ccb87abd0d3a6180b"
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -499,6 +505,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "theora_nrp"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad61a6caa0d60d4a7c291d451603ac1c88a62b9ac7afd8306cd4f3005db0a16e"
+dependencies = [
+ "ogg_nrp",
+]
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -650,5 +665,6 @@ dependencies = [
  "jpeg-decoder",
  "ropus",
  "symphonia",
+ "theora_nrp",
  "ttf-parser",
 ]

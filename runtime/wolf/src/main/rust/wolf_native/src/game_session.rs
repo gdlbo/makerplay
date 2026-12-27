@@ -2083,6 +2083,17 @@ impl GameSession {
         if self.shake_extra != offset { self.shake_extra = offset; self.invalidate(); }
     }
     pub fn fps(&self) -> i32 { self.project.fps }
+
+    /// WOLF3 data against WOLF2, from Game.dat's version byte.
+    pub fn wolf3(&self) -> bool { self.project.v3 }
+
+    /// Ticks per autotile animation frame. Up to WOLF 3.5 the
+    /// official cadence is 3 fps, one frame every 20 ticks at 60 fps;
+    /// 3.5 maps (revision 0x65+, the LZ4-packed framing) keep the
+    /// previous 16-tick cadence until their rate is measured.
+    fn autotile_period(&self) -> u32 {
+        if self.map.revision >= 0x65 { 16 } else { 20 }
+    }
     pub fn chara_patterns(&self) -> i32 { self.project.chara_patterns }
     pub fn chara_directions(&self) -> i32 { self.project.chara_directions }
     pub fn move_directions(&self) -> i32 { self.project.move_directions }
@@ -2791,9 +2802,10 @@ impl GameSession {
             self.tick_hero();
             self.frame_index = self.frame_index.wrapping_add(1);
         }
-        // Autotile animation advances every 16 ticks; without this the
-        // cached frame freezes it at whatever phase it was composed in.
-        if self.frame_index % 16 == 0 {
+        // Autotile animation advances every autotile_period ticks;
+        // without this the cached frame freezes it at whatever phase
+        // it was composed in.
+        if self.frame_index % self.autotile_period() == 0 {
             self.invalidate();
         }
         // Advance per-picture tweens, including 発動ディレイ. A picture that is
@@ -3017,8 +3029,9 @@ impl GameSession {
             tiles: &tiles,
             tile_size: tile,
             camera,
-            // Autotile sheets advance one frame per 16 engine ticks.
-            frame_index: self.frame_index / 16,
+            // Autotile sheets advance one frame per period (see
+            // autotile_period: 20 ticks pre-3.5, 16 on 3.5 maps).
+            frame_index: self.frame_index / self.autotile_period(),
         };
         // Negative slots are background pictures under the map chips;
         // drawing them with the foreground pass covered the map and
@@ -3162,7 +3175,7 @@ impl GameSession {
         for entity in entities.iter().filter(|e| !e.above) {
             draw_entity(&mut image, entity);
         }
-        scene::compose_overhead(&mut image, &tiles, &overhead, tile, self.frame_index / 16);
+        scene::compose_overhead(&mut image, &tiles, &overhead, tile, self.frame_index / self.autotile_period());
         // Above-hero characters draw over the overhead chips too; a
         // canopy must not cover a sprite the game put in front.
         for entity in entities.iter().filter(|e| e.above) {

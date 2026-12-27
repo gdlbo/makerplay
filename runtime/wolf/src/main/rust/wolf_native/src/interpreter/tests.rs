@@ -876,6 +876,59 @@ fn transition_trio_reaches_the_screen_effect_hook() {
 }
 
 #[test]
+fn transition_execute_locks_the_event_per_wait_flag_and_mode() {
+    // Wait flag: locked for the whole 3-frame phase; the command
+    // after 162 runs three ticks later.
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.start(vec![
+        p(160, &[-1, 0x10000 | 3]),
+        p(162, &[]),
+        p(140, &[1]),
+    ]);
+    i.tick(&mut host, MAX_COMMANDS_PER_TICK);
+    assert!(host.sounds.is_empty(), "locked at execute");
+    i.tick(&mut host, MAX_COMMANDS_PER_TICK);
+    i.tick(&mut host, MAX_COMMANDS_PER_TICK);
+    assert!(host.sounds.is_empty(), "still locked after 2 ticks");
+    i.tick(&mut host, MAX_COMMANDS_PER_TICK);
+    assert_eq!(host.sounds.len(), 1, "resumes after 3 ticks");
+
+    // No wait flag, direct: no lock at all.
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.start(vec![p(160, &[-1, 30]), p(162, &[]), p(140, &[1])]);
+    i.tick(&mut host, MAX_COMMANDS_PER_TICK);
+    assert_eq!(host.sounds.len(), 1);
+
+    // No wait flag via black (mode 2): locked for the first phase.
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.start(vec![p(160, &[-1, 2, 2]), p(162, &[]), p(140, &[1])]);
+    i.tick(&mut host, MAX_COMMANDS_PER_TICK);
+    assert!(host.sounds.is_empty());
+    i.tick(&mut host, MAX_COMMANDS_PER_TICK);
+    assert!(host.sounds.is_empty());
+    i.tick(&mut host, MAX_COMMANDS_PER_TICK);
+    assert_eq!(host.sounds.len(), 1, "resumes once black, phase two runs on");
+
+    // Type -2 does not overwrite the selection the lock reads.
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.start(vec![
+        p(160, &[-1, 0x10000 | 2]),
+        p(160, &[-2, 30]),
+        p(162, &[]),
+        p(140, &[1]),
+    ]);
+    i.tick(&mut host, MAX_COMMANDS_PER_TICK);
+    i.tick(&mut host, MAX_COMMANDS_PER_TICK);
+    assert!(host.sounds.is_empty());
+    i.tick(&mut host, MAX_COMMANDS_PER_TICK);
+    assert_eq!(host.sounds.len(), 1);
+}
+
+#[test]
 fn load_picture_custom_resolves_string_and_self_variable_file_names() {
     let mut host = RecordingHost::new();
     let mut i = interpreter();

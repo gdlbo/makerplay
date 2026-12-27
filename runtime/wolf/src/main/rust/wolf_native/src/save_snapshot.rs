@@ -441,6 +441,28 @@ fn encode(snapshot: &Snapshot) -> Vec<u8> {
         w.i32(slot);
         w.i32(z_order);
     }
+    // Trailing section, absent in older snapshots: opcode-290
+    // correction deltas by slot, only for pictures carrying any. The
+    // picture records above hold the show/move base values.
+    let mut corrections: Vec<_> = snapshot
+        .pictures
+        .iter()
+        .filter(|picture| picture.has_corrections())
+        .collect();
+    corrections.sort_by_key(|picture| picture.slot);
+    w.count(corrections.len());
+    for picture in corrections {
+        w.i32(picture.slot);
+        w.i32(picture.correction_colour.0);
+        w.i32(picture.correction_colour.1);
+        w.i32(picture.correction_colour.2);
+        w.i32(picture.correction_dx);
+        w.i32(picture.correction_dy);
+        w.i32(picture.correction_zoom_x);
+        w.i32(picture.correction_zoom_y);
+        w.i32(picture.correction_angle_tenths);
+        w.i32(picture.correction_opacity);
+    }
     w.out
 }
 
@@ -503,6 +525,14 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
             keep_opacity: false,
             keep_zoom: false,
             keep_angle: false,
+            // Restored from the trailing section below when present.
+            correction_colour: (0, 0, 0),
+            correction_dx: 0,
+            correction_dy: 0,
+            correction_zoom_x: 0,
+            correction_zoom_y: 0,
+            correction_angle_tenths: 0,
+            correction_opacity: 0,
         });
     }
     for _ in 0..r.count()? {
@@ -666,6 +696,35 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
             }
         }
     }
+    // Trailing section (absent in older snapshots): 290 correction
+    // deltas by slot.
+    if r.offset < r.bytes.len() {
+        for _ in 0..r.count()? {
+            let slot = r.i32()?;
+            let correction = (
+                (r.i32()?, r.i32()?, r.i32()?),
+                r.i32()?,
+                r.i32()?,
+                r.i32()?,
+                r.i32()?,
+                r.i32()?,
+                r.i32()?,
+            );
+            if let Some(picture) = snapshot
+                .pictures
+                .iter_mut()
+                .find(|picture| picture.slot == slot)
+            {
+                picture.correction_colour = correction.0;
+                picture.correction_dx = correction.1;
+                picture.correction_dy = correction.2;
+                picture.correction_zoom_x = correction.3;
+                picture.correction_zoom_y = correction.4;
+                picture.correction_angle_tenths = correction.5;
+                picture.correction_opacity = correction.6;
+            }
+        }
+    }
     Ok(snapshot)
 }
 
@@ -720,6 +779,11 @@ mod tests {
                     0,
                 );
                 picture.z_order = -2;
+                picture.correction_colour = (10, -20, 0);
+                picture.correction_dx = 3;
+                picture.correction_zoom_x = 50;
+                picture.correction_angle_tenths = 450;
+                picture.correction_opacity = -55;
                 picture
             }],
             event_positions: HashMap::from([(5, (96, 128))]),

@@ -316,6 +316,10 @@ pub struct AppState {
     common_runners: crate::common_runners::CommonRunners,
     map_runners: crate::map_runners::MapRunners,
     gameplay_ready: bool,
+    /// Deployment the gameplay data came from, for a title reset
+    /// without a renderer session to reopen.
+    gameplay_data_dir: Option<std::path::PathBuf>,
+    basic_folder: Option<String>,
     event_self_banks: std::collections::HashMap<(String, i32), EventSelfBank>,
     active_map_event: Option<(String, i32)>,
     map_context: String,
@@ -546,6 +550,8 @@ impl AppState {
             common_runners: crate::common_runners::CommonRunners::default(),
             map_runners: crate::map_runners::MapRunners::default(),
             gameplay_ready: false,
+            gameplay_data_dir: None,
+            basic_folder: None,
             event_self_banks: std::collections::HashMap::new(),
             active_map_event: None,
             map_context: String::new(),
@@ -617,6 +623,8 @@ impl AppState {
 
     /// Attaches a renderer session so the loop draws the game.
     pub fn with_session(mut self, session: GameSession) -> Self {
+        self.screen_effects.wolf3 = session.wolf3();
+        self.interpreter.wolf3 = session.wolf3();
         let map_name = session.map_name().to_string();
         let (px, py) = session.hero_pixel_pos();
         self.hero_actor = crate::move_route::ActorState::new(
@@ -736,6 +744,8 @@ impl AppState {
         folder: Option<&str>,
     ) -> Result<(), String> {
         self.interpreter.load_deployment_with_basic(data_dir, folder)?;
+        self.gameplay_data_dir = Some(data_dir.to_path_buf());
+        self.basic_folder = folder.map(str::to_string);
         self.common_runners = crate::common_runners::CommonRunners::new(&self.interpreter);
         self.interpreter.strings.insert(
             crate::interpreter::refs::sys_var_key(73),
@@ -2618,6 +2628,15 @@ impl AppState {
         use crate::move_route::RouteEffect;
         for effect in effects {
             match effect {
+                RouteEffect::UnknownStep { step_type, args } => {
+                    // Like onUnhandled for opcodes, but once per step
+                    // type: a repeating route must not spam the log.
+                    let note = format!("move-route step {step_type} args={args:?}");
+                    if !self.unsupported_ops.contains(&note) {
+                        eprintln!("wolf unsupported: {note}");
+                        self.unsupported_ops.push(note);
+                    }
+                }
                 RouteEffect::Graphic { target, entry } => {
                     let file = self.interpreter.database()
                         .and_then(|db| db.bank(crate::interpreter::database::Kind::System))
@@ -3062,6 +3081,9 @@ impl AppState {
             }
         }
         self.step(&[], &mut host);
+        if self.apply_title_or_end(&mut host) {
+            return host;
+        }
         // Before parallel events tick: they reset Sys1-4 in the frame a
         // window opens, after the foreground script placed it.
         self.capture_window_layout();
@@ -3074,6 +3096,9 @@ impl AppState {
                 self.runtime_error = Some(error);
                 self.quit_requested = true;
             }
+        }
+        if self.apply_title_or_end(&mut host) {
+            return host;
         }
         self.apply_chip_commands(&mut host);
         if !session_replaced && self.save_selection.is_none()
@@ -3106,6 +3131,9 @@ impl AppState {
                 }
             }
             host.current_map_event = None;
+        }
+        if self.apply_title_or_end(&mut host) {
+            return host;
         }
         self.reserved_common_events
             .extend(self.common_runners.take_reserved());
@@ -3252,6 +3280,7 @@ impl AppState {
                         for current in fading {
                             let mut target = current.clone();
                             target.opacity = 0;
+                            target.correction_opacity = 0;
                             target.duration = duration;
                             target.delay = delay;
                             self.start_picture_tween(current, target, true);
@@ -3340,10 +3369,11 @@ impl AppState {
                                 1 => {
                                     for picture in &mut self.picture_specs {
                                         if (from..=to).contains(&picture.slot) {
-                                            picture.colour = (
-                                                (picture.colour.0 + value(4)).clamp(0, 200),
-                                                (picture.colour.1 + value(5)).clamp(0, 200),
-                                                (picture.colour.2 + value(6)).clamp(0, 200),
+                                            let eff = picture.effective_colour();
+                                            picture.correction_colour = (
+                                                (eff.0 + value(4)).clamp(0, 200) - picture.colour.0,
+                                                (eff.1 + value(5)).clamp(0, 200) - picture.colour.1,
+                                                (eff.2 + value(6)).clamp(0, 200) - picture.colour.2,
                                             );
                                         }
                                     }
@@ -3374,11 +3404,15 @@ impl AppState {
                                     if rate > 0 {
                                         for picture in &mut self.picture_specs {
                                             if (from..=to).contains(&picture.slot) {
-                                                let old = picture.zoom_x.max(1);
-                                                picture.x = cx + (picture.x - cx) * rate / old;
-                                                picture.y = cy + (picture.y - cy) * rate / old;
-                                                picture.zoom_x = rate;
-                                                picture.zoom_y = rate;
+                                                let old = picture.effective_zoom_x().max(1);
+                                                picture.correction_dx =
+                                                    cx + (picture.effective_x() - cx) * rate / old
+                                                        - picture.x;
+                                                picture.correction_dy =
+                                                    cy + (picture.effective_y() - cy) * rate / old
+                                                        - picture.y;
+                                                picture.correction_zoom_x = rate - picture.zoom_x;
+                                                picture.correction_zoom_y = rate - picture.zoom_y;
                                             }
                                         }
                                         host.pictures_changed = true;
@@ -3483,8 +3517,12 @@ impl AppState {
                                 13 => {
                                     for picture in &mut self.picture_specs {
                                         if (from..=to).contains(&picture.slot) {
-                                            picture.zoom_x = picture.zoom_x * value(4) / 100;
-                                            picture.zoom_y = picture.zoom_y * value(4) / 100;
+                                            picture.correction_zoom_x =
+                                                picture.effective_zoom_x() * value(4) / 100
+                                                    - picture.zoom_x;
+                                            picture.correction_zoom_y =
+                                                picture.effective_zoom_y() * value(4) / 100
+                                                    - picture.zoom_y;
                                         }
                                     }
                                     host.pictures_changed = true;
@@ -3492,7 +3530,7 @@ impl AppState {
                                 14 => {
                                     for picture in &mut self.picture_specs {
                                         if (from..=to).contains(&picture.slot) {
-                                            picture.angle_tenths += value(4) * 10;
+                                            picture.correction_angle_tenths += value(4) * 10;
                                         }
                                     }
                                     host.pictures_changed = true;
@@ -3500,8 +3538,10 @@ impl AppState {
                                 15 => {
                                     for picture in &mut self.picture_specs {
                                         if (from..=to).contains(&picture.slot) {
-                                            picture.opacity =
-                                                (picture.opacity + value(4)).clamp(0, 255);
+                                            picture.correction_opacity =
+                                                (picture.effective_opacity() + value(4))
+                                                    .clamp(0, 255)
+                                                    - picture.opacity;
                                         }
                                     }
                                     host.pictures_changed = true;
@@ -3558,14 +3598,13 @@ impl AppState {
                                 // in the Kotlin overlay, nothing to draw.
                                 18 | 19 | 20 => {}
                                 // Reset effects: tweens, flash/flicker,
-                                // shake, auto zoom, pattern switch and
-                                // draw shift go back to neutral. The
+                                // shake, auto zoom, pattern switch, draw
+                                // shift and the colour/zoom/angle/opacity
+                                // corrections go back to neutral, landing
+                                // on the last show/move values. The
                                 // conversion filters (below this type in
-                                // the editor's list) and the z-order stay.
-                                // Colour/zoom/angle/opacity corrections
-                                // are baked into the picture fields, so
-                                // they cannot be told apart from the
-                                // shown values and stay too.
+                                // the editor's list) and the z-order stay;
+                                // filters clear only on type 27.
                                 25 => {
                                     self.picture_tweens.retain(|slot, _| !(from..=to).contains(slot));
                                     if let Some(session) = self.session.as_mut() {
@@ -3586,6 +3625,7 @@ impl AppState {
                                         if (from..=to).contains(&picture.slot) {
                                             picture.shift_x = 0;
                                             picture.shift_y = 0;
+                                            picture.reset_corrections();
                                             if let Some((_, restore)) = restores
                                                 .iter()
                                                 .find(|(slot, _)| *slot == picture.slot)
@@ -3871,6 +3911,151 @@ impl AppState {
             snapshot.event_at = event_at;
             host.map_snapshot = Some(snapshot);
         }
+    }
+
+    /// Opcode 174/175 issued this frame. Return-to-title reboots the
+    /// game to its initial map (the title), like the Kotlin host:
+    /// with a session the whole deployment is reopened, so variables,
+    /// pictures, party, database and runners all start over and the
+    /// next frames run the title events again. End-game stops the
+    /// loop: `quit_requested` ends headless runs and the presenter.
+    /// Returns true when the frame is done and the caller must not
+    /// apply the rest of the frame's queued work to the new state.
+    fn apply_title_or_end(&mut self, host: &mut crate::frame_host::LoopHost) -> bool {
+        if !host.return_to_title && !host.end_game {
+            return false;
+        }
+        // Queued work from the old run must not land on the new one.
+        host.picture_ops.clear();
+        host.character_ops.clear();
+        host.route_requests.clear();
+        host.save_requests.clear();
+        host.chip_commands.clear();
+        host.party_commands.clear();
+        host.map_event_calls.clear();
+        host.pictures.clear();
+        host.pictures_changed = true;
+        if host.end_game {
+            host.end_game = false;
+            self.save_selection = None;
+            self.text_input = None;
+            self.banned_keys.clear();
+            self.movement_banned_keys.clear();
+            self.reserved_common_events.clear();
+            self.pending_map_event_calls.clear();
+            #[cfg(not(any(test, feature = "headless")))]
+            if let Some(mixer) = self.audio_mixer.as_mut() {
+                mixer.stop_all();
+            }
+            self.quit_requested = true;
+            return true;
+        }
+        host.return_to_title = false;
+        if self.session.is_some() {
+            // Keep the basic folder in use (system string 73), like
+            // the Kotlin host keeps its source folder.
+            let folder = self
+                .interpreter
+                .strings
+                .get(&crate::interpreter::refs::sys_var_key(73))
+                .cloned()
+                .unwrap_or_default();
+            let arguments = if folder.is_empty()
+                || folder.eq_ignore_ascii_case("BasicData")
+                || folder.contains('"')
+            {
+                String::new()
+            } else {
+                format!("-basic \"{folder}\"")
+            };
+            if let Err(error) = self.restart_with_arguments(&arguments) {
+                // The running game is untouched; say so instead of
+                // pretending the title came back.
+                let note = format!("return to title: {error}");
+                eprintln!("wolf unsupported: {note}");
+                if !self.unsupported_ops.contains(&note) {
+                    self.unsupported_ops.push(note);
+                }
+            }
+            return true;
+        }
+        self.reset_to_title_in_place();
+        true
+    }
+
+    /// Return-to-title without a session to reopen: the same reset
+    /// the Kotlin host does in place. The database and common events
+    /// reload from the deployment when their folder is known.
+    fn reset_to_title_in_place(&mut self) {
+        use crate::interpreter::refs::sys_var_key;
+        let folder = self
+            .interpreter
+            .strings
+            .get(&sys_var_key(73))
+            .cloned()
+            .unwrap_or_else(|| "BasicData".to_string());
+        if let Some(data_dir) = self.gameplay_data_dir.clone() {
+            let basic = self.basic_folder.clone();
+            if self
+                .interpreter
+                .load_deployment_with_basic(&data_dir, basic.as_deref())
+                .is_ok()
+            {
+                self.common_runners =
+                    crate::common_runners::CommonRunners::new(&self.interpreter);
+            }
+        }
+        self.map_runners = crate::map_runners::MapRunners::default();
+        self.interpreter.variables.clear();
+        self.interpreter
+            .variables
+            .insert(sys_var_key(115), 300);
+        let viewport = self.input.viewport();
+        self.interpreter
+            .variables
+            .insert(sys_var_key(116), viewport.game_width);
+        self.interpreter
+            .variables
+            .insert(sys_var_key(117), viewport.game_height);
+        self.interpreter.strings.clear();
+        self.interpreter.strings.insert(sys_var_key(73), folder);
+        self.interpreter.common_self_store.clear();
+        self.event_self_banks.clear();
+        self.active_map_event = None;
+        self.reset_event_queues();
+        self.picture_specs.clear();
+        self.picture_tweens.clear();
+        self.picture_pattern_effects.clear();
+        self.character_toggles.clear();
+        self.character_shakes.clear();
+        self.character_flashes.clear();
+        self.character_flickers.clear();
+        self.event_opacities.clear();
+        self.event_positions.clear();
+        self.event_directions.clear();
+        self.event_actors.clear();
+        self.parked_events.clear();
+        self.party_members = vec![self.hero_graphic_name.clone()];
+        self.party_transparent = false;
+        self.party_following = true;
+        self.party_synchro = false;
+        self.party_hero_visible = true;
+        self.saved_party_members = None;
+        self.saved_party_graphic = None;
+        self.banned_keys.clear();
+        self.movement_banned_keys.clear();
+        self.text_input = None;
+        self.save_selection = None;
+        self.stop_non_picture = false;
+        self.move_during_event = true;
+        self.map_transform = crate::map_transform::MapTransform::default();
+        self.map_shake = crate::map_shake::MapShake::default();
+        self.screen_effects = crate::screen_effect::ScreenEffects::default();
+        self.hero_actor.route = None;
+        self.hero_actor.moving = false;
+        self.event_scheduler.reset();
+        self.inside_player_touch.clear();
+        self.pending_player_touch.clear();
     }
 
     /// Applies ProFeature requests the frame host queued. Screenshots
@@ -4290,11 +4475,15 @@ impl AppState {
         self.sync_party_visibility();
     }
 
-    /// Applies 270 party commands. Member 1 is the leader; members 2..6
-    /// are the route targets -3..-7 and draw as followers while following
-    /// is on. The member index and the graphic may both be variable
-    /// references: party-init common events loop over members with the
-    /// index in a CSelf slot and the walk graphic in a CSelf string slot.
+    /// Applies 270 party commands. Members are 1-based: member 1 is
+    /// the leader, members 2..6 are the route targets -3..-7 and draw
+    /// as followers while following is on; a member below 1 names the
+    /// leader. Insert puts the graphic at the member's position, so
+    /// the party-init loop inserting members 1, 2, 3 in order builds
+    /// the party in order. The member index and the graphic may both
+    /// be variable references: party-init common events loop over
+    /// members with the index in a CSelf slot and the walk graphic in
+    /// a CSelf string slot. Mirrors Kotlin `WolfPartyState`.
     fn apply_party_commands(&mut self, host: &mut crate::frame_host::LoopHost) {
         for command in std::mem::take(&mut host.party_commands) {
             let options = command.params.first().copied().unwrap_or(0);
@@ -4329,35 +4518,38 @@ impl AppState {
                 command.strings.first().cloned()
             };
             let graphic = graphic.filter(|name| !name.trim().is_empty());
+            // 1-based member to 0-based slot; below 1 is the leader.
+            let index = (member.max(1) - 1) as usize;
             match operation {
-                // Remove member.
+                // Remove member; the rest shift up.
                 0 => {
-                    if member <= 1 {
-                        self.set_party_hero_graphic(host, None);
-                    } else if (2..=6).contains(&member) {
-                        let index = (member - 1) as usize;
-                        if index < self.party_members.len() {
-                            self.party_members.remove(index);
+                    if index < self.party_members.len() {
+                        self.party_members.remove(index);
+                        if self.party_members.is_empty() {
+                            self.party_members.push(None);
                         }
+                        let leader = self.party_members.first().cloned().flatten();
+                        self.set_party_hero_graphic(host, leader);
                     }
                 }
-                // Insert at the front.
+                // Insert at the member's position.
                 1 => {
-                    self.party_members.insert(0, graphic);
+                    let at = index.min(self.party_members.len());
+                    self.party_members.insert(at, graphic);
                     self.party_members.truncate(6);
                     let leader = self.party_members.first().cloned().flatten();
                     self.set_party_hero_graphic(host, leader);
                 }
                 // Replace / add member.
                 2 => {
-                    if member <= 1 {
-                        self.set_party_hero_graphic(host, graphic);
-                    } else if (2..=6).contains(&member) {
-                        let index = (member - 1) as usize;
+                    if index < 6 {
                         while self.party_members.len() <= index {
                             self.party_members.push(None);
                         }
-                        self.party_members[index] = graphic;
+                        self.party_members[index] = graphic.clone();
+                        if index == 0 {
+                            self.set_party_hero_graphic(host, graphic);
+                        }
                     } else {
                         self.record_unsupported(
                             host,
@@ -4383,18 +4575,20 @@ impl AppState {
                     }
                 }
                 4 => match special {
-                    // Push member to front.
+                    // Push member to front; with no member named,
+                    // compact the blanks out instead.
                     0 => {
-                        if (2..=6).contains(&member) {
-                            let index = (member - 1) as usize;
-                            if index < self.party_members.len() {
-                                let moved = self.party_members.remove(index);
-                                self.party_members.insert(0, moved);
-                                let leader =
-                                    self.party_members.first().cloned().flatten();
-                                self.set_party_hero_graphic(host, leader);
+                        if member >= 2 && index < self.party_members.len() {
+                            let moved = self.party_members.remove(index);
+                            self.party_members.insert(0, moved);
+                        } else if member < 2 {
+                            self.party_members.retain(|m| m.is_some());
+                            if self.party_members.is_empty() {
+                                self.party_members.push(None);
                             }
                         }
+                        let leader = self.party_members.first().cloned().flatten();
+                        self.set_party_hero_graphic(host, leader);
                     }
                     // Erase all members.
                     1 => {
@@ -4468,12 +4662,15 @@ impl AppState {
             return to;
         }
         let mut current = to.clone();
-        current.x = from.x;
-        current.y = from.y;
-        current.opacity = from.opacity;
-        current.zoom_x = from.zoom_x;
-        current.zoom_y = from.zoom_y;
-        current.angle_tenths = from.angle_tenths;
+        // Start from what is on screen (base + corrections), expressed
+        // against the target's own correction deltas.
+        current.x = from.effective_x() - to.correction_dx;
+        current.y = from.effective_y() - to.correction_dy;
+        current.opacity = from.effective_opacity() - to.correction_opacity;
+        current.zoom_x = from.effective_zoom_x() - to.correction_zoom_x;
+        current.zoom_y = from.effective_zoom_y() - to.correction_zoom_y;
+        current.angle_tenths =
+            from.effective_angle_tenths() - to.correction_angle_tenths;
         self.picture_tweens.insert(to.slot, PictureTween {
             from,
             total: duration.max(1),
@@ -4510,13 +4707,18 @@ impl AppState {
                     from + ((to - from) as i64 * done as i64 / tween.total as i64) as i32
                 }
             };
+            // Lerp what is on screen; the published spec carries the
+            // target's correction deltas, so base = effective - delta.
             let values = (
-                lerp(tween.from.x, tween.to.x),
-                lerp(tween.from.y, tween.to.y),
-                lerp(tween.from.opacity, tween.to.opacity),
-                lerp(tween.from.zoom_x, tween.to.zoom_x),
-                lerp(tween.from.zoom_y, tween.to.zoom_y),
-                lerp(tween.from.angle_tenths, tween.to.angle_tenths),
+                lerp(tween.from.effective_x(), tween.to.effective_x()),
+                lerp(tween.from.effective_y(), tween.to.effective_y()),
+                lerp(tween.from.effective_opacity(), tween.to.effective_opacity()),
+                lerp(tween.from.effective_zoom_x(), tween.to.effective_zoom_x()),
+                lerp(tween.from.effective_zoom_y(), tween.to.effective_zoom_y()),
+                lerp(
+                    tween.from.effective_angle_tenths(),
+                    tween.to.effective_angle_tenths(),
+                ),
             );
             let finished = tween.left <= 0;
             let erase_after = tween.erase_after;
@@ -4532,12 +4734,12 @@ impl AppState {
             } else if let Some(picture) =
                 self.picture_specs.iter_mut().find(|p| p.slot == slot)
             {
-                picture.x = values.0;
-                picture.y = values.1;
-                picture.opacity = values.2;
-                picture.zoom_x = values.3;
-                picture.zoom_y = values.4;
-                picture.angle_tenths = values.5;
+                picture.x = values.0 - picture.correction_dx;
+                picture.y = values.1 - picture.correction_dy;
+                picture.opacity = values.2 - picture.correction_opacity;
+                picture.zoom_x = values.3 - picture.correction_zoom_x;
+                picture.zoom_y = values.4 - picture.correction_zoom_y;
+                picture.angle_tenths = values.5 - picture.correction_angle_tenths;
             }
             host.pictures_changed = true;
         }
@@ -5480,5 +5682,35 @@ mod tests {
                 Some("follower.png".to_string()),
             ]
         );
+
+        // Members are 1-based: replace member 1 is the leader, and
+        // inserting members 1, 2, 3 in order (the party-init loop)
+        // builds the party in order after an erase-all.
+        host.party_commands.push(command(
+            vec![2, 1],
+            vec!["new-leader.png".to_string()],
+        ));
+        s.apply_party_commands(&mut host);
+        assert_eq!(s.party_members[0].as_deref(), Some("new-leader.png"));
+        host.party_commands.push(command(vec![4 | (1 << 4), 0], Vec::new()));
+        for (member, name) in [(1, "a.png"), (2, "b.png"), (3, "c.png")] {
+            host.party_commands
+                .push(command(vec![1, member], vec![name.to_string()]));
+        }
+        s.apply_party_commands(&mut host);
+        assert_eq!(
+            s.party_members,
+            vec![
+                Some("a.png".to_string()),
+                Some("b.png".to_string()),
+                Some("c.png".to_string()),
+                None,
+            ]
+        );
+        // Removing member 1 promotes member 2.
+        host.party_commands.push(command(vec![0, 1], Vec::new()));
+        s.apply_party_commands(&mut host);
+        assert_eq!(s.party_members[0].as_deref(), Some("b.png"));
+        assert_eq!(s.hero_graphic_name.as_deref(), Some("b.png"));
     }
 }

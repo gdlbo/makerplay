@@ -176,25 +176,6 @@ pub fn take_render_frame(handle: u64) -> Option<(bool /*draw*/, RenderFrame)> {
     })
 }
 
-pub fn serialize_save(handle: u64) -> Result<Vec<u8>, String> {
-    with_registry(|reg| {
-        if reg.sessions.contains_key(&handle) {
-            Err("save format not implemented yet".into())
-        } else {
-            Err("unknown session".into())
-        }
-    })
-}
-
-pub fn restore_save(handle: u64, _payload: &[u8]) -> bool {
-    // Restore is not implemented yet; the session lookup is kept so the handle is still
-    // validated against the registry, and the result is always `false`.
-    with_registry(|reg| {
-        let _known = reg.sessions.contains_key(&handle);
-        false
-    })
-}
-
 pub fn diagnostics_snapshot(handle: u64) -> (u64, f64, i32, u64, i32) {
     with_registry(|reg| {
         let Some(session) = reg.sessions.get(&handle) else {

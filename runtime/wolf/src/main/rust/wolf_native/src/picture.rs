@@ -18,7 +18,7 @@ use crate::png::Image;
 /// omits (centre-top and centre-bottom). The nibble histogram over this deployment
 /// shows exactly 0..6 in use (`0:574 1:297 2:13 3:51 4:7 5:15 6:3`), and 5/6 are
 /// assigned by the manual's own listing order after removing the five confirmed
-/// entries — recorded as inferred in `docs/wolf-task3-evidence.md`.
+/// entries, so 5/6 stay inferred rather than verified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Anchor {
     TopLeft,
@@ -136,6 +136,19 @@ pub struct PictureSpec {
     pub keep_opacity: bool,
     pub keep_zoom: bool,
     pub keep_angle: bool,
+    /// Opcode-290 correction deltas (types 1, 4, 13, 14, 15), kept apart
+    /// from the show/move values above so the type-25 reset can drop
+    /// them and land back on exactly what the last show/move set. A
+    /// fresh show starts neutral; a move keeps them over its new base.
+    /// All additive: effective = base + delta (colour/opacity clamped).
+    pub correction_colour: (i32, i32, i32),
+    /// Type 4 zoom-about-a-centre position shift.
+    pub correction_dx: i32,
+    pub correction_dy: i32,
+    pub correction_zoom_x: i32,
+    pub correction_zoom_y: i32,
+    pub correction_angle_tenths: i32,
+    pub correction_opacity: i32,
 }
 
 impl PictureSpec {
@@ -161,6 +174,13 @@ impl PictureSpec {
             keep_opacity: false,
             keep_zoom: false,
             keep_angle: false,
+            correction_colour: (0, 0, 0),
+            correction_dx: 0,
+            correction_dy: 0,
+            correction_zoom_x: 0,
+            correction_zoom_y: 0,
+            correction_angle_tenths: 0,
+            correction_opacity: 0,
         }
     }
 
@@ -275,20 +295,20 @@ impl PictureSpec {
         }
         if self.zoom_mode() == ZOOM_SAME {
             if let Some(previous) = previous {
-                self.zoom_x = previous.zoom_x;
-                self.zoom_y = previous.zoom_y;
+                self.zoom_x = previous.effective_zoom_x();
+                self.zoom_y = previous.effective_zoom_y();
             }
         }
         if let Some(previous) = previous {
-            if self.keep_opacity { self.opacity = previous.opacity; }
+            if self.keep_opacity { self.opacity = previous.effective_opacity(); }
             if self.keep_zoom {
-                self.zoom_x = previous.zoom_x;
+                self.zoom_x = previous.effective_zoom_x();
                 // Mode 3 still overrides zoomY from its own operand.
                 if self.zoom_mode() != ZOOM_DIFFERENT {
-                    self.zoom_y = previous.zoom_y;
+                    self.zoom_y = previous.effective_zoom_y();
                 }
             }
-            if self.keep_angle { self.angle_tenths = previous.angle_tenths; }
+            if self.keep_angle { self.angle_tenths = previous.effective_angle_tenths(); }
         }
         self.keep_opacity = false;
         self.keep_zoom = false;
@@ -302,8 +322,8 @@ impl PictureSpec {
     pub fn resolve_relative(&mut self, previous: Option<&PictureSpec>) {
         if self.relative() {
             if let Some(previous) = previous {
-                self.x += previous.x;
-                self.y += previous.y;
+                self.x += previous.effective_x();
+                self.y += previous.effective_y();
             }
             self.option &= !0x1_0000;
         }
@@ -314,6 +334,14 @@ impl PictureSpec {
     /// come from the move; the sheet, division, pattern and colour stay.
     pub fn apply_move(&mut self, incoming: &PictureSpec) {
         let mut incoming = incoming.clone();
+        // "Same as before" on a move keeps the base value: the
+        // correction delta rides on top either way, so resolving to
+        // the effective value and then adding the delta again would
+        // double-count it.
+        let keep_opacity = incoming.keep_opacity;
+        let keep_zoom = incoming.keep_zoom || incoming.zoom_mode() == ZOOM_SAME;
+        let keep_zoom_y = keep_zoom && incoming.zoom_mode() != ZOOM_DIFFERENT;
+        let keep_angle = incoming.keep_angle;
         incoming.resolve_same(Some(self));
         if incoming.relative() {
             self.x += incoming.x;
@@ -338,10 +366,10 @@ impl PictureSpec {
             self.window_size = incoming.window_size;
             self.display_type = 4;
         }
-        self.opacity = incoming.opacity;
-        self.zoom_x = incoming.zoom_x;
-        self.zoom_y = incoming.zoom_y;
-        self.angle_tenths = incoming.angle_tenths;
+        if !keep_opacity { self.opacity = incoming.opacity; }
+        if !keep_zoom { self.zoom_x = incoming.zoom_x; }
+        if !keep_zoom_y { self.zoom_y = incoming.zoom_y; }
+        if !keep_angle { self.angle_tenths = incoming.angle_tenths; }
         self.duration = incoming.duration;
         self.delay = incoming.delay;
         // A move in window form resizes the easy window; a plain move of
@@ -354,15 +382,60 @@ impl PictureSpec {
         }
     }
 
+    /// Position with the type-4 correction, before the draw shift.
+    pub fn effective_x(&self) -> i32 { self.x + self.correction_dx }
+    pub fn effective_y(&self) -> i32 { self.y + self.correction_dy }
+    pub fn effective_opacity(&self) -> i32 {
+        (self.opacity + self.correction_opacity).clamp(0, 255)
+    }
+    pub fn effective_zoom_x(&self) -> i32 { self.zoom_x + self.correction_zoom_x }
+    pub fn effective_zoom_y(&self) -> i32 { self.zoom_y + self.correction_zoom_y }
+    pub fn effective_angle_tenths(&self) -> i32 {
+        self.angle_tenths + self.correction_angle_tenths
+    }
+    pub fn effective_colour(&self) -> (i32, i32, i32) {
+        (
+            (self.colour.0 + self.correction_colour.0).clamp(0, 200),
+            (self.colour.1 + self.correction_colour.1).clamp(0, 200),
+            (self.colour.2 + self.correction_colour.2).clamp(0, 200),
+        )
+    }
+    /// Whether any 290 correction delta is live.
+    pub fn has_corrections(&self) -> bool {
+        self.correction_colour != (0, 0, 0)
+            || self.correction_dx != 0
+            || self.correction_dy != 0
+            || self.correction_zoom_x != 0
+            || self.correction_zoom_y != 0
+            || self.correction_angle_tenths != 0
+            || self.correction_opacity != 0
+    }
+    /// Type-25 reset: corrections back to neutral. Conversion filters
+    /// live in the session and the z-order on the spec; neither is a
+    /// correction, so both survive.
+    pub fn reset_corrections(&mut self) {
+        self.correction_colour = (0, 0, 0);
+        self.correction_dx = 0;
+        self.correction_dy = 0;
+        self.correction_zoom_x = 0;
+        self.correction_zoom_y = 0;
+        self.correction_angle_tenths = 0;
+        self.correction_opacity = 0;
+    }
+
     pub fn to_draw(&self) -> PictureDraw {
-        let mut draw = PictureDraw::new(self.slot, self.x + self.shift_x, self.y + self.shift_y);
+        let mut draw = PictureDraw::new(
+            self.slot,
+            self.effective_x() + self.shift_x,
+            self.effective_y() + self.shift_y,
+        );
         draw.anchor = self.anchor();
         draw.blend = if self.blend() == BLEND_SAME { BLEND_NORMAL } else { self.blend() };
-        draw.opacity = self.opacity.clamp(0, 255);
-        draw.zoom_x = self.zoom_x;
-        draw.zoom_y = self.zoom_y;
-        draw.angle_tenths = self.angle_tenths;
-        draw.colour = self.colour;
+        draw.opacity = self.effective_opacity();
+        draw.zoom_x = self.effective_zoom_x();
+        draw.zoom_y = self.effective_zoom_y();
+        draw.angle_tenths = self.effective_angle_tenths();
+        draw.colour = self.effective_colour();
         draw.display_type = self.display_type;
         draw.target_size = self.window_size;
         draw.z_order = self.z_order;

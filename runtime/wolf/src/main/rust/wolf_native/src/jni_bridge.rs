@@ -154,38 +154,6 @@ pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfNativeJni
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfNativeJni_nativeSerializeSave<'local>(
-    env: JNIEnv<'local>,
-    _this: JObject<'local>,
-    handle: jlong,
-    _slot: JString<'local>,
-) -> jbyteArray {
-    match session::serialize_save(handle as u64) {
-        Ok(payload) => env
-            .byte_array_from_slice(&payload)
-            .map(|a| a.into_raw())
-            .unwrap_or(std::ptr::null_mut()),
-        Err(_) => std::ptr::null_mut(),
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfNativeJni_nativeRestoreSave<'local>(
-    env: JNIEnv<'local>,
-    _this: JObject<'local>,
-    handle: jlong,
-    _slot: JString<'local>,
-    payload: JByteArray<'local>,
-) -> jboolean {
-    let bytes = env.convert_byte_array(&payload).unwrap_or_default();
-    if session::restore_save(handle as u64, &bytes) {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
-}
-
-#[no_mangle]
 pub extern "system" fn Java_io_github_gdlbo_makerplay_runtime_wolf_WolfNativeJni_nativeDiagnosticsSnapshot<'local>(
     env: JNIEnv<'local>,
     _this: JObject<'local>,

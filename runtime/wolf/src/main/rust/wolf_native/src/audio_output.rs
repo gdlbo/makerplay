@@ -301,6 +301,10 @@ pub struct AudioMixer {
     cache: Vec<(String, Arc<DecodedAudio>)>,
 }
 impl AudioMixer {
+    pub fn stop_all(&mut self) {
+        self.voices.clear();
+    }
+
     pub fn play(&mut self, root: &std::path::Path, request: &crate::sound_command::SoundRequest) -> Result<(), String> {
         // Preload decodes into the cache without a voice; free drops the
         // cached decode. Neither touches playing voices, and a stop-form

@@ -108,6 +108,9 @@ class WolfRuntimeBackend(
 
     /** Per-session opcode census of commands that fell through to onUnhandled. */
     private val unhandled = ConcurrentHashMap<Int, Int>()
+
+    /** Per-session census of move-route step types with no playback model. */
+    private val unhandledRouteSteps = ConcurrentHashMap<Int, Int>()
     private val gameLoopScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val currentDirections =
         AtomicReference<Set<WolfGameEngine.Direction>>(emptySet())
@@ -461,7 +464,8 @@ class WolfRuntimeBackend(
                                 "what=$what extra=$extra",
                         )
                         // The audio track may still decode in Rust even
-                        // when the picture codec is missing (OGV/Theora).
+                        // when the picture cannot play (a corrupt OGV,
+                        // an AVI/MPG without a device codec).
                         uiState.videoErrorHandler?.invoke(failed)
                         if (uiState.video?.generation == failed.generation) {
                             uiState.video = null
@@ -616,13 +620,13 @@ class WolfRuntimeBackend(
                 // option packs anchor (bits 12..15) and blend (bits 8..11).
                 val option = (picture.anchor shl 12) or (picture.blendMode shl 8)
                 val tail = buildString {
-                    append('|').append(picture.opacity)
+                    append('|').append(picture.effectiveOpacity)
                     append('|').append(picture.drawZoomX)
                     append('|').append(picture.drawZoomY)
-                    append('|').append(picture.angleTenths)
-                    append('|').append(picture.colourR + picture.effectColourR)
-                    append('|').append(picture.colourG + picture.effectColourG)
-                    append('|').append(picture.colourB + picture.effectColourB)
+                    append('|').append(picture.effectiveAngleTenths)
+                    append('|').append(picture.effectiveColourR + picture.effectColourR)
+                    append('|').append(picture.effectiveColourG + picture.effectColourG)
+                    append('|').append(picture.effectiveColourB + picture.effectColourB)
                     append('|').append(picture.displayType)
                     append('|').append(if (picture.displayType == 4) picture.fillWidth ?: 0 else 0)
                     append('|').append(if (picture.displayType == 4) picture.fillHeight ?: 0 else 0)
@@ -959,7 +963,7 @@ class WolfRuntimeBackend(
                 // Screen tone/transition (151/160-162). Deliberately not
                 // cleared on map replace: fade-to-black, teleport, fade-in
                 // is the standard sequence and the tone must survive it.
-                val screenEffects = WolfScreenEffectState()
+                val screenEffects = WolfScreenEffectState().apply { wolf3 = project.v3 }
                 // Map zoom (effect 290, options word 2). Like the Rust
                 // MapTransform it survives teleports -- scripts that zoom
                 // a map re-apply or reset it themselves -- and resets when
@@ -995,11 +999,12 @@ class WolfRuntimeBackend(
                 val saveManager = WolfGameSaveManager(savesRoot)
                 val audio = WolfAudioPlayer().also { activeAudio = it }
                 val soundPreloadCache = WolfSoundPreloadCache()
-                // A video MediaPlayer cannot decode (OGV/Theora on most
-                // devices) still has a Vorbis/Opus audio track the Rust
-                // decoders can play alone; the picture is dropped, the
-                // sound is not. Decoding runs off the main thread and a
-                // stale generation (erased or replaced meanwhile) is
+                // A video whose picture cannot play (corrupt OGV, or
+                // AVI/MPG without a device codec) may still have a
+                // Vorbis/Opus audio track the Rust decoders can play
+                // alone; the picture is dropped, the sound is not.
+                // Decoding runs off the main thread and a stale
+                // generation (erased or replaced meanwhile) is
                 // dropped instead of starting late.
                 ui.videoErrorHandler = { failed ->
                     gameLoopScope.launch(Dispatchers.IO) {
@@ -1245,6 +1250,7 @@ class WolfRuntimeBackend(
                         transitionMaskId = screenEffects.transitionConfig?.maskId ?: -1,
                         transitionFrames = screenEffects.transitionConfig?.durationFrames ?: 0,
                         transitionFlag = screenEffects.transitionConfig?.flag ?: false,
+                        transitionMode = screenEffects.transitionConfig?.mode ?: 0,
                         partySavedMembers = party.savedSnapshot()?.map { it.orEmpty() },
                         partySavedTransparent = party.savedTransparent(),
                         partySavedFollowing = party.savedFollowing(),
@@ -1323,6 +1329,7 @@ class WolfRuntimeBackend(
                         state.transitionMaskId.takeIf { it >= 0 }?.let {
                             WolfScreenEffectState.TransitionConfig(
                                 it, state.transitionFrames, state.transitionFlag,
+                                state.transitionMode,
                             )
                         },
                         state.transitionMaskId.takeIf { it >= 0 }
@@ -1392,6 +1399,13 @@ class WolfRuntimeBackend(
                 }
                 var routeSoundHandler: (Int) -> Unit = {}
                 engine.routeSoundPlayer = { entry -> routeSoundHandler(entry) }
+                engine.routeUnknownStepHandler = { stepType, args ->
+                    unhandledRouteSteps.merge(stepType, 1, Int::plus)
+                    android.util.Log.w(
+                        "WolfRuntime",
+                        "unhandled move-route step=$stepType args=$args",
+                    )
+                }
                 var composeJob: kotlinx.coroutines.Job? = null
                 var composeGeneration = 0
                 var lastAutosavePath: String? = null
@@ -1525,14 +1539,14 @@ class WolfRuntimeBackend(
                         val picture = pictures.all().firstOrNull { it.slot == slot }
                         val bounds = pictureBounds[slot]
                         return when (field) {
-                            0 -> picture?.x ?: 0
-                            1 -> picture?.y ?: 0
+                            0 -> picture?.effectiveX ?: 0
+                            1 -> picture?.effectiveY ?: 0
                             2 -> bounds?.width() ?: 0
                             3 -> bounds?.height() ?: 0
                             4 -> (picture?.pattern ?: -1) + 1
-                            5 -> picture?.opacity ?: 0
-                            6 -> picture?.angleTenths ?: 0
-                            7 -> picture?.zoom ?: 0
+                            5 -> picture?.effectiveOpacity ?: 0
+                            6 -> picture?.effectiveAngleTenths ?: 0
+                            7 -> picture?.effectiveZoomX ?: 0
                             8 -> {
                                 val cursor = onPointerPosition()
                                 when {
@@ -1547,8 +1561,8 @@ class WolfRuntimeBackend(
                             // store 11 as the zoom; keep both exact.
                             9 -> if (picture != null) 1 else 0
                             10 -> if (picture?.isText == true) 1 else -1
-                            11 -> picture?.zoom ?: 0
-                            12 -> picture?.zoomY ?: 0
+                            11 -> picture?.effectiveZoomX ?: 0
+                            12 -> picture?.effectiveZoomY ?: 0
                             else -> null
                         }
                     }
@@ -2387,10 +2401,10 @@ class WolfRuntimeBackend(
                                         .firstOrNull { it.slot == slot }
                                     if (picture != null) {
                                         ui.video = current.copy(
-                                            x = picture.x,
-                                            y = picture.y,
-                                            zoom = picture.zoom,
-                                            opacity = picture.opacity,
+                                            x = picture.effectiveX,
+                                            y = picture.effectiveY,
+                                            zoom = picture.effectiveZoomX,
+                                            opacity = picture.effectiveOpacity,
                                             anchor = picture.anchor,
                                         )
                                     }
@@ -2400,10 +2414,11 @@ class WolfRuntimeBackend(
                                 val picture = pictures.all()
                                     .firstOrNull { it.slot == slot }
                                 // Same base name in a format Android can
-                                // decode wins over a named OGV/AVI/MPG,
-                                // and stands in when the named file is
-                                // missing; the named file is tried before
-                                // the remaining fallbacks.
+                                // decode wins over a named AVI/MPG, and
+                                // stands in when the named file is
+                                // missing; the named file (an OGV plays
+                                // through the runtime's Theora decoder)
+                                // is tried before the remaining fallbacks.
                                 val fallbacks = WolfVideo.fallbackNames(fileName)
                                 val candidates = if (WolfVideo.prefersFallback(fileName)) {
                                     fallbacks.filter {
@@ -2553,10 +2568,10 @@ class WolfRuntimeBackend(
                                 val picture = pictures.all()
                                     .firstOrNull { it.slot == current.slot } ?: return
                                 ui.video = current.copy(
-                                    x = picture.x,
-                                    y = picture.y,
-                                    zoom = picture.zoom,
-                                    opacity = picture.opacity,
+                                    x = picture.effectiveX,
+                                    y = picture.effectiveY,
+                                    zoom = picture.effectiveZoomX,
+                                    opacity = picture.effectiveOpacity,
                                     anchor = picture.anchor,
                                 )
                             }
@@ -2866,7 +2881,7 @@ class WolfRuntimeBackend(
                             // range, v1, v2, v3]. Type 7 shifts by pixels
                             // (velocity scripts re-issue it every frame),
                             // 4 sets opacity, 1 shakes, 0 flashes, and
-                            // 2/3/11/12 are on/off toggles.
+                            // 2/3/8/11/12 are on/off toggles.
                             targetKind == 1 -> {
                                 val target = command.params.getOrNull(2) ?: 0
                                 val duration = command.params.getOrNull(1) ?: 0
@@ -2879,7 +2894,7 @@ class WolfRuntimeBackend(
                                             command.params.getOrNull(6) ?: 0),
                                     )
                                     1 -> engine.shakeCharacter(target, duration, v1, v2)
-                                    2, 3, 11, 12 ->
+                                    2, 3, 8, 11, 12 ->
                                         engine.setCharacterToggle(
                                             target, effectType, v1,
                                             Triple(v1, v2, command.params.getOrNull(6) ?: 0),
@@ -3165,7 +3180,7 @@ class WolfRuntimeBackend(
                         commonEventDefinitions = commonEventsList,
                         parallelContext = parallel,
                         commonSelfStore = machineCommonSelves,
-                    )
+                    ).apply { wolf3 = project.v3 }
 
                 while (isActive) {
                     val loopStarted = android.os.SystemClock.elapsedRealtime()
@@ -3879,9 +3894,16 @@ class WolfRuntimeBackend(
                         autotileMapPath = mapPath
                         mapHasAutotile = map.layers.any { layer -> layer.any { it >= 100000 } }
                     }
-                    val autotileKey = if (mapHasAutotile) engine.tickCount / 16 else 0L
+                    // Same cadence as the compositor: 20 ticks pre-3.5
+                    // (official 3 fps), 16 on 3.5 maps (revision 0x65+).
+                    val autotilePeriod = if (map.revision >= 0x65) 16L else 20L
+                    val autotileKey = if (mapHasAutotile) {
+                        engine.tickCount / autotilePeriod
+                    } else {
+                        0L
+                    }
                     // Do not key on raw tickCount: that forced a full bitmap
-                    // recompose every 16 frames and stalled title/input on device.
+                    // recompose every period and stalled title/input on device.
                     val mapKey = Triple(mapPath, heroPos?.tileX to heroPos?.tileY, (heroPos?.offsetX to heroPos?.offsetY) to engine.facing) to
                         (msgText to (choiceOpts to choiceIndex)) to camKey to (npcKey to autotileKey) to followerKey
                     val key = mapKey to pictures.version() to (mapZoom.currentZoom to stopNonPicture)
@@ -4276,6 +4298,12 @@ class WolfRuntimeBackend(
                             "unhandled-census " + unhandled.entries.sortedBy { it.key }
                                 .joinToString(" ") { "${it.key}:${it.value}" },
                         )
+                        android.util.Log.i(
+                            "WolfRuntime",
+                            "unhandled-route-step-census " +
+                                unhandledRouteSteps.entries.sortedBy { it.key }
+                                    .joinToString(" ") { "${it.key}:${it.value}" },
+                        )
                     }
                     // Sound fades advance one frame per loop iteration,
                     // matching the Rust mixer's per-frame tick.
@@ -4528,8 +4556,7 @@ class WolfUiState {
 
     /**
      * Registered by the game loop while it runs: plays a failed video's
-     * audio track alone (an OGV's Vorbis/Opus track, decoded in Rust)
-     * when MediaPlayer has no codec for the picture.
+     * audio track alone (decoded in Rust) when its picture cannot play.
      */
     @Volatile
     var videoErrorHandler: ((WolfVideoRequest) -> Unit)? = null

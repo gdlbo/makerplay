@@ -151,7 +151,7 @@ fn draw_autotile(
 ) {
     // Sheets hold one or more animation frames side by side; the caller's
     // tick counter is unbounded, so wrap per sheet. Without this every
-    // single-frame autotile vanishes from tick 16 on.
+    // single-frame autotile vanishes once the frame index advances.
     let frame_index = frame_index % (sheet.width / tile_size.max(1)).max(1);
     let modes = [
         packed_modes / 1_000,

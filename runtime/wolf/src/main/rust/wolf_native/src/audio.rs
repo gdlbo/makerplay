@@ -1,9 +1,10 @@
 //! Rust PCM decoding for WOLF BGM/SE: Ogg/Vorbis, Ogg/Opus, WAV
 //! (PCM/ADPCM), MP3, FLAC, AAC/M4A, AIFF and MIDI, loose or from `.wolf`
-//! archives. An OGV file decodes to its Vorbis/Opus audio track only:
-//! there is no Theora decoder, so the picture is dropped and the sound
-//! plays. WMA has no pure-Rust decoder and fails with a named error; the
-//! mixer then looks for the same track in another format.
+//! archives. An OGV file decodes to its Vorbis/Opus audio track here;
+//! the Theora picture is decoded separately (see `theora_video`) and
+//! the overlay plays the two together. WMA has no pure-Rust decoder
+//! and fails with a named error; the mixer then looks for the same
+//! track in another format.
 //!
 //! Everything decodes to interleaved float PCM up front (bounded by
 //! [`MAX_SAMPLES`]); the mixer then only queues slices. Loop points come
@@ -48,7 +49,7 @@ pub fn unsupported_format_error(head: &[u8], extension: Option<&str>) -> Option<
         let has = |needle: &[u8]| window.windows(needle.len()).any(|part| part == needle);
         if has(b"\x80theora") && !has(b"\x01vorbis") && !has(b"OpusHead") {
             return Some(
-                "OGV video has no Vorbis/Opus audio track and Theora video is not decoded"
+                "OGV video has no Vorbis/Opus audio track"
                     .into(),
             );
         }
@@ -884,7 +885,7 @@ mod tests {
         theora.extend_from_slice(&[0; 42]);
         let ogv = ogg_page(9, 0, 0x02, 0, &[&theora]);
         let error = decode_bytes(&ogv, Some("ogv")).unwrap_err();
-        assert!(error.contains("Theora"), "{error}");
+        assert!(error.contains("no Vorbis/Opus audio track"), "{error}");
         // A renamed decodable file is not rejected by its extension alone:
         // the named error only replaces a real decode failure.
         let wav = wav_bytes(&[], &[0, 0, 1000, -1000]);

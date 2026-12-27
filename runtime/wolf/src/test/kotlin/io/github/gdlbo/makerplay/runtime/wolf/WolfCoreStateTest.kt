@@ -26,16 +26,17 @@ class WolfCoreStateTest {
     @Test
     fun partyInsertReplaceRemoveAndGraphicVariable() {
         val party = WolfPartyState("hero.png")
-        // Insert before member 1.
-        assertTrue(party.apply(cmd(270, listOf(1, 1), listOf("a.png"))) { null })
+        // Members are 1-based: insert at member 2 appends a follower,
+        // insert at member 1 puts the graphic in front.
+        assertTrue(party.apply(cmd(270, listOf(1, 2), listOf("a.png"))) { null })
         assertEquals(listOf("hero.png", "a.png"), party.members)
-        // Replace member 0 with a graphic from a variable.
-        assertTrue(party.apply(cmd(270, listOf(0x102, 0, 3_000_005))) { ref ->
+        // Replace member 1 (the leader) with a graphic from a variable.
+        assertTrue(party.apply(cmd(270, listOf(0x102, 1, 3_000_005))) { ref ->
             if (ref == 3_000_005) "b.png" else null
         })
         assertEquals("b.png", party.leaderGraphic())
-        // Remove member 1.
-        assertTrue(party.apply(cmd(270, listOf(0, 1))) { null })
+        // Remove member 2.
+        assertTrue(party.apply(cmd(270, listOf(0, 2))) { null })
         assertEquals(listOf("b.png"), party.members)
         // Remove by graphic.
         assertTrue(party.apply(cmd(270, listOf(3), listOf("b.png"))) { null })
@@ -59,9 +60,23 @@ class WolfCoreStateTest {
     }
 
     @Test
+    fun partyInitLoopInsertsMembersInOrder() {
+        // Erase all, then insert members 1, 2, 3: the party builds in
+        // order with member 1 as leader.
+        val party = WolfPartyState("hero.png")
+        party.apply(cmd(270, listOf(4 or (1 shl 4)))) { null }
+        party.apply(cmd(270, listOf(1, 1), listOf("a.png"))) { null }
+        party.apply(cmd(270, listOf(1, 2), listOf("b.png"))) { null }
+        party.apply(cmd(270, listOf(1, 3), listOf("c.png"))) { null }
+        assertEquals(listOf("a.png", "b.png", "c.png", null), party.members)
+        assertEquals("a.png", party.leaderGraphic())
+        assertEquals(listOf("b.png", "c.png"), party.followerGraphics())
+    }
+
+    @Test
     fun partySpecialsTransparentSaveLoadFollowing() {
         val party = WolfPartyState("hero.png")
-        party.apply(cmd(270, listOf(1, 1), listOf("a.png"))) { null }
+        party.apply(cmd(270, listOf(1, 2), listOf("a.png"))) { null }
         // Save members (special 7), erase all (1), load members (8).
         party.apply(cmd(270, listOf(4 or (7 shl 4)))) { null }
         party.apply(cmd(270, listOf(4 or (1 shl 4)))) { null }
@@ -84,12 +99,12 @@ class WolfCoreStateTest {
     @Test
     fun followerGraphicsSkipLeaderAndBlanksAndHideWithParty() {
         val party = WolfPartyState("hero.png")
-        party.apply(cmd(270, listOf(1, 1), listOf("a.png"))) { null }
-        party.apply(cmd(270, listOf(1, 2))) { null }
-        party.apply(cmd(270, listOf(1, 3), listOf("b.png"))) { null }
+        party.apply(cmd(270, listOf(1, 2), listOf("a.png"))) { null }
+        party.apply(cmd(270, listOf(1, 3))) { null }
+        party.apply(cmd(270, listOf(1, 4), listOf("b.png"))) { null }
         assertEquals(listOf("a.png", "b.png"), party.followerGraphics())
-        // Removing the leader promotes the next member; it stops trailing.
-        party.apply(cmd(270, listOf(0, 0))) { null }
+        // Removing member 1 (the leader) promotes the next member.
+        party.apply(cmd(270, listOf(0, 1))) { null }
         assertEquals("a.png", party.leaderGraphic())
         assertEquals(listOf("b.png"), party.followerGraphics())
         // Following off and transparency both hide the trail.
@@ -108,7 +123,9 @@ class WolfCoreStateTest {
     fun partyCapsAtSixMembers() {
         val party = WolfPartyState("hero.png")
         repeat(8) { i ->
-            party.apply(cmd(270, listOf(1, party.members.size), listOf("m$i.png"))) { null }
+            party.apply(
+                cmd(270, listOf(1, party.members.size + 1), listOf("m$i.png")),
+            ) { null }
         }
         assertEquals(6, party.members.count { it != null })
     }

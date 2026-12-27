@@ -50,8 +50,6 @@ class WolfNativeSmokeTest {
     fun unknownHandleOperationsAreSafe() {
         val jni = WolfNativeJni.tryCreate()!!
         jni.destroySession(0L)
-        assertTrue(!jni.restoreSave(0L, "slot", ByteArray(0)))
-        org.junit.Assert.assertNull(jni.serializeSave(0L, "slot"))
         org.junit.Assert.assertNull(jni.lastError(0L))
     }
 }
