@@ -156,18 +156,23 @@ object WolfRichText {
                 }
             }
             if (c == '<') {
-                // <L>/<C>/<R> alignment; other angle tags are not literal text.
+                // Only <L>/<C>/<R> alignment is markup; other angle
+                // brackets are literal text (the basic system's
+                // volume row draws "<< 60 % >>").
                 val close = (i + 1 until minOf(chars.size, i + 16))
                     .firstOrNull { chars[it] == '>' }
                 if (close != null) {
-                    when (String(chars, i + 1, close - i - 1)) {
-                        "L" -> events += RichEvent.AlignTo(Align.LEFT)
-                        "C" -> events += RichEvent.AlignTo(Align.CENTER)
-                        "R" -> events += RichEvent.AlignTo(Align.RIGHT)
-                        else -> Unit
+                    val align = when (String(chars, i + 1, close - i - 1)) {
+                        "L" -> Align.LEFT
+                        "C" -> Align.CENTER
+                        "R" -> Align.RIGHT
+                        else -> null
                     }
-                    i = close + 1
-                    continue
+                    if (align != null) {
+                        events += RichEvent.AlignTo(align)
+                        i = close + 1
+                        continue
+                    }
                 }
             }
             if (c == '\\' && i + 1 < chars.size) {

@@ -103,6 +103,6 @@ object WolfText {
         .replace(Regex("""\\space\[[^]]*]""", RegexOption.IGNORE_CASE), "")
         .replace(Regex("""\\(?:a[xy]|[a-z]+\d*)\[[^]]*]""", RegexOption.IGNORE_CASE), "")
         .replace(Regex("""^@\d+\s*""", RegexOption.MULTILINE), "")
-        .replace(Regex("""<[^>]*>"""), "")
+        .replace(Regex("""<[LCR]>"""), "")
         .trim()
 }

@@ -1691,8 +1691,14 @@ impl Interpreter {
         }
         let source_key = command.params.get(2).map(|raw| decode_string_ref(*raw));
         let value = match source_kind {
-            1 => source_key
-                .and_then(|key| self.strings.get(&key).cloned())
+            1 => command
+                .params
+                .get(2)
+                .and_then(|raw| refs::system_key_name(*raw))
+                .map(str::to_string)
+                .or_else(|| {
+                    source_key.and_then(|key| self.strings.get(&key).cloned())
+                })
                 .unwrap_or_default(),
             2 => {
                 let packed = command

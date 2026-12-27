@@ -672,9 +672,10 @@ fn run(opts: &Options) -> i32 {
         if let Some(log) = trace_log.as_mut() {
             use std::io::Write as _;
             let state_line = format!(
-                "map={:?} hero={:?} events={:?} walkable={:?} cells={:?} banned={:?} move_banned={:?} blocked={} finished={}",
+                "map={:?} hero={:?} party={:?} events={:?} walkable={:?} cells={:?} banned={:?} move_banned={:?} blocked={} finished={}",
                 state.session.as_ref().map(|s| s.map_name()),
                 state.session.as_ref().map(|s| s.hero_tile()),
+                state.party_members(),
                 state.event_pixel_positions(),
                 state.session.as_ref().map(|s| {
                     let (hx, hy) = s.hero_tile();

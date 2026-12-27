@@ -56,6 +56,22 @@ pub fn decode_string_ref(raw: i32) -> i32 {
     }
 }
 
+/// System key-name strings the basic system's settings screen reads
+/// through 122: 9900001..=9900003 are the keyboard decide/cancel/sub
+/// bindings, 9900004..=9900006 the pad ones. No rebinding is stored,
+/// so the engine defaults answer.
+pub fn system_key_name(raw: i32) -> Option<&'static str> {
+    Some(match raw {
+        9_900_001 => "Z",
+        9_900_002 => "X",
+        9_900_003 => "C",
+        9_900_004 => "Button 1",
+        9_900_005 => "Button 2",
+        9_900_006 => "Button 3",
+        _ => return None,
+    })
+}
+
 /// True when a raw operand is a variable reference rather than a literal.
 pub fn is_variable_ref(raw: i32) -> bool {
     raw >= 1_000_000

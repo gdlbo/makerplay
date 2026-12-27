@@ -186,11 +186,13 @@ pub fn strip_presentation_markup(raw: &str) -> String {
                 continue;
             }
         }
-        if chars[i] == '<' {
-            if let Some(close) = (i..chars.len()).find(|&k| chars[k] == '>') {
-                i = close + 1;
-                continue;
-            }
+        // Only <L>/<C>/<R> alignment is markup; "<< 60 % >>" is text.
+        if chars[i] == '<'
+            && matches!(chars.get(i + 1), Some('L' | 'C' | 'R'))
+            && chars.get(i + 2) == Some(&'>')
+        {
+            i += 3;
+            continue;
         }
         out.push(chars[i]);
         i += 1;
@@ -300,5 +302,8 @@ mod tests {
         assert_eq!(strip_presentation_markup(r"a\space[2]b"), "ab");
         assert_eq!(strip_presentation_markup(r"\r[ab,xy]c"), "abc");
         assert_eq!(strip_presentation_markup(r"a\Eb"), "ab");
+        assert_eq!(strip_presentation_markup("<C>ab"), "ab");
+        // The basic system's volume row is literal angle brackets.
+        assert_eq!(strip_presentation_markup("<< 60 % >>"), "<< 60 % >>");
     }
 }

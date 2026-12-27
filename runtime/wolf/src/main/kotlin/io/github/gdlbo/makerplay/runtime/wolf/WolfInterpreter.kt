@@ -1866,7 +1866,7 @@ class WolfInterpreter(
         if (sourceKind > 3) reportSubform("122 source kind $sourceKind")
         val sourceKey = p.getOrNull(2)?.let(::decodeStringRef)
         val value = when (sourceKind) {
-            1 -> sourceKey?.let { strings[it] }.orEmpty()
+            1 -> systemKeyName(p.getOrNull(2)) ?: sourceKey?.let { strings[it] }.orEmpty()
             2 -> {
                 val packed = p.getOrNull(2)?.let(::varValue) ?: 0
                 host.database()?.readStringRef(packed) ?: "<<ERROR>>"
@@ -1972,6 +1972,19 @@ class WolfInterpreter(
      * strings in the same range, so they do not decide the 221/222 form.
      */
     private fun isStringRef(raw: Int): Boolean = raw in 3_000_000..3_999_999
+
+    // System key-name strings the basic system's settings screen
+    // reads through 122: 9900001..9900003 keyboard decide/cancel/sub,
+    // 9900004..9900006 pad. No rebinding is stored, defaults answer.
+    private fun systemKeyName(raw: Int?): String? = when (raw) {
+        9_900_001 -> "Z"
+        9_900_002 -> "X"
+        9_900_003 -> "C"
+        9_900_004 -> "Button 1"
+        9_900_005 -> "Button 2"
+        9_900_006 -> "Button 3"
+        else -> null
+    }
 
     private fun decodeStringRef(raw: Int): Int = when (raw) {
         in 3_000_000..3_999_999 -> raw - 3_000_000

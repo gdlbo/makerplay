@@ -1492,11 +1492,25 @@ impl GameSession {
             };
             // A leading '$' on the file name is a sheet marker some
             // databases carry; the file on disk may not have it.
+            // Scripts also name a sheet by one extension while the
+            // deployment ships another (asked .png, stored .jpg).
             let sheet = self.cache.get(&data, &rel).cloned().or_else(|| {
                 let (dir, base) = rel.rsplit_once('/').unwrap_or(("", &rel));
-                let stripped = base.strip_prefix('$')?;
-                let alt = if dir.is_empty() { stripped.to_string() } else { format!("{dir}/{stripped}") };
-                self.cache.get(&data, &alt).cloned()
+                let join = |name: &str| {
+                    if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
+                };
+                let mut candidates: Vec<String> = Vec::new();
+                if let Some(stripped) = base.strip_prefix('$') {
+                    candidates.push(join(stripped));
+                }
+                let stem = base.rsplit_once('.').map_or(base, |(stem, _)| stem);
+                for ext in ["png", "jpg", "jpeg", "bmp", "webp", "gif"] {
+                    let alt = join(&format!("{stem}.{ext}"));
+                    if alt != rel {
+                        candidates.push(alt);
+                    }
+                }
+                candidates.iter().find_map(|alt| self.cache.get(&data, alt).cloned())
             });
             let Some(sheet) = sheet else {
                 // A missing optional picture must not end the game.

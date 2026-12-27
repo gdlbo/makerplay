@@ -5344,6 +5344,10 @@ impl AppState {
     }
 
     /// Live event pixel positions by event id, sorted, for tools.
+    pub fn party_members(&self) -> &[Option<String>] {
+        &self.party_members
+    }
+
     pub fn event_pixel_positions(&self) -> Vec<(i32, (i32, i32))> {
         let mut positions: Vec<_> = self
             .event_actors

@@ -757,17 +757,22 @@ fn parse_rich(text: &str, base_size: f32) -> (Vec<RichEvent>, Vec<(usize, Messag
             }
         }
         if c == '<' {
-            // <L>/<C>/<R> alignment; other angle tags are not literal text.
+            // Only <L>/<C>/<R> alignment is markup; other angle
+            // brackets are literal text (the basic system's volume
+            // row draws "<< 60 % >>").
             if let Some(close) = (i + 1..chars.len().min(i + 16)).find(|&k| chars[k] == '>') {
                 let tag: String = chars[i + 1..close].iter().collect();
-                match tag.as_str() {
-                    "L" => events.push(RichEvent::Align(Align::Left)),
-                    "C" => events.push(RichEvent::Align(Align::Center)),
-                    "R" => events.push(RichEvent::Align(Align::Right)),
-                    _ => {}
+                let align = match tag.as_str() {
+                    "L" => Some(Align::Left),
+                    "C" => Some(Align::Center),
+                    "R" => Some(Align::Right),
+                    _ => None,
+                };
+                if let Some(align) = align {
+                    events.push(RichEvent::Align(align));
+                    i = close + 1;
+                    continue;
                 }
-                i = close + 1;
-                continue;
             }
         }
         if c == '\\' && i + 1 < chars.len() {
@@ -1277,6 +1282,22 @@ mod rich_tests {
         assert!(value[0].y.abs() < 0.5, "value y {}", value[0].y);
         // One visual line tall, not two stacked lines.
         assert!(layout.height < 40.0, "height {}", layout.height);
+    }
+
+    #[test]
+    fn angle_brackets_other_than_alignment_are_literal() {
+        let Some(mut font) = font() else { return };
+        // The basic system's volume row: "<< 60 % >>" must survive.
+        let layout = rich_layout(
+            &mut font,
+            "<< 60 % >>",
+            None,
+            [255, 255, 255, 255],
+            &[],
+            &|_| None,
+        );
+        let text: String = layout.glyphs.iter().filter_map(|g| g.ch).collect();
+        assert_eq!(text, "<< 60 % >>");
     }
 
     #[test]

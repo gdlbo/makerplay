@@ -1187,11 +1187,18 @@ class WolfPictureState {
             "CharaChip/",
             "MapChip/",
         )
-        val hasExt = cleaned.contains('.')
-        val exts = if (hasExt) listOf("") else listOf("", ".png", ".jpg", ".jpeg", ".bmp", ".webp")
+        // Scripts name a sheet by one extension while the deployment
+        // ships another (a title background asked as .png, stored as
+        // .jpg); the named spelling wins, then same-stem images.
+        val imageExts = listOf(".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif")
+        val stem = cleaned.substringBeforeLast('.', cleaned)
+        val names = if (cleaned.substringAfterLast('/').contains('.')) {
+            listOf(cleaned) + imageExts.map { "$stem$it" }.filter { it != cleaned }
+        } else {
+            listOf(cleaned) + imageExts.map { "$cleaned$it" }
+        }
 
-        for (ext in exts) {
-            val withExt = "$cleaned$ext"
+        for (withExt in names) {
             for (dir in subDirs) {
                 val candidate = "Data/$dir$withExt"
                 if (runCatching { source.has(candidate) }.getOrDefault(false)) {
@@ -1200,8 +1207,7 @@ class WolfPictureState {
                 }
             }
         }
-        for (ext in exts) {
-            val withExt = "$cleaned$ext"
+        for (withExt in names) {
             for (dir in subDirs) {
                 val candidate = "Data/$dir$withExt"
                 val matched = caseInsensitivePath(source, candidate)
