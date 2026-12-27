@@ -1852,7 +1852,7 @@ class WolfRuntimeBackend(
                         return stripped.takeIf { isSafeSaveRel(it) }
                     }
 
-                    /** Shipped `BasicData/*.dat` is never a script file target. */
+                    /** Shipped BasicData .dat files are never script file targets. */
                     private fun isProtectedBasicData(rel: String): Boolean =
                         rel.startsWith("BasicData/", ignoreCase = true) &&
                             rel.endsWith(".dat", ignoreCase = true)
