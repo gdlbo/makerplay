@@ -246,12 +246,14 @@ pub struct AppState {
     event_directions: std::collections::HashMap<i32, i32>,
     /// 290 toggles by (target, kind): flicker/auto-flash/animation.
     character_toggles: std::collections::HashMap<(i32, i32), i32>,
-    /// Remaining shake frames by target, with the shake offset.
-    character_shakes: std::collections::HashMap<i32, (i32, i32, i32)>,
+    /// Shake by target: (frames left, total frames, dx, dy). The sign
+    /// alternates from the start, whatever the duration's parity.
+    character_shakes: std::collections::HashMap<i32, (i32, i32, i32, i32)>,
     /// Remaining flash frames by target, with total frames and RGB.
     character_flashes: std::collections::HashMap<i32, (i32, i32, [i32; 3])>,
-    /// Flicker/auto-flash by (target, kind): (rgb, duration frames).
-    character_flickers: std::collections::HashMap<(i32, i32), ([i32; 3], i32)>,
+    /// Flicker/auto-flash by (target, kind): (rgb, duration frames,
+    /// start frame). Phase runs from the start, not the global clock.
+    character_flickers: std::collections::HashMap<(i32, i32), ([i32; 3], i32, u64)>,
     capture_revision: u64,
     /// Cached 124 position-query grids for the current map.
     map_snapshot_cache: Option<(String, crate::frame_host::MapSnapshot)>,
@@ -264,7 +266,7 @@ pub struct AppState {
     party_hero_visible: bool,
     saved_party_graphic: Option<Option<String>>,
     saved_party_visible: bool,
-    native_event_specs: Vec<(String,i32,i32,u32,u32,i32,i32,i32,bool)>,
+    native_event_specs: Vec<(String,i32,i32,u32,u32,i32,i32,i32,bool,i32)>,
     native_follower_specs: Vec<(String, crate::game_session::FollowerSprite)>,
     hero_actor: crate::move_route::ActorState,
     follower_actors: Vec<crate::move_route::ActorState>,
@@ -1188,6 +1190,37 @@ impl AppState {
             .database()
             .map(|database| (database.snapshot_rows(), database.xy_snapshot()))
             .unwrap_or_default();
+        // The running common event's selves live in the interpreter
+        // banks until its frame pops; a save issued from inside it must
+        // carry them, not the stale stored bank.
+        let mut common_self: Vec<(
+            i32,
+            std::collections::HashMap<i32, i32>,
+            std::collections::HashMap<i32, String>,
+        )> = self
+            .interpreter
+            .common_self_store
+            .iter()
+            .map(|(id, (numbers, strings))| (*id, numbers.clone(), strings.clone()))
+            .collect();
+        if let Some(id) = self.interpreter.current_common_event_id() {
+            common_self.retain(|(stored, _, _)| *stored != id);
+            common_self.push((
+                id,
+                self.interpreter
+                    .variables
+                    .iter()
+                    .filter(|(key, _)| is_self_var_key(**key))
+                    .map(|(key, value)| (*key, *value))
+                    .collect(),
+                self.interpreter
+                    .strings
+                    .iter()
+                    .filter(|(key, _)| is_self_string_key(**key))
+                    .map(|(key, value)| (*key, value.clone()))
+                    .collect(),
+            ));
+        }
         crate::save_snapshot::Snapshot {
             map_name: self
                 .session
@@ -1240,6 +1273,16 @@ impl AppState {
             ),
             event_self_numbers: self_numbers,
             event_self_strings: self_strings,
+            common_self,
+            party: Some(crate::save_snapshot::PartyState {
+                members: self.party_members.clone(),
+                transparent: self.party_transparent,
+                following: self.party_following,
+                synchro: self.party_synchro,
+                saved_members: self.saved_party_members.clone(),
+                saved_transparent: self.saved_party_transparent,
+                saved_following: self.saved_party_following,
+            }),
         }
     }
 
@@ -1263,9 +1306,21 @@ impl AppState {
         self.interpreter.variables = snapshot.variables;
         self.interpreter.strings = snapshot.strings;
         self.interpreter.random_state = snapshot.random_state;
-        // MakerPlay snapshots do not carry common-event selves yet; do
-        // not leak the previous session's.
-        self.interpreter.common_self_store.clear();
+        self.interpreter.common_self_store = snapshot
+            .common_self
+            .into_iter()
+            .map(|(id, numbers, strings)| (id, (numbers, strings)))
+            .collect();
+        if let Some(party) = snapshot.party {
+            self.party_members = party.members;
+            self.party_transparent = party.transparent;
+            self.party_following = party.following;
+            self.party_synchro = party.synchro;
+            self.saved_party_members = party.saved_members;
+            self.saved_party_transparent = party.saved_transparent;
+            self.saved_party_following = party.saved_following;
+            self.hero_graphic_name = self.party_members.first().cloned().flatten();
+        }
         if let Some(database) = self.interpreter.database_mut() {
             database.restore_rows(&snapshot.database_rows);
             database.xy_restore(&snapshot.xy_cells);
@@ -1457,6 +1512,32 @@ impl AppState {
                 self.interpreter
                     .common_self_store
                     .insert(id as i32, (numbers, texts));
+            }
+        }
+        // Map-event self variables, grouped by map id then event id.
+        // The load replaces every bank: events on other maps keep the
+        // values the save recorded for them.
+        self.event_self_banks.clear();
+        for (map_id, events) in parsed.map_selves.iter().enumerate() {
+            let Some(map_name) = self.map_name_for_id(map_id as i32) else {
+                continue;
+            };
+            for (event_id, slots) in events.iter().enumerate() {
+                let numbers: std::collections::HashMap<i32, i32> = slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, value)| **value != 0)
+                    .map(|(slot, value)| (-1_000_000 - slot as i32, *value))
+                    .collect();
+                if !numbers.is_empty() {
+                    self.event_self_banks.insert(
+                        (map_name.clone(), event_id as i32),
+                        EventSelfBank {
+                            numbers,
+                            strings: std::collections::HashMap::new(),
+                        },
+                    );
+                }
             }
         }
         if let Some(random_state) = parsed.random_state {
@@ -2529,6 +2610,7 @@ impl AppState {
             session.set_hero_col(column);
             session.set_hero_opacity(self.hero_actor.opacity.clamp(0, 255) as u8);
             session.set_hero_speed_setting(self.hero_actor.move_speed_setting);
+            session.set_hero_animation_frequency(self.hero_actor.animation_frequency);
             session.set_hero_above_hero(self.hero_actor.above_hero);
             if graphic != self.applied_hero_graphic {
                 if let Some(file) = graphic.as_ref().filter(|file| !file.trim().is_empty()) {
@@ -3099,6 +3181,7 @@ impl AppState {
                     if let Some(session)=self.session.as_mut() {session.clear_picture_effects(update.slot); session.clear_picture_filters(update.slot);}
                     let previous=self.picture_specs.iter().find(|p|p.slot==update.slot).cloned();
                     update.resolve_same(previous.as_ref());
+                    update.resolve_relative(previous.as_ref());
                     self.picture_specs.retain(|picture| picture.slot != update.slot);
                     if !update.name.is_empty() {
                         // A timed show fades/moves from the slot's current
@@ -3219,25 +3302,63 @@ impl AppState {
                                     }
                                 }
                                 8 | 9 | 10 if command.params.len() >= 7 => {
+                                    let frames = duration.max(1);
+                                    let mut started: Vec<(i32, i32)> = Vec::new();
                                     for picture in &self.picture_specs {
                                         if (from..=to).contains(&picture.slot) {
-                                            let start = (value(4) - 1).max(0);
-                                            let end = (value(5) - 1).max(start);
-                                            let frames = duration.max(1);
+                                            // A 1x1 division means the show
+                                            // command carried none; trust
+                                            // the effect range then.
+                                            let cells = (picture.columns * picture.rows).max(1);
+                                            let start = if cells > 1 {
+                                                (value(4) - 1).clamp(0, cells - 1)
+                                            } else {
+                                                (value(4) - 1).max(0)
+                                            };
+                                            let end = if value(5) > 0 {
+                                                if cells > 1 {
+                                                    (value(5) - 1).clamp(start, cells - 1)
+                                                } else {
+                                                    (value(5) - 1).max(start)
+                                                }
+                                            } else {
+                                                (cells - 1).max(start)
+                                            };
                                             let same = self.picture_pattern_effects.get(&picture.slot)
                                                 .is_some_and(|e| e.start == start && e.end == end
                                                     && e.duration == frames
                                                     && e.round_trip == (kind == 10)
                                                     && e.once == (kind == 8));
                                             if !same {
+                                                // Cycling continues from the
+                                                // shown pattern when it is in
+                                                // range, else from the start.
+                                                let current = if (start..=end).contains(&picture.pattern) {
+                                                    picture.pattern
+                                                } else {
+                                                    start
+                                                };
                                                 self.picture_pattern_effects.insert(picture.slot, PatternEffect {
-                                                    start, end, current: start, timer: 0,
+                                                    start, end, current, timer: 0,
                                                     duration: frames, round_trip: kind == 10,
                                                     direction: 1, once: kind == 8,
                                                     restore: picture.pattern,
                                                 });
+                                                started.push((picture.slot, current));
                                             }
                                         }
+                                    }
+                                    // The first pattern shows in the frame
+                                    // the effect starts, not one frame late.
+                                    for picture in &mut self.picture_specs {
+                                        if let Some((_, current)) =
+                                            started.iter().find(|(slot, _)| *slot == picture.slot)
+                                        {
+                                            picture.pattern = *current;
+                                        }
+                                    }
+                                    if !started.is_empty() {
+                                        host.pictures_changed = true;
                                     }
                                 }
                                 11 => {
@@ -3343,6 +3464,14 @@ impl AppState {
         if host.pictures_changed {
             self.picture_specs.sort_by_key(|picture| picture.slot);
             host.pictures = self.picture_specs.clone();
+        }
+        if host.collect_unsupported {
+            let missing = self.session.as_mut()
+                .map(|session| session.take_missing_pictures())
+                .unwrap_or_default();
+            for missing in missing {
+                self.record_unsupported(&mut host, format!("missing picture sheet {missing}"));
+            }
         }
         if self.gameplay_ready {
             if let Some(map) = self.session.as_ref()
@@ -3784,7 +3913,7 @@ impl AppState {
                 }
                 CharacterOp::Shake { target, duration, dx, dy } => {
                     let frames = if duration > 0 { duration } else { 10 };
-                    self.character_shakes.insert(target, (frames, dx, dy));
+                    self.character_shakes.insert(target, (frames, frames, dx, dy));
                 }
                 CharacterOp::Toggle { target, kind, value, rgb, duration } => {
                     self.character_toggles.insert((target, kind), value);
@@ -3807,8 +3936,15 @@ impl AppState {
                     if kind == 2 || kind == 3 {
                         if rgb == [0; 3] || duration <= 0 {
                             self.character_flickers.remove(&(target, kind));
-                        } else {
-                            self.character_flickers.insert((target, kind), (rgb, duration));
+                        } else if self.character_flickers.get(&(target, kind))
+                            .is_none_or(|(old_rgb, old_duration, _)| {
+                                *old_rgb != rgb || *old_duration != duration
+                            })
+                        {
+                            // A parallel event re-issuing the same toggle
+                            // keeps the running phase.
+                            self.character_flickers
+                                .insert((target, kind), (rgb, duration, self.frames));
                         }
                     }
                 }
@@ -4279,13 +4415,14 @@ impl AppState {
             }
         }
         for kind in [2, 3] {
-            if let Some((rgb, duration)) = self.character_flickers.get(&(target, kind)) {
+            if let Some((rgb, duration, start)) = self.character_flickers.get(&(target, kind)) {
                 let duration = (*duration).max(1) as u64;
-                let phase = self.frames % (duration * 2);
+                let elapsed = self.frames.saturating_sub(*start);
+                let phase = elapsed % (duration * 2);
                 let strength = if kind == 2 {
                     if phase < duration { 1.0 } else { 0.0 }
                 } else {
-                    let p = self.frames % duration;
+                    let p = elapsed % duration;
                     1.0 - p as f64 / duration as f64
                 };
                 for c in 0..3 {
@@ -4349,8 +4486,8 @@ impl AppState {
                 }
                 let mut pixel_x = state.actor.pixel_x.round() as i32;
                 let mut pixel_y = state.actor.pixel_y.round() as i32;
-                if let Some((frames, dx, dy)) = self.character_shakes.get(&event.event_id) {
-                    let sign = if frames % 2 == 0 { 1 } else { -1 };
+                if let Some((frames, total, dx, dy)) = self.character_shakes.get(&event.event_id) {
+                    let sign = if (total - frames) % 2 == 0 { 1 } else { -1 };
                     pixel_x += dx * sign;
                     pixel_y += dy * sign;
                 }
@@ -4371,6 +4508,7 @@ impl AppState {
                     pixel_x,
                     pixel_y,
                     state.actor.above_hero,
+                    i32::from(page.graphic_render_mode),
                 ));
             }
         }
@@ -4393,8 +4531,8 @@ impl AppState {
                 let target = -3 - index as i32;
                 let mut pixel_x = actor.pixel_x.round() as i32;
                 let mut pixel_y = actor.pixel_y.round() as i32;
-                if let Some((frames, dx, dy)) = self.character_shakes.get(&target) {
-                    let sign = if frames % 2 == 0 { 1 } else { -1 };
+                if let Some((frames, total, dx, dy)) = self.character_shakes.get(&target) {
+                    let sign = if (total - frames) % 2 == 0 { 1 } else { -1 };
                     pixel_x += dx * sign;
                     pixel_y += dy * sign;
                 }
@@ -4427,6 +4565,15 @@ impl AppState {
             }
         }
 
+        // Colour offsets are index-parallel to the drawn event/follower
+        // specs above, so flash/flicker tints survive the route actors.
+        // The hero reads the same pre-decrement state as events and
+        // followers, so a one-frame flash or shake still shows.
+        let hero_colour = self.character_colour_offset(-2);
+        let hero_shake = self.character_shakes.get(&-2).map_or((0, 0), |(frames, total, dx, dy)| {
+            let sign = if (total - frames) % 2 == 0 { 1 } else { -1 };
+            (dx * sign, dy * sign)
+        });
         if tick_effects {
             self.character_shakes.retain(|_, shake| {
                 shake.0 -= 1;
@@ -4437,13 +4584,6 @@ impl AppState {
                 flash.0 > 0
             });
         }
-        // Colour offsets are index-parallel to the drawn event/follower
-        // specs above, so flash/flicker tints survive the route actors.
-        let hero_colour = self.character_colour_offset(-2);
-        let hero_shake = self.character_shakes.get(&-2).map_or((0, 0), |(frames, dx, dy)| {
-            let sign = if frames % 2 == 0 { 1 } else { -1 };
-            (dx * sign, dy * sign)
-        });
         if let Some(session) = self.session.as_mut() {
             session.set_character_colour_offsets(hero_colour, colour_offsets, follower_colours);
             session.set_hero_shake_offset(hero_shake.0, hero_shake.1);
@@ -4508,7 +4648,19 @@ impl AppState {
     }
 
     pub fn gameplay_diagnostics(&self) -> String {
-        format!("frames={} map={:?} pc={} blocked={:?} finished={} pictures={:?}\n{}\n{}\nrecent foreground commands:\n{}",
+        let mut variables: Vec<_> = self.interpreter.variables.iter()
+            .filter(|(_, value)| **value != 0).collect();
+        variables.sort_by_key(|(key, _)| **key);
+        let mut common_self: Vec<_> = self.interpreter.common_self_store.iter()
+            .map(|(id, (numbers, _))| {
+                let mut slots: Vec<_> = numbers.iter()
+                    .filter(|(_, value)| **value != 0)
+                    .map(|(key, value)| (-1_000_000 - key, *value)).collect();
+                slots.sort();
+                (*id, slots)
+            }).filter(|(_, slots)| !slots.is_empty()).collect();
+        common_self.sort();
+        format!("frames={} map={:?} pc={} blocked={:?} finished={} pictures={:?}\nvariables={variables:?} common_self={common_self:?}\n{}\n{}\nrecent foreground commands:\n{}",
             self.frames,self.session.as_ref().map(|s|s.map_name()),self.interpreter.current_pc(),
             self.interpreter.blocking(),self.interpreter.is_finished(),self.picture_specs,
             self.common_runners.diagnostics(),self.map_runners.diagnostics(),self.interpreter.recent_commands())
@@ -5051,6 +5203,18 @@ mod tests {
         assert!(s.pending_map_event_calls.is_empty());
         assert!(!s.stop_non_picture());
         assert!(s.move_during_event());
+    }
+
+    #[test]
+    fn flicker_phase_runs_from_the_effect_start() {
+        let mut s = state();
+        s.frames = 1_000;
+        s.character_flickers.insert((-2, 2), ([100, 0, 0], 10, s.frames));
+        assert!(s.character_colour_offset(-2)[0] > 0);
+        s.frames += 10;
+        assert_eq!(s.character_colour_offset(-2)[0], 0);
+        s.frames += 10;
+        assert!(s.character_colour_offset(-2)[0] > 0);
     }
 
     #[test]

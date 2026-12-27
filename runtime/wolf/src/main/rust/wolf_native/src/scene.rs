@@ -377,11 +377,12 @@ pub fn draw_chara_chip_cols(
     opacity: i32,
     cols: u32,
 ) {
-    draw_chara_chip_tinted(frame, sheet, anchor_x, anchor_y, tile_size, row, col, opacity, cols, [0; 3])
+    draw_chara_chip_tinted(frame, sheet, anchor_x, anchor_y, tile_size, row, col, opacity, cols, [0; 3], 0)
 }
 
 /// Same, with a per-channel colour offset added before blending
-/// (effect 290 character flash/flicker).
+/// (effect 290 character flash/flicker) and the page graphic's blend
+/// mode (0 normal, 1 add, 2 subtract, 3 multiply).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_chara_chip_tinted(
     frame: &mut Image,
@@ -394,6 +395,7 @@ pub fn draw_chara_chip_tinted(
     opacity: i32,
     cols: u32,
     colour_offset: [i32; 3],
+    blend_mode: i32,
 ) {
     let cols = cols.max(1);
     let rows = 4u32;
@@ -437,17 +439,18 @@ pub fn draw_chara_chip_tinted(
                 continue;
             }
             let di = ((ty as usize) * (frame.width as usize) + (tx as usize)) * 4;
-            if a == 255 {
-                frame.rgba[di..di + 4].copy_from_slice(&src);
-            } else {
-                let ia = 255 - a;
-                for c in 0..3 {
-                    frame.rgba[di + c] =
-                        ((src[c] as u32 * a + frame.rgba[di + c] as u32 * ia) / 255) as u8;
-                }
-                let da = frame.rgba[di + 3] as u32;
-                frame.rgba[di + 3] = (a + da * ia / 255).min(255) as u8;
-            }
+            let dst = [
+                frame.rgba[di],
+                frame.rgba[di + 1],
+                frame.rgba[di + 2],
+                frame.rgba[di + 3],
+            ];
+            let blended = crate::picture::blend(
+                dst,
+                [src[0], src[1], src[2], a as u8],
+                blend_mode,
+            );
+            frame.rgba[di..di + 4].copy_from_slice(&blended);
         }
     }
 }
@@ -781,6 +784,17 @@ mod tests {
             .count();
         eprintln!("DBG chara painted={painted}");
         assert!(painted > 0, "the chara chip blit wrote nothing");
+    }
+
+    #[test]
+    fn a_chara_chip_blends_with_the_page_render_mode() {
+        let sheet = solid_image(192, 384, [100, 50, 0, 255]);
+        let mut frame = solid_image(400, 400, [10, 20, 30, 255]);
+        draw_chara_chip_tinted(&mut frame, &sheet, 100, 200, 40, 0, 1, 255, 3, [0; 3], 1);
+        assert_eq!(frame.pixel(100, 199), [110, 70, 30, 255], "add blend");
+        let mut frame = solid_image(400, 400, [10, 20, 30, 255]);
+        draw_chara_chip_tinted(&mut frame, &sheet, 100, 200, 40, 0, 1, 255, 3, [0; 3], 3);
+        assert_eq!(frame.pixel(100, 199), [3, 3, 0, 255], "multiply blend");
     }
 
     #[test]

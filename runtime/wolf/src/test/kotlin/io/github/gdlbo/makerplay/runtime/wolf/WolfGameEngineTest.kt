@@ -473,6 +473,26 @@ class WolfGameEngineTest {
     }
 
     @Test
+    fun consecutiveRouteStepsHaveNoIdleFrameBetweenThem() {
+        // Speed setting 4 is 1 px/frame on a 40 px tile: two steps
+        // take exactly 80 frames, moving from the first frame.
+        val npc = event(1, 1, 1, listOf(page(
+            0, graphicFile = "npc.png",
+            route = npcRoute(mode = 1, steps = listOf(routeStep(2), routeStep(2)),
+                speed = 4),
+        )))
+        val engine = WolfGameEngine(
+            project(), map(width = 6, height = 6, layer0 = flatMapLayer(6, 6) { 0 },
+                events = listOf(npc)),
+            initialX = 5, initialY = 5,
+        )
+        engine.tick()
+        assertEquals(41.0, engine.eventStates().single().pixelX, 0.001)
+        repeat(79) { engine.tick() }
+        assertEquals(120.0, engine.eventStates().single().pixelX, 0.001)
+    }
+
+    @Test
     fun randomAndTowardHeroNpcsMoveWithoutEnteringWalls() {
         val wall = passability("up", "down", "left", "right")
         val ts = tileset(listOf(passability(), wall))
@@ -1018,5 +1038,43 @@ class WolfGameEngineTest {
         repeat(200) { engine.advanceRouteAndEffects() }
         // Blocked entering the half column left of the event's feet.
         assertTrue(engine.playerPixelX < 100.0)
+    }
+
+    @Test
+    fun jumpArcsInsteadOfTeleporting() {
+        val engine = followerEngine()
+        engine.queueHeroRoute(
+            steps = listOf(routeStep(21, 2, 0)),
+            waitUntilDone = true,
+            skipImpossible = true,
+        )
+        var frames = 0
+        var peak = 0
+        while (!engine.routesIdle() && frames < 200) {
+            engine.advanceRouteAndEffects()
+            frames++
+            peak = maxOf(peak, engine.heroHeightPx)
+        }
+        assertTrue("jump took $frames frames", frames > 10)
+        assertTrue("jump rose $peak px", peak > 10)
+        // Landed two tiles right, back on the ground.
+        assertEquals(120.0, engine.playerPixelX, 0.001)
+        assertEquals(0, engine.heroHeightPx)
+        // Followers gather on the hero after a jump.
+        assertEquals(120.0, engine.followerStates(1)[0].pixelX, 0.001)
+    }
+
+    @Test
+    fun jumpOffMapOrInPlaceIsSkipped() {
+        val engine = followerEngine()
+        engine.queueHeroRoute(
+            steps = listOf(routeStep(21, 0, 0), routeStep(21, -5, 0)),
+            waitUntilDone = true,
+            skipImpossible = true,
+        )
+        repeat(10) { engine.advanceRouteAndEffects() }
+        assertTrue(engine.routesIdle())
+        assertEquals(40.0, engine.playerPixelX, 0.001)
+        assertEquals(0, engine.heroHeightPx)
     }
 }

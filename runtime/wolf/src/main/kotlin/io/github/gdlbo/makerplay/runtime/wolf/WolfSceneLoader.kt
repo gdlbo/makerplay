@@ -27,10 +27,6 @@ import io.github.gdlbo.makerplay.wolfformat.WolfFormatException
  */
 object WolfSceneLoader {
 
-    private const val KINSOKU_NO_START =
-        "、。，．・：；？！ゝゞーぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ)]}）〕］｝〉》」』】〙〗’”｣%‰°…‥,.:;?!"
-    private const val KINSOKU_NO_END = "([{（〔［｛〈《「『【〘〖‘“｢"
-
     data class StaticFrame(val rgba: ByteArray, val width: Int, val height: Int)
 
     /**
@@ -50,6 +46,10 @@ object WolfSceneLoader {
         val choiceCursorMode: Int = 0,
         val choiceMarginX: Int = 0,
         val choiceMarginY: Int = 0,
+        /** Sys9 typewriter speed (chars/second, 0 = instant). */
+        val messageSpeed: Int = 0,
+        /** Sys10 frames before the first character appears. */
+        val messageWait: Int = 0,
     )
 
     /**
@@ -201,6 +201,12 @@ object WolfSceneLoader {
         val idleAnimation: Boolean = false,
         val moveAnimation: Boolean = true,
         val aboveHero: Boolean = false,
+        /** Pixels above the ground (jump arc). */
+        val heightPx: Int = 0,
+        /** System DB type 9 shadow entry; empty file means no shadow. */
+        val shadowId: Int = 0,
+        /** Resolved shadow sheet file for the Rust scene spec. */
+        val shadowFile: String? = null,
     )
 
     /**
@@ -274,6 +280,14 @@ object WolfSceneLoader {
         heroAboveHero: Boolean = false,
         /** Party followers trailing the hero; drawn in the entity Y-sort. */
         followers: List<FollowerSprite> = emptyList(),
+        /** Hero pixels above the ground (jump arc). */
+        heroHeightPx: Int = 0,
+        /** System DB type 9 shadow entry for the hero. */
+        heroShadowId: Int = 0,
+        /** Typewriter reveal cap for the message; null shows it whole. */
+        messageReveal: Int? = null,
+        /** Draw the blinking continue caret under a finished message. */
+        showContinue: Boolean = false,
         /** Chip Management overrides (240/241/242) for this map. */
         chipState: WolfChipState? = null,
         /** Map zoom (effect 290); applies to map/entity layers only. */
@@ -297,7 +311,10 @@ object WolfSceneLoader {
                 drawMessageOverlay(
                     canvas, frozenBase.width, frozenBase.height,
                     messageText, choiceOptions, selectedChoice, pictures = pictures,
-                    graphics = if (choiceOptions.isNotEmpty()) choiceGraphics(source) else null,
+                    graphics = choiceGraphics(source),
+                    palette = textPalette(source),
+                    revealCount = messageReveal,
+                    showContinue = showContinue,
                 )
                 val pixels = IntArray(frozenBase.width * frozenBase.height)
                 bitmap.getPixels(
@@ -460,7 +477,11 @@ object WolfSceneLoader {
         // ----------------------------------------------------
         // Pass 2: Y-Sorted Entities (Map Events & Hero Sprite)
         // ----------------------------------------------------
-        data class EntityDraw(val ySort: Double, val draw: () -> Unit)
+        data class EntityDraw(
+            val ySort: Double,
+            val shadow: (() -> Unit)? = null,
+            val draw: () -> Unit,
+        )
         val entities = mutableListOf<EntityDraw>()
 
         // 2a. Map Events (live runtime positions when provided)
@@ -504,19 +525,26 @@ object WolfSceneLoader {
                         charaWalkColumn(project.charaPatterns, state.walkFrames)
                     else -> state.patternColumn ?: page.graphicCol
                 }
-                entities.add(EntityDraw(ySort) {
+                val fullCol = charaColumn(
+                    state.facing, col, project.charaDirections,
+                    project.charaPatterns, chipPath,
+                )
+                entities.add(EntityDraw(ySort, shadow = {
+                    drawShadowChip(
+                        source, canvas, page.shadowGraphicId, chipPath,
+                        evX, evY + tileSize, tileSize, row, fullCol,
+                        state.opacity, project, mapZoom.isIdentity,
+                    )
+                }) {
                     drawCharaChip(
                         source = source,
                         path = chipPath,
                         canvas = canvas,
                         anchorX = evX,
-                        anchorY = evY + tileSize,
+                        anchorY = evY + tileSize - state.heightPx,
                         tileSize = tileSize,
                         row = row,
-                        col = charaColumn(
-                            state.facing, col, project.charaDirections,
-                            project.charaPatterns, chipPath,
-                        ),
+                        col = fullCol,
                         opacity = state.opacity,
                         colourOffset = state.colourOffset,
                         displayType = 0,
@@ -583,22 +611,30 @@ object WolfSceneLoader {
                         charaWalkColumn(project.charaPatterns, follower.walkFrames)
                     else -> follower.patternColumn ?: charaStandColumn(project.charaPatterns)
                 }
+                val fullCol = charaColumn(
+                    follower.facing, col, project.charaDirections,
+                    project.charaPatterns, chipPath,
+                )
                 entities.add(EntityDraw(
                     follower.pixelY + tileSize +
                         if (follower.aboveHero) 1_000_000.0 else 0.0,
+                    shadow = {
+                        drawShadowChip(
+                            source, canvas, follower.shadowId, chipPath,
+                            fx, fy + tileSize, tileSize, row, fullCol,
+                            follower.opacity, project, mapZoom.isIdentity,
+                        )
+                    },
                 ) {
                     drawCharaChip(
                         source = source,
                         path = chipPath,
                         canvas = canvas,
                         anchorX = fx,
-                        anchorY = fy + tileSize,
+                        anchorY = fy + tileSize - follower.heightPx,
                         tileSize = tileSize,
                         row = row,
-                        col = charaColumn(
-                            follower.facing, col, project.charaDirections,
-                            project.charaPatterns, chipPath,
-                        ),
+                        col = fullCol,
                         opacity = follower.opacity,
                         colourOffset = follower.colourOffset,
                         displayType = 0,
@@ -624,9 +660,25 @@ object WolfSceneLoader {
                 else -> heroPatternColumn ?: charaStandColumn(project.charaPatterns)
             }
 
+            val heroFullCol = charaColumn(
+                heroFacing, walkCycle, project.charaDirections,
+                project.charaPatterns, heroFile ?: "",
+            )
             entities.add(EntityDraw(
                 heroPy.toDouble() + tileSize +
                     if (heroAboveHero) 1_000_000.0 else 0.0,
+                shadow = if (heroFile != null) {
+                    {
+                        drawShadowChip(
+                            source, canvas, heroShadowId,
+                            "Data/" + heroFile.removePrefix("/"),
+                            px, py + tileSize, tileSize, dirRow, heroFullCol,
+                            heroOpacity, project, mapZoom.isIdentity,
+                        )
+                    }
+                } else {
+                    null
+                },
             ) {
                 val drewChip = heroFile != null && runCatching {
                     drawCharaChip(
@@ -639,13 +691,10 @@ object WolfSceneLoader {
                         path = "Data/" + heroFile.removePrefix("/"),
                         canvas = canvas,
                         anchorX = px,
-                        anchorY = py + tileSize,
+                        anchorY = py + tileSize - heroHeightPx,
                         tileSize = tileSize,
                         row = dirRow,
-                        col = charaColumn(
-                            heroFacing, walkCycle, project.charaDirections,
-                            project.charaPatterns, heroFile ?: "",
-                        ),
+                        col = heroFullCol,
                         opacity = heroOpacity,
                         colourOffset = heroColourOffset,
                         displayType = 0,
@@ -673,8 +722,13 @@ object WolfSceneLoader {
             })
         }
 
-        // Sort entities by Y so lower sprites draw in front of higher sprites
+        // Sort entities by Y so lower sprites draw in front of higher sprites.
+        // Shadows stay on the ground under every character, even one
+        // raised by a jump.
         entities.sortBy { it.ySort }
+        for (entity in entities) {
+            entity.shadow?.invoke()
+        }
         for (entity in entities) {
             entity.draw()
         }
@@ -750,7 +804,10 @@ object WolfSceneLoader {
         drawMessageOverlay(
             canvas, width, height, messageText, choiceOptions, selectedChoice,
             pictures = pictures,
-            graphics = if (choiceOptions.isNotEmpty()) choiceGraphics(source) else null,
+            graphics = choiceGraphics(source),
+            palette = textPalette(source),
+            revealCount = messageReveal,
+            showContinue = showContinue,
         )
 
         val pixels = IntArray(width * height)
@@ -785,7 +842,7 @@ object WolfSceneLoader {
         var picturesSkipped = 0
         for (picture in pictures.sortedBy { it.slot }) {
             if (picture.isText) {
-                drawTextPicture(canvas, picture, width, height, mapCapture)
+                drawTextPicture(canvas, source, picture, width, height, mapCapture)
                 picturesDrawn++
                 continue
             }
@@ -823,14 +880,26 @@ object WolfSceneLoader {
             } else {
                 decoded.height
             }
+            // Conversion filters (290 types 21-24) apply to the cut
+            // sheet before cell division, as in the Rust compositor.
+            val sheet = if (picture.filters.isEmpty()) {
+                decoded
+            } else {
+                filteredSheet(
+                    path, decoded, cutLeft, cutTop, cutRight, cutBottom,
+                    picture.filters,
+                )
+            }
+            val sheetOriginX = if (sheet === decoded) cutLeft else 0
+            val sheetOriginY = if (sheet === decoded) cutTop else 0
             val cols = picture.divisionWidth.coerceAtLeast(1)
             val rows = picture.divisionHeight.coerceAtLeast(1)
             val cellW = ((cutRight - cutLeft) / cols).coerceAtLeast(1)
             val cellH = ((cutBottom - cutTop) / rows).coerceAtLeast(1)
             val cells = cols * rows
             val pattern = picture.pattern.coerceIn(0, cells - 1)
-            val srcX = cutLeft + (pattern % cols) * cellW
-            val srcY = cutTop + (pattern / cols) * cellH
+            val srcX = sheetOriginX + (pattern % cols) * cellW
+            val srcY = sheetOriginY + (pattern / cols) * cellH
             // Zoom and rotation. The manual's rule that separate X/Y zoom is
             // ignored once the picture is rotated is applied by effectiveZoom().
             val transform = PictureTransform.fromCommand(
@@ -884,7 +953,7 @@ object WolfSceneLoader {
                 for (slice in slices) {
                     if (slice.dstRight <= slice.dstLeft || slice.dstBottom <= slice.dstTop) continue
                     canvas.drawBitmap(
-                        decoded,
+                        sheet,
                         Rect(
                             srcX + slice.srcLeft, srcY + slice.srcTop,
                             srcX + slice.srcRight, srcY + slice.srcBottom,
@@ -945,7 +1014,7 @@ object WolfSceneLoader {
                 canvas.save()
                 canvas.rotate(transform.angleDegrees.toFloat(), originX + ax, originY + ay)
                 canvas.drawBitmap(
-                    decoded,
+                    sheet,
                     Rect(srcX, srcY, srcX + cellW, srcY + cellH),
                     Rect(originX, originY, originX + dstW, originY + dstH),
                     paint,
@@ -953,7 +1022,7 @@ object WolfSceneLoader {
                 canvas.restore()
             } else {
                 canvas.drawBitmap(
-                    decoded,
+                    sheet,
                     Rect(srcX, srcY, srcX + cellW, srcY + cellH),
                     Rect(originX, originY, originX + dstW, originY + dstH),
                     paint,
@@ -992,33 +1061,148 @@ object WolfSceneLoader {
     /** Choice window/cursor images from system database type 10. */
     data class ChoiceGraphics(val window: Bitmap?, val cursor: Bitmap?)
 
+    /** System-database presentation data, parsed once per data source. */
+    private class SysDbPresentation(
+        val choiceGraphics: ChoiceGraphics,
+        /** `\c[n]` colours from type 12, RGB triples per entry. */
+        val textPalette: List<IntArray>,
+        /** Shadow sheet file per type 9 entry; empty means no shadow. */
+        val shadowFiles: List<String>,
+    )
+
     @Volatile
-    private var choiceGraphicsCache: Pair<GameDataSource, ChoiceGraphics>? = null
+    private var sysDbCache: Pair<GameDataSource, SysDbPresentation>? = null
+
+    private fun sysDbPresentation(source: GameDataSource): SysDbPresentation {
+        sysDbCache?.let { (cachedSource, presentation) ->
+            if (cachedSource === source) return presentation
+        }
+        val presentation = runCatching {
+            val db = DataBaseDat.parse(source.read("Data/BasicData/SysDatabase.dat"))
+            fun poolIndex(type: Int, field: Int): Int {
+                val pos = db.types.getOrNull(type)?.propertyPositions
+                    ?.getOrNull(field) ?: return -1
+                return when {
+                    pos >= DataBaseDat.STRING_START -> pos - DataBaseDat.STRING_START
+                    pos >= DataBaseDat.INT_START -> pos - DataBaseDat.INT_START
+                    else -> -1
+                }
+            }
+            fun readString(type: Int, entry: Int, field: Int): String =
+                db.types.getOrNull(type)?.entries?.getOrNull(entry)
+                    ?.strings?.getOrNull(poolIndex(type, field)).orEmpty()
+            fun readNumber(type: Int, entry: Int, field: Int): Int =
+                db.types.getOrNull(type)?.entries?.getOrNull(entry)
+                    ?.numbers?.getOrNull(poolIndex(type, field)) ?: 0
+            fun entryImage(entry: Int): Bitmap? {
+                val name = readString(10, entry, 0).trim().replace('\\', '/')
+                    .removePrefix("/")
+                    .removePrefix("Data/")
+                if (name.isEmpty()) return null
+                return runCatching { cachedDecode(source, "Data/$name") }.getOrNull()
+            }
+            val paletteType = db.types.getOrNull(12)
+            val palette: List<IntArray> = if (paletteType == null) {
+                emptyList()
+            } else {
+                paletteType.entries.indices.map { entry ->
+                    intArrayOf(
+                        readNumber(12, entry, 0).coerceIn(0, 255),
+                        readNumber(12, entry, 1).coerceIn(0, 255),
+                        readNumber(12, entry, 2).coerceIn(0, 255),
+                    )
+                }
+            }
+            val shadowType = db.types.getOrNull(9)
+            val shadowFiles: List<String> = if (shadowType == null) {
+                emptyList()
+            } else {
+                shadowType.entries.indices.map { entry ->
+                    readString(9, entry, 0).trim().replace('\\', '/')
+                }
+            }
+            SysDbPresentation(
+                ChoiceGraphics(entryImage(1), entryImage(2)),
+                palette,
+                shadowFiles,
+            )
+        }.getOrElse {
+            SysDbPresentation(ChoiceGraphics(null, null), emptyList(), emptyList())
+        }
+        sysDbCache = source to presentation
+        return presentation
+    }
 
     /**
      * Loads the choice window (entry 1) and cursor (entry 2) images.
      * An empty name means no window frame; the cursor still draws.
-     * Cached per data source so the database is parsed once.
      */
-    fun choiceGraphics(source: GameDataSource): ChoiceGraphics {
-        choiceGraphicsCache?.let { (cachedSource, graphics) ->
-            if (cachedSource === source) return graphics
+    fun choiceGraphics(source: GameDataSource): ChoiceGraphics =
+        sysDbPresentation(source).choiceGraphics
+
+    /** `\c[n]` colours from System DB type 12; empty when unknown. */
+    fun textPalette(source: GameDataSource): List<IntArray> =
+        sysDbPresentation(source).textPalette
+
+    /** Shadow sheet file for a System DB type 9 entry, or null. */
+    fun shadowFile(source: GameDataSource, id: Int): String? {
+        if (id < 0) return null
+        val file = sysDbPresentation(source).shadowFiles.getOrNull(id)
+            ?.trim().orEmpty()
+        return file.takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * Draws a character shadow chip on the ground at ([anchorX],
+     * [anchorY]): the shadow sheet slices like the chara sheet, scaled
+     * so its cell width matches the chara cell's on-screen width.
+     */
+    private fun drawShadowChip(
+        source: GameDataSource,
+        canvas: Canvas,
+        shadowId: Int,
+        charaPath: String,
+        anchorX: Int,
+        anchorY: Int,
+        tileSize: Int,
+        row: Int,
+        col: Int,
+        opacity: Int,
+        project: GameDat,
+        filterBitmap: Boolean,
+    ) {
+        if (opacity <= 0) return
+        val file = shadowFile(source, shadowId) ?: return
+        val rel = file.removePrefix("/").removePrefix("Data/")
+        val shadowPath = if (source.has("Data/$rel")) {
+            "Data/$rel"
+        } else {
+            "Data/CharaChip/$rel"
         }
-        val graphics = runCatching {
-            val db = DataBaseDat.parse(source.read("Data/BasicData/SysDatabase.dat"))
-            fun entryImage(entry: Int): Bitmap? {
-                val name = db.types.getOrNull(10)?.entries?.getOrNull(entry)
-                    ?.strings?.firstOrNull()?.trim()?.replace('\\', "/")
-                    ?.removePrefix("/")
-                    ?.removePrefix("Data/")
-                    .orEmpty()
-                if (name.isEmpty()) return null
-                return runCatching { cachedDecode(source, "Data/$name") }.getOrNull()
-            }
-            ChoiceGraphics(entryImage(1), entryImage(2))
-        }.getOrElse { ChoiceGraphics(null, null) }
-        choiceGraphicsCache = source to graphics
-        return graphics
+        val shadow = runCatching { cachedDecode(source, shadowPath) }.getOrNull()
+            ?: return
+        val chara = runCatching { cachedDecode(source, charaPath) }.getOrNull()
+            ?: return
+        val cols = charaColumns(project.charaDirections, project.charaPatterns)
+            .coerceAtLeast(1)
+        val cellW = (shadow.width / cols).coerceAtLeast(1)
+        val cellH = (shadow.height / 4).coerceAtLeast(1)
+        val charaCellW = (chara.width / cols).coerceAtLeast(1)
+        val dstW = ((cellW * tileSize.coerceAtLeast(1)) / charaCellW).coerceAtLeast(1)
+        val dstH = ((cellH * dstW) / cellW).coerceAtLeast(1)
+        val dstX = anchorX + (tileSize - dstW) / 2
+        val dstY = anchorY - dstH
+        val srcX = col.coerceIn(0, cols - 1) * cellW
+        val srcY = row.coerceIn(0, 3) * cellH
+        val paint = Paint(if (filterBitmap) Paint.FILTER_BITMAP_FLAG else 0).apply {
+            alpha = opacity.coerceIn(0, 255)
+        }
+        canvas.drawBitmap(
+            shadow,
+            Rect(srcX, srcY, srcX + cellW, srcY + cellH),
+            Rect(dstX, dstY, dstX + dstW, dstY + dstH),
+            paint,
+        )
     }
 
     /** Draws a 9-slice window/cursor image into the given rect. */
@@ -1057,6 +1241,10 @@ object WolfSceneLoader {
      * Draws the dialogue/choice overlay over an already composed frame.
      * The runtime calls this after screen tone and transitions so the
      * message box is not dimmed or wiped with the scene.
+     *
+     * [revealCount] caps typewriter progress in visible characters;
+     * null draws the message whole. [showContinue] draws the blinking
+     * continue caret under a finished message.
      */
     fun drawMessageOverlay(
         frame: StaticFrame,
@@ -1067,6 +1255,8 @@ object WolfSceneLoader {
         pictures: List<WolfPictureState.Picture> = emptyList(),
         layout: WindowLayout = WindowLayout(),
         source: GameDataSource? = null,
+        revealCount: Int? = null,
+        showContinue: Boolean = false,
     ) {
         if (messageText.isNullOrEmpty() && choiceOptions.isEmpty()) return
         val bitmap = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
@@ -1078,6 +1268,9 @@ object WolfSceneLoader {
                 Canvas(bitmap), frame.width, frame.height,
                 messageText, choiceOptions, selectedChoice, faceInset, pictures, layout,
                 source?.let { choiceGraphics(it) },
+                source?.let { textPalette(it) } ?: emptyList(),
+                revealCount,
+                showContinue,
             )
             val pixels = IntArray(frame.width * frame.height)
             bitmap.getPixels(pixels, 0, frame.width, 0, 0, frame.width, frame.height)
@@ -1085,6 +1278,74 @@ object WolfSceneLoader {
         } finally {
             bitmap.recycle()
         }
+    }
+
+    /** Glyph advances for rich layout, measured at each glyph's size. */
+    private fun richMeasure(paint: Paint): (Char, Float) -> Float {
+        val baseSize = paint.textSize
+        return { ch, size ->
+            paint.textSize = size
+            val advance = paint.measureText(ch.toString())
+            paint.textSize = baseSize
+            advance
+        }
+    }
+
+    /** Draws laid-out glyphs with the top-left at ([originX], [originY]). */
+    private fun drawRichGlyphs(
+        canvas: Canvas,
+        layout: WolfRichText.RichLayout,
+        originX: Float,
+        originY: Float,
+        basePaint: Paint,
+        palette: List<IntArray>,
+        revealCount: Int? = null,
+    ) {
+        val baseSize = basePaint.textSize
+        val ascentRatio = -basePaint.fontMetrics.ascent / baseSize.coerceAtLeast(1f)
+        val paint = Paint(basePaint)
+        for (glyph in layout.glyphs) {
+            if (revealCount != null && glyph.revealIndex >= revealCount) continue
+            val ch = glyph.ch ?: continue
+            paint.textSize = glyph.size
+            val fallback = WolfRichText.colourArgb(
+                glyph.colourFallbackIndex, palette, basePaint.color,
+            )
+            paint.color = WolfRichText.colourArgb(glyph.colourIndex, palette, fallback)
+            paint.alpha = basePaint.alpha
+            val x = originX + glyph.x
+            val baseline = originY + glyph.y + glyph.size * ascentRatio
+            if (glyph.edge) {
+                val edgePaint = Paint(paint).apply {
+                    color = (basePaint.alpha shl 24)
+                }
+                canvas.drawText(ch.toString(), x - 1f, baseline, edgePaint)
+                canvas.drawText(ch.toString(), x + 1f, baseline, edgePaint)
+                canvas.drawText(ch.toString(), x, baseline - 1f, edgePaint)
+                canvas.drawText(ch.toString(), x, baseline + 1f, edgePaint)
+            }
+            canvas.drawText(ch.toString(), x, baseline, paint)
+        }
+    }
+
+    /** Blinking ▼ shown when a message waits for a confirm press. */
+    private fun drawContinueIndicator(
+        canvas: Canvas,
+        x: Float,
+        y: Float,
+        scale: Float,
+    ) {
+        val w = maxOf(14f * scale, 8f)
+        val h = maxOf(9f * scale, 5f)
+        val path = android.graphics.Path().apply {
+            moveTo(x, y)
+            lineTo(x + w, y)
+            lineTo(x + w / 2f, y + h)
+            close()
+        }
+        canvas.drawPath(path, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFFFF0C8.toInt()
+        })
     }
 
     private fun drawMessageOverlay(
@@ -1098,6 +1359,9 @@ object WolfSceneLoader {
         pictures: List<WolfPictureState.Picture> = emptyList(),
         layout: WindowLayout = WindowLayout(),
         graphics: ChoiceGraphics? = null,
+        palette: List<IntArray> = emptyList(),
+        revealCount: Int? = null,
+        showContinue: Boolean = false,
     ) {
         // ----------------------------------------------------
         // Pass 5: In-Frame Dialogue & Choice Windows
@@ -1122,7 +1386,8 @@ object WolfSceneLoader {
                 (height * 28f / 960f).coerceIn(12f, 28f)
             }
         }
-        val lineH = textPaint.fontSpacing
+        val lineH = textPaint.textSize * 1.2f
+        val measure = richMeasure(textPaint)
         // The game's own message-window picture replaces the generic box.
         val native = pictures.lastOrNull {
             it.slot >= 10000 && it.opacity > 0 &&
@@ -1155,24 +1420,25 @@ object WolfSceneLoader {
         } else {
             boxW - pad * 2 - inset
         }
-        val messageLines = if (messageText.isNullOrEmpty()) {
-            emptyList()
+        // Rich layout: inline \f/\c/<R> markup counts at its real size,
+        // so wrapped line counts match what is drawn.
+        val messageLayout = if (messageText.isNullOrEmpty()) {
+            null
         } else {
-            wrapOverlayText(
-                WolfText.stripPresentationMarkup(messageText),
-                textPaint,
-                messageWrapW,
+            WolfRichText.layout(
+                messageText, textPaint.textSize, messageWrapW, measure,
             )
         }
-        val choiceLines = if (!shouldDrawChoices) {
+        val choiceWrapW = if (choicePos != null) {
+            width - margin * 2
+        } else {
+            boxW - pad * 4
+        }
+        val choiceLayouts = if (!shouldDrawChoices) {
             emptyList()
         } else {
             choiceOptions.map { option ->
-                wrapOverlayText(
-                    WolfText.stripPresentationMarkup(option),
-                    textPaint,
-                    if (choicePos != null) width - margin * 2 else boxW - pad * 4,
-                )
+                WolfRichText.layout(option, textPaint.textSize, choiceWrapW, measure)
             }
         }
         val rowGap = if (layout.choiceMarginY > 0) {
@@ -1180,8 +1446,14 @@ object WolfSceneLoader {
         } else {
             maxOf(2f, kotlin.math.round(6f * scale))
         }
-        val gap = if (messageLines.isNotEmpty() && choiceLines.isNotEmpty()) lineH / 2 else 0f
-        val contentH = (messageLines.size + choiceLines.sumOf { it.size }) * lineH + gap
+        val gap = if (messageLayout != null && choiceLayouts.isNotEmpty()) {
+            lineH / 2
+        } else {
+            0f
+        }
+        val contentH = (messageLayout?.height ?: 0f) +
+            choiceLayouts.sumOf { maxOf(it.height, lineH).toDouble() }.toFloat() +
+            gap
         // A quarter of the frame, growing upward when wrapped text or a
         // long choice list needs more room than that.
         val boxH = maxOf(height / 4f, contentH + pad * 2)
@@ -1201,21 +1473,36 @@ object WolfSceneLoader {
             canvas.drawRect(margin, boxY, margin + boxW, boxY + boxH, borderPaint)
         }
         val messageX = messagePos?.first?.plus(inset) ?: (boxX + pad + inset)
-        var textY = (messagePos?.second
-            ?: (boxY + maxOf(4f, kotlin.math.round(14f * scale)))) + textPaint.textSize
-        for (line in messageLines) {
-            canvas.drawText(line, messageX, textY, textPaint)
-            textY += lineH
+        var textY = messagePos?.second
+            ?: (boxY + maxOf(4f, kotlin.math.round(14f * scale)))
+        if (messageLayout != null) {
+            drawRichGlyphs(
+                canvas, messageLayout, messageX, textY, textPaint, palette,
+                revealCount,
+            )
+            textY += messageLayout.height
+            // Continue indicator at the window's bottom-right once the
+            // text is fully shown (the caller gates blink/auto-close).
+            if (showContinue && choiceLayouts.isEmpty()) {
+                val (ix, iy) = if (native != null && nativeLeft != null &&
+                    nativeTop != null
+                ) {
+                    (nativeLeft + boxW - pad - 12f) to
+                        (nativeTop + (native.fillHeight ?: 0) - pad - 8f)
+                } else {
+                    (messageX + messageWrapW - 12f) to (textY + 2f)
+                }
+                drawContinueIndicator(canvas, ix, iy, scale)
+            }
         }
-        if (messageLines.isNotEmpty() && choiceLines.isNotEmpty()) textY += gap
-        if (choiceLines.isNotEmpty()) {
+        if (messageLayout != null && choiceLayouts.isNotEmpty()) textY += gap
+        if (choiceLayouts.isNotEmpty()) {
             val insetX = if (layout.choiceMarginX > 0) layout.choiceMarginX.toFloat() else pad * 2
             val insetY = if (layout.choiceMarginY > 0) layout.choiceMarginY.toFloat() else pad
-            val widest = choiceOptions.maxOfOrNull {
-                textPaint.measureText(WolfText.stripPresentationMarkup(it))
-            } ?: 0f
-            val rowsH = choiceLines.sumOf { it.size } * lineH +
-                rowGap * (choiceLines.size - 1).coerceAtLeast(0)
+            val widest = choiceLayouts.maxOfOrNull { it.width } ?: 0f
+            val rowsH = choiceLayouts.sumOf {
+                maxOf(it.height, lineH).toDouble()
+            }.toFloat() + rowGap * (choiceLayouts.size - 1).coerceAtLeast(0)
             val windowW = widest + insetX * 2
             val windowH = rowsH + insetY * 2
             // Sys3/4 is the choice window's top-centre; -1 is the
@@ -1227,29 +1514,58 @@ object WolfSceneLoader {
                 else -> width / 2f - 4f - windowW / 2
             }.coerceIn(0f, (width - windowW - margin).coerceAtLeast(0f))
             val windowY = when {
-                choicePos == null -> textY - textPaint.textSize
+                choicePos == null -> textY
                 layout.choiceY > 0 -> choicePos.second
                 else -> maxOf(margin, (height - windowH) / 2)
             }.coerceIn(0f, (height - windowH - margin).coerceAtLeast(0f))
             // Native graphics from system database type 10: the
             // window frame (Sys14) and the cursor bar behind the
-            // selected row (Sys22 additive or not).
+            // selected row (Sys22 additive or not). With no window
+            // image and no game-drawn frame under the block, the
+            // generic frame stands in instead of floating text.
             if (layout.choiceWindow != 0) {
-                graphics?.window?.let { sheet ->
+                val sheet = graphics?.window
+                if (sheet != null) {
                     drawWindowImage(canvas, sheet, windowX, windowY, windowW, windowH)
+                } else if (scripted) {
+                    val ownFrame = pictures.any { picture ->
+                        val fillW = picture.fillWidth ?: 0
+                        val fillH = picture.fillHeight ?: 0
+                        if (picture.opacity <= 0 || fillW <= 0 || fillH <= 0) {
+                            false
+                        } else {
+                            val left = picture.x -
+                                fillW * PictureAnchor.fromCode(picture.anchor).xFactor
+                            val top = picture.y -
+                                fillH * PictureAnchor.fromCode(picture.anchor).yFactor
+                            left < windowX + windowW && left + fillW > windowX &&
+                                top < windowY + windowH && top + fillH > windowY
+                        }
+                    }
+                    if (!ownFrame) {
+                        canvas.drawRect(
+                            windowX, windowY, windowX + windowW, windowY + windowH,
+                            boxPaint,
+                        )
+                        canvas.drawRect(
+                            windowX, windowY, windowX + windowW, windowY + windowH,
+                            borderPaint,
+                        )
+                    }
                 }
             }
-            var rowY = windowY + insetY + textPaint.textSize
-            choiceLines.forEachIndexed { idx, lines ->
+            var rowY = windowY + insetY
+            choiceLayouts.forEachIndexed { idx, choiceLayout ->
+                val rowH = maxOf(choiceLayout.height, lineH)
                 val selected = idx == selectedChoice
                 if (selected) {
                     graphics?.cursor?.let { sheet ->
                         drawWindowImage(
                             canvas, sheet,
                             windowX + insetX / 2,
-                            rowY - textPaint.textSize - rowGap / 2,
+                            rowY - rowGap / 2,
                             windowW - insetX,
-                            lines.size * lineH + rowGap,
+                            rowH + rowGap,
                             additive = layout.choiceCursorMode == 1,
                         )
                     }
@@ -1264,42 +1580,17 @@ object WolfSceneLoader {
                 // The caret is only a fallback for games with no
                 // cursor image.
                 if (selected && graphics?.cursor == null) {
-                    canvas.drawText(">", windowX + insetX / 2, rowY, paint)
+                    canvas.drawText(
+                        ">", windowX + insetX / 2,
+                        rowY + paint.textSize, paint,
+                    )
                 }
-                for (line in lines) {
-                    canvas.drawText(line, windowX + insetX, rowY, paint)
-                    rowY += lineH
-                }
-                rowY += rowGap
+                drawRichGlyphs(
+                    canvas, choiceLayout, windowX + insetX, rowY, paint, palette,
+                )
+                rowY += rowH + rowGap
             }
         }
-    }
-
-    /** Wraps [text] to [maxWidth], keeping explicit line breaks. */
-    private fun wrapOverlayText(text: String, paint: Paint, maxWidth: Float): List<String> {
-        if (maxWidth <= 0f) return text.split("\n")
-        val out = ArrayList<String>()
-        for (paragraph in text.split("\n")) {
-            var rest = paragraph
-            while (rest.isNotEmpty() && paint.measureText(rest) > maxWidth) {
-                var count = paint.breakText(rest, true, maxWidth, null).coerceAtLeast(1)
-                if (count >= rest.length) break
-                // Kinsoku: closing marks may not open a line and opening
-                // brackets may not close one; carry a character down.
-                if (count >= 2 && (rest[count] in KINSOKU_NO_START ||
-                        rest[count - 1] in KINSOKU_NO_END)
-                ) {
-                    count -= 1
-                }
-                // Prefer a word boundary in the latter half of the line.
-                val space = rest.lastIndexOf(' ', count - 1)
-                if (space > count / 2) count = space
-                out += rest.substring(0, count)
-                rest = rest.substring(count).trimStart(' ')
-            }
-            out += rest
-        }
-        return out
     }
 
     private fun drawAutotileCell(
@@ -1588,8 +1879,40 @@ object WolfSceneLoader {
         canvas.restore()
     }
 
+    /** Filtered cut sheets, keyed by path, cut rect and filter stack. */
+    private val filteredCache = object : LinkedHashMap<String, Bitmap>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>): Boolean =
+            size > 32
+    }
+
+    private fun filteredSheet(
+        path: String,
+        decoded: Bitmap,
+        cutLeft: Int,
+        cutTop: Int,
+        cutRight: Int,
+        cutBottom: Int,
+        filters: List<PictureFilter>,
+    ): Bitmap {
+        val key = "$path|$cutLeft,$cutTop,$cutRight,$cutBottom|" +
+            PictureFilter.encodeAll(filters)
+        synchronized(filteredCache) {
+            filteredCache[key]?.takeUnless { it.isRecycled }?.let { return it }
+        }
+        val width = (cutRight - cutLeft).coerceAtLeast(1)
+        val height = (cutBottom - cutTop).coerceAtLeast(1)
+        val pixels = IntArray(width * height)
+        decoded.getPixels(pixels, 0, width, cutLeft, cutTop, width, height)
+        applyPictureFilters(pixels, width, height, filters)
+        val sheet = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        sheet.setPixels(pixels, 0, width, 0, 0, width, height)
+        synchronized(filteredCache) { filteredCache[key] = sheet }
+        return sheet
+    }
+
     private fun drawTextPicture(
         canvas: Canvas,
+        source: GameDataSource,
         picture: WolfPictureState.Picture,
         width: Int,
         height: Int,
@@ -1635,49 +1958,46 @@ object WolfSceneLoader {
             drawShapePicture(canvas, picture, shape, width, height)
             return
         }
-        val cleaned = WolfText.stripPresentationMarkup(picture.fileName)
-        if (cleaned.isEmpty()) return
-        // \f[n] in the string sets the picture's font size.
-        val markupSize = Regex("""\\[fF]\[(\d+)]""").find(picture.fileName)
-            ?.groupValues?.get(1)?.toIntOrNull()
-        val fontSize = when {
-            markupSize != null && markupSize in 6..128 -> markupSize.toFloat()
-            picture.divisionHeight in 6..128 -> picture.divisionHeight.toFloat()
-            else -> 24f
+        if (WolfText.stripPresentationMarkup(picture.fileName).isEmpty()) return
+        // Inline markup carries the layout: \f[n] sizes, \ax/\ay
+        // anchors, <R> right-aligned values and \c[n] colours.
+        // Measuring the stripped text at one size made menu/profile
+        // pictures wider than their panel.
+        val fontSize = if (picture.divisionHeight in 6..128) {
+            picture.divisionHeight.toFloat()
+        } else {
+            24f
         }
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = picture.fillColor ?: 0xFFFFFFFF.toInt()
             textSize = fontSize
             alpha = picture.opacity.coerceIn(0, 255)
         }
-        val lines = cleaned.split('\n', '\r').map { it.trim() }.filter { it.isNotEmpty() }
-        val lineSpacing = if (picture.divisionWidth in 1..64) picture.divisionWidth.toFloat() else 4f
-        val lineH = textPaint.textSize + lineSpacing
-        val blockH = lines.size * lineH
-        var y = when (picture.anchor) {
-            1 -> picture.y - blockH / 2f + textPaint.textSize
-            2 -> picture.y - blockH + textPaint.textSize
-            3 -> picture.y.toFloat() + textPaint.textSize
-            4 -> picture.y - blockH + textPaint.textSize
-            else -> picture.y.toFloat() + textPaint.textSize
+        val layout = WolfRichText.layout(
+            picture.fileName, fontSize, null, richMeasure(textPaint),
+        )
+        if (layout.glyphs.isEmpty()) return
+        val originX = when (picture.anchor) {
+            1 -> picture.x - layout.width / 2f
+            3, 4 -> picture.x - layout.width
+            else -> picture.x.toFloat()
         }
-        for (line in lines) {
-            val tw = textPaint.measureText(line)
-            val x = when (picture.anchor) {
-                1 -> picture.x - tw / 2f
-                2 -> picture.x.toFloat()
-                3 -> picture.x - tw
-                4 -> picture.x - tw
-                else -> picture.x.toFloat()
-            }
-            canvas.drawText(
-                line,
-                x,
-                y,
-                textPaint,
+        val originY = when (picture.anchor) {
+            1 -> picture.y - layout.height / 2f
+            2, 4 -> picture.y - layout.height
+            else -> picture.y.toFloat()
+        }
+        canvas.save()
+        if (picture.angleTenths % 3600 != 0) {
+            canvas.rotate(
+                picture.angleTenths / 10f,
+                picture.drawX.toFloat(), picture.drawY.toFloat(),
             )
-            y += lineH
         }
+        drawRichGlyphs(
+            canvas, layout, originX, originY, textPaint, textPalette(source),
+        )
+        canvas.restore()
     }
 
     /** LRU-bounded decode cache: title UIs + tilesets easily exceed 64 images. */
@@ -1705,6 +2025,7 @@ object WolfSceneLoader {
         // cache is rebuilt lazily on the next compose.
         synchronized(bitmapCache) { bitmapCache.clear() }
         synchronized(picturePathCache) { picturePathCache.clear() }
+        synchronized(filteredCache) { filteredCache.clear() }
     }
 
     private fun cachedDecode(source: GameDataSource, path: String): Bitmap =

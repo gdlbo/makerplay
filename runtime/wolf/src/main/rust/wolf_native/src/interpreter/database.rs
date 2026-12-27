@@ -404,6 +404,18 @@ impl Database {
         ))
     }
 
+    /// String form of `read_ref`; `None` when the packed operand does
+    /// not address a string field.
+    pub fn read_string_ref(&self, raw: i32) -> Option<String> {
+        let (kind, rest) = decode_ref(raw)?;
+        let type_state = self.bank(kind)?.type_at((rest / 1_000_000) as usize)?;
+        let field = (rest % 100) as usize;
+        if !type_state.is_string_field(field) {
+            return None;
+        }
+        Some(type_state.read_string(((rest / 100) % 10_000) as usize, field))
+    }
+
     /// Writes a packed database operand (see `read_ref`).
     pub fn write_ref(&mut self, raw: i32, value: i32) -> bool {
         let Some((kind, rest)) = decode_ref(raw) else {

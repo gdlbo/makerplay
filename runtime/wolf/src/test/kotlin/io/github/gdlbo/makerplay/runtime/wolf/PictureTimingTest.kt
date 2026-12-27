@@ -28,8 +28,8 @@ class PictureTimingTest {
         val params = IntArray(32) { extra[it] ?: 0 }
         params[0] = type0
         params[1] = slot
-        params[2] = 1
         params[3] = 1
+        params[4] = 1
         params[6] = 255
         params[7] = x
         params[8] = y
@@ -206,6 +206,45 @@ class PictureTimingTest {
             before.opacity,
             state.all().first().opacity,
         )
+    }
+
+    @Test
+    fun `move duration rides in params 2 and tweens the position`() {
+        val state = WolfPictureState()
+        state.apply(show(slot = 7, x = 840, y = 260))
+        // Short move form: [process, slot, duration, 0, 0, pattern,
+        // opacity, x, y, zoom, angle] with no extended operands.
+        state.apply(EventCommand(
+            paramCount = 11,
+            commandType = 150,
+            params = intArrayOf(1, 7, 10, 0, 0, 7, 255, 680, 260, 200, 0),
+            branchDepth = 0,
+            strings = emptyList(),
+            route = null,
+        ))
+        val dashing = state.all().single()
+        assertEquals(10, dashing.tweenFramesTotal)
+        assertEquals("the dash starts from the shown position", 840, dashing.x)
+        repeat(10) { state.advanceEffects() }
+        assertEquals(680, state.all().single().x)
+    }
+
+    @Test
+    fun `relative show keeps the slot position`() {
+        val state = WolfPictureState()
+        state.apply(show(slot = 7, x = 840, y = 260))
+        // Relative show (bit 16) of a new sheet at offset (0, 0).
+        state.apply(EventCommand(
+            paramCount = 11,
+            commandType = 150,
+            params = intArrayOf(69648, 7, 0, 6, 4, 9, 255, 0, 0, 200, 0),
+            branchDepth = 0,
+            strings = listOf("sheet-b.png"),
+            route = null,
+        ))
+        val picture = state.all().single()
+        assertEquals(840, picture.x)
+        assertEquals(260, picture.y)
     }
 
     // --- deployment facts -------------------------------------------------

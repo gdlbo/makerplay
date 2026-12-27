@@ -550,6 +550,11 @@ pub struct PlacedGlyph {
     pub edge: bool,
     /// Typewriter order: glyphs sharing an index appear together (ruby).
     pub reveal_index: usize,
+    /// Inline image (`\i[n]` / `\img[path]`), Data-relative, drawn at
+    /// native size with its bottom on the line baseline.
+    pub image: Option<String>,
+    pub image_width: f32,
+    pub image_height: f32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -588,7 +593,7 @@ fn palette_colour(palette: &[[u8; 3]], index: i32, fallback: [u8; 4]) -> [u8; 4]
 enum RichEvent {
     Glyph { ch: char, size: f32, colour: Option<i32>, edge: bool, spacing: f32 },
     Ruby { base: String, ruby: String, size: f32, colour: Option<i32>, edge: bool },
-    Icon { size: f32 },
+    Icon { size: f32, path: String },
     Newline,
     AnchorX(f32),
     AnchorY(f32),
@@ -715,10 +720,29 @@ fn parse_rich(text: &str, base_size: f32) -> (Vec<RichEvent>, Vec<(usize, Messag
                             at_line_start = false;
                             events.push(RichEvent::Ruby { base, ruby, size, colour, edge });
                         }
-                        "i" | "img" => {
-                            visible += 1;
-                            at_line_start = false;
-                            events.push(RichEvent::Icon { size });
+                        "i" => {
+                            // \i[XXX] is BasicData/iconXXX.png; numbers
+                            // outside 0..=999 display nothing.
+                            let n = num as i32;
+                            if (0..=999).contains(&n) {
+                                visible += 1;
+                                at_line_start = false;
+                                events.push(RichEvent::Icon {
+                                    size,
+                                    path: format!("BasicData/icon{n:03}.png"),
+                                });
+                            }
+                        }
+                        "img" => {
+                            let path = arg
+                                .trim()
+                                .trim_matches(['\u{300c}', '\u{300d}', '"', '\''])
+                                .replace('\\', "/");
+                            if !path.is_empty() {
+                                visible += 1;
+                                at_line_start = false;
+                                events.push(RichEvent::Icon { size, path });
+                            }
                         }
                         // \font[n] (sub-font), \self/\v leftovers and unknown
                         // codes carry no glyphs of their own.
@@ -752,6 +776,20 @@ pub fn message_controls(text: &str) -> Vec<(usize, MessageControl)> {
     parse_rich(text, 1.0).1
 }
 
+/// Inline image paths (`\i[n]` / `\img[path]`) a text references, so
+/// the host can decode them before layout borrows the font.
+pub fn inline_image_paths(text: &str) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for event in parse_rich(text, 1.0).0 {
+        if let RichEvent::Icon { path, .. } = event {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
 /// Visible character count with markup removed (ruby counts its base).
 pub fn visible_char_count(text: &str) -> usize {
     parse_rich(text, 1.0)
@@ -775,14 +813,19 @@ struct LineBuf {
     extent: f32,
 }
 
+/// Resolves an inline image path to its decoded pixels.
+pub type ImageResolver<'a> = &'a dyn Fn(&str) -> Option<Image>;
+
 /// Lays out marked-up text. `wrap_width` wraps like the message window;
-/// `None` keeps explicit lines only, as string pictures do.
+/// `None` keeps explicit lines only, as string pictures do. Inline
+/// images lay out at native size; an unresolvable one takes no space.
 pub fn rich_layout(
     font: &mut Font,
     text: &str,
     wrap_width: Option<f32>,
     colour: [u8; 4],
     palette: &[[u8; 3]],
+    images: ImageResolver,
 ) -> RichLayout {
     let base = font.size();
     let ratio = font.line_height() / base.max(1.0);
@@ -901,25 +944,34 @@ pub fn rich_layout(
                     colour: idx.map_or(colour, |n| palette_colour(palette, n, colour)),
                     edge,
                     reveal_index: reveal,
+                    image: None,
+                    image_width: 0.0,
+                    image_height: 0.0,
                 });
                 reveal += 1;
                 pen_x += adv;
                 line.extent = line.extent.max(pen_x);
             }
-            RichEvent::Icon { size } => {
-                line.max_size = line.max_size.max(size);
-                line.glyphs.push(PlacedGlyph {
-                    x: pen_x,
-                    y: line.y + y_offset,
-                    ch: None,
-                    size,
-                    colour,
-                    edge: false,
-                    reveal_index: reveal,
-                });
+            RichEvent::Icon { size, path } => {
                 reveal += 1;
-                pen_x += size;
-                line.extent = line.extent.max(pen_x);
+                if let Some(image) = images(&path) {
+                    let (w, h) = (image.width as f32, image.height as f32);
+                    line.max_size = line.max_size.max(size);
+                    line.glyphs.push(PlacedGlyph {
+                        x: pen_x,
+                        y: line.y + y_offset,
+                        ch: None,
+                        size,
+                        colour,
+                        edge: false,
+                        reveal_index: reveal - 1,
+                        image: Some(path),
+                        image_width: w,
+                        image_height: h,
+                    });
+                    pen_x += w;
+                    line.extent = line.extent.max(pen_x);
+                }
             }
             RichEvent::Ruby { base: base_text, ruby, size, colour: idx, edge } => {
                 let base_w: f32 = base_text.chars().map(|c| advance(font, c, size)).sum();
@@ -938,6 +990,9 @@ pub fn rich_layout(
                         colour: col,
                         edge,
                         reveal_index: reveal,
+                        image: None,
+                        image_width: 0.0,
+                        image_height: 0.0,
                     });
                     reveal += 1;
                     x += advance(font, ch, size);
@@ -953,6 +1008,9 @@ pub fn rich_layout(
                         colour: ruby_colour,
                         edge: false,
                         reveal_index: reveal.saturating_sub(1),
+                        image: None,
+                        image_width: 0.0,
+                        image_height: 0.0,
                     });
                     rx += advance(font, ch, ruby_size);
                 }
@@ -989,6 +1047,36 @@ pub fn rich_layout(
     out
 }
 
+/// Alpha-blits an inline image at native size, scaled by `opacity`.
+fn blit_image(frame: &mut Image, image: &Image, x: i32, y: i32, opacity: u8) {
+    for row in 0..image.height as i32 {
+        let ty = y + row;
+        if ty < 0 || ty >= frame.height as i32 {
+            continue;
+        }
+        for col in 0..image.width as i32 {
+            let tx = x + col;
+            if tx < 0 || tx >= frame.width as i32 {
+                continue;
+            }
+            let src = image.pixel(col as u32, row as u32);
+            let a = u32::from(src[3]) * u32::from(opacity) / 255;
+            if a == 0 {
+                continue;
+            }
+            let di = ((ty as usize) * (frame.width as usize) + (tx as usize)) * 4;
+            let dst = [
+                frame.rgba[di],
+                frame.rgba[di + 1],
+                frame.rgba[di + 2],
+                frame.rgba[di + 3],
+            ];
+            let blended = crate::picture::blend(dst, [src[0], src[1], src[2], a as u8], 0);
+            frame.rgba[di..di + 4].copy_from_slice(&blended);
+        }
+    }
+}
+
 /// Draws marked-up text; `reveal` caps typewriter progress in visible
 /// characters (`None` draws everything).
 pub fn draw_rich_text(
@@ -1001,11 +1089,20 @@ pub fn draw_rich_text(
     colour: [u8; 4],
     palette: &[[u8; 3]],
     reveal: Option<usize>,
+    images: ImageResolver,
 ) -> RichLayout {
-    let layout = rich_layout(font, text, wrap_width, colour, palette);
+    let layout = rich_layout(font, text, wrap_width, colour, palette, images);
     let ascent_ratio = font.ascent() / font.size().max(1.0);
     for g in &layout.glyphs {
         if reveal.is_some_and(|r| g.reveal_index >= r) {
+            continue;
+        }
+        if let Some(path) = &g.image {
+            if let Some(image) = images(path) {
+                let baseline = y as f32 + g.y + g.size * ascent_ratio;
+                let top = baseline.round() as i32 - image.height as i32;
+                blit_image(frame, &image, x + g.x.round() as i32, top, g.colour[3]);
+            }
             continue;
         }
         let Some(ch) = g.ch else { continue };
@@ -1051,6 +1148,7 @@ mod rich_tests {
             None,
             [255, 255, 255, 255],
             &[],
+            &|_| None,
         );
         assert!((layout.width - 200.0).abs() < 0.5, "width {}", layout.width);
         let value: Vec<_> = layout.glyphs.iter().filter(|g| g.ch == Some('2')).collect();
@@ -1064,19 +1162,62 @@ mod rich_tests {
     #[test]
     fn inline_font_size_shrinks_following_text() {
         let Some(mut font) = font() else { return };
-        let big = rich_layout(&mut font, "abcd", None, [255; 4], &[]);
-        let small = rich_layout(&mut font, "\\f[10]abcd", None, [255; 4], &[]);
+        let big = rich_layout(&mut font, "abcd", None, [255; 4], &[], &|_| None);
+        let small = rich_layout(&mut font, "\\f[10]abcd", None, [255; 4], &[], &|_| None);
         assert!(small.width < big.width * 0.6, "{} vs {}", small.width, big.width);
     }
 
     #[test]
     fn ruby_keeps_the_base_text() {
         let Some(mut font) = font() else { return };
-        let layout = rich_layout(&mut font, "\\r[ab,xy]c", None, [255; 4], &[]);
+        let layout = rich_layout(&mut font, "\\r[ab,xy]c", None, [255; 4], &[], &|_| None);
         let chars: Vec<char> = layout.glyphs.iter().filter_map(|g| g.ch).collect();
         assert!(chars.contains(&'a') && chars.contains(&'b') && chars.contains(&'c'));
         assert_eq!(layout.visible_chars, 3);
         assert_eq!(visible_char_count("\\r[ab,xy]c"), 3);
+    }
+
+    #[test]
+    fn inline_icons_lay_out_at_native_size_and_draw() {
+        let Some(mut font) = font() else { return };
+        let resolver = |path: &str| {
+            (path == "BasicData/icon001.png" || path == "Picture/mark.png")
+                .then(|| Image::new(12, 12))
+        };
+        let layout = rich_layout(
+            &mut font,
+            "\\i[1]a\\img[Picture/mark.png]b\\i[1000]c",
+            None,
+            [255; 4],
+            &[],
+            &resolver,
+        );
+        let images: Vec<_> = layout.glyphs.iter().filter(|g| g.image.is_some()).collect();
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].image_width, 12.0);
+        let a = layout.glyphs.iter().find(|g| g.ch == Some('a')).unwrap();
+        assert!((a.x - 12.0).abs() < 0.5, "a x {}", a.x);
+        let mut frame = Image::new(200, 60);
+        let red = |_: &str| {
+            let mut image = Image::new(12, 12);
+            for px in image.rgba.chunks_exact_mut(4) {
+                px.copy_from_slice(&[255, 0, 0, 255]);
+            }
+            Some(image)
+        };
+        draw_rich_text(
+            &mut frame,
+            &mut font,
+            "\\i[1]",
+            0,
+            0,
+            None,
+            [255; 4],
+            &[],
+            None,
+            &red,
+        );
+        assert!(frame.rgba.chunks_exact(4).any(|p| p == [255, 0, 0, 255]));
     }
 
     #[test]

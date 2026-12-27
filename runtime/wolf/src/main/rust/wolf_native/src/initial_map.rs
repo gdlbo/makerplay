@@ -256,7 +256,7 @@ mod tests {
     fn event(trigger: i32, types: &[i32]) -> MapEvent {
         MapEvent { event_id: 0, title: String::new(), x: 0, y: 0, pages: vec![MapPage {
             graphic_chip_id: -1, graphic_file: String::new(), graphic_row: 0, graphic_col: 0,
-            graphic_opacity: 255, trigger_condition: trigger,
+            graphic_opacity: 255, graphic_render_mode: 0, trigger_condition: trigger,
             trigger_switches: [0; 4], trigger_variables: [0; 4], trigger_values: [0; 4],
             commands: types.iter().map(|t| EventCommand { command_type: *t, param_count: 0,
                 params: vec![], branch_depth: 0, strings: vec![], route: None }).collect(),

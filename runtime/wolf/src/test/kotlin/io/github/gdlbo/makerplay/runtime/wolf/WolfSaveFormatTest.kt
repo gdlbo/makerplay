@@ -57,6 +57,21 @@ class WolfSaveFormatTest {
     }
 
     @Test
+    fun selfVariablesRoundTrip() {
+        val withSelves = state.copy(
+            commonSelves = mapOf(
+                12 to (mapOf(-1_000_000 to 5, -1_000_003 to -2) to mapOf(-1_000_001 to "note")),
+                40 to (emptyMap<Int, Int>() to emptyMap()),
+            ),
+            mapEventSelves = mapOf(
+                ("Data/MapData/Map001.mps" to 7) to
+                    (mapOf(-1_000_000 to 1) to mapOf(-1_000_002 to "seen")),
+            ),
+        )
+        assertEquals(withSelves, WolfSaveFormat.decode(WolfSaveFormat.encode(withSelves)))
+    }
+
+    @Test
     fun extraStateRoundTrips() {
         val extra = state.copy(
             pictures = listOf(

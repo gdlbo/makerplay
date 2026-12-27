@@ -210,12 +210,65 @@ class WolfInterpreterTest {
     }
 
     @Test
+    fun setVariableRangeAppliesToConsecutiveVariables() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        // A scaled x/y/width/height block divided back by ten in one
+        // command: bit 16 plus a fifth parameter covers three further
+        // variables.
+        for ((key, value) in listOf(22 to 600, 23 to 1080, 24 to 11600, 25 to 1440, 26 to 7)) {
+            interpreter.variables[-1_000_000 - key] = value
+        }
+        interpreter.start(listOf(cmd(121, params = listOf(1_600_022, 10, 0, 0x1_0400, 3))))
+        interpreter.tick()
+        assertEquals(60, interpreter.variables[-1_000_022])
+        assertEquals(108, interpreter.variables[-1_000_023])
+        assertEquals(1160, interpreter.variables[-1_000_024])
+        assertEquals(144, interpreter.variables[-1_000_025])
+        assertEquals(7, interpreter.variables[-1_000_026])
+    }
+
+    @Test
     fun setStringStoresValue() {
         val h = host()
         val interpreter = WolfInterpreter(h)
         interpreter.start(listOf(cmd(122, params = listOf(5), strings = listOf("モノクロ"))))
         interpreter.tick()
         assertEquals("モノクロ", interpreter.strings[5])
+    }
+
+    @Test
+    fun setVariableRunAssignsConsecutiveSlots() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        // The fifth parameter counts further variables past the first.
+        for (key in listOf(21, 22, 23, 24)) interpreter.variables[-1_000_000 - key] = 60
+        interpreter.start(
+            listOf(cmd(121, params = listOf(1_600_021, 0, 0, 65536, 2))),
+        )
+        interpreter.tick()
+        assertEquals(0, interpreter.variables[-1_000_021])
+        assertEquals(0, interpreter.variables[-1_000_022])
+        assertEquals(0, interpreter.variables[-1_000_023])
+        assertEquals(60, interpreter.variables[-1_000_024])
+    }
+
+    @Test
+    fun setStringAppendCopyAndCutForms() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.strings[-1_000_005] = "30"
+        interpreter.start(
+            listOf(
+                cmd(122, params = listOf(1_600_008, 1025, 1_600_005)),
+                cmd(122, params = listOf(1_600_008, 256), strings = listOf("!")),
+                cmd(122, params = listOf(1_600_009, 1, 1_600_005)),
+            ),
+        )
+        interpreter.tick()
+        assertEquals("3!", interpreter.strings[-1_000_008])
+        assertEquals("0", interpreter.strings[-1_000_005])
+        assertEquals("0", interpreter.strings[-1_000_009])
     }
 
     // --- condition branch slice ----------------------------------------------
@@ -248,6 +301,25 @@ class WolfInterpreterTest {
             listOf(
                 cmd(111, params = listOf(1, 3, 10, 2)), // if v3 == 10
                 cmd(101, strings = listOf("EQUAL"), depth = 1),
+                cmd(499, depth = 1),
+                cmd(101, strings = listOf("AFTER")),
+            ),
+        )
+        interpreter.tick()
+        interpreter.advance()
+        interpreter.tick()
+        assertEquals(listOf("AFTER"), h.messages)
+    }
+
+    @Test
+    fun numberConditionResolvesStringVariableOperand() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.strings[1] = "200"
+        interpreter.start(
+            listOf(
+                cmd(111, params = listOf(17, 3_000_001, 1, 3)), // if s1 <= 1
+                cmd(101, strings = listOf("LOW"), depth = 1),
                 cmd(499, depth = 1),
                 cmd(101, strings = listOf("AFTER")),
             ),

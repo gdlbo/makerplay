@@ -36,6 +36,23 @@ pub struct Snapshot {
     pub tone: (i32, i32, i32),
     pub event_self_numbers: Vec<((String, i32), HashMap<i32, i32>)>,
     pub event_self_strings: Vec<((String, i32), HashMap<i32, String>)>,
+    /// Common-event self banks by common-event id.
+    pub common_self: Vec<(i32, HashMap<i32, i32>, HashMap<i32, String>)>,
+    /// Party graphics and following state; `None` in older snapshots,
+    /// which keep whatever party the session already has.
+    pub party: Option<PartyState>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PartyState {
+    pub members: Vec<Option<String>>,
+    pub transparent: bool,
+    pub following: bool,
+    pub synchro: bool,
+    /// Members stashed by the save-members special; `None` = no stash.
+    pub saved_members: Option<Vec<Option<String>>>,
+    pub saved_transparent: bool,
+    pub saved_following: bool,
 }
 
 pub fn slot_path(root: &Path, slot: i32) -> PathBuf {
@@ -313,6 +330,59 @@ fn encode(snapshot: &Snapshot) -> Vec<u8> {
         w.i32(width);
         w.i32(height);
     }
+    // Trailing sections, absent in older snapshots: common-event self
+    // banks, then the party state.
+    let mut common_self: Vec<_> = snapshot.common_self.iter().collect();
+    common_self.sort_by_key(|(id, _, _)| *id);
+    w.count(common_self.len());
+    for (id, numbers, strings) in common_self {
+        w.i32(*id);
+        let mut entries: Vec<_> = numbers.iter().collect();
+        entries.sort();
+        w.count(entries.len());
+        for (key, value) in entries {
+            w.i32(*key);
+            w.i32(*value);
+        }
+        let mut entries: Vec<_> = strings.iter().collect();
+        entries.sort();
+        w.count(entries.len());
+        for (key, value) in entries {
+            w.i32(*key);
+            w.text(value);
+        }
+    }
+    match &snapshot.party {
+        Some(party) => {
+            w.flag(true);
+            let members = |w: &mut Writer, members: &[Option<String>]| {
+                w.count(members.len());
+                for member in members {
+                    match member {
+                        Some(graphic) => {
+                            w.flag(true);
+                            w.text(graphic);
+                        }
+                        None => w.flag(false),
+                    }
+                }
+            };
+            members(&mut w, &party.members);
+            w.flag(party.transparent);
+            w.flag(party.following);
+            w.flag(party.synchro);
+            match &party.saved_members {
+                Some(saved) => {
+                    w.flag(true);
+                    members(&mut w, saved);
+                }
+                None => w.flag(false),
+            }
+            w.flag(party.saved_transparent);
+            w.flag(party.saved_following);
+        }
+        None => w.flag(false),
+    }
     w.out
 }
 
@@ -465,6 +535,46 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
             }
         }
     }
+    if r.offset < r.bytes.len() {
+        for _ in 0..r.count()? {
+            let id = r.i32()?;
+            let mut numbers = HashMap::new();
+            for _ in 0..r.count()? {
+                let key = r.i32()?;
+                let value = r.i32()?;
+                numbers.insert(key, value);
+            }
+            let mut strings = HashMap::new();
+            for _ in 0..r.count()? {
+                let key = r.i32()?;
+                let value = r.text()?;
+                strings.insert(key, value);
+            }
+            snapshot.common_self.push((id, numbers, strings));
+        }
+    }
+    if r.offset < r.bytes.len() && r.flag()? {
+        let members = |r: &mut Reader| -> Result<Vec<Option<String>>, String> {
+            let mut members = Vec::new();
+            for _ in 0..r.count()? {
+                members.push(if r.flag()? { Some(r.text()?) } else { None });
+            }
+            Ok(members)
+        };
+        let mut party = PartyState {
+            members: members(&mut r)?,
+            transparent: r.flag()?,
+            following: r.flag()?,
+            synchro: r.flag()?,
+            ..PartyState::default()
+        };
+        if r.flag()? {
+            party.saved_members = Some(members(&mut r)?);
+        }
+        party.saved_transparent = r.flag()?;
+        party.saved_following = r.flag()?;
+        snapshot.party = Some(party);
+    }
     Ok(snapshot)
 }
 
@@ -528,6 +638,20 @@ mod tests {
             tone: (80, 90, 100),
             event_self_numbers: vec![(("town".into(), 5), HashMap::from([(1, 2)]))],
             event_self_strings: vec![(("town".into(), 5), HashMap::from([(1, "self".into())]))],
+            common_self: vec![(
+                7,
+                HashMap::from([(-1_000_003, 9)]),
+                HashMap::from([(-1_000_005, "name".into())]),
+            )],
+            party: Some(PartyState {
+                members: vec![Some("leader.png".into()), None, Some("ally.png".into())],
+                transparent: false,
+                following: false,
+                synchro: true,
+                saved_members: Some(vec![Some("stashed.png".into())]),
+                saved_transparent: true,
+                saved_following: false,
+            }),
         };
         assert_eq!(read_slot(&root, 1).unwrap(), None);
         write_slot(&root, 1, &snapshot).unwrap();

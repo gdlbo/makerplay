@@ -257,20 +257,26 @@ below even when its files parse.
   editor's action groups rather than verified against the original
   engine, so individual steps (notably the square-hitbox toggle pair
   and the auto-move/jump-to-position forms, which currently warp) may
-  differ in edge cases; unknown steps are skipped, and a blocked
-  diagonal step does not slide along the wall. Picture effect filter
-  types have no compositor model yet and leave the picture as drawn.
+  differ in edge cases; unknown steps are skipped. Picture effect
+  filters 21-24 (HSV, monotone, blur, invert) render; types 26 and 28
+  have no compositor model yet and leave the picture as drawn, and
+  filters are not stored in saves.
   A map event
   selected through the variable form of 210/211 runs after the current
   event finishes rather than nested inside it, and a reserved (211)
   map-event call is queued the same way. The frozen StopNonPic base is
   captured on the first composed frame after the command, so one frame
   of movement can be included
-- Official save loading is partial, as described above: map-event self
-  variables and the party following/synchronisation flags are not
-  restored, the BGM track is the first recorded audio path that exists
-  in the deployment, and newer save layouts beyond the decoded version
-  range are attempted section by section rather than guaranteed
+- Official save loading is partial, as described above: map-event
+  self variables are applied, but the party following/synchronisation
+  flags are not restored from official saves (MakerPlay snapshots do
+  restore them), the BGM track is the first recorded audio path that
+  exists in the deployment, and newer save layouts beyond the decoded
+  version range are attempted section by section rather than
+  guaranteed. Fully encrypted Pro save files are not read yet, so a
+  shipped Pro save slot shows as empty
+- Inline text images (`\i[...]` icons and `\img[...]` paths) render;
+  `\font[n]` sub-fonts do not, text keeps the main font
 - Transition timing/parameter layouts are inferred, not verified
   against a real game: mask reveal order (dark first) and the
   procedural patterns used when a transition entry has no loadable image

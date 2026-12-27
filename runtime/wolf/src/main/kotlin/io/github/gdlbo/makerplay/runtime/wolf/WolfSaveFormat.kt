@@ -25,6 +25,8 @@ import java.io.ByteArrayOutputStream
  *           stash, hero/scroll/event placement, database diff and XY
  *           arrays, looping BGM/BGS with position). Older readers ignore
  *           trailing sections, so the version stays 1.
+ * - selves: optional section after extra (common-event and map-event
+ *           self-variable banks).
  */
 object WolfSaveFormat {
 
@@ -78,6 +80,11 @@ object WolfSaveFormat {
         val database: WolfDatabase.Snapshot = WolfDatabase.Snapshot(),
         /** Looping BGM/BGS voices with playback position. */
         val loopingAudio: List<LoopingAudio> = emptyList(),
+        /** Common-event self banks by common-event id. */
+        val commonSelves: Map<Int, Pair<Map<Int, Int>, Map<Int, String>>> = emptyMap(),
+        /** Map-event self banks by (map path, event id). */
+        val mapEventSelves: Map<Pair<String, Int>, Pair<Map<Int, Int>, Map<Int, String>>> =
+            emptyMap(),
     )
 
     data class LoopingAudio(
@@ -168,6 +175,36 @@ object WolfSaveFormat {
             writeS32(extra, audio.positionMs)
         }
         writeSection(out, extra.toByteArray())
+
+        // Selves section after extra; older readers ignore trailing
+        // sections and older saves decode with empty banks.
+        val selves = ByteArrayOutputStream()
+        fun writeBank(numbers: Map<Int, Int>, strings: Map<Int, String>) {
+            writeU32(selves, numbers.size.toLong())
+            numbers.entries.sortedBy { it.key }.forEach { (key, value) ->
+                writeS32(selves, key)
+                writeS32(selves, value)
+            }
+            writeU32(selves, strings.size.toLong())
+            strings.entries.sortedBy { it.key }.forEach { (key, value) ->
+                writeS32(selves, key)
+                writeString(selves, value)
+            }
+        }
+        writeU32(selves, state.commonSelves.size.toLong())
+        state.commonSelves.entries.sortedBy { it.key }.forEach { (id, bank) ->
+            writeS32(selves, id)
+            writeBank(bank.first, bank.second)
+        }
+        writeU32(selves, state.mapEventSelves.size.toLong())
+        state.mapEventSelves.entries
+            .sortedWith(compareBy({ it.key.first }, { it.key.second }))
+            .forEach { (key, bank) ->
+                writeString(selves, key.first)
+                writeS32(selves, key.second)
+                writeBank(bank.first, bank.second)
+            }
+        writeSection(out, selves.toByteArray())
         return out.toByteArray()
     }
 
@@ -286,6 +323,37 @@ object WolfSaveFormat {
             }
         }
 
+        var commonSelves: Map<Int, Pair<Map<Int, Int>, Map<Int, String>>> = emptyMap()
+        var mapEventSelves: Map<Pair<String, Int>, Pair<Map<Int, Int>, Map<Int, String>>> =
+            emptyMap()
+        if (reader.remaining > 0) {
+            val selves = section(reader)
+            fun readBank(): Pair<Map<Int, Int>, Map<Int, String>> {
+                val numbers = HashMap<Int, Int>()
+                repeat(selves.readCount("save self number")) {
+                    numbers[selves.readS4()] = selves.readS4()
+                }
+                val strings = HashMap<Int, String>()
+                repeat(selves.readCount("save self string")) {
+                    strings[selves.readS4()] = selves.readString(true)
+                }
+                return numbers to strings
+            }
+            val common = HashMap<Int, Pair<Map<Int, Int>, Map<Int, String>>>()
+            repeat(selves.readCount("save common self bank")) {
+                common[selves.readS4()] = readBank()
+            }
+            commonSelves = common
+            val mapEvents =
+                HashMap<Pair<String, Int>, Pair<Map<Int, Int>, Map<Int, String>>>()
+            repeat(selves.readCount("save map self bank")) {
+                val path = selves.readString(true)
+                val eventId = selves.readS4()
+                mapEvents[path to eventId] = readBank()
+            }
+            mapEventSelves = mapEvents
+        }
+
         return GameState(
             title = title,
             mapPath = mapPath,
@@ -316,6 +384,8 @@ object WolfSaveFormat {
             placement = placement,
             database = database,
             loopingAudio = loopingAudio,
+            commonSelves = commonSelves,
+            mapEventSelves = mapEventSelves,
         )
     }
 

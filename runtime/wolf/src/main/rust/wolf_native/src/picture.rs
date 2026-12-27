@@ -121,9 +121,10 @@ pub struct PictureSpec {
     pub shift_x: i32,
     pub shift_y: i32,
     /// 処理時間: frames a show/move/erase takes to reach its target
-    /// values (params[13] on show/move, params[2] on erase). 0 snaps.
+    /// values (params[2] on every process). 0 snaps.
     pub duration: i32,
-    /// 発動ディレイ: frames to hold the start values first (params[14]).
+    /// 発動ディレイ: frames to hold the start values first (params[13]
+    /// on show/move, params[3] on erase).
     pub delay: i32,
     /// The command carried the -1000000 "same as before" sentinel for
     /// these fields; resolve against the slot's previous picture instead
@@ -195,8 +196,8 @@ impl PictureSpec {
         if let Some(v) = get(10).filter(|v| *v != SAME_AS_BEFORE) {
             spec.angle_tenths = v;
         }
-        if let Some(v) = get(13) { spec.duration = v.clamp(0, 10_000); }
-        if let Some(v) = get(14) { spec.delay = v.clamp(0, 10_000); }
+        if let Some(v) = get(2) { spec.duration = v.clamp(0, 10_000); }
+        if let Some(v) = get(13) { spec.delay = v.clamp(0, 10_000); }
         if let Some(v) = get(3) { spec.columns = v.clamp(1, 64); }
         if let Some(v) = get(4) { spec.rows = v.clamp(1, 64); }
         // Window pictures pass their pixel box in the division operands
@@ -284,6 +285,20 @@ impl PictureSpec {
         self.keep_opacity = false;
         self.keep_zoom = false;
         self.keep_angle = false;
+    }
+
+    /// Resolves a relative show (option bit 16) against the slot's
+    /// previous picture: the coordinates are an offset from where the
+    /// slot already sits, so an attack sheet shown at (0, 0) stays on
+    /// the character instead of jumping to the screen corner.
+    pub fn resolve_relative(&mut self, previous: Option<&PictureSpec>) {
+        if self.relative() {
+            if let Some(previous) = previous {
+                self.x += previous.x;
+                self.y += previous.y;
+            }
+            self.option &= !0x1_0000;
+        }
     }
 
     /// Applies a move (process 1) onto the shown picture: position (relative
@@ -1810,10 +1825,31 @@ mod tests {
             &[1, 5, 0, 0, 0, SAME_AS_BEFORE, SAME_AS_BEFORE, 200, 150,
               SAME_AS_BEFORE, SAME_AS_BEFORE, 0, 16_777_216, 10],
             String::new());
-        assert_eq!(incoming.duration, 10);
+        assert_eq!((incoming.duration, incoming.delay), (0, 10));
         shown.apply_move(&incoming);
         assert_eq!((shown.x, shown.y), (200, 150));
         assert_eq!((shown.opacity, shown.zoom_x, shown.angle_tenths), (128, 50, 900));
+    }
+
+    #[test]
+    fn show_move_timing_and_relative_show_use_their_own_operands() {
+        // Duration is params[2] and delay params[13]; the short move
+        // form carries no extended operands at all.
+        let dash = PictureSpec::from_params(
+            &[1, 7, 10, 0, 0, 7, 255, 120, 40, 200, 0], String::new());
+        assert_eq!((dash.duration, dash.delay), (10, 0));
+        let staggered = PictureSpec::from_params(
+            &[1, 7, 5, 0, 0, 1, 255, 120, 40, 100, 0, 0, 16_777_216, 3],
+            String::new());
+        assert_eq!((staggered.duration, staggered.delay), (5, 3));
+        // A relative show at (0, 0) keeps the slot's current position.
+        let shown = PictureSpec::from_params(
+            &[4112, 7, 0, 6, 4, 7, 255, 840, 260, 200, 0], "a.png".into());
+        let mut attack = PictureSpec::from_params(
+            &[69648, 7, 0, 6, 4, 9, 255, 0, 0, 200, 0], "b.png".into());
+        attack.resolve_relative(Some(&shown));
+        assert_eq!((attack.x, attack.y), (840, 260));
+        assert!(!attack.relative());
     }
 
     #[test]

@@ -43,7 +43,7 @@ mod tests {
     fn event(id: i32) -> MapEvent {
         MapEvent { event_id: id, title: String::new(), x: 0, y: 0, pages: vec![MapPage {
             graphic_chip_id: -1, graphic_file: String::new(), graphic_row: 0, graphic_col: 0,
-            graphic_opacity: 255, trigger_condition: 1, trigger_switches: [0x21, 0, 0, 0],
+            graphic_opacity: 255, graphic_render_mode: 0, trigger_condition: 1, trigger_switches: [0x21, 0, 0, 0],
             trigger_variables: [2_000_007, 0, 0, 0], trigger_values: [1, 0, 0, 0], commands: vec![],
             route: MoveRoute { animation_frequency: 0, move_speed: 0, move_frequency: 0,
                 move_route_mode: 0, behavior_options_raw: 0, route_options_raw: 0, steps: vec![] },

@@ -36,6 +36,8 @@ data class MapFile(
         val graphicRow: Int,
         val graphicCol: Int,
         val graphicOpacity: Int,
+        /** Graphic blend: 0 normal, 1 add, 2 subtract, 3 multiply. */
+        val graphicRenderMode: Int = 0,
         /** 0 confirm key, 1 autorun, 2 parallel, 3 player touch, 4 event touch. */
         val triggerCondition: Int,
         /** Four packed switch-condition bytes (operator + enabled nibbles). */
@@ -229,7 +231,7 @@ data class MapFile(
             val row = reader.readU1()
             val col = reader.readU1()
             val opacity = reader.readU1()
-            reader.readU1() // render mode
+            val renderMode = reader.readU1()
             val triggerCondition = reader.readU1()
             if (triggerCondition !in 0..4) {
                 throw WolfFormatException("Invalid page trigger $triggerCondition")
@@ -252,6 +254,7 @@ data class MapFile(
                 graphicRow = row,
                 graphicCol = col,
                 graphicOpacity = opacity,
+                graphicRenderMode = renderMode,
                 triggerCondition = triggerCondition,
                 triggerSwitchesRaw = triggerSwitches,
                 triggerVariables = triggerVariables,

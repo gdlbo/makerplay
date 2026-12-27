@@ -545,24 +545,19 @@ impl Interpreter {
                     remaining_ticks,
                     deadline_ms,
                 } => {
-                    // Prefer wall-clock so a slow render loop cannot stretch a
-                    // 30-frame fade into minutes; the tick countdown keeps unit
-                    // tests deterministic without sleeping.
-                    let now_ms = now_ms();
-                    let expired_by_clock = deadline_ms != 0 && now_ms >= deadline_ms;
-                    if expired_by_clock {
+                    // Waits count presented frames like picture tweens do;
+                    // expiring by wall clock would let a slow frame skip
+                    // the animation the wait is pacing.
+                    let _ = deadline_ms;
+                    let remaining = remaining_ticks - 1;
+                    if remaining <= 0 {
                         self.blocking = None;
                     } else {
-                        let remaining = remaining_ticks - 1;
-                        if remaining <= 0 {
-                            self.blocking = None;
-                        } else {
-                            self.blocking = Some(Blocking::Wait {
-                                remaining_ticks: remaining,
-                                deadline_ms,
-                            });
-                            return;
-                        }
+                        self.blocking = Some(Blocking::Wait {
+                            remaining_ticks: remaining,
+                            deadline_ms,
+                        });
+                        return;
                     }
                 }
                 Blocking::KeyWait(command) => {
@@ -1296,12 +1291,27 @@ impl Interpreter {
         // Assignment: 0 =, 1 +=, 2 -=, 3 *=, 4 /=, 5 %=, 6 lower bound
         // (keep the larger), 7 upper bound (keep the smaller), 8 absolute,
         // 9 angle of slope x10, 10 sin x1000, 11 cos x1000.
+        // Bit 16 with a fifth parameter applies the same operation to
+        // that many further consecutive variables: menu scripts scale a
+        // whole x/y/width/height block by the coordinate ratio and then
+        // divide the block by ten in one command.
         let p = command.params.clone();
-        let Some(target_raw) = p.first().copied() else { return };
+        let Some(first_raw) = p.first().copied() else { return };
+        let packed = p.get(3).copied().unwrap_or(0);
+        let extra = if packed & 0x1_0000 != 0 {
+            p.get(4).copied().unwrap_or(0).clamp(0, 100_000)
+        } else {
+            0
+        };
+        for offset in 0..=extra {
+            self.set_one_variable(first_raw.wrapping_add(offset), &p, packed);
+        }
+    }
+
+    fn set_one_variable(&mut self, target_raw: i32, p: &[i32], packed: i32) {
         let target = decode_variable_ref(target_raw);
         let a = self.operand_value(p.get(1).copied().unwrap_or(0));
         let b = self.operand_value(p.get(2).copied().unwrap_or(0));
-        let packed = p.get(3).copied().unwrap_or(0);
 
         let value = match (packed >> 12) & 0x0F {
             0 => a.wrapping_add(b),
@@ -1459,21 +1469,84 @@ impl Interpreter {
             }
             return;
         }
-        let raw = command.strings.first().cloned().unwrap_or_default();
-        let expanded = self.expand_text(host, &raw);
-        if let Some(rest) = expanded.strip_prefix("<<GET_FILE_EXIST>>") {
-            let file = rest.trim();
-            let value = if host.on_file_exists(file) { "1" } else { "0" };
-            self.strings.insert(target, value.to_string());
-            return;
+        // Options low nibble is the source kind (0 literal, 1 string
+        // variable, 2 packed database reference held in a variable);
+        // the next nibble is the operation (0 assign, 1 append, 3 cut
+        // the first line off the source, 4 cut its first character,
+        // 8 delete a substring, 9 replace a substring).
+        let source_kind = options & 0x0F;
+        let operation = (options >> 8) & 0x0F;
+        let source_key = command.params.get(2).map(|raw| decode_string_ref(*raw));
+        let value = match source_kind {
+            1 => source_key
+                .and_then(|key| self.strings.get(&key).cloned())
+                .unwrap_or_default(),
+            2 => {
+                let packed = command
+                    .params
+                    .get(2)
+                    .map(|raw| self.var_value(*raw))
+                    .unwrap_or(0);
+                self.database
+                    .as_ref()
+                    .and_then(|db| db.read_string_ref(packed))
+                    .unwrap_or_else(|| "<<ERROR>>".to_string())
+            }
+            _ => {
+                let raw = command.strings.first().cloned().unwrap_or_default();
+                self.expand_text(host, &raw)
+            }
+        };
+        if operation == 0 && source_kind == 0 {
+            if let Some(rest) = value.strip_prefix("<<GET_FILE_EXIST>>") {
+                let file = rest.trim();
+                let exists = if host.on_file_exists(file) { "1" } else { "0" };
+                self.strings.insert(target, exists.to_string());
+                return;
+            }
+            if let Some(rest) = value.strip_prefix("<<DEL_FILE>>") {
+                let file = rest.trim();
+                let deleted = if !file.is_empty() && host.on_delete_file(file) {
+                    "1"
+                } else {
+                    "0"
+                };
+                self.strings.insert(target, deleted.to_string());
+                return;
+            }
         }
-        if let Some(rest) = expanded.strip_prefix("<<DEL_FILE>>") {
-            let file = rest.trim();
-            let value = if !file.is_empty() && host.on_delete_file(file) { "1" } else { "0" };
-            self.strings.insert(target, value.to_string());
-            return;
-        }
-        self.strings.insert(target, expanded);
+        let current = self.strings.get(&target).cloned().unwrap_or_default();
+        let result = match operation {
+            1 => format!("{current}{value}"),
+            3 | 4 => {
+                let (head, rest) = if operation == 3 {
+                    match value.split_once('\n') {
+                        Some((line, rest)) => (line.trim_end_matches('\r').to_string(), rest.to_string()),
+                        None => (value.clone(), String::new()),
+                    }
+                } else {
+                    let mut chars = value.chars();
+                    match chars.next() {
+                        Some(first) => (first.to_string(), chars.collect()),
+                        None => (String::new(), String::new()),
+                    }
+                };
+                if let Some(key) = source_key {
+                    if key != target {
+                        self.strings.insert(key, rest);
+                    }
+                }
+                head
+            }
+            8 => if value.is_empty() { current } else { current.replace(&value, "") },
+            9 => {
+                let replacement_raw = command.strings.get(1).cloned().unwrap_or_default();
+                let replacement = self.expand_text(host, &replacement_raw);
+                if value.is_empty() { current } else { current.replace(&value, &replacement) }
+            }
+            _ => value,
+        };
+        self.strings.insert(target, result);
     }
 
     // --- conditions ---------------------------------------------------------
@@ -1490,10 +1563,11 @@ impl Interpreter {
         let mut matched_cases = 0i32;
         let mut i = 1usize;
         while matched_cases < want_count && i + 2 < p.len() {
-            let key = decode_variable_ref(p[i]);
             let expected = self.operand_value(p[i + 1]);
             let operator_code = p[i + 2];
-            let actual = self.variables.get(&key).copied().unwrap_or(0);
+            // The left side is a full operand too: packed database
+            // references and string variables must resolve, not read 0.
+            let actual = self.var_value(p[i]);
             if compare(actual, operator_code, expected) {
                 satisfied = true;
                 break;
@@ -1713,8 +1787,7 @@ impl Interpreter {
             // *third* word. Reading them the other way turns `v2 < 3` into
             // `v2 <= 4`, which runs a loop two extra times.
             let continue_loop = if params.len() >= 3 {
-                let key = decode_variable_ref(params[0]);
-                let actual = self.variables.get(&key).copied().unwrap_or(0);
+                let actual = self.var_value(params[0]);
                 let expected = self.operand_value(params[1]);
                 compare(actual, params[2], expected)
             } else {

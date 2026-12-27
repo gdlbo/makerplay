@@ -456,23 +456,17 @@ class WolfInterpreter(
         val current = blocking
         when (current) {
             is Blocking.Wait -> {
-                // Prefer wall-clock so slow compose/ticks cannot stretch a
-                // 30-frame fade into minutes; tick countdown keeps unit tests
-                // deterministic without sleeping.
-                val nowMs = System.nanoTime() / 1_000_000L
-                if (current.deadlineElapsedMs != 0L && nowMs >= current.deadlineElapsedMs) {
+                // Waits count presented frames like picture tweens do;
+                // expiring by wall clock would let a slow frame skip
+                // the animation the wait is pacing.
+                val remaining = current.remainingTicks - 1
+                if (remaining <= 0) {
                     blocking = null
                     lastLoggedBlocking = null
                 } else {
-                    val remaining = current.remainingTicks - 1
-                    if (remaining <= 0) {
-                        blocking = null
-                        lastLoggedBlocking = null
-                    } else {
-                        blocking = current.copy(remainingTicks = remaining)
-                        logBlocking("Wait($remaining)")
-                        return
-                    }
+                    blocking = current.copy(remainingTicks = remaining)
+                    logBlocking("Wait($remaining)")
+                    return
                 }
             }
             is Blocking.KeyWait -> {
@@ -999,7 +993,7 @@ class WolfInterpreter(
             // Loop2: continue while the first condition pair still holds.
             val p = marker.conditionParams
             val continueLoop = if (p.size >= 3) {
-                compare(variables[decodeVariableRef(p[0])] ?: 0, p[2], operandValue(p[1]))
+                compare(varValue(p[0]), p[2], operandValue(p[1]))
             } else {
                 false
             }
@@ -1280,10 +1274,11 @@ class WolfInterpreter(
         var matchedCases = 0
         var i = 1
         while (matchedCases < wantCount && i + 2 < p.size) {
-            val ref = decodeVariableRef(p[i])
             val expected = operandValue(p[i + 1])
             val operatorCode = p[i + 2]
-            val actual = variables[ref] ?: 0
+            // The left side is a full operand too: packed database
+            // references and string variables must resolve, not read 0.
+            val actual = varValue(p[i])
             if (compare(actual, operatorCode, expected)) {
                 satisfied = true
                 break
@@ -1461,12 +1456,27 @@ class WolfInterpreter(
         //                6 lower bound (max), 7 upper bound (min), 8 abs,
         //                9 angle[x10] of slope (a = X, b = Y),
         //                10 sin[x1000] of angle[x10] a, 11 cos[x1000] of a
+        // Bit 16 with a fifth parameter applies the same operation to
+        // that many further consecutive variables: menu scripts scale a
+        // whole x/y/width/height block by the coordinate ratio and then
+        // divide the block by ten in one command.
         val p = command.params
         if (p.isEmpty()) return
-        val target = decodeVariableRef(p[0])
+        val packed = p.getOrElse(3) { 0 }
+        val extra = if (packed and 0x1_0000 != 0) {
+            p.getOrElse(4) { 0 }.coerceIn(0, 100_000)
+        } else {
+            0
+        }
+        for (offset in 0..extra) {
+            setOneVariable(p[0] + offset, p, packed)
+        }
+    }
+
+    private fun setOneVariable(targetRaw: Int, p: IntArray, packed: Int) {
+        val target = decodeVariableRef(targetRaw)
         val a = operandValue(p.getOrElse(1) { 0 })
         val b = operandValue(p.getOrElse(2) { 0 })
-        val packed = p.getOrElse(3) { 0 }
         val assignment = (packed ushr 8) and 0x0F
         val value = when ((packed ushr 12) and 0x0F) {
             0 -> a + b
@@ -1478,7 +1488,7 @@ class WolfInterpreter(
             6 -> randomInRange(a, b)
             else -> a // 15 nothing, and unknown calculations keep the left side
         }
-        val current = if (p[0] >= 1_000_000_000) varValue(p[0]) else variables[target] ?: 0
+        val current = if (targetRaw >= 1_000_000_000) varValue(targetRaw) else variables[target] ?: 0
         val result = when (assignment) {
             0 -> value
             1 -> current + value
@@ -1494,8 +1504,8 @@ class WolfInterpreter(
             11 -> cosX1000(a)
             else -> value
         }
-        if (p[0] >= 1_000_000_000) {
-            host.database()?.writeRef(p[0], result)
+        if (targetRaw >= 1_000_000_000) {
+            host.database()?.writeRef(targetRaw, result)
         } else {
             variables[target] = result
         }
@@ -1636,19 +1646,66 @@ class WolfInterpreter(
             }
             return
         }
-        val expanded = expandText(command.strings.firstOrNull().orEmpty())
-        if (expanded.startsWith("<<GET_FILE_EXIST>>")) {
-            val file = expanded.removePrefix("<<GET_FILE_EXIST>>").trim()
-            strings[decodeStringRef(p[0])] = if (host.onFileExists(file)) "1" else "0"
-            return
+        // Options low nibble is the source kind (0 literal, 1 string
+        // variable, 2 packed database reference held in a variable);
+        // the next nibble is the operation (0 assign, 1 append, 3 cut
+        // the first line off the source, 4 cut its first character,
+        // 8 delete a substring, 9 replace a substring).
+        val target = decodeStringRef(p[0])
+        val sourceKind = options and 0x0F
+        val operation = (options shr 8) and 0x0F
+        val sourceKey = p.getOrNull(2)?.let(::decodeStringRef)
+        val value = when (sourceKind) {
+            1 -> sourceKey?.let { strings[it] }.orEmpty()
+            2 -> {
+                val packed = p.getOrNull(2)?.let(::varValue) ?: 0
+                host.database()?.readStringRef(packed) ?: "<<ERROR>>"
+            }
+            else -> expandText(command.strings.firstOrNull().orEmpty())
         }
-        if (expanded.startsWith("<<DEL_FILE>>")) {
-            val file = expanded.removePrefix("<<DEL_FILE>>").trim()
-            strings[decodeStringRef(p[0])] =
-                if (file.isNotEmpty() && host.onDeleteFile(file)) "1" else "0"
-            return
+        if (operation == 0 && sourceKind == 0) {
+            if (value.startsWith("<<GET_FILE_EXIST>>")) {
+                val file = value.removePrefix("<<GET_FILE_EXIST>>").trim()
+                strings[target] = if (host.onFileExists(file)) "1" else "0"
+                return
+            }
+            if (value.startsWith("<<DEL_FILE>>")) {
+                val file = value.removePrefix("<<DEL_FILE>>").trim()
+                strings[target] =
+                    if (file.isNotEmpty() && host.onDeleteFile(file)) "1" else "0"
+                return
+            }
         }
-        strings[decodeStringRef(p[0])] = expanded
+        val current = strings[target].orEmpty()
+        strings[target] = when (operation) {
+            1 -> current + value
+            3, 4 -> {
+                val (head, rest) = if (operation == 3) {
+                    val split = value.indexOf('\n')
+                    if (split >= 0) {
+                        value.substring(0, split).removeSuffix("\r") to
+                            value.substring(split + 1)
+                    } else {
+                        value to ""
+                    }
+                } else if (value.isNotEmpty()) {
+                    val first = value.codePointAt(0)
+                    val width = Character.charCount(first)
+                    value.substring(0, width) to value.substring(width)
+                } else {
+                    "" to ""
+                }
+                if (sourceKey != null && sourceKey != target) strings[sourceKey] = rest
+                head
+            }
+            8 -> if (value.isEmpty()) current else current.replace(value, "")
+            9 -> if (value.isEmpty()) {
+                current
+            } else {
+                current.replace(value, expandText(command.strings.getOrNull(1).orEmpty()))
+            }
+            else -> value
+        }
     }
 
     /**

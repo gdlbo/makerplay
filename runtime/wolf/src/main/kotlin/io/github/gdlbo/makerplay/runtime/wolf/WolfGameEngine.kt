@@ -30,6 +30,11 @@ class WolfGameEngine(
     private val readVariable: (Int) -> Int = { 0 },
     randomSeed: Long = 0x5EEDL,
 ) {
+    /**
+     * Per-event self-variable lookup for page conditions, by event id
+     * and decoded key; null falls back to [readVariable].
+     */
+    var eventSelfReader: ((Int, Int) -> Int?)? = null
     companion object {
         const val PIXELS_PER_FRAME_PER_SPEED_UNIT = 0.25
 
@@ -184,6 +189,8 @@ class WolfGameEngine(
         val moveAnimation: Boolean = true,
         val aboveHero: Boolean = false,
         val animationFrequency: Int = 3,
+        /** Pixels above the ground (jump arc). */
+        val heightPx: Int = 0,
     )
 
     /** Runtime snapshot of one map event for presentation. */
@@ -203,6 +210,8 @@ class WolfGameEngine(
         val moveAnimation: Boolean = true,
         val aboveHero: Boolean = false,
         val animationFrequency: Int = 3,
+        /** Pixels above the ground (jump arc). */
+        val heightPx: Int = 0,
     )
 
     var tickCount: Long = 0L
@@ -230,9 +239,12 @@ class WolfGameEngine(
         var opacity = 255
         var moving = false
         var walkFrames = 0L
+        /** Pixels above the ground (jump arc); the shadow stays grounded. */
+        var heightPx = 0.0
         var route: RoutePlayback? = null
         /** 290 character-effect visual state. */
         var shakeFrames = 0
+        var shakeTotal = 0
         var shakeDx = 0
         var shakeDy = 0
         var flashFrames = 0
@@ -241,6 +253,7 @@ class WolfGameEngine(
         var flickerRgb = Triple(0, 0, 0)
         var flickerDuration = 0
         var flickerSaw = false
+        var flickerStartTick = 0L
         val effectToggles = HashMap<Int, Int>()
     }
 
@@ -269,6 +282,18 @@ class WolfGameEngine(
         var dirX: Int = 0
         var dirY: Int = 0
         var blockedFrames: Int = 0
+        var jump: JumpState? = null
+    }
+
+    private class JumpState(
+        val fromX: Double,
+        val fromY: Double,
+        val toX: Double,
+        val toY: Double,
+        val frames: Int,
+        val peakPx: Double,
+    ) {
+        var frame: Int = 0
     }
 
     private val hero = Actor(
@@ -357,6 +382,7 @@ class WolfGameEngine(
     val heroIdleAnimation: Boolean get() = hero.idleAnimation
     val heroMoveAnimation: Boolean get() = hero.moveAnimation
     val heroAboveHero: Boolean get() = hero.aboveHero
+    val heroHeightPx: Int get() = kotlin.math.round(hero.heightPx).toInt()
     val heroAnimationFrequency: Int get() = hero.animationFrequency
     var heroOpacity: Int
         get() = hero.opacity
@@ -605,7 +631,7 @@ class WolfGameEngine(
     fun eventStates(): List<EventState> = eventActors.mapNotNull { ea ->
         if (ea.departed) return@mapNotNull null
         val page = ea.page ?: return@mapNotNull null
-        val shakeSign = if (ea.actor.shakeFrames % 2 == 0) 1 else -1
+        val shakeSign = if ((ea.actor.shakeTotal - ea.actor.shakeFrames) % 2 == 0) 1 else -1
         EventState(
             event = ea.event,
             page = page,
@@ -624,6 +650,7 @@ class WolfGameEngine(
             moveAnimation = ea.actor.moveAnimation,
             aboveHero = ea.actor.aboveHero,
             animationFrequency = ea.actor.animationFrequency,
+            heightPx = kotlin.math.round(ea.actor.heightPx).toInt(),
         )
     }
 
@@ -635,12 +662,13 @@ class WolfGameEngine(
     fun followerStates(count: Int): List<FollowerState> =
         followerSlots.take(count.coerceIn(0, MAX_FOLLOWERS)).mapIndexed { index, state ->
             val actor = followerActors[index]
-            val sign = if (actor.shakeFrames % 2 == 0) 1 else -1
+            val sign = if ((actor.shakeTotal - actor.shakeFrames) % 2 == 0) 1 else -1
             state.copy(
                 pixelX = state.pixelX + if (actor.shakeFrames > 0) actor.shakeDx * sign else 0,
                 pixelY = state.pixelY + if (actor.shakeFrames > 0) actor.shakeDy * sign else 0,
                 opacity = actor.opacity,
                 colourOffset = colourOffset(actor),
+                heightPx = kotlin.math.round(actor.heightPx).toInt(),
             )
         }
 
@@ -657,9 +685,11 @@ class WolfGameEngine(
         }
         if (actor.flickerDuration > 0 && actor.flickerRgb != Triple(0, 0, 0)) {
             val duration = actor.flickerDuration.toLong()
+            // Phase runs from the effect start, not the global clock.
+            val elapsed = (tickCount - actor.flickerStartTick).coerceAtLeast(0)
             val strength = if (actor.flickerSaw) {
-                1.0 - (tickCount % duration).toDouble() / duration
-            } else if (tickCount % (duration * 2) < duration) {
+                1.0 - (elapsed % duration).toDouble() / duration
+            } else if (elapsed % (duration * 2) < duration) {
                 1.0
             } else {
                 0.0
@@ -691,6 +721,7 @@ class WolfGameEngine(
             moveAnimation = actor.moveAnimation,
             aboveHero = actor.aboveHero,
             animationFrequency = actor.animationFrequency,
+            heightPx = kotlin.math.round(actor.heightPx).toInt(),
         )
     }
 
@@ -989,6 +1020,7 @@ class WolfGameEngine(
         hero.pixelY = tileY.coerceIn(0, (map.height - 1).coerceAtLeast(0)) * ts
         hero.route = null
         hero.moving = false
+        hero.heightPx = 0.0
         resetFollowerTrail()
     }
 
@@ -1248,6 +1280,7 @@ class WolfGameEngine(
     fun shakeCharacter(target: Int, duration: Int, dx: Int, dy: Int): Boolean {
         val actor = effectActor(target) ?: return false
         actor.shakeFrames = if (duration > 0) duration else 10
+        actor.shakeTotal = actor.shakeFrames
         actor.shakeDx = dx
         actor.shakeDy = dy
         return true
@@ -1280,6 +1313,13 @@ class WolfGameEngine(
                 actor.flickerDuration = 0
                 actor.flickerRgb = Triple(0, 0, 0)
             } else {
+                // A parallel event re-issuing the same toggle keeps
+                // the running phase.
+                if (actor.flickerRgb != rgb || actor.flickerDuration != duration ||
+                    actor.flickerSaw != (kind == 3)
+                ) {
+                    actor.flickerStartTick = tickCount
+                }
                 actor.flickerRgb = rgb
                 actor.flickerDuration = duration
                 actor.flickerSaw = kind == 3
@@ -1358,10 +1398,10 @@ class WolfGameEngine(
     // ---- Event pages ----------------------------------------------------
 
     internal fun activePage(event: MapFile.MapEvent): MapFile.Page? =
-        event.pages.lastOrNull { page -> pageConditionsMet(page) }
+        event.pages.lastOrNull { page -> pageConditionsMet(page, event.eventId) }
 
     private fun activePageIndex(event: MapFile.MapEvent): Int =
-        event.pages.indexOfLast { page -> pageConditionsMet(page) }
+        event.pages.indexOfLast { page -> pageConditionsMet(page, event.eventId) }
 
     /**
      * Re-evaluates active pages. A page change re-arms autorun, restarts
@@ -1410,13 +1450,18 @@ class WolfGameEngine(
         }
     }
 
-    internal fun pageConditionsMet(page: MapFile.Page): Boolean {
+    internal fun pageConditionsMet(page: MapFile.Page, eventId: Int = -1): Boolean {
         for (i in page.triggerSwitchesRaw.indices) {
             val sw = page.triggerSwitchesRaw[i]
             if ((sw and 0x0F) == 0) continue
             val rawVar = page.triggerVariables.getOrNull(i) ?: continue
             val expected = page.triggerValues.getOrNull(i) ?: 0
-            val actual = readVariable(decodePageVarRef(rawVar))
+            val key = decodePageVarRef(rawVar)
+            val actual = if (eventId >= 0 && key in -1_000_099..-1_000_000) {
+                eventSelfReader?.invoke(eventId, key) ?: readVariable(key)
+            } else {
+                readVariable(key)
+            }
             val ok = when ((sw ushr 4) and 0x0F) {
                 0 -> actual > expected
                 1 -> actual >= expected
@@ -1527,6 +1572,43 @@ class WolfGameEngine(
 
     // ---- Move routes ------------------------------------------------------
 
+    /**
+     * Advances an in-progress tile step by one frame. A step that starts
+     * this frame also moves this frame, so consecutive steps have no
+     * idle frame between them at the tile boundary.
+     */
+    private fun advanceMovement(actor: Actor, route: RoutePlayback, isHero: Boolean) {
+        val diagonal = route.dirX != 0 && route.dirY != 0
+        val perAxis = route.moveSpeed * if (diagonal) 0.7071 else 1.0
+        val distance = minOf(perAxis, route.remainingPx)
+        val beforeX = actor.pixelX
+        val beforeY = actor.pixelY
+        val moved = tryMove(actor, isHero, route.dirX, route.dirY, distance)
+        if (moved <= 0.001) {
+            route.blockedFrames++
+            val giveUpAfter = when {
+                route.skipImpossible -> 2
+                route.commandRoute -> project.fps.coerceAtLeast(1) * 3
+                else -> project.fps.coerceAtLeast(1) * 10
+            }
+            if (route.blockedFrames > giveUpAfter) {
+                route.blockedFrames = 0
+                route.remainingPx = 0.0
+                route.index++
+                finishStep(actor, route)
+            }
+        } else {
+            route.blockedFrames = 0
+            actor.moving = true
+            route.remainingPx -= maxOf(abs(actor.pixelX - beforeX), abs(actor.pixelY - beforeY))
+            if (route.remainingPx <= 0.001) {
+                route.remainingPx = 0.0
+                route.index++
+                finishStep(actor, route)
+            }
+        }
+    }
+
     private fun tickActorRoute(actor: Actor, isHero: Boolean) {
         actor.moving = false
         val route = actor.route ?: return
@@ -1534,36 +1616,29 @@ class WolfGameEngine(
             route.waitFrames--
             return
         }
-        if (route.remainingPx > 0.0) {
-            val diagonal = route.dirX != 0 && route.dirY != 0
-            val perAxis = route.moveSpeed * if (diagonal) 0.7071 else 1.0
-            val distance = minOf(perAxis, route.remainingPx)
-            val beforeX = actor.pixelX
-            val beforeY = actor.pixelY
-            val moved = tryMove(actor, isHero, route.dirX, route.dirY, distance)
-            if (moved <= 0.001) {
-                route.blockedFrames++
-                val giveUpAfter = when {
-                    route.skipImpossible -> 2
-                    route.commandRoute -> project.fps.coerceAtLeast(1) * 3
-                    else -> project.fps.coerceAtLeast(1) * 10
-                }
-                if (route.blockedFrames > giveUpAfter) {
-                    route.blockedFrames = 0
-                    route.remainingPx = 0.0
-                    route.index++
-                    finishStep(actor, route)
-                }
-            } else {
-                route.blockedFrames = 0
-                actor.moving = true
-                route.remainingPx -= maxOf(abs(actor.pixelX - beforeX), abs(actor.pixelY - beforeY))
-                if (route.remainingPx <= 0.001) {
-                    route.remainingPx = 0.0
-                    route.index++
-                    finishStep(actor, route)
-                }
+        route.jump?.let { jump ->
+            jump.frame++
+            val t = (jump.frame.toDouble() / jump.frames.coerceAtLeast(1))
+                .coerceAtMost(1.0)
+            actor.pixelX = jump.fromX + (jump.toX - jump.fromX) * t
+            actor.pixelY = jump.fromY + (jump.toY - jump.fromY) * t
+            actor.heightPx = 4.0 * jump.peakPx * t * (1.0 - t)
+            actor.moving = true
+            if (jump.frame >= jump.frames) {
+                actor.pixelX = jump.toX
+                actor.pixelY = jump.toY
+                actor.heightPx = 0.0
+                route.jump = null
+                route.index++
+                finishStep(actor, route)
+                // A jump is not a path followers can walk; they gather
+                // on the hero.
+                if (actor === hero) resetFollowerTrail()
             }
+            return
+        }
+        if (route.remainingPx > 0.0) {
+            advanceMovement(actor, route, isHero)
             return
         }
         // Consume instant steps until a tile step starts or the route ends.
@@ -1603,7 +1678,9 @@ class WolfGameEngine(
                     startTileStep(actor, route, facing.opposite)
                     actor.facing = facing
                 }
-                21 -> { jump(actor, arg(0), arg(1)); route.index++ }
+                21 -> {
+                    if (!startJump(actor, route, arg(0), arg(1))) route.index++
+                }
                 22 -> { turn(actor, actor.facing.rotateRight()); route.index++ }
                 23 -> { turn(actor, actor.facing.rotateLeft()); route.index++ }
                 24 -> {
@@ -1712,7 +1789,11 @@ class WolfGameEngine(
                 60 -> { warpActor(actor, arg(0), arg(1)); route.index++ }
                 else -> route.index++
             }
-            if (route.remainingPx > 0.0) return
+            if (route.jump != null) return
+            if (route.remainingPx > 0.0) {
+                advanceMovement(actor, route, isHero)
+                return
+            }
         }
         if (route.index >= route.steps.size) {
             if (route.repeat && route.steps.isNotEmpty()) {
@@ -1803,15 +1884,37 @@ class WolfGameEngine(
         return towardDelta(dx, dy)
     }
 
-    private fun jump(actor: Actor, dx: Int, dy: Int) {
+    /**
+     * Starts a jump arc toward the tile [dx]/[dy] away: the actor lerps
+     * across over a distance-scaled frame count while [Actor.heightPx]
+     * follows a parabola, so the sprite rises and lands instead of
+     * teleporting. False when the destination is off-map or the same tile.
+     */
+    private fun startJump(actor: Actor, route: RoutePlayback, dx: Int, dy: Int): Boolean {
         val ts = project.tileSize.toDouble()
-        val destX = floor(actor.pixelX / ts).toInt() + dx
-        val destY = floor(actor.pixelY / ts).toInt() + dy
-        if (destX !in 0 until map.width || destY !in 0 until map.height) return
-        actor.pixelX = destX * ts
-        actor.pixelY = destY * ts
-        // A jump is not a path followers can walk; they gather on the hero.
-        if (actor === hero) resetFollowerTrail()
+        val tileX = floor(actor.pixelX / ts).toInt()
+        val tileY = floor(actor.pixelY / ts).toInt()
+        val destX = tileX + dx
+        val destY = tileY + dy
+        if (destX !in 0 until map.width || destY !in 0 until map.height) return false
+        if (destX == tileX && destY == tileY) return false
+        val tile = project.tileSize.coerceAtLeast(1).toDouble()
+        val distTiles = kotlin.math.hypot(
+            (destX - tileX).toDouble(), (destY - tileY).toDouble(),
+        )
+        val frames = kotlin.math.round(
+            distTiles * 18.0 * project.fps.coerceAtLeast(1) / 60.0,
+        ).toInt().coerceIn(12, 90)
+        route.jump = JumpState(
+            fromX = actor.pixelX,
+            fromY = actor.pixelY,
+            toX = destX * tile,
+            toY = destY * tile,
+            frames = frames,
+            peakPx = minOf(tile * (0.5 + 0.25 * distTiles), tile * 1.5),
+        )
+        actor.moving = true
+        return true
     }
 
     /**

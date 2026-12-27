@@ -96,6 +96,7 @@ class WolfPictureState {
         val shiftX: Int = 0,
         val shiftY: Int = 0,
         val shakeFrames: Int = 0,
+        val shakeTotal: Int = 0,
         val shakeDx: Int = 0,
         val shakeDy: Int = 0,
         /** Effect 290 auto zoom: percent swing over duration frames. */
@@ -118,6 +119,8 @@ class WolfPictureState {
         val pulseDuration: Int = 0,
         val pulsePhase: Int = 0,
         val pulseSaw: Boolean = false,
+        /** Conversion filters (290 types 21-24), in application order. */
+        val filters: List<PictureFilter> = emptyList(),
         /** Capture revision for <SCREENSHOT>/<MAP_SCREENSHOT> shows. */
         val captureRevision: Long = 0,
         /** <CUT=...> crop bounds; -1 means no crop. */
@@ -127,10 +130,14 @@ class WolfPictureState {
         val cutBottom: Int = -1,
     ) {
         /** Draw position including effect shift and shake. */
+        // The sign alternates from the start, whatever the parity
+        // of the shake duration.
+        private val shakeSign: Int
+            get() = if ((shakeTotal - shakeFrames) % 2 == 0) 1 else -1
         val drawX: Int get() = x + shiftX +
-            if (shakeFrames > 0) shakeDx * if (shakeFrames % 2 == 0) 1 else -1 else 0
+            if (shakeFrames > 0) shakeDx * shakeSign else 0
         val drawY: Int get() = y + shiftY +
-            if (shakeFrames > 0) shakeDy * if (shakeFrames % 2 == 0) 1 else -1 else 0
+            if (shakeFrames > 0) shakeDy * shakeSign else 0
         val drawZoomX: Int get() = zoom + autoZoomOffset(autoZoomDx)
         val drawZoomY: Int get() = zoomY + autoZoomOffset(autoZoomDy)
         private fun autoZoomOffset(swing: Int): Int {
@@ -283,8 +290,10 @@ class WolfPictureState {
         // type: 0 flash, 1 colour correction add, 2 draw shift, 3 shake,
         // 4 zoom about a centre, 5/6 flicker, 7 auto zoom,
         // 8/9/10 pattern switch once/loop/round-trip, 11 relative
-        // position, 18/19/20 video speed/seek/volume (handled by the
-        // video overlay, not picture state), 25 reset effects.
+        // position, 12 shift, 13/14/15 zoom/angle/opacity corrections,
+        // 18/19/20 video speed/seek/volume (handled by the video
+        // overlay, not picture state), 21-24 conversion filters,
+        // 25 reset effects, 27 conversion reset.
         val options = command.params.getOrNull(0) ?: return false
         val target = options and 0x0F
         if (target != 0) return false
@@ -316,6 +325,7 @@ class WolfPictureState {
                 2 -> existing.copy(shiftX = p4, shiftY = p5)
                 3 -> existing.copy(
                     shakeFrames = duration.coerceAtLeast(1),
+                    shakeTotal = duration.coerceAtLeast(1),
                     shakeDx = p4, shakeDy = p5,
                 )
                 4 -> {
@@ -386,6 +396,26 @@ class WolfPictureState {
                     shiftX = existing.shiftX + p4,
                     shiftY = existing.shiftY + p5,
                 )
+                12 -> existing.copy(shiftX = p4, shiftY = p5)
+                13 -> existing.copy(
+                    zoom = existing.zoom * p4 / 100,
+                    zoomY = existing.zoomY * p4 / 100,
+                )
+                14 -> existing.copy(angleTenths = existing.angleTenths + p4 * 10)
+                15 -> existing.copy(
+                    opacity = (existing.opacity + p4).coerceIn(0, 255),
+                )
+                // Conversion filters: irreversible, stack until erase
+                // or conversion reset.
+                21, 22, 23, 24 -> existing.copy(
+                    filters = existing.filters + when (effectType) {
+                        21 -> PictureFilter.Hsv(p4, p5, p6)
+                        22 -> PictureFilter.Monotone(p4)
+                        23 -> PictureFilter.Blur(p4)
+                        else -> PictureFilter.Invert
+                    },
+                )
+                27 -> existing.copy(filters = emptyList())
                 25 -> existing.copy(
                     shiftX = 0, shiftY = 0,
                     shakeFrames = 0,
@@ -609,8 +639,15 @@ class WolfPictureState {
         val targetPattern = command.params.getOrNull(5)
             ?.takeIf { it != -1_000_000 }?.coerceAtLeast(1)?.minus(1)
             ?: previous?.pattern ?: 0
-        val duration = command.params.getOrNull(13)?.coerceIn(0, 10_000) ?: 0
-        val delay = command.params.getOrNull(14)?.coerceIn(0, 10_000) ?: 0
+        // 処理時間 rides in params[2] on every process; 発動ディレイ
+        // is the extended params[13] on show/move.
+        val duration = command.params.getOrNull(2)?.coerceIn(0, 10_000) ?: 0
+        val delay = command.params.getOrNull(13)?.coerceIn(0, 10_000) ?: 0
+        // A relative show (bit 16) offsets from where the slot already
+        // sits, so an attack sheet at (0, 0) stays on the character.
+        val showRelative = process == 0 && ((packed ushr 16) and 0x01) != 0
+        val showOffsetX = if (showRelative) previous?.x ?: 0 else 0
+        val showOffsetY = if (showRelative) previous?.y ?: 0 else 0
         return when {
             // Process 3 clears the pending processing queue; the picture
             // stays. Erasing it here made windows vanish before redraw.
@@ -723,8 +760,8 @@ class WolfPictureState {
                 true
             }
             fileName != null && (parseShape(fileName) != null || isScreenshot(fileName)) -> {
-                val x = command.params.getOrNull(7) ?: command.params.getOrNull(2) ?: 0
-                val y = command.params.getOrNull(8) ?: command.params.getOrNull(3) ?: 0
+                val x = (command.params.getOrNull(7) ?: 0) + showOffsetX
+                val y = (command.params.getOrNull(8) ?: 0) + showOffsetY
                 val colour = { index: Int ->
                     command.params.getOrNull(index)?.takeIf { it != -1_000_000 }
                         ?: PictureBlend.COLOUR_NEUTRAL
@@ -770,8 +807,8 @@ class WolfPictureState {
                 true
             }
             isText && fileName != null -> {
-                val x = command.params.getOrNull(7) ?: command.params.getOrNull(2) ?: 0
-                val y = command.params.getOrNull(8) ?: command.params.getOrNull(3) ?: 0
+                val x = (command.params.getOrNull(7) ?: 0) + showOffsetX
+                val y = (command.params.getOrNull(8) ?: 0) + showOffsetY
                 val square = isSquarePrimitive(fileName)
                 val fillW = if (square) command.params.getOrNull(3)?.takeIf { it > 0 } else null
                 val fillH = if (square) command.params.getOrNull(4)?.takeIf { it > 0 } else null
@@ -811,8 +848,8 @@ class WolfPictureState {
             }
             fileName != null -> {
                 val cut = parseCut(fileName)
-                val x = command.params.getOrNull(7) ?: command.params.getOrNull(2) ?: 0
-                val y = command.params.getOrNull(8) ?: command.params.getOrNull(3) ?: 0
+                val x = (command.params.getOrNull(7) ?: 0) + showOffsetX
+                val y = (command.params.getOrNull(8) ?: 0) + showOffsetY
                 val windowPicture = type == 3 || type == 4 ||
                     (command.params.getOrNull(3) ?: 0) > 64 ||
                     (command.params.getOrNull(4) ?: 0) > 64
@@ -1058,3 +1095,5 @@ class WolfPictureState {
         }
     }
 }
+
+private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "bmp", "gif", "webp")

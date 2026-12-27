@@ -32,6 +32,8 @@ pub struct EventSprite {
     pub opacity: i32,
     pub above_hero: bool,
     pub height_px: i32,
+    /// Page graphic blend: 0 normal, 1 add, 2 subtract, 3 multiply.
+    pub blend: i32,
 }
 
 /// One party follower sprite, nearest the leader first in the list.
@@ -46,8 +48,33 @@ pub struct FollowerSprite {
     pub height_px: i32,
 }
 
-/// Parses one `fol=<file>|<pixelX>|<pixelY>|<row>|<col>|<opacity>[|<above>|<r>,<g>,<b>]` value.
-fn parse_follower(value: &str) -> Option<(String, FollowerSprite)> {
+/// Parses a scene-spec conversion filter stack (`21:h:s:b,22:h,23:r,24`).
+fn parse_picture_filters(encoded: &str) -> Vec<crate::picture_effect::PictureFilter> {
+    use crate::picture_effect::PictureFilter;
+    encoded
+        .split(',')
+        .filter_map(|entry| {
+            let mut fields = entry.trim().split(':');
+            let kind: i32 = fields.next()?.trim().parse().ok()?;
+            let mut num = || {
+                fields
+                    .next()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0)
+            };
+            match kind {
+                21 => Some(PictureFilter::Hsv(num(), num(), num())),
+                22 => Some(PictureFilter::Monotone(num())),
+                23 => Some(PictureFilter::Blur(num())),
+                24 => Some(PictureFilter::Invert),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Parses one `fol=<file>|<pixelX>|<pixelY>|<row>|<col>|<opacity>[|<above>|<r>,<g>,<b>[|<heightPx>|<shadowFile>]]` value.
+fn parse_follower(value: &str) -> Option<(String, FollowerSprite, Option<String>)> {
     let parts: Vec<&str> = value.split('|').collect();
     if parts.len() < 6 || parts[0].trim().is_empty() {
         return None;
@@ -64,8 +91,15 @@ fn parse_follower(value: &str) -> Option<(String, FollowerSprite)> {
             col: num(4, 1).max(0) as u32,
             opacity: num(5, 255).clamp(0, 255),
             above_hero: parts.get(6).is_some_and(|value| value.trim() == "1"),
-            height_px: 0,
+            height_px: parts
+                .get(8)
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(0),
         },
+        parts
+            .get(9)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
     ))
 }
 
@@ -265,16 +299,16 @@ mod picture_cell_tests {
 
     #[test]
     fn generated_fill_preserves_size_and_argb_channels() {
-        let image = generated_picture("@fill:3:2:-2146360781", None, &[]).unwrap();
+        let image = generated_picture("@fill:3:2:-2146360781", None, &[], &HashMap::new()).unwrap();
         assert_eq!((image.width, image.height), (3, 2));
         assert_eq!(image.pixel(2, 1), [0x11, 0x22, 0x33, 0x80]);
         // Empty gauges reach zero size in battle and menu scripts; that
         // is an invisible picture, not a fatal error.
-        let empty = generated_picture("@fill:0:2:0", None, &[]).unwrap();
+        let empty = generated_picture("@fill:0:2:0", None, &[], &HashMap::new()).unwrap();
         assert_eq!((empty.width, empty.height, empty.pixel(0, 0)[3]), (1, 1, 0));
-        let empty_shape = generated_picture("@shape:square:0:40", None, &[]).unwrap();
+        let empty_shape = generated_picture("@shape:square:0:40", None, &[], &HashMap::new()).unwrap();
         assert_eq!((empty_shape.width, empty_shape.pixel(0, 0)[3]), (1, 0));
-        let clamped = generated_picture("@fill:50000:2:0", None, &[]).unwrap();
+        let clamped = generated_picture("@fill:50000:2:0", None, &[], &HashMap::new()).unwrap();
         assert_eq!(clamped.width, 4096);
     }
 
@@ -288,7 +322,7 @@ mod picture_cell_tests {
     #[test]
     fn text_pictures_reject_invalid_encoding_and_missing_fonts() {
         for value in ["@text:f", "@text:zz", "@text:ff", "@text:61"] {
-            assert!(generated_picture(value, None, &[]).is_err());
+            assert!(generated_picture(value, None, &[], &HashMap::new()).is_err());
         }
     }
 
@@ -316,7 +350,7 @@ mod follower_tests {
 
     #[test]
     fn follower_spec_parses_position_cell_and_opacity() {
-        let (name, sprite) = parse_follower("CharaChipA/a.png|80|120|2|0|128").unwrap();
+        let (name, sprite, _) = parse_follower("CharaChipA/a.png|80|120|2|0|128").unwrap();
         assert_eq!(name, "CharaChipA/a.png");
         assert_eq!(
             sprite,
@@ -331,12 +365,28 @@ mod follower_tests {
             }
         );
         // Above-hero flag rides before the colour offset triple.
-        let (_, sprite) = parse_follower("a.png|80|120|2|0|128|1|10,-20,30").unwrap();
+        let (_, sprite, _) = parse_follower("a.png|80|120|2|0|128|1|10,-20,30").unwrap();
         assert!(sprite.above_hero);
+        // Jump height and shadow file ride after the colour triple.
+        let (_, sprite, shadow) = parse_follower(
+            "a.png|80|120|2|0|128|0|0,0,0|24|CharaChip/shadow.png",
+        )
+        .unwrap();
+        assert_eq!(sprite.height_px, 24);
+        assert_eq!(shadow.as_deref(), Some("CharaChip/shadow.png"));
+        assert_eq!(
+            parse_picture_filters("21:120:0:0,22:65,23:2,24"),
+            vec![
+                crate::picture_effect::PictureFilter::Hsv(120, 0, 0),
+                crate::picture_effect::PictureFilter::Monotone(65),
+                crate::picture_effect::PictureFilter::Blur(2),
+                crate::picture_effect::PictureFilter::Invert,
+            ]
+        );
         assert!(parse_follower("|80|120|2|0|128").is_none());
         assert!(parse_follower("a.png|80|120").is_none());
         // Out-of-range values clamp instead of rejecting the scene.
-        let (_, sprite) = parse_follower("a.png|-40|0|-1|-2|999").unwrap();
+        let (_, sprite, _) = parse_follower("a.png|-40|0|-1|-2|999").unwrap();
         assert_eq!((sprite.row, sprite.col, sprite.opacity), (0, 0, 255));
     }
 
@@ -378,7 +428,7 @@ fn map_name_for_id(names: &[String], id: i32) -> Option<String> {
     })
 }
 
-fn generated_picture(spec: &str, font: Option<&mut Font>, palette: &[[u8; 3]]) -> Result<Image, String> {
+fn generated_picture(spec: &str, font: Option<&mut Font>, palette: &[[u8; 3]], images: &HashMap<String, Image>) -> Result<Image, String> {
     if let Some(value) = spec.strip_prefix("@shape:") {
         // @shape:<descriptor>:<width>:<height>; the descriptor itself may
         // contain ':' (line thickness, gradient colours).
@@ -427,7 +477,8 @@ fn generated_picture(spec: &str, font: Option<&mut Font>, palette: &[[u8; 3]]) -
     // Inline markup carries the layout: \f[n] sizes, \ax/\ay anchors,
     // <R> right-aligned values and \c[n] colours. Measuring the stripped
     // text at one size made menu/profile pictures wider than their panel.
-    let layout = text::rich_layout(font, &raw_text, None, [255, 255, 255, 255], palette);
+    let resolver = |path: &str| images.get(path).cloned();
+    let layout = text::rich_layout(font, &raw_text, None, [255, 255, 255, 255], palette, &resolver);
     let width = (layout.width.ceil() as u32).clamp(1, 4096);
     let height = (layout.height.ceil() as u32).clamp(1, 4096);
     let mut image = Image::new(width, height);
@@ -441,6 +492,7 @@ fn generated_picture(spec: &str, font: Option<&mut Font>, palette: &[[u8; 3]]) -
         [255, 255, 255, 255],
         palette,
         None,
+        &resolver,
     );
     Ok(image)
 }
@@ -616,6 +668,18 @@ pub fn draw_window_image(frame: &mut Image, sheet: &Image, rect: (i32, i32, i32,
     picture::draw_picture(frame, sheet, &draw);
 }
 
+/// One animation frame of a vertically divided window graphic
+/// (pause icon / choice cursor): the sheet height splits into
+/// `divisions` equal frames, shown in order.
+pub fn window_graphic_frame(sheet: &Image, divisions: i32, blink_frames: u32) -> Image {
+    let divisions = divisions.clamp(1, 256) as u32;
+    let frame_h = (sheet.height / divisions).max(1);
+    let index = (blink_frames / 6) % divisions;
+    let mut frame = Image::new(sheet.width, frame_h);
+    sheet.blit(&mut frame, 0, index * frame_h, sheet.width, frame_h, 0, 0, false);
+    frame
+}
+
 /// A loaded game, ready to compose frames.
 pub struct GameSession {
     root: PathBuf,
@@ -643,6 +707,8 @@ pub struct GameSession {
     /// Pixel target of an in-progress tile step, if walking.
     hero_target: Option<(i32, i32)>,
     hero_walk_frames: u32,
+    /// Walk-cycle advance per moving frame, as route actors use.
+    hero_animation_frequency: i32,
     hero_speed_setting: i32,
     /// Whether the hero sprite is composited.
     hero_opacity: u8,
@@ -658,8 +724,8 @@ pub struct GameSession {
     hero_sheet: Option<Image>,
     /// Pictures to draw above the tiles, in slot order.
     colour_pulses: std::collections::HashMap<i32,crate::picture_effect::ColourPulse>,
-    /// Effect 290 picture shake by slot: (frames left, dx, dy).
-    picture_shakes: std::collections::HashMap<i32, (i32, i32, i32)>,
+    /// Effect 290 picture shake by slot: (frames left, total, dx, dy).
+    picture_shakes: std::collections::HashMap<i32, (i32, i32, i32, i32)>,
     /// Effect 290 auto zoom by slot: (dx percent, dy percent, duration, phase).
     picture_auto_zooms: std::collections::HashMap<i32, (i32, i32, i32, i32)>,
     /// Conversion filters by slot, in application order.
@@ -693,6 +759,11 @@ pub struct GameSession {
     choice_window_image: Option<Image>,
     /// System database type 10 entry 2: the choice cursor image.
     choice_cursor_image: Option<Image>,
+    /// System database type 10 entry 0: the wait-for-input pause icon,
+    /// a vertical strip of animation frames.
+    pause_image: Option<Image>,
+    pause_divisions: i32,
+    cursor_divisions: i32,
     /// Name-entry (122) form to draw: current text and max length.
     name_entry: Option<(String, i32)>,
     /// Host save/load selection lines (`>` marks the cursor row).
@@ -724,6 +795,9 @@ pub struct GameSession {
     stop_non_picture: bool,
     frozen_base: Option<Image>,
     last_error: String,
+    /// Picture sheets that could not be loaded, drained by the host
+    /// so a missing sprite is reported instead of silently invisible.
+    missing_pictures: Vec<String>,
 }
 
 impl GameSession {
@@ -768,6 +842,9 @@ impl GameSession {
             window_layout: WindowLayout::default(),
             choice_window_image: None,
             choice_cursor_image: None,
+            pause_image: None,
+            pause_divisions: 1,
+            cursor_divisions: 1,
             name_entry: None,
             save_selection: Vec::new(),
             text_palette: Vec::new(),
@@ -796,6 +873,7 @@ impl GameSession {
             hero_direction: 2,
             hero_target: None,
             hero_walk_frames: 0,
+            hero_animation_frequency: 3,
             hero_speed_setting: 4,
             hero_opacity: 255,
             hero_visible: true,
@@ -811,6 +889,7 @@ impl GameSession {
             stop_non_picture: false,
             frozen_base: None,
             last_error: String::new(),
+            missing_pictures: Vec::new(),
         };
         session.hero_speed_setting = session.project.hero_move_speed;
         session.reload_tileset()?;
@@ -907,6 +986,17 @@ impl GameSession {
                 };
                 session.choice_window_image = entry_image(&mut session, 1);
                 session.choice_cursor_image = entry_image(&mut session, 2);
+                session.pause_image = entry_image(&mut session, 0);
+                let divisions = |entry: usize| {
+                    db.types
+                        .get(10)
+                        .and_then(|t| t.entries.get(entry))
+                        .and_then(|e| e.numbers.first().copied())
+                        .unwrap_or(1)
+                        .clamp(1, 256)
+                };
+                session.pause_divisions = divisions(0);
+                session.cursor_divisions = divisions(2);
             }
         }
         Ok(session)
@@ -1041,7 +1131,8 @@ impl GameSession {
         self.invalidate();
     }
     pub fn start_picture_shake(&mut self, slot: i32, duration: i32, dx: i32, dy: i32) {
-        self.picture_shakes.insert(slot, (duration.max(1), dx, dy));
+        let frames = duration.max(1);
+        self.picture_shakes.insert(slot, (frames, frames, dx, dy));
         self.invalidate();
     }
     pub fn start_picture_auto_zoom(&mut self, slot: i32, dx: i32, dy: i32, duration: i32) {
@@ -1153,6 +1244,25 @@ impl GameSession {
         image
     }
 
+    /// Decodes the inline images (`\i[n]` / `\img[path]`) the given
+    /// texts reference, keyed by the path the markup carries.
+    fn inline_images(&mut self, texts: &[&str]) -> HashMap<String, Image> {
+        let data = crate::deployment_files::data_dir(&self.root);
+        let mut images = HashMap::new();
+        for text in texts {
+            for path in text::inline_image_paths(text) {
+                if images.contains_key(&path) {
+                    continue;
+                }
+                let rel = strip_data_prefix(&path).to_string();
+                if let Some(image) = self.cache.get(&data, &rel).cloned() {
+                    images.insert(path, image);
+                }
+            }
+        }
+        images
+    }
+
     pub fn set_pictures(&mut self, specs: &[PictureSpec]) -> Result<(), String> {
         let data = crate::deployment_files::data_dir(&self.root);
         let previous: Vec<PictureDraw> = self.pictures.clone();
@@ -1166,7 +1276,18 @@ impl GameSession {
             let generated = name.starts_with("@text:") || name.starts_with("@fill:")
                 || name.starts_with("@shape:");
             if generated && !self.cache.images.contains_key(&name) {
-                match generated_picture(&name, self.font.as_mut(), &self.text_palette.clone()) {
+                let inline = match name.strip_prefix("@text:") {
+                    Some(hex) if hex.len() % 2 == 0 => {
+                        let bytes: Vec<u8> = (0..hex.len())
+                            .step_by(2)
+                            .filter_map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+                            .collect();
+                        let raw = String::from_utf8_lossy(&bytes).into_owned();
+                        self.inline_images(&[&raw])
+                    }
+                    _ => HashMap::new(),
+                };
+                match generated_picture(&name, self.font.as_mut(), &self.text_palette.clone(), &inline) {
                     Ok(image) => {
                         if self.cache.bytes + image.rgba.len() > MAX_CACHE_BYTES {
                             self.cache.clear();
@@ -1212,6 +1333,9 @@ impl GameSession {
             let Some(sheet) = self.cache.get(&data, &rel).cloned() else {
                 // A missing optional picture must not end the game.
                 self.last_error = format!("picture sheet {rel} could not be decoded");
+                if !rel.starts_with('@') && !self.missing_pictures.contains(&rel) {
+                    self.missing_pictures.push(rel.clone());
+                }
                 continue;
             };
             let mut sheet = match cut {
@@ -1253,9 +1377,9 @@ impl GameSession {
     /// resolved the same way the Kotlin loader does: as-is when it already resolves
     /// under `Data/`, otherwise under `Data/CharaChip/`.
     pub fn set_events(&mut self, specs: &[(String, i32, i32, u32, u32, i32)]) -> Result<(),String> {
-        let with_px: Vec<(String, i32, i32, u32, u32, i32, i32, i32, bool)> = specs
+        let with_px: Vec<(String, i32, i32, u32, u32, i32, i32, i32, bool, i32)> = specs
             .iter()
-            .map(|(n, x, y, r, c, o)| (n.clone(), *x, *y, *r, *c, *o, -1, -1, false))
+            .map(|(n, x, y, r, c, o)| (n.clone(), *x, *y, *r, *c, *o, -1, -1, false, 0))
             .collect();
         self.set_events_px(&with_px)
     }
@@ -1263,12 +1387,12 @@ impl GameSession {
     /// Same as [set_events], with sub-tile pixel positions appended.
     pub fn set_events_px(
         &mut self,
-        specs: &[(String, i32, i32, u32, u32, i32, i32, i32, bool)],
+        specs: &[(String, i32, i32, u32, u32, i32, i32, i32, bool, i32)],
     ) -> Result<(), String> {
         let data = crate::deployment_files::data_dir(&self.root);
         let mut events = Vec::with_capacity(specs.len());
         let mut sheets = Vec::with_capacity(specs.len());
-        for (name, tx, ty, row, col, opacity, px, py, above_hero) in specs {
+        for (name, tx, ty, row, col, opacity, px, py, above_hero, blend) in specs {
             if name.trim().is_empty() {
                 continue;
             }
@@ -1294,6 +1418,7 @@ impl GameSession {
                 opacity: (*opacity).clamp(0, 255),
                 above_hero: *above_hero,
                 height_px: 0,
+                blend: *blend,
             });
             sheets.push(Some(sheet));
         }
@@ -1379,6 +1504,7 @@ impl GameSession {
             // the message must not drop the choice window.
             self.message_reveal = 0.0;
             self.message_age = 0;
+            self.blink_frames = 0;
             self.message_wait_left = self.window_layout.message_wait.max(0);
             self.message_paused = false;
             self.message_controls_done = 0;
@@ -1465,6 +1591,7 @@ impl GameSession {
         }
         self.message_reveal = self.message_total() as f32;
         self.message_wait_left = 0;
+        self.blink_frames = 0;
         true
     }
 
@@ -1474,10 +1601,15 @@ impl GameSession {
     pub fn tick_message(&mut self) {
         self.blink_frames = self.blink_frames.wrapping_add(1);
         if self.message.is_empty() {
+            // An animated choice cursor still needs fresh frames.
+            if !self.choices.is_empty() && self.cursor_divisions > 1 {
+                self.frame_version = self.frame_version.wrapping_add(1);
+            }
             return;
         }
         self.message_age += 1;
         self.frame_version = self.frame_version.wrapping_add(1);
+        let was_fully_shown = self.message_fully_shown();
         if self.message_wait_left > 0 {
             self.message_wait_left -= 1;
             return;
@@ -1524,6 +1656,9 @@ impl GameSession {
             .unwrap_or(self.window_layout.message_speed as f32);
         if speed <= 0.0 {
             self.message_reveal = self.message_total() as f32;
+            if !was_fully_shown {
+                self.blink_frames = 0;
+            }
             return;
         }
         let mut next = self.message_reveal + speed / fps;
@@ -1536,6 +1671,11 @@ impl GameSession {
             }
         }
         self.message_reveal = next.min(self.message_total() as f32);
+        if !was_fully_shown && self.message_fully_shown() {
+            // The continue caret starts its blink visible, whenever
+            // the typewriter happened to finish.
+            self.blink_frames = 0;
+        }
     }
 
     pub fn set_window_layout(&mut self, layout: WindowLayout) {
@@ -1553,26 +1693,40 @@ impl GameSession {
     /// ```text
     /// map=<MapNNN>          switch map
     /// tick=<n>              engine tick (autotile animation clock)
-    /// hero=<x>,<y>[,<pixelX>,<pixelY>,<row>,<col>,<opacity>,<above>][/<visible>][|<r>,<g>,<b>]
+    /// hero=<x>,<y>[,<pixelX>,<pixelY>,<row>,<col>,<opacity>,<above>][/<visible>][|<r>,<g>,<b>][;<heightPx>;<shadowFile>]
     /// cam=<dx>,<dy>         extra camera offset
     /// camlock=<x>,<y>       absolute locked camera axes (empty = follow)
     /// mapzoom=<cx>,<cy>,<zoomPercent>  map zoom (effect 290)
     /// msg=<text>            message text (empty clears)
     /// choice=<sel>|<opt>...  choice window
     /// pic=<slot>|<file>|<x>|<y>|<option>[|<columns>|<rows>|<pattern>
-    ///     [|<opacity>|<zoomX>|<zoomY>|<angle>[|<colourR>|<colourG>|<colourB>|<displayType>]]]
-    /// ev=<file>|<x>|<y>|<row>|<col>|<opacity>[|<pixelX>|<pixelY>|<above>|<r>,<g>,<b>]
-    /// fol=<file>|<pixelX>|<pixelY>|<row>|<col>|<opacity>[|<above>|<r>,<g>,<b>]
+    ///     [|<opacity>|<zoomX>|<zoomY>|<angle>
+    ///     [|<colourR>|<colourG>|<colourB>|<displayType>|<fillW>|<fillH>|<filters>]]]
+    /// ev=<file>|<x>|<y>|<row>|<col>|<opacity>[|<pixelX>|<pixelY>|<above>|<r>,<g>,<b>|<blend>[|<heightPx>|<shadowFile>]]
+    /// fol=<file>|<pixelX>|<pixelY>|<row>|<col>|<opacity>[|<above>|<r>,<g>,<b>[|<heightPx>|<shadowFile>]]
+    ///
+    /// `<filters>` is the conversion stack (effect 290 types 21-24) as
+    /// comma-separated `21:<hue>:<sat>:<bright>`, `22:<hue>`, `23:<radius>`
+    /// and `24` entries; an omitted stack clears the slot's filters.
     /// ```
     ///
     /// Unknown lines are ignored rather than rejecting the whole update, so a newer
     /// caller cannot break an older library.
     pub fn apply_scene(&mut self, spec: &str) -> Result<(), String> {
         let mut pictures: Vec<PictureSpec> = Vec::new();
-        let mut events: Vec<(String, i32, i32, u32, u32, i32, i32, i32, bool)> = Vec::new();
+        let mut events: Vec<(String, i32, i32, u32, u32, i32, i32, i32, bool, i32)> = Vec::new();
         let mut followers: Vec<(String, FollowerSprite)> = Vec::new();
         let mut follower_colours: Vec<[i32; 3]> = Vec::new();
         let mut event_colours: Vec<[i32; 3]> = Vec::new();
+        let mut event_heights: Vec<i32> = Vec::new();
+        let mut event_shadows: Vec<Option<String>> = Vec::new();
+        let mut follower_shadows: Vec<Option<String>> = Vec::new();
+        let mut hero_height_px: i32 = 0;
+        let mut hero_shadow: Option<String> = None;
+        let mut picture_filters: std::collections::HashMap<
+            i32,
+            Vec<crate::picture_effect::PictureFilter>,
+        > = std::collections::HashMap::new();
         let mut hero_colour = [0i32; 3];
         let parse_colour = |value: Option<&str>| -> [i32; 3] {
             let mut colour = [0i32; 3];
@@ -1609,6 +1763,16 @@ impl GameSession {
                     }
                 }
                 "hero" => {
+                    let mut extra = value.split(';');
+                    let value = extra.next().unwrap_or_default();
+                    hero_height_px = extra
+                        .next()
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    hero_shadow = extra
+                        .next()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty());
                     let (value, colour) = match value.split_once('|') {
                         Some((coords, colour)) => (coords, Some(colour)),
                         None => (value, None),
@@ -1663,6 +1827,12 @@ impl GameSession {
                 "pic" => {
                     let parts: Vec<&str> = value.split('|').collect();
                     if let Some(spec) = PictureSpec::parse_pipe(&parts) {
+                        if let Some(encoded) = parts.get(18) {
+                            let filters = parse_picture_filters(encoded);
+                            if !filters.is_empty() {
+                                picture_filters.insert(spec.slot, filters);
+                            }
+                        }
                         pictures.push(spec);
                     }
                 }
@@ -1679,15 +1849,29 @@ impl GameSession {
                             parts.get(6).map(|v| v.trim().parse().unwrap_or(-1)).unwrap_or(-1),
                             parts.get(7).map(|v| v.trim().parse().unwrap_or(-1)).unwrap_or(-1),
                             parts.get(8).is_some_and(|v| v.trim() == "1"),
+                            parts.get(10).map(|v| v.trim().parse().unwrap_or(0)).unwrap_or(0),
                         ));
                         event_colours.push(parse_colour(parts.get(9).copied()));
+                        event_heights.push(
+                            parts
+                                .get(11)
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(0),
+                        );
+                        event_shadows.push(
+                            parts
+                                .get(12)
+                                .map(|v| v.trim().to_string())
+                                .filter(|v| !v.is_empty()),
+                        );
                     }
                 }
                 "fol" => {
-                    if let Some(follower) = parse_follower(value) {
+                    if let Some((name, sprite, shadow)) = parse_follower(value) {
                         let colour = value.split('|').nth(7);
                         follower_colours.push(parse_colour(colour));
-                        followers.push(follower);
+                        follower_shadows.push(shadow);
+                        followers.push((name, sprite));
                     }
                 }
                 _ => {}
@@ -1727,10 +1911,25 @@ impl GameSession {
         } else if !self.choices.is_empty() {
             self.set_choices(Vec::new(), 0);
         }
+        // Snapshot semantics: the spec's filter stacks replace the
+        // session's, so an erased or reset picture loses its filters.
+        if self.picture_filters != picture_filters {
+            self.picture_filters = picture_filters;
+            self.invalidate();
+        }
         self.set_pictures(&pictures)?;
         self.set_events_px(&events)?;
         self.set_followers(&followers)?;
         self.set_character_colour_offsets(hero_colour, event_colours, follower_colours);
+        self.set_hero_height_px(hero_height_px);
+        let follower_heights: Vec<i32> =
+            followers.iter().map(|(_, sprite)| sprite.height_px).collect();
+        self.set_entity_heights(&event_heights, &follower_heights);
+        self.set_shadow_sheets(
+            hero_shadow.as_deref(),
+            &event_shadows,
+            &follower_shadows,
+        );
         Ok(())
     }
 
@@ -1752,6 +1951,10 @@ impl GameSession {
     pub fn starting_hero_graphic(&self) -> &str { &self.project.starting_hero_graphic }
     pub fn set_hero_speed_setting(&mut self, setting: i32) {
         self.hero_speed_setting = setting;
+    }
+
+    pub fn set_hero_animation_frequency(&mut self, frequency: i32) {
+        self.hero_animation_frequency = frequency;
     }
 
     /// Follow camera at the project screen size, before locks and shake.
@@ -2399,7 +2602,9 @@ impl GameSession {
         px = step(px, target.0);
         py = step(py, target.1);
         self.hero_pixel = (px.round() as i32, py.round() as i32);
-        self.hero_walk_frames = self.hero_walk_frames.wrapping_add(1);
+        self.hero_walk_frames = self
+            .hero_walk_frames
+            .wrapping_add(self.hero_animation_frequency.max(0) as u32);
         // Walk cycle: pattern columns cycle while moving, stand at rest.
         // A diagonal facing draws from the sheet's diagonal block.
         let block = if self.project.chara_directions == 8
@@ -2486,6 +2691,10 @@ impl GameSession {
         &self.last_error
     }
 
+    pub fn take_missing_pictures(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.missing_pictures)
+    }
+
     pub fn set_wolfx_state(
         &mut self,
         keys: crate::wolfformat::wolfx::WolfxKeys,
@@ -2564,8 +2773,8 @@ impl GameSession {
                 if let Some(pulse) = self.colour_pulses.get(&draw.slot) {
                     effected.effect_colour_offset = pulse.offsets();
                 }
-                if let Some((frames, dx, dy)) = self.picture_shakes.get(&draw.slot) {
-                    let sign = if frames % 2 == 0 { 1 } else { -1 };
+                if let Some((frames, total, dx, dy)) = self.picture_shakes.get(&draw.slot) {
+                    let sign = if (total - frames) % 2 == 0 { 1 } else { -1 };
                     effected.x += dx * sign;
                     effected.y += dy * sign;
                 }
@@ -2684,6 +2893,7 @@ impl GameSession {
             col: u32,
             opacity: i32,
             colour_offset: [i32; 3],
+            blend: i32,
             above: bool,
             height_px: i32,
             shadow: Option<&'a Image>,
@@ -2700,6 +2910,7 @@ impl GameSession {
                 col: self.hero_col,
                 opacity: i32::from(self.hero_opacity),
                 colour_offset: self.hero_colour_offset,
+                blend: 0,
                 above: self.hero_above_hero,
                 height_px: self.hero_height_px,
                 shadow: self.hero_shadow_sheet.as_ref(),
@@ -2724,6 +2935,7 @@ impl GameSession {
                         opacity: follower.opacity,
                         colour_offset: self.follower_colour_offsets
                             .get(index).copied().unwrap_or([0; 3]),
+                        blend: 0,
                         above: follower.above_hero,
                         height_px: follower.height_px,
                         shadow: self.follower_shadow_sheets.get(index).and_then(|s| s.as_ref()),
@@ -2754,6 +2966,7 @@ impl GameSession {
                     opacity: event.opacity,
                     colour_offset: self.event_colour_offsets
                         .get(index).copied().unwrap_or([0; 3]),
+                    blend: event.blend,
                     above: event.above_hero,
                     height_px: event.height_px,
                     shadow: self.event_shadow_sheets.get(index).and_then(|s| s.as_ref()),
@@ -2792,6 +3005,7 @@ impl GameSession {
                 entity.opacity,
                 cols,
                 entity.colour_offset,
+                entity.blend,
             );
         };
         for entity in entities.iter().filter(|e| !e.above) {
@@ -2838,6 +3052,12 @@ impl GameSession {
             return;
         }
         let layout = self.window_layout;
+        let inline_texts: Vec<String> = std::iter::once(self.message.clone())
+            .chain(self.choices.iter().cloned())
+            .collect();
+        let inline_refs: Vec<&str> = inline_texts.iter().map(String::as_str).collect();
+        let inline = self.inline_images(&inline_refs);
+        let resolver = |path: &str| inline.get(path).cloned();
         // Sys8 is the basic font size scripts set before showing a
         // window; honour it instead of the frame-derived default, and
         // restore the default when a later window leaves it unset
@@ -2933,7 +3153,10 @@ impl GameSession {
             None => (box_w - pad * 2 - face_inset - right_inset).max(40),
         };
         let choice_width = match choice_pos {
-            Some((x, _)) if x > 0 => (frame_w - x - margin).max(40),
+            // Sys3 is the window centre, so the text may use both
+            // halves; wrapping at centre-to-edge broke long options
+            // placed near the right side into two lines.
+            Some((x, _)) if x > 0 => ((frame_w - x - margin) * 2).max(40),
             Some(_) => (frame_w - margin * 2).max(40),
             None => (text_width - pad * 2).max(40),
         };
@@ -2951,6 +3174,7 @@ impl GameSession {
                         Some(text_width as f32),
                         [255, 255, 255, 255],
                         &palette,
+                        &resolver,
                     )
                     .height
                 };
@@ -2963,6 +3187,7 @@ impl GameSession {
                         Some(choice_width as f32),
                         [255, 255, 255, 255],
                         &palette,
+                        &resolver,
                     );
                     heights.push(laid.height.max(font.line_height()));
                     widest = widest.max(laid.width.min(choice_width as f32));
@@ -2997,6 +3222,9 @@ impl GameSession {
         let auto_close = self.message_auto_close();
         let reveal_count = self.message_reveal as usize;
         let blink = self.blink_frames;
+        let pause_image = self.pause_image.clone();
+        let pause_divisions = self.pause_divisions;
+        let cursor_divisions = self.cursor_divisions;
         let selected_choice = self.selected_choice;
         let Some(font) = self.font.as_mut() else { return };
         let (message_x, mut text_y) = match message_pos {
@@ -3019,17 +3247,15 @@ impl GameSession {
                 [255, 255, 255, 255],
                 &palette,
                 reveal,
+                &resolver,
             );
             message_bottom = text_y + laid.height as i32;
             text_y = message_bottom;
-            // Continue indicator: a blinking caret at the window's
-            // bottom-right once the text is fully shown (not while a
-            // choice list is up, and not for auto-close messages).
-            if choice_texts.is_empty()
-                && fully_shown
-                && !auto_close
-                && (blink / 30) % 2 == 0
-            {
+            // Continue indicator at the window's bottom-right once the
+            // text is fully shown (not while a choice list is up, and
+            // not for auto-close messages): the game's pause icon
+            // cycling its frames, or a blinking caret without one.
+            if choice_texts.is_empty() && fully_shown && !auto_close {
                 let (ix, iy) = match native_window {
                     Some((left, top, w, h)) => (left + w - pad - 12, top + h - pad - 8),
                     None => (
@@ -3037,7 +3263,25 @@ impl GameSession {
                         message_bottom + 2,
                     ),
                 };
-                draw_continue_indicator(image, ix, iy, scale);
+                match &pause_image {
+                    Some(sheet) => {
+                        let frame = window_graphic_frame(sheet, pause_divisions, blink);
+                        frame.blit(
+                            image,
+                            0,
+                            0,
+                            frame.width,
+                            frame.height,
+                            ix - frame.width as i32 + 12,
+                            iy - frame.height as i32 + 8,
+                            true,
+                        );
+                    }
+                    None if (blink / 30) % 2 == 0 => {
+                        draw_continue_indicator(image, ix, iy, scale);
+                    }
+                    None => {}
+                }
             }
         }
         if !self.choices.is_empty() {
@@ -3087,7 +3331,10 @@ impl GameSession {
             } else {
                 None
             };
-            let cursor_image = self.choice_cursor_image.clone();
+            let cursor_image = self
+                .choice_cursor_image
+                .as_ref()
+                .map(|sheet| window_graphic_frame(sheet, cursor_divisions, blink));
             if layout.choice_window != 0 && !own_frame {
                 match &window_image {
                     Some(sheet) => draw_window_image(
@@ -3150,6 +3397,7 @@ impl GameSession {
                     colour,
                     &palette,
                     None,
+                    &resolver,
                 );
                 y += choice_heights.get(index).copied().unwrap_or(line_h) as i32 + gap;
             // Host save/load selection: its own centred window
@@ -3181,7 +3429,10 @@ impl GameSession {
                 } else {
                     draw_message_box(image, window_x, window_y, window_w, window_h);
                 }
-                let cursor_image = self.choice_cursor_image.clone();
+                let cursor_image = self
+                .choice_cursor_image
+                .as_ref()
+                .map(|sheet| window_graphic_frame(sheet, cursor_divisions, blink));
                 let mut row_y = window_y + pad;
                 for (index, line) in lines.iter().enumerate() {
                     let selected = self
@@ -3292,5 +3543,32 @@ impl GameSession {
     pub fn invalidate(&mut self) {
         self.frame = None;
         self.frame_version = self.frame_version.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_graphic_frames_cycle_vertically() {
+        // Three stacked 2x2 frames in red, green and blue.
+        let mut sheet = Image::new(2, 6);
+        for (index, colour) in [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]
+            .iter()
+            .enumerate()
+        {
+            for row in 0..2 {
+                for col in 0..2 {
+                    let i = ((index * 2 + row) * 2 + col) * 4;
+                    sheet.rgba[i..i + 4].copy_from_slice(colour);
+                }
+            }
+        }
+        assert_eq!(window_graphic_frame(&sheet, 3, 0).rgba[0], 255);
+        assert_eq!(window_graphic_frame(&sheet, 3, 6).rgba[1], 255);
+        assert_eq!(window_graphic_frame(&sheet, 3, 12).rgba[2], 255);
+        assert_eq!(window_graphic_frame(&sheet, 3, 18).rgba[0], 255);
+        assert_eq!(window_graphic_frame(&sheet, 1, 600).height, 6);
     }
 }

@@ -325,6 +325,15 @@ class WolfDatabase private constructor(
         return type.readNumber((rest / 100) % 10_000, rest % 100)
     }
 
+    /** String form of [readRef]; null when not a string field. */
+    fun readStringRef(raw: Int): String? {
+        val (kind, rest) = decodeRef(raw) ?: return null
+        val type = bank(kind)?.typeAt(rest / 1_000_000) ?: return null
+        val field = rest % 100
+        if (!type.isStringField(field)) return null
+        return type.readString((rest / 100) % 10_000, field)
+    }
+
     fun writeRef(raw: Int, value: Int): Boolean {
         val (kind, rest) = decodeRef(raw) ?: return false
         val type = bank(kind)?.typeAt(rest / 1_000_000) ?: return false

@@ -103,7 +103,7 @@ mod tests {
     fn event(id: i32, trigger: i32, commands: Vec<EventCommand>) -> MapEvent {
         MapEvent { event_id: id, title: String::new(), x: 0, y: 0, pages: vec![MapPage {
             graphic_chip_id: -1, graphic_file: String::new(), graphic_row: 0, graphic_col: 0,
-            graphic_opacity: 255, trigger_condition: trigger,
+            graphic_opacity: 255, graphic_render_mode: 0, trigger_condition: trigger,
             trigger_switches: [0, 0, 0, 0], trigger_variables: [0, 0, 0, 0],
             trigger_values: [0, 0, 0, 0], commands,
             route: MoveRoute { animation_frequency: 0, move_speed: 0, move_frequency: 0,

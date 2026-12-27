@@ -547,6 +547,9 @@ class WolfRuntimeBackend(
         heroOpacity: Int,
         heroColourOffset: Triple<Int, Int, Int> = Triple(0, 0, 0),
         heroAboveHero: Boolean = false,
+        heroHeightPx: Int = 0,
+        heroShadowFile: String? = null,
+        eventShadowFiles: List<String?> = emptyList(),
         tickCount: Long,
         cameraExtra: Pair<Int, Int>,
         cameraLock: Pair<Int?, Int?> = null to null,
@@ -582,7 +585,11 @@ class WolfRuntimeBackend(
                 .append(',').append(if (heroAboveHero) 1 else 0).append('|')
                 .append(heroColourOffset.first).append(',')
                 .append(heroColourOffset.second).append(',')
-                .append(heroColourOffset.third).append('\n')
+                .append(heroColourOffset.third)
+                // ;<heightPx>;<shadowFile> for the jump arc and shadow.
+                .append(';').append(heroHeightPx)
+                .append(';').append(heroShadowFile.orEmpty())
+                .append('\n')
             append("cam=").append(cameraExtra.first).append(',').append(cameraExtra.second).append('\n')
             // camlock=<x>,<y>: absolute locked camera axes, empty follows.
             append("camlock=")
@@ -619,6 +626,8 @@ class WolfRuntimeBackend(
                     append('|').append(picture.displayType)
                     append('|').append(if (picture.displayType == 4) picture.fillWidth ?: 0 else 0)
                     append('|').append(if (picture.displayType == 4) picture.fillHeight ?: 0 else 0)
+                    // Conversion filter stack (290 types 21-24).
+                    append('|').append(PictureFilter.encodeAll(picture.filters))
                 }
                 val shape = WolfPictureState.parseShape(picture.fileName)
                 if (picture.isText) {
@@ -630,10 +639,12 @@ class WolfRuntimeBackend(
                         WolfPictureState.isScreenshot(picture.fileName) ->
                             "@screenshot:${picture.captureRevision}"
                         else -> {
-                            val text = WolfText.stripPresentationMarkup(picture.fileName)
-                            "@text:" + text.toByteArray(Charsets.UTF_8).joinToString("") {
-                                "%02x".format(it.toInt() and 0xFF)
-                            }
+                            // Markup stays intact: the Rust rich layout
+                            // reads \f/\c/\ax/<R> itself.
+                            "@text:" + picture.fileName.toByteArray(Charsets.UTF_8)
+                                .joinToString("") {
+                                    "%02x".format(it.toInt() and 0xFF)
+                                }
                         }
                     }
                     append("pic=").append(picture.slot).append('|').append(generated).append('|')
@@ -656,18 +667,10 @@ class WolfRuntimeBackend(
                         .append(option).append('|')
                         .append(picture.divisionWidth).append('|').append(picture.divisionHeight).append('|')
                         .append(picture.pattern).append(tail)
-                    // The easy-window box; without it the Rust compositor
-                    // drew the window at the sheet's native size.
-                    if (picture.displayType == 4 &&
-                        picture.fillWidth != null && picture.fillHeight != null
-                    ) {
-                        append('|').append(picture.fillWidth)
-                            .append('|').append(picture.fillHeight)
-                    }
                     append('\n')
                 }
             }
-            eventStates.forEach { state ->
+            eventStates.forEachIndexed { stateIndex, state ->
                 val page = state.page
                 val graphicFile = state.graphicFile ?: page.graphicFile
                 if (graphicFile.isNotBlank()) {
@@ -683,7 +686,7 @@ class WolfRuntimeBackend(
                         },
                         charaDirections, charaPatterns, graphicFile,
                     )
-                    // ev=<file>|<tileX>|<tileY>|<row>|<col>|<opacity>|<pixelX>|<pixelY>|<above>|<r,g,b>
+                    // ev=<file>|<tileX>|<tileY>|<row>|<col>|<opacity>|<pixelX>|<pixelY>|<above>|<r,g,b>|<blend>|<heightPx>|<shadowFile>
                     append("ev=").append(graphicFile).append('|')
                         .append(state.event.x).append('|')
                         .append(state.event.y).append('|')
@@ -695,7 +698,11 @@ class WolfRuntimeBackend(
                         .append(if (state.aboveHero) 1 else 0).append('|')
                         .append(state.colourOffset.first).append(',')
                         .append(state.colourOffset.second).append(',')
-                        .append(state.colourOffset.third).append('\n')
+                        .append(state.colourOffset.third).append('|')
+                        .append(page.graphicRenderMode).append('|')
+                        .append(state.heightPx).append('|')
+                        .append(eventShadowFiles.getOrNull(stateIndex).orEmpty())
+                        .append('\n')
                 }
             }
             followers.forEach { follower ->
@@ -722,7 +729,9 @@ class WolfRuntimeBackend(
                     .append(if (follower.aboveHero) 1 else 0).append('|')
                     .append(follower.colourOffset.first).append(',')
                     .append(follower.colourOffset.second).append(',')
-                    .append(follower.colourOffset.third).append('\n')
+                    .append(follower.colourOffset.third).append('|')
+                    .append(follower.heightPx).append('|')
+                    .append(follower.shadowFile.orEmpty()).append('\n')
             }
         }
 
@@ -839,6 +848,35 @@ class WolfRuntimeBackend(
                 val machineStrings = HashMap<Int, String>()
                 val machineCommonSelves =
                     HashMap<Int, Pair<MutableMap<Int, Int>, MutableMap<Int, String>>>()
+                // Map-event self banks by (map path, event id). The live
+                // values sit in the shared machine banks while an event
+                // runs; install/store move them in and out per event.
+                val machineMapSelves =
+                    HashMap<Pair<String, Int>, Pair<MutableMap<Int, Int>, MutableMap<Int, String>>>()
+                fun clearLiveSelves() {
+                    machineVariables.keys
+                        .filter { it in -1_000_099..-1_000_000 }
+                        .forEach { machineVariables.remove(it) }
+                    machineStrings.keys
+                        .filter { it in -1_000_099..-1_000_000 || it in 1_600_000..1_699_999 }
+                        .forEach { machineStrings.remove(it) }
+                }
+                fun installMapSelves(eventId: Int) {
+                    clearLiveSelves()
+                    machineMapSelves[mapPath to eventId]?.let { bank ->
+                        machineVariables.putAll(bank.first)
+                        machineStrings.putAll(bank.second)
+                    }
+                }
+                fun storeMapSelves(eventId: Int) {
+                    machineMapSelves[mapPath to eventId] =
+                        HashMap(machineVariables.filterKeys { it in -1_000_099..-1_000_000 }) to
+                            HashMap(
+                                machineStrings.filterKeys {
+                                    it in -1_000_099..-1_000_000 || it in 1_600_000..1_699_999
+                                },
+                            )
+                }
                 /** Run-condition test for auto/parallel common events. */
                 fun commonEventConditionMet(
                     ce: io.github.gdlbo.makerplay.wolfformat.CommonEventDat.CommonEvent,
@@ -879,6 +917,10 @@ class WolfRuntimeBackend(
                 var choiceIndex = 0
                 var choiceArmed = false
                 var choicesOpenedAtMs = 0L
+                // Message typewriter (Sys9/10) and held-direction
+                // choice repeat (Sys15/16), mirroring the Rust loop.
+                var typewriter: WolfRichText.MessageTypewriter? = null
+                val choiceHoldRepeat = WolfRichText.ChoiceHoldRepeat()
                 // The editor starting position outranks the title-menu
                 // guess when the boot map is the position map.
                 val startTile = initialStart.hero ?: titleMenuStartTile(initialMap)
@@ -890,6 +932,13 @@ class WolfRuntimeBackend(
                         interpreter?.variables?.get(key) ?: machineVariables[key] ?: 0
                     },
                 )
+                engine.eventSelfReader = { eventId, key ->
+                    if (activeEventId == eventId) {
+                        machineVariables[key] ?: 0
+                    } else {
+                        machineMapSelves[mapPath to eventId]?.first?.get(key) ?: 0
+                    }
+                }
                 val pictures = WolfPictureState()
                 // Screen tone/transition (151/160-162). Deliberately not
                 // cleared on map replace: fade-to-black, teleport, fade-in
@@ -1141,6 +1190,19 @@ class WolfRuntimeBackend(
                         }
                         machineRandomState = it.randomState
                     }
+                    // Live selves of the running event sit in the machine
+                    // banks; fold them into their stored bank first.
+                    activeEventId?.let { storeMapSelves(it) }
+                    interpreter?.currentCommonEventId()?.let { id ->
+                        machineCommonSelves[id] =
+                            HashMap(
+                                machineVariables.filterKeys { it in -1_000_099..-1_000_000 },
+                            ) to HashMap(
+                                machineStrings.filterKeys {
+                                    it in -1_000_099..-1_000_000 || it in 1_600_000..1_699_999
+                                },
+                            )
+                    }
                     return WolfSaveFormat.GameState(
                         title = project.title,
                         mapPath = mapPath,
@@ -1185,10 +1247,24 @@ class WolfRuntimeBackend(
                                 voice.frequencyPercent, voice.positionMs,
                             )
                         },
+                        commonSelves = machineCommonSelves.mapValues { (_, bank) ->
+                            HashMap(bank.first) to HashMap(bank.second)
+                        },
+                        mapEventSelves = machineMapSelves.mapValues { (_, bank) ->
+                            HashMap(bank.first) to HashMap(bank.second)
+                        },
                     )
                 }
                 /** Restores the core section of a save; call after replaceMap. */
                 fun restoreCoreState(state: WolfSaveFormat.GameState) {
+                    machineCommonSelves.clear()
+                    state.commonSelves.forEach { (id, bank) ->
+                        machineCommonSelves[id] = HashMap(bank.first) to HashMap(bank.second)
+                    }
+                    machineMapSelves.clear()
+                    state.mapEventSelves.forEach { (key, bank) ->
+                        machineMapSelves[key] = HashMap(bank.first) to HashMap(bank.second)
+                    }
                     if (state.partyMembers.isEmpty()) {
                         party.reset(project.startingHeroGraphic)
                     } else {
@@ -1429,15 +1505,22 @@ class WolfRuntimeBackend(
                             5 -> picture?.opacity ?: 0
                             6 -> picture?.angleTenths ?: 0
                             7 -> picture?.zoom ?: 0
-                            8 -> picture?.zoomY ?: 0
-                            9 -> {
+                            8 -> {
                                 val cursor = onPointerPosition()
-                                if (cursor != null && bounds?.contains(
-                                        cursor.first, cursor.second,
-                                    ) == true
-                                ) 1 else 0
+                                when {
+                                    picture == null -> -1
+                                    bounds?.contains(
+                                        cursor?.first ?: -1, cursor?.second ?: -1,
+                                    ) == true -> 1
+                                    else -> 0
+                                }
                             }
-                            10 -> if (picture != null) 1 else 0
+                            // Scripts gate slot loops on 9 (in use) and
+                            // store 11 as the zoom; keep both exact.
+                            9 -> if (picture != null) 1 else 0
+                            10 -> if (picture?.isText == true) 1 else -1
+                            11 -> picture?.zoom ?: 0
+                            12 -> picture?.zoomY ?: 0
                             else -> null
                         }
                     }
@@ -1916,9 +1999,10 @@ class WolfRuntimeBackend(
                             android.util.Log.i("WolfRuntime", "load slot=$slot path=${state.mapPath}")
                             machineVariables.clear(); machineVariables.putAll(state.variables)
                             machineStrings.clear(); machineStrings.putAll(state.strings)
-                            // MakerPlay snapshots do not carry common-event
-                            // selves yet; do not leak the previous session's.
+                            // Self banks restore with the core state below;
+                            // clear now so nothing leaks if that is skipped.
                             machineCommonSelves.clear()
+                            machineMapSelves.clear()
                             // Loading replaces the whole session: the event
                             // that issued the load does not resume.
                             stopAllRunners()
@@ -2056,6 +2140,25 @@ class WolfRuntimeBackend(
                                     }
                                 if (numbers.isNotEmpty() || texts.isNotEmpty()) {
                                     machineCommonSelves[id] = numbers to texts
+                                }
+                            }
+                            // Map-event self variables, grouped by map id
+                            // then event id; the load replaces every bank.
+                            machineMapSelves.clear()
+                            parsed.mapSelves.forEachIndexed { mapId, events ->
+                                val eventMapPath = sysDat
+                                    ?.let { WolfOfficialSave.databaseMapPath(it, mapId) }
+                                    ?: resolveMapPath(source, mapId)
+                                    ?: return@forEachIndexed
+                                events.forEachIndexed { eventId, slots ->
+                                    val numbers = HashMap<Int, Int>()
+                                    slots.forEachIndexed { slot, value ->
+                                        if (value != 0) numbers[-1_000_000 - slot] = value
+                                    }
+                                    if (numbers.isNotEmpty()) {
+                                        machineMapSelves[eventMapPath to eventId] =
+                                            numbers to HashMap()
+                                    }
                                 }
                             }
                             parsed.randomState?.let { machineRandomState = it }
@@ -2575,6 +2678,7 @@ class WolfRuntimeBackend(
                         machineVariables[WolfInterpreter.sysVarKey(117)] = project.screenHeight
                         machineStrings.clear()
                         machineCommonSelves.clear()
+                        machineMapSelves.clear()
                         party.reset(project.startingHeroGraphic)
                         inputState.clear()
                         pictures.clear()
@@ -3057,6 +3161,30 @@ class WolfRuntimeBackend(
                     if (!uiOpen && active != null && !active.finished) {
                         // Advance routes before interpreter MoveWait polls idle state.
                         engine.advanceRouteAndEffects()
+                        // Typewriter: a new message (or choice message)
+                        // restarts reveal at the Sys9/10 snapshot taken
+                        // when its window opened.
+                        val typewriterText =
+                            (active.currentBlocking() as? WolfInterpreter.Blocking.Message)
+                                ?.text ?: active.choiceMessage
+                        if (typewriterText != typewriter?.text) {
+                            typewriter = typewriterText?.let { text ->
+                                WolfRichText.MessageTypewriter(
+                                    text,
+                                    speed = windowLayout.messageSpeed,
+                                    firstWaitFrames = windowLayout.messageWait,
+                                    fps = project.fps,
+                                )
+                            }
+                        }
+                        typewriter?.tick()
+                        // \^ messages close themselves once fully shown.
+                        if (active.currentBlocking() is WolfInterpreter.Blocking.Message &&
+                            typewriter?.autoClose == true
+                        ) {
+                            ui.message = null
+                            active.advance()
+                        }
                         when (val blocking = active.currentBlocking()) {
                             is WolfInterpreter.Blocking.Message -> {
                                 // Only confirm/cancel/pointer dismiss a
@@ -3073,8 +3201,15 @@ class WolfRuntimeBackend(
                                 ) {
                                     latchedWolfKey.set(0)
                                     latchedWolfKeyTtl.set(0)
-                                    ui.message = null
-                                    active.advance()
+                                    // While the typewriter is still
+                                    // running (or paused at \!), a press
+                                    // completes/resumes the text instead
+                                    // of closing the window unread.
+                                    if (typewriter?.complete() != true) {
+                                        ui.message = null
+                                        active.advance()
+                                    }
+                                    forceCompose = true
                                 } else if (key != 0 && key != WolfInputState.KEY_SHIFT) {
                                     latchedWolfKey.set(0)
                                     latchedWolfKeyTtl.set(0)
@@ -3194,8 +3329,37 @@ class WolfRuntimeBackend(
                                         if (rawKey != 0) clearLatch()
                                     }
                                 }
+                                // Holding a direction repeats after the
+                                // Sys15 delay, then every Sys16 frames.
+                                if (active.currentBlocking()
+                                    is WolfInterpreter.Blocking.Choices &&
+                                    blocking.options.isNotEmpty()
+                                ) {
+                                    val held = currentWolfKey.get().takeIf {
+                                        it in intArrayOf(
+                                            WolfInputState.KEY_UP,
+                                            WolfInputState.KEY_DOWN,
+                                            WolfInputState.KEY_LEFT,
+                                            WolfInputState.KEY_RIGHT,
+                                        ) && !inputState.isBanned(it)
+                                    } ?: 0
+                                    val delta = choiceHoldRepeat.tick(
+                                        heldKey = held,
+                                        pressedThisTick = key == held && held != 0,
+                                        delayFrames = readNumberRef(9_000_015),
+                                        intervalFrames = readNumberRef(9_000_016),
+                                    )
+                                    if (delta != 0) {
+                                        choiceIndex = (choiceIndex + delta +
+                                            blocking.options.size) %
+                                            blocking.options.size
+                                        forceCompose = true
+                                    }
+                                } else {
+                                    choiceHoldRepeat.reset()
+                                }
                             }
-                            else -> Unit
+                            else -> choiceHoldRepeat.reset()
                         }
                         engine.currentEventId = activeEventId
                         active.tick()
@@ -3227,7 +3391,22 @@ class WolfRuntimeBackend(
                                         choiceCursorMode = readNumberRef(9_000_022),
                                         choiceMarginX = readNumberRef(9_000_026),
                                         choiceMarginY = readNumberRef(9_000_027),
+                                        messageSpeed = readNumberRef(9_000_009),
+                                        messageWait = readNumberRef(9_000_010),
                                     )
+                                    val snapshotText =
+                                        (blocking as? WolfInterpreter.Blocking.Message)
+                                            ?.text ?: active.choiceMessage
+                                    if (snapshotText != typewriter?.text) {
+                                        typewriter = snapshotText?.let { text ->
+                                            WolfRichText.MessageTypewriter(
+                                                text,
+                                                speed = windowLayout.messageSpeed,
+                                                firstWaitFrames = windowLayout.messageWait,
+                                                fps = project.fps,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3239,6 +3418,7 @@ class WolfRuntimeBackend(
                             if (machineStrings !== active.strings) {
                                 machineStrings.clear(); machineStrings.putAll(active.strings)
                             }
+                            activeEventId?.let { storeMapSelves(it) }
                             interpreter = null
                             activeTrigger = null
                             activeEventId = null
@@ -3338,6 +3518,7 @@ class WolfRuntimeBackend(
                             val event = map.events.firstOrNull { it.eventId == eventId }
                             val page = event?.let { engine.activePage(it) }
                             if (event != null && page != null) {
+                                installMapSelves(eventId)
                                 val runner = newInterpreter()
                                 runner.start(page.commands)
                                 interpreter = runner
@@ -3373,6 +3554,7 @@ class WolfRuntimeBackend(
                             if (trigger.trigger == WolfGameEngine.Trigger.AUTORUN) {
                                 engine.markAutorunStarted(trigger.eventId)
                             }
+                            installMapSelves(trigger.eventId)
                             val runner = newInterpreter()
                             runner.start(trigger.page.commands)
                             interpreter = runner
@@ -3427,7 +3609,26 @@ class WolfRuntimeBackend(
                                     parallelMapInterpreters[event.eventId] = runner
                                 }
                                 engine.currentEventId = event.eventId
+                                // The foreground event's live selves share
+                                // the machine banks; park them around the
+                                // parallel tick.
+                                val parkedNumbers = HashMap(
+                                    machineVariables.filterKeys {
+                                        it in -1_000_099..-1_000_000
+                                    },
+                                )
+                                val parkedStrings = HashMap(
+                                    machineStrings.filterKeys {
+                                        it in -1_000_099..-1_000_000 ||
+                                            it in 1_600_000..1_699_999
+                                    },
+                                )
+                                installMapSelves(event.eventId)
                                 runner.tick(WolfInterpreter.MAX_PARALLEL_COMMANDS_PER_TICK)
+                                storeMapSelves(event.eventId)
+                                clearLiveSelves()
+                                machineVariables.putAll(parkedNumbers)
+                                machineStrings.putAll(parkedStrings)
                                 machineRandomState = runner.randomState
                                 reservedCommonEvents.addAll(
                                     runner.takeReservedCommonEvents(),
@@ -3512,6 +3713,19 @@ class WolfRuntimeBackend(
                     val saveChoiceIndex = saveLines
                         ?.indexOfFirst { it.startsWith('>') }
                         ?.coerceAtLeast(0)
+                    // Typewriter reveal + continue caret for the overlay.
+                    // Both ride in uiKey below so typing and blinking
+                    // recompose even while the window blocks input.
+                    val messageReveal = when {
+                        saveLines != null || msgText == null -> null
+                        else -> typewriter?.takeIf { it.text == msgText }
+                            ?.revealCount ?: 0
+                    }
+                    val showContinue = saveLines == null &&
+                        choiceOpts.isEmpty() &&
+                        typewriter?.takeIf { it.text == msgText }?.let {
+                            it.fullyShown && !it.autoClose && it.continueBlinkOn
+                        } == true
                     // Recompose while routes/shakes animate even if hero tile is unchanged.
                     if (!engine.routesIdle()) forceCompose = true
                     val camKey = engine.cameraOffset()
@@ -3523,6 +3737,12 @@ class WolfRuntimeBackend(
                     } else {
                         val graphics = party.followerGraphics()
                         engine.followerStates(graphics.size).mapIndexed { index, state ->
+                            val shadowId = readNumberRef(9_000_087 + index)
+                                .takeIf {
+                                    machineVariables.containsKey(
+                                        WolfInterpreter.sysVarKey(87 + index),
+                                    ) && it >= 0
+                                } ?: readNumberRef(9_000_036)
                             WolfSceneLoader.FollowerSprite(
                                 graphic = state.graphicFile ?: graphics[index],
                                 pixelX = state.pixelX,
@@ -3540,6 +3760,11 @@ class WolfRuntimeBackend(
                                 idleAnimation = state.idleAnimation,
                                 moveAnimation = state.moveAnimation,
                                 aboveHero = state.aboveHero,
+                                heightPx = state.heightPx,
+                                shadowId = shadowId,
+                                shadowFile = WolfSceneLoader.shadowFile(
+                                    source, shadowId,
+                                ),
                             )
                         }
                     }
@@ -3553,6 +3778,8 @@ class WolfRuntimeBackend(
                         followerKey = followerKey * 31 + follower.opacity
                         followerKey = followerKey * 31 + (follower.patternColumn ?: -1)
                         followerKey = followerKey * 31 + follower.walkFrames.toInt()
+                        followerKey = followerKey * 31 + follower.heightPx
+                        followerKey = followerKey * 31 + follower.shadowId
                     }
                     val npcStates = engine.eventStates()
                     var npcKey = 0
@@ -3564,6 +3791,7 @@ class WolfRuntimeBackend(
                         npcKey = npcKey * 31 + (state.graphicFile?.hashCode() ?: 0)
                         npcKey = npcKey * 31 + (state.patternColumn ?: -1)
                         npcKey = npcKey * 31 + state.walkFrames.toInt()
+                        npcKey = npcKey * 31 + state.heightPx
                     }
                     if (autotileMapPath != mapPath) {
                         autotileMapPath = mapPath
@@ -3582,7 +3810,8 @@ class WolfRuntimeBackend(
                     val uiBlocked = blockingNow is WolfInterpreter.Blocking.Choices ||
                         blockingNow is WolfInterpreter.Blocking.Message ||
                         blockingNow is WolfInterpreter.Blocking.KeyWait
-                    val uiKey = msgText to (choiceOpts to choiceIndex) to mapPath
+                    val uiKey = msgText to (choiceOpts to choiceIndex) to mapPath to
+                        (messageReveal to showContinue)
                     val pictureOnlyChange =
                         mapKey == lastMapKey && pictures.version() != lastPictureVersion
                     // Picture-heavy title CEs set forceCompose every tick. While
@@ -3645,6 +3874,17 @@ class WolfRuntimeBackend(
                             )
                         }
                         val composeMsg = msgText
+                        val composeReveal = messageReveal
+                        val composeContinue = showContinue
+                        val composeHeroHeight = engine.heroHeightPx
+                        val composeHeroShadow = readNumberRef(9_000_036)
+                        val composeHeroShadowFile =
+                            WolfSceneLoader.shadowFile(source, composeHeroShadow)
+                        val composeEventShadows = npcStates.map { state ->
+                            WolfSceneLoader.shadowFile(
+                                source, state.page.shadowGraphicId,
+                            )
+                        }
                         val composeChoices = choiceOpts
                         val composeChoiceIndex = saveChoiceIndex ?: choiceIndex
                         val composeLayout = if (saveLines != null) {
@@ -3731,6 +3971,9 @@ class WolfRuntimeBackend(
                                     heroOpacity = composeHeroOpacity,
                                     heroColourOffset = engine.heroColourOffset(),
                                     heroAboveHero = composeHeroAboveHero,
+                                    heroHeightPx = composeHeroHeight,
+                                    heroShadowFile = composeHeroShadowFile,
+                                    eventShadowFiles = composeEventShadows,
                                     tickCount = composeTick,
                                     cameraExtra = (if (composeScrollLockedX) 0 else composeCam.first) to
                                         (if (composeScrollLockedY) 0 else composeCam.second),
@@ -3797,6 +4040,8 @@ class WolfRuntimeBackend(
                                         lockedCamY = if (composeScrollLockedY) composeCam.second else null,
                                         heroGraphic = composePartyGraphic,
                                         followers = composeFollowers,
+                                        heroHeightPx = composeHeroHeight,
+                                        heroShadowId = composeHeroShadow,
                                         chipState = composeChipState,
                                         mapZoom = composeMapZoom,
                                     ).also { frozenBaseFrame = it }
@@ -3844,6 +4089,8 @@ class WolfRuntimeBackend(
                                     heroMoveAnimation = composeHeroMoveAnimation,
                                     heroAboveHero = composeHeroAboveHero,
                                     followers = composeFollowers,
+                                    heroHeightPx = composeHeroHeight,
+                                    heroShadowId = composeHeroShadow,
                                     chipState = composeChipState,
                                     mapZoom = composeMapZoom,
                                     onPictureBounds = { slot, left, top, right, bottom ->
@@ -3895,6 +4142,8 @@ class WolfRuntimeBackend(
                                     composeChoiceIndex, faceInset,
                                     composePics, composeLayout,
                                     source = source,
+                                    revealCount = composeReveal,
+                                    showContinue = composeContinue,
                                 )
                                 lastPresentedFrame = frame
                                 lastFrame = frame

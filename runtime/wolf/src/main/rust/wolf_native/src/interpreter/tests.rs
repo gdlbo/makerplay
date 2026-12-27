@@ -556,6 +556,24 @@ fn set_variable_honours_the_modify_ops() {
 }
 
 #[test]
+fn set_variable_range_applies_to_consecutive_variables() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    // A scaled x/y/width/height block divided back by ten in one command:
+    // bit 16 plus a fifth parameter covers three further variables.
+    for (key, value) in [(22, 600), (23, 1080), (24, 11600), (25, 1440), (26, 7)] {
+        i.variables.insert(-1_000_000 - key, value);
+    }
+    i.start(vec![p(121, &[1_600_022, 10, 0, 0x1_0400, 3])]);
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&-1_000_022), Some(&60));
+    assert_eq!(i.variables.get(&-1_000_023), Some(&108));
+    assert_eq!(i.variables.get(&-1_000_024), Some(&1160));
+    assert_eq!(i.variables.get(&-1_000_025), Some(&144));
+    assert_eq!(i.variables.get(&-1_000_026), Some(&7));
+}
+
+#[test]
 fn division_by_zero_yields_zero_rather_than_panicking() {
     let mut host = RecordingHost::new();
     let mut i = interpreter();
@@ -566,12 +584,47 @@ fn division_by_zero_yields_zero_rather_than_panicking() {
 }
 
 #[test]
+fn set_variable_run_assigns_consecutive_slots() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    // The fifth parameter counts further variables past the first.
+    for key in [21, 22, 23, 24] {
+        i.variables.insert(-1_000_000 - key, 60);
+    }
+    i.start(vec![p(121, &[1_600_021, 0, 0, 65536, 2])]);
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&-1_000_021), Some(&0));
+    assert_eq!(i.variables.get(&-1_000_022), Some(&0));
+    assert_eq!(i.variables.get(&-1_000_023), Some(&0));
+    assert_eq!(i.variables.get(&-1_000_024), Some(&60));
+}
+
+#[test]
 fn set_string_stores_value() {
     let mut host = RecordingHost::new();
     let mut i = interpreter();
     i.start(vec![cmd(122, vec![5], vec!["モノクロ"], 0)]);
     run(&mut i, &mut host);
     assert_eq!(i.strings.get(&5).map(String::as_str), Some("モノクロ"));
+}
+
+#[test]
+fn set_string_append_copy_and_cut_forms() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.strings.insert(-1_000_005, "30".to_string());
+    i.start(vec![
+        // Cut the first character off cself5 into cself8.
+        p(122, &[1_600_008, 1025, 1_600_005]),
+        // Append a literal to cself8.
+        cmd(122, vec![1_600_008, 256], vec!["!"], 0),
+        // Copy cself5 (now "0") into cself9.
+        p(122, &[1_600_009, 1, 1_600_005]),
+    ]);
+    run(&mut i, &mut host);
+    assert_eq!(i.strings.get(&-1_000_008).map(String::as_str), Some("3!"));
+    assert_eq!(i.strings.get(&-1_000_005).map(String::as_str), Some("0"));
+    assert_eq!(i.strings.get(&-1_000_009).map(String::as_str), Some("0"));
 }
 
 #[test]
@@ -617,6 +670,23 @@ fn number_condition_skips_body_when_not_satisfied() {
     i.start(vec![
         p(111, &[1, 3, 10, 2]),
         cmd(101, vec![], vec!["EQUAL"], 1),
+        cmd(499, vec![], vec![], 1),
+        s(101, &["AFTER"]),
+    ]);
+    run(&mut i, &mut host);
+    i.advance();
+    run(&mut i, &mut host);
+    assert_eq!(host.messages, vec!["AFTER"]);
+}
+
+#[test]
+fn number_condition_resolves_string_variable_operand() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.strings.insert(1, "200".to_string());
+    i.start(vec![
+        p(111, &[17, 3_000_001, 1, 3]), // if s1 <= 1
+        cmd(101, vec![], vec!["LOW"], 1),
         cmd(499, vec![], vec![], 1),
         s(101, &["AFTER"]),
     ]);

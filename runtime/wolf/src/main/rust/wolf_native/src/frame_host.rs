@@ -983,7 +983,9 @@ impl Host for LoopHost {
         let spec = self.picture_query_specs.iter().find(|p| p.slot == slot);
         let bounds = self.bounds.iter().find(|(s, ..)| *s == slot);
         // 0/1 position, 2/3 size, 4 pattern, 5 opacity, 6 angle,
-        // 7/8 zoom, 9 cursor hover, 10 in use.
+        // 7 zoom, 8 cursor hover, 9 in use, 10 text finished,
+        // 11/12 separate X/Y zoom. Scripts gate slot loops on 9 and
+        // store 11 as the picture's zoom, so those two must not drift.
         Some(match field {
             0 => spec.map(|p| p.x).unwrap_or(0),
             1 => spec.map(|p| p.y).unwrap_or(0),
@@ -993,17 +995,23 @@ impl Host for LoopHost {
             5 => spec.map(|p| p.opacity).unwrap_or(0),
             6 => spec.map(|p| p.angle_tenths).unwrap_or(0),
             7 => spec.map(|p| p.zoom_x).unwrap_or(0),
-            8 => spec.map(|p| p.zoom_y).unwrap_or(0),
-            9 => {
+            8 => {
                 let hover = match (self.cursor, bounds) {
                     (Some((x, y)), Some((_, l, t, r, b))) => {
                         x >= *l && x < *r && y >= *t && y < *b
                     }
                     _ => false,
                 };
-                i32::from(hover)
+                // A hidden picture reports -1, not "not hovered".
+                if spec.is_none() { -1 } else { i32::from(hover) }
             }
-            10 => i32::from(spec.is_some()),
+            9 => i32::from(spec.is_some()),
+            10 => match spec {
+                Some(p) if p.name.starts_with("@text:") => 1,
+                _ => -1,
+            },
+            11 => spec.map(|p| p.zoom_x).unwrap_or(0),
+            12 => spec.map(|p| p.zoom_y).unwrap_or(0),
             _ => return None,
         })
     }
@@ -1148,8 +1156,8 @@ mod tests {
         state.step_native(&[]);
         // Move to (100, 50) over 10 frames, sentinels elsewhere.
         let mut mv = picture(9, "", 1);
-        mv.params = vec![1, 9, 0, 0, 0, -1_000_000, -1_000_000, 100, 50,
-            -1_000_000, -1_000_000, 0, 16_777_216, 10];
+        mv.params = vec![1, 9, 10, 0, 0, -1_000_000, -1_000_000, 100, 50,
+            -1_000_000, -1_000_000, 0, 16_777_216, 0];
         state.interpreter.start(vec![mv]);
         let host = state.step_native(&[]);
         assert_eq!((host.pictures[0].x, host.pictures[0].y), (0, 0),

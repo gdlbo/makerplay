@@ -571,6 +571,72 @@ fn try_move(
     distance
 }
 
+/// Advances an in-progress tile step by one frame. A step that starts
+/// this frame also moves this frame, so consecutive steps have no
+/// idle frame between them at the tile boundary.
+fn advance_movement(
+    actor: &mut ActorState,
+    mut route: RoutePlayback,
+    target: RouteTarget,
+    world: &mut dyn RouteWorld,
+) {
+    let diagonal = route.dir_x != 0 && route.dir_y != 0;
+    let per_axis = route.move_speed * if diagonal { 0.7071 } else { 1.0 };
+    let distance = per_axis.min(route.remaining_px);
+    let before = (actor.pixel_x, actor.pixel_y);
+    let mut moved = try_move(actor, world, target, route.dir_x, route.dir_y, distance);
+    if moved <= 0.001 && route.dir_x != 0 && route.dir_y != 0 {
+        // Blocked diagonal slides along the wall.
+        for (sx, sy) in [(route.dir_x, 0), (0, route.dir_y)] {
+            moved = try_move(actor, world, target, sx, sy, distance);
+            if moved > 0.001 {
+                if !actor.fixed_direction {
+                    if let Some(direction) = Direction::from_delta(sx, sy) {
+                        actor.facing = direction;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if moved <= 0.001 {
+        route.blocked_frames += 1;
+        let give_up_after = if route.skip_impossible {
+            2
+        } else if route.command_route {
+            world.fps().max(1) * 3
+        } else {
+            world.fps().max(1) * 10
+        };
+        if route.blocked_frames > give_up_after {
+            route.blocked_frames = 0;
+            route.remaining_px = 0.0;
+            route.index += 1;
+            finish_step(actor, &mut route);
+            if route.index < route.steps.len() || route.repeat {
+                actor.route = Some(route);
+            }
+            return;
+        }
+    } else {
+        route.blocked_frames = 0;
+        actor.moving = true;
+        route.remaining_px -= (actor.pixel_x - before.0)
+            .abs()
+            .max((actor.pixel_y - before.1).abs());
+        if route.remaining_px <= 0.001 {
+            route.remaining_px = 0.0;
+            route.index += 1;
+            finish_step(actor, &mut route);
+            if route.index < route.steps.len() || route.repeat {
+                actor.route = Some(route);
+            }
+            return;
+        }
+    }
+    actor.route = Some(route);
+}
+
 /// Advances one actor's route by one frame, returning host effects.
 pub fn tick_actor(
     actor: &mut ActorState,
@@ -613,67 +679,7 @@ pub fn tick_actor(
         return effects;
     }
     if route.remaining_px > 0.0 {
-        let diagonal = route.dir_x != 0 && route.dir_y != 0;
-        let per_axis = route.move_speed * if diagonal { 0.7071 } else { 1.0 };
-        let distance = per_axis.min(route.remaining_px);
-        let before = (actor.pixel_x, actor.pixel_y);
-        let mut moved = try_move(actor, world, target, route.dir_x, route.dir_y, distance);
-        if moved <= 0.001 && route.dir_x != 0 && route.dir_y != 0 {
-            // Blocked diagonal slides along the wall.
-            for (sx, sy) in [(route.dir_x, 0), (0, route.dir_y)] {
-                moved = try_move(actor, world, target, sx, sy, distance);
-                if moved > 0.001 {
-                    if !actor.fixed_direction {
-                        if let Some(direction) = Direction::from_delta(sx, sy) {
-                            actor.facing = direction;
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        if moved <= 0.001 {
-            route.blocked_frames += 1;
-            let give_up_after = if route.skip_impossible {
-                2
-            } else if route.command_route {
-                world.fps().max(1) * 3
-            } else {
-                world.fps().max(1) * 10
-            };
-            if route.blocked_frames > give_up_after {
-                route.blocked_frames = 0;
-                route.remaining_px = 0.0;
-                route.index += 1;
-                actor.route = Some(route);
-                let mut route = actor.route.take().unwrap();
-                finish_step(actor, &mut route);
-                if actor.route.is_none() && route.index < route.steps.len() {
-                    actor.route = Some(route);
-                }
-                return effects;
-            }
-        } else {
-            route.blocked_frames = 0;
-            actor.moving = true;
-            route.remaining_px -= (actor.pixel_x - before.0)
-                .abs()
-                .max((actor.pixel_y - before.1).abs());
-            if route.remaining_px <= 0.001 {
-                route.remaining_px = 0.0;
-                route.index += 1;
-                actor.route = Some(route);
-                let mut route = actor.route.take().unwrap();
-                finish_step(actor, &mut route);
-                if actor.route.is_none()
-                    && (route.index < route.steps.len() || route.repeat)
-                {
-                    actor.route = Some(route);
-                }
-                return effects;
-            }
-        }
-        actor.route = Some(route);
+        advance_movement(actor, route, target, world);
         return effects;
     }
 
@@ -914,7 +920,7 @@ pub fn tick_actor(
             _ => route.index += 1,
         }
         if route.remaining_px > 0.0 {
-            actor.route = Some(route);
+            advance_movement(actor, route, target, world);
             return effects;
         }
     }
@@ -1063,6 +1069,27 @@ mod tests {
         assert_eq!(actor.pixel_x, 120.0);
         assert!(actor.route.is_none());
         assert_eq!(actor.move_frequency, 6);
+    }
+
+    #[test]
+    fn consecutive_tile_steps_have_no_idle_frame_between_them() {
+        // Speed setting 4 is 1 px/frame on a 40 px tile: two steps
+        // take exactly 80 frames, moving from the first frame.
+        let mut actor = ActorState::new(40.0, 40.0, 1, 4);
+        actor.route = Some(RoutePlayback::command(
+            &route(vec![(2, vec![]), (2, vec![])]),
+            None,
+            4,
+        ));
+        let mut world = World::new();
+        tick_actor(&mut actor, RouteTarget::Hero, &mut world);
+        assert_eq!(actor.pixel_x, 41.0);
+        assert!(actor.moving);
+        for _ in 0..79 {
+            tick_actor(&mut actor, RouteTarget::Hero, &mut world);
+        }
+        assert_eq!(actor.pixel_x, 120.0);
+        assert!(actor.route.is_none());
     }
 
     #[test]

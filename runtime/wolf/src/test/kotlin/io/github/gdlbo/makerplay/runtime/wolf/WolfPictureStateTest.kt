@@ -213,6 +213,56 @@ class WolfPictureStateTest {
     }
 
     @Test
+    fun conversionFiltersStackAndReset() {
+        val state = WolfPictureState()
+        assertTrue(state.apply(cmd(0x0F, 3, "window.png")))
+        fun effect(type: Int, a: Int, b: Int = 0, c: Int = 0) = EventCommand(
+            paramCount = 8,
+            commandType = 290,
+            params = intArrayOf(type shl 4, 0, 3, 3, a, b, c),
+            branchDepth = 0,
+            strings = emptyList(),
+            route = null,
+        )
+        assertTrue(state.applyEffect(effect(21, 120, 0, 0)))
+        assertTrue(state.applyEffect(effect(24, 0)))
+        assertEquals(
+            listOf(PictureFilter.Hsv(120, 0, 0), PictureFilter.Invert),
+            state.all().single().filters,
+        )
+        // Resetting effects (25) does not clear conversion filters.
+        state.applyEffect(effect(25, 0))
+        assertEquals(2, state.all().single().filters.size)
+        // The conversion reset (27) does.
+        assertTrue(state.applyEffect(effect(27, 0)))
+        assertTrue(state.all().single().filters.isEmpty())
+        // Re-showing the slot starts unfiltered.
+        assertTrue(state.applyEffect(effect(22, 65)))
+        assertTrue(state.apply(cmd(0x0F, 3, "other.png")))
+        assertTrue(state.all().single().filters.isEmpty())
+    }
+
+    @Test
+    fun additiveCorrectionsAdjustZoomAngleOpacity() {
+        val state = WolfPictureState()
+        assertTrue(state.apply(cmd(0x0F, 3, "window.png")))
+        fun effect(type: Int, a: Int) = EventCommand(
+            paramCount = 8,
+            commandType = 290,
+            params = intArrayOf(type shl 4, 0, 3, 3, a, 0, 0),
+            branchDepth = 0,
+            strings = emptyList(),
+            route = null,
+        )
+        assertTrue(state.applyEffect(effect(13, 150)))
+        assertEquals(150, state.all().single().zoom)
+        assertTrue(state.applyEffect(effect(14, 45)))
+        assertEquals(450, state.all().single().angleTenths)
+        assertTrue(state.applyEffect(effect(15, -55)))
+        assertEquals(200, state.all().single().opacity)
+    }
+
+    @Test
     fun effectTypeNineStepsPatternAcrossFrames() {
         val state = WolfPictureState()
         val show = EventCommand(
@@ -306,8 +356,8 @@ class WolfPictureStateTest {
         val state = WolfPictureState()
         state.apply(rawCmd(intArrayOf(0, 5, 0, 1, 1, 1, 255, 0, 0, 100, 0), "a.png"))
         state.apply(rawCmd(intArrayOf(
-            1, 5, 0, 0, 0, -1_000_000, -1_000_000, 100, 50,
-            -1_000_000, -1_000_000, 0, 16_777_216, 10,
+            1, 5, 10, 0, 0, -1_000_000, -1_000_000, 100, 50,
+            -1_000_000, -1_000_000, 0, 16_777_216, 0,
         )))
         assertEquals(0, state.all().single().x)
         repeat(5) { state.advanceEffects() }

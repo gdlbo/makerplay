@@ -41,6 +41,8 @@ pub struct MapPage {
     pub graphic_row: u8,
     pub graphic_col: u8,
     pub graphic_opacity: u8,
+    /// Graphic blend: 0 normal, 1 add, 2 subtract, 3 multiply.
+    pub graphic_render_mode: u8,
     /// 0 confirm key, 1 autorun, 2 parallel, 3 player touch, 4 event touch.
     pub trigger_condition: i32,
     pub trigger_switches: [u8; 4],
@@ -316,7 +318,7 @@ fn read_page(r: &mut BoundedReader<'_>, v3: bool, revision: u8) -> Result<MapPag
     let graphic_row = r.u8()?;
     let graphic_col = r.u8()?;
     let graphic_opacity = r.u8()?;
-    r.u8()?; // render mode
+    let graphic_render_mode = r.u8()?;
     let trigger_condition = r.u8()? as i32;
     if !(0..=4).contains(&trigger_condition) {
         return Err(FormatError(format!(
@@ -348,6 +350,7 @@ fn read_page(r: &mut BoundedReader<'_>, v3: bool, revision: u8) -> Result<MapPag
         graphic_row,
         graphic_col,
         graphic_opacity,
+        graphic_render_mode,
         trigger_condition,
         trigger_switches,
         trigger_variables,
@@ -419,7 +422,7 @@ mod tests {
         bytes.extend_from_slice(&(-1i32).to_le_bytes());
         bytes.extend_from_slice(&1u32.to_le_bytes());
         bytes.push(0); // empty graphic
-        bytes.extend_from_slice(&[0, 0, 255, 0, 0]); // row,col,opacity,render,trigger
+        bytes.extend_from_slice(&[0, 0, 255, 1, 0]); // row,col,opacity,render,trigger
         bytes.extend_from_slice(&[0x21, 0x20, 0, 0]);
         for value in [2_000_007i32, 0, 0, 0, 9, 0, 0, 0] {
             bytes.extend_from_slice(&value.to_le_bytes());
@@ -435,6 +438,7 @@ mod tests {
     #[test]
     fn retains_and_checks_page_conditions_without_reading_disabled_slots() {
         let page = condition_page();
+        assert_eq!(page.graphic_render_mode, 1);
         assert_eq!(page.trigger_variables[0], 2_000_007);
         assert_eq!(page.trigger_values[0], 9);
         let mut reads = vec![];
