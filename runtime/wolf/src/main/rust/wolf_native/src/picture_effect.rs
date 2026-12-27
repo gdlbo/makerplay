@@ -1,14 +1,23 @@
 //! Picture effect 5/6 colour pulse, sub_9A45F0, sub_997E20, sub_9988E0.
 #[derive(Clone,Debug)]
-pub struct ColourPulse { packed: [i32;3], duration:i32, phase:i64, saw:bool, once:bool }
+pub struct ColourPulse { packed: [i32;3], duration:i32, phase:i64, saw:bool, once:bool, triangular:bool }
 impl ColourPulse {
  pub fn new(raw:[i32;3],duration:i32,saw:bool)->Self {
-  Self {packed:raw.map(|v|(v/2+100).clamp(0,200)),duration:duration.max(0),phase:0,saw,once:false}
+  Self {packed:raw.map(|v|(v/2+100).clamp(0,200)),duration:duration.max(0),phase:0,saw,once:false,triangular:false}
  }
  /// One-shot flash: decays to neutral over `duration` and stays there.
  pub fn flash(raw:[i32;3],duration:i32)->Self {
   let mut pulse=Self::new(raw,duration.max(1),true);
   pulse.once=true;
+  pulse
+ }
+ /// One-shot blink (effect type 17): rises to the colour and back
+ /// to neutral over `duration`, once. Channels pack the same way
+ /// as the repeating flicker.
+ pub fn blink_once(raw:[i32;3],duration:i32)->Self {
+  let mut pulse=Self::new(raw,duration.max(1),false);
+  pulse.once=true;
+  pulse.triangular=true;
   pulse
  }
  pub fn is_done(&self)->bool { self.once && self.phase>=i64::from(self.duration) }
@@ -21,7 +30,10 @@ impl ColourPulse {
  }
  pub fn offsets(&self)->[i32;3] {
   if self.duration<=0 || self.is_done() {return [0;3];}
-  let strength=if self.saw {i64::from(self.duration)-self.phase}else{(self.phase-i64::from(self.duration)).abs()};
+  let strength=if self.triangular {
+   // Peak at the midpoint, neutral at both ends.
+   i64::from(self.duration)-(i64::from(self.duration)-2*self.phase).abs()
+  } else if self.saw {i64::from(self.duration)-self.phase}else{(self.phase-i64::from(self.duration)).abs()};
   self.packed.map(|v| ((v-100) as f64*2.55*2.0*strength as f64/f64::from(self.duration)) as i32)
  }
 }
@@ -32,6 +44,15 @@ impl ColourPulse {
   assert_eq!(pulse.offsets(),[-127;3]);
   for _ in 0..60 {pulse.tick();} assert_eq!(pulse.offsets(),[0;3]);
   for _ in 0..60 {pulse.tick();} assert_eq!(pulse.offsets(),[-127;3]);
+ }
+ #[test] fn blink_once_rises_and_falls_back_to_neutral() {
+  let mut p=ColourPulse::blink_once([100,0,-100],10);
+  assert_eq!(p.offsets(),[0;3]);
+  for _ in 0..5 {p.tick();}
+  assert_eq!(p.offsets(),[254,0,-254]);
+  for _ in 0..5 {p.tick();}
+  assert!(p.is_done());
+  assert_eq!(p.offsets(),[0;3]);
  }
  #[test] fn saw_restarts_and_zero_duration_is_neutral() {
   let mut p=ColourPulse::new([400,-400,1],2,true);

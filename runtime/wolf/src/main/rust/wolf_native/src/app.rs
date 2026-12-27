@@ -352,16 +352,6 @@ pub struct AppState {
     pending_map_event_calls: std::collections::VecDeque<i32>,
     stop_non_picture: bool,
     move_during_event: bool,
-    /// Parsed save snapshots shared with frame hosts (save-screen
-    /// field reads), and the database field layout they resolve
-    /// packed database fields against.
-    snapshot_cache: crate::frame_host::SnapshotCache,
-    db_positions: Option<std::sync::Arc<Vec<(usize, Vec<Vec<u32>>)>>>,
-    /// Play time (Sys29, seconds) carried in by a load, plus the
-    /// frame it was carried in at; the live value adds the frames
-    /// since, at the session frame rate.
-    play_seconds_base: i32,
-    play_start_frame: u64,
 }
 
 
@@ -392,6 +382,7 @@ struct AppRouteWorld {
     fps: i32,
     patterns: i32,
     directions: i32,
+    move_directions: i32,
     hero_tile: (i32, i32),
     /// Hero half-tile position and 1x1 hitbox, for square occupancy.
     hero_half: (i32, i32),
@@ -411,6 +402,7 @@ impl crate::move_route::RouteWorld for AppRouteWorld {
     fn fps(&self) -> i32 { self.fps }
     fn chara_patterns(&self) -> i32 { self.patterns }
     fn chara_directions(&self) -> i32 { self.directions }
+    fn move_directions(&self) -> i32 { self.move_directions }
     fn hero_tile(&self) -> (i32, i32) { self.hero_tile }
     fn event_tile(&self, event_id: i32) -> Option<(i32, i32)> {
         self.event_tiles.get(&event_id).copied()
@@ -583,10 +575,6 @@ impl AppState {
             pending_map_event_calls: std::collections::VecDeque::new(),
             stop_non_picture: false,
             move_during_event: true,
-            snapshot_cache: Default::default(),
-            db_positions: None,
-            play_seconds_base: 0,
-            play_start_frame: 0,
         }
     }
 
@@ -1384,13 +1372,6 @@ impl AppState {
         self.interpreter.stop_run();
         self.reset_event_queues();
         self.active_map_event = None;
-        self.play_seconds_base = snapshot
-            .variables
-            .get(&crate::interpreter::refs::sys_var_key(29))
-            .copied()
-            .unwrap_or(0)
-            .max(0);
-        self.play_start_frame = self.frames;
         self.interpreter.variables = snapshot.variables;
         self.interpreter.strings = snapshot.strings;
         self.interpreter.random_state = snapshot.random_state;
@@ -1516,16 +1497,7 @@ impl AppState {
             .clone()
             .ok_or("native save directory is not configured")?;
         let snapshot = self.capture_snapshot();
-        crate::save_snapshot::write_slot(&root, slot, &snapshot)?;
-        // The slot file was rewritten; field writes made against
-        // its previous contents no longer shadow it.
-        let name = if slot == 0 {
-            "Save/System.sav".to_string()
-        } else {
-            format!("Save/SaveData{slot:02}.sav")
-        };
-        crate::named_numbers::clear(&root, &name);
-        Ok(())
+        crate::save_snapshot::write_slot(&root, slot, &snapshot)
     }
 
     /// MakerPlay snapshot first, shipped official save as the fallback.
@@ -1592,13 +1564,6 @@ impl AppState {
                 .variables
                 .insert(crate::interpreter::refs::sys_var_key(*number), *value);
         }
-        self.play_seconds_base = parsed
-            .system_variables
-            .get(&29)
-            .copied()
-            .unwrap_or(0)
-            .max(0);
-        self.play_start_frame = self.frames;
         self.interpreter.common_self_store.clear();
         for (id, values) in parsed.common_self_ints.iter().enumerate() {
             let numbers = values
@@ -2004,10 +1969,7 @@ impl AppState {
                                 crate::save_snapshot::write_named(
                                     &root, &name, &snapshot,
                                 )
-                                .map(|()| {
-                                    crate::named_numbers::clear(&root, &name);
-                                    false
-                                })
+                                .map(|()| false)
                             }
                             None => Err(
                                 "native save directory is not configured".into()
@@ -2392,7 +2354,7 @@ impl AppState {
             self.start_autonomous_routes();
         }
 
-        let (tile_size, map_size, fps, patterns, directions, walkable_grid, solid_tiles, event_tiles) = {
+        let (tile_size, map_size, fps, patterns, directions, move_directions, walkable_grid, solid_tiles, event_tiles) = {
             let session = self.session.as_ref().unwrap();
             let tile_size = session.tile_size();
             let map_size = session.map_size();
@@ -2451,6 +2413,7 @@ impl AppState {
                 session.fps(),
                 session.chara_patterns(),
                 session.chara_directions(),
+                session.move_directions(),
                 walkable_grid,
                 solid_tiles,
                 event_tiles,
@@ -2462,6 +2425,7 @@ impl AppState {
             fps,
             patterns,
             directions,
+            move_directions,
             hero_tile: self.hero_actor.tile(tile_size),
             hero_half: {
                 let half = (tile_size.max(1) as f32) / 2.0;
@@ -2543,7 +2507,7 @@ impl AppState {
             .chain(self.follower_actors.iter_mut())
             .chain(self.event_actors.values_mut().map(|state| &mut state.actor))
         {
-            if actor.idle_animation && !actor.moving {
+            if (actor.idle_animation || actor.force_walk_animation) && !actor.moving {
                 actor.walk_frames = actor.walk_frames
                     .wrapping_add(actor.animation_frequency.max(0) as u64);
             }
@@ -2743,6 +2707,116 @@ impl AppState {
                         }
                     } else {
                         self.interpreter.variables.insert(key, value);
+                    }
+                }
+                RouteEffect::VariableAdd {
+                    raw_destination,
+                    value,
+                    target,
+                    calling_event,
+                    calling_map,
+                } => {
+                    use crate::interpreter::refs::{decode_variable_ref, is_self_var_key};
+                    // Actor-property destinations (9100000+10*event+field,
+                    // 9180000+10*member+field, 9190000+field): field 4
+                    // is the character height, so the add lands on that
+                    // actor's height offset.
+                    let prop = match raw_destination {
+                        9_100_000..=9_179_999 => {
+                            let rest = raw_destination - 9_100_000;
+                            Some((rest / 10, rest % 10))
+                        }
+                        9_180_000..=9_189_999 => {
+                            let rest = raw_destination - 9_180_000;
+                            Some((-2 - rest / 10, rest % 10))
+                        }
+                        9_190_000..=9_199_999 => {
+                            Some((calling_event.unwrap_or(-1), raw_destination - 9_190_000))
+                        }
+                        _ => None,
+                    };
+                    if let Some((prop_target, field)) = prop {
+                        if field == 4 {
+                            let actor = if prop_target == -2 {
+                                Some(&mut self.hero_actor)
+                            } else if (-7..=-3).contains(&prop_target) {
+                                self.follower_actors.get_mut((-prop_target - 3) as usize)
+                            } else {
+                                self.event_actors
+                                    .get_mut(&prop_target)
+                                    .map(|state| &mut state.actor)
+                            };
+                            if let Some(actor) = actor {
+                                actor.height_offset_px += value as f32;
+                            }
+                        } else {
+                            let note = format!(
+                                "move-route variable-add actor property field {field}"
+                            );
+                            if !self.unsupported_ops.contains(&note) {
+                                eprintln!("wolf unsupported: {note}");
+                                self.unsupported_ops.push(note);
+                            }
+                        }
+                        continue;
+                    }
+                    // Sys34 is the moving character's Y offset: the add
+                    // moves the sprite, not just the variable bank.
+                    if raw_destination == 9_000_034 {
+                        let actor = match target {
+                            crate::move_route::RouteTarget::Hero => {
+                                Some(&mut self.hero_actor)
+                            }
+                            crate::move_route::RouteTarget::Follower(index) => {
+                                self.follower_actors.get_mut(index as usize)
+                            }
+                            crate::move_route::RouteTarget::MapEvent(event_id) => self
+                                .event_actors
+                                .get_mut(&event_id)
+                                .map(|state| &mut state.actor),
+                            crate::move_route::RouteTarget::NoTarget => None,
+                        };
+                        if let Some(actor) = actor {
+                            actor.height_offset_px += value as f32;
+                        }
+                    }
+                    let key = decode_variable_ref(raw_destination);
+                    if is_self_var_key(key) {
+                        if let Some(event_id) = calling_event {
+                            let map = calling_map
+                                .unwrap_or_else(|| self.map_context.clone());
+                            if self.active_map_event.as_ref().is_some_and(|context| {
+                                context.0 == map && context.1 == event_id
+                            }) {
+                                let current = self
+                                    .interpreter
+                                    .variables
+                                    .get(&key)
+                                    .copied()
+                                    .unwrap_or(0);
+                                self.interpreter
+                                    .variables
+                                    .insert(key, current.wrapping_add(value));
+                            } else {
+                                let bank = self
+                                    .event_self_banks
+                                    .entry((map, event_id))
+                                    .or_default();
+                                let current =
+                                    bank.numbers.get(&key).copied().unwrap_or(0);
+                                bank.numbers.insert(key, current.wrapping_add(value));
+                            }
+                        }
+                    } else {
+                        let current = self
+                            .interpreter
+                            .variables
+                            .get(&key)
+                            .copied()
+                            .unwrap_or(0);
+                        self.interpreter
+                            .variables
+                            .insert(key, current.wrapping_add(value));
                     }
                 }
             }
@@ -3074,14 +3148,6 @@ impl AppState {
         host.collect_unsupported = self.collect_unsupported;
         host.capture_revision = self.capture_revision;
         host.save_root=self.save_root.clone();
-        host.snapshot_cache = self.snapshot_cache.clone();
-        if self.db_positions.is_none() {
-            self.db_positions = self
-                .interpreter
-                .database()
-                .map(|database| database.field_positions());
-        }
-        host.db_positions = self.db_positions.clone();
         host.current_map_event = self.active_map_event.as_ref().map(|context| context.1);
         if let Some(session) = &self.session {
             host.bounds = session.picture_bounds();
@@ -3124,14 +3190,6 @@ impl AppState {
             vars.insert(sys_var_key(13), foreground);
             vars.insert(sys_var_key(35), i32::from(moving));
             vars.insert(sys_var_key(20), cursor_row);
-            // Sys29 is the play time in seconds; the save screen
-            // reads it back out of the save file.
-            let fps = self.session.as_ref().map_or(60, |session| session.fps()).max(1) as u64;
-            vars.insert(
-                sys_var_key(29),
-                self.play_seconds_base
-                    + (self.frames.saturating_sub(self.play_start_frame) / fps) as i32,
-            );
             vars.insert(sys_var_key(115), 300);
             if let Some((width, height)) = screen {
                 if width > 0 {
@@ -3412,13 +3470,42 @@ impl AppState {
                     if let (Some(a), Some(b)) = (command.params.get(2), command.params.get(3)) {
                         let from = (*a).min(*b);
                         let to = (*a).max(*b);
-                        if self.picture_specs.iter().any(|picture| (from..=to).contains(&picture.slot)) {
+                        let effect_kind =
+                            (command.params.first().copied().unwrap_or(0) >> 4) & 0xFF;
+                        if effect_kind == 15 || effect_kind == 16 {
+                            // Copy/move picture ID: intercepted before
+                            // the shown-slot guard and any delay queue;
+                            // the destination range may be empty and
+                            // delay/duration do not apply.
+                            let source =
+                                command.params.get(4).copied().unwrap_or(0);
+                            let changed = crate::picture::copy_picture_id(
+                                &mut self.picture_specs,
+                                from,
+                                to,
+                                source,
+                                effect_kind == 16,
+                            );
+                            if !changed.is_empty() {
+                                for slot in &changed {
+                                    self.picture_tweens.remove(slot);
+                                    self.picture_pattern_effects.remove(slot);
+                                    if let Some(session) = self.session.as_mut() {
+                                        session.clear_picture_effects(*slot);
+                                        session.clear_picture_filters(*slot);
+                                    }
+                                }
+                                host.pictures_changed = true;
+                            }
+                        } else if self.picture_specs.iter().any(|picture| (from..=to).contains(&picture.slot)) {
                             // The effect type is a full byte above the
                             // target nibble: 0 flash, 1 colour correction
                             // add, 2 draw shift, 3 shake, 4 zoom about a
                             // centre, 5/6 flicker, 7 auto zoom, 8/9/10
                             // pattern switch once/loop/round-trip,
-                            // 11 relative position, 18/19/20 video
+                            // 11 relative position, 15/16 copy/move
+                            // picture ID (above), 17 one-shot blink,
+                            // 18/19/20 video
                             // speed/seek/volume, 21-24 and 26 conversion
                             // filters, 25 reset effects, 27 conversion
                             // reset, 28 z-order.
@@ -3606,13 +3693,10 @@ impl AppState {
                                     }
                                     host.pictures_changed = true;
                                 }
-                                15 => {
-                                    for picture in &mut self.picture_specs {
-                                        if (from..=to).contains(&picture.slot) {
-                                            picture.correction_opacity =
-                                                (picture.effective_opacity() + value(4))
-                                                    .clamp(0, 255)
-                                                    - picture.opacity;
+                                17 => {
+                                    if let Some(session) = self.session.as_mut() {
+                                        for slot in &slots {
+                                            session.start_picture_blink(*slot, [value(4), value(5), value(6)], duration);
                                         }
                                     }
                                     host.pictures_changed = true;
@@ -3708,7 +3792,7 @@ impl AppState {
                                     host.pictures_changed = true;
                                 }
                                 // Types without a compositor model yet
-                                // (16/17 and anything above 28): leave
+                                // (anything above 28): leave
                                 // the picture as drawn and log it once
                                 // instead of quitting.
                                 _ => {
@@ -4404,7 +4488,9 @@ impl AppState {
                 }
                 CharacterOp::Toggle { target, kind, value, rgb, duration } => {
                     self.character_toggles.insert((target, kind), value);
-                    if kind == 11 || kind == 12 {
+                    if kind >= 5 {
+                        let diagonal_sprites = self.session.as_ref()
+                            .is_some_and(|session| session.chara_directions() == 8);
                         let actor = if target == -2 {
                             Some(&mut self.hero_actor)
                         } else if (-7..=-3).contains(&target) {
@@ -4413,11 +4499,60 @@ impl AppState {
                             self.event_actors.get_mut(&target).map(|state| &mut state.actor)
                         };
                         if let Some(actor) = actor {
-                            if kind == 11 {
-                                actor.idle_animation = value != 0;
-                            } else {
-                                actor.move_animation = value != 0;
+                            match kind {
+                                // Forced sprite cell, 1-based; zero or
+                                // below hands the pattern back.
+                                5 => actor.forced_cell =
+                                    (value > 0).then_some(value - 1),
+                                // Height offset in pixels, at once;
+                                // the duration does not tween it.
+                                6 => actor.height_offset_px = value as f32,
+                                8 => actor.force_walk_animation =
+                                    value.clamp(0, 1) != 0,
+                                9 => {
+                                    if let Some(direction) =
+                                        crate::move_route::Direction::from_numpad(value)
+                                    {
+                                        actor.facing = direction.resolve_step_facing(
+                                            actor.facing,
+                                            diagonal_sprites,
+                                        );
+                                    }
+                                }
+                                10 => actor.step_animation = value != 0,
+                                11 => actor.idle_animation = value != 0,
+                                12 => actor.move_animation = value != 0,
+                                13 => actor.slip_through = value != 0,
+                                14 => actor.above_hero = value != 0,
+                                15 => {
+                                    actor.move_speed_setting = value.clamp(0, 6);
+                                    if let Some(route) = actor.route.as_mut() {
+                                        route.move_speed = route.speed_table
+                                            .px(actor.move_speed_setting);
+                                    }
+                                }
+                                16 => actor.move_frequency = value.clamp(0, 6),
+                                17 => actor.animation_frequency = value.clamp(0, 16),
+                                // Step width: 0 (or 50%) is a half
+                                // tile, anything else a full tile.
+                                18 => {
+                                    actor.half_tile_movement =
+                                        value == 0 || value == 50;
+                                    if let Some(route) = actor.route.as_mut() {
+                                        route.half_tile_movement =
+                                            actor.half_tile_movement;
+                                    }
+                                }
+                                // Standing pattern, 1-based.
+                                19 => {
+                                    actor.base_pattern_column = (value - 1).max(0);
+                                    actor.pattern_column = None;
+                                }
+                                _ => {}
                             }
+                        }
+                        if target >= 0 {
+                            self.sync_event_legacy(target);
                         }
                     }
                     if kind == 2 || kind == 3 {
@@ -5001,7 +5136,7 @@ impl AppState {
                 let opacity = state.actor.opacity.clamp(0, 255);
                 colour_offsets.push(self.character_colour_offset(event.event_id));
                 event_shadows.push(self.shadow_file(i32::from(page.shadow_graphic_id)));
-                event_heights.push(state.actor.height_px.round() as i32);
+                event_heights.push(state.actor.draw_height_px());
                 specs.push((
                     graphic,
                     pixel_x.div_euclid(tile),
@@ -5049,7 +5184,7 @@ impl AppState {
                     let own = vars.get(&sys_var_key(87 + index as i32)).copied().unwrap_or(-1);
                     follower_shadows.push(self.shadow_file(if own < 0 { leader } else { own }));
                 }
-                follower_heights.push(actor.height_px.round() as i32);
+                follower_heights.push(actor.draw_height_px());
                 follower_specs.push((
                     graphic,
                     crate::game_session::FollowerSprite {
@@ -5063,7 +5198,7 @@ impl AppState {
                         },
                         opacity,
                         above_hero: actor.above_hero,
-                        height_px: actor.height_px.round() as i32,
+                        height_px: actor.draw_height_px(),
                     },
                 ));
             }
@@ -5119,7 +5254,7 @@ impl AppState {
                 &follower_shadows,
             );
             session.set_entity_heights(&event_heights, &follower_heights);
-            session.set_hero_height_px(self.hero_actor.height_px.round() as i32);
+            session.set_hero_height_px(self.hero_actor.draw_height_px());
         }
         Ok(())
     }

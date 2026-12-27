@@ -241,6 +241,14 @@ class WolfGameEngine(
         var walkFrames = 0L
         /** Pixels above the ground (jump arc); the shadow stays grounded. */
         var heightPx = 0.0
+        /** Standing height offset (effect 6, route step 58). */
+        var heightOffsetPx = 0.0
+        /** Forced sprite pattern column (effect 5), 0-based. */
+        var forcedCell: Int? = null
+        /** Effect 8: walk cycle runs even while standing. */
+        var forceWalkAnimation = false
+        /** Effect 10: stepping animates the walk cycle. */
+        var stepAnimation = true
         var route: RoutePlayback? = null
         /** 290 character-effect visual state. */
         var shakeFrames = 0
@@ -285,6 +293,9 @@ class WolfGameEngine(
         var dirY: Int = 0
         var blockedFrames: Int = 0
         var jump: JumpState? = null
+        /** Remaining auto-move directions (steps 59-61, 159-161). */
+        val path = ArrayDeque<Pair<Int, Int>>()
+        var pathGoal: Pair<Int, Int>? = null
     }
 
     private class JumpState(
@@ -341,9 +352,9 @@ class WolfGameEngine(
     var routeVariableWriter: (Int, Int) -> Unit = { _, _ -> }
 
     /**
-     * A route step type with no playback model (55, 58, 59, 61 and
-     * up): skipped, reported here once per type per engine, like
-     * onUnhandled for opcodes. Args are the raw step operands.
+     * A route step type with no playback model: skipped, reported
+     * here once per type per engine, like onUnhandled for opcodes.
+     * Args are the raw step operands.
      */
     var routeUnknownStepHandler: (Int, List<Int>) -> Unit = { _, _ -> }
 
@@ -389,11 +400,11 @@ class WolfGameEngine(
     val heroMoving: Boolean get() = hero.moving
     val heroWalkFrames: Long get() = hero.walkFrames
     val heroGraphicFile: String? get() = hero.graphicFile
-    val heroPatternColumn: Int? get() = hero.patternColumn
-    val heroIdleAnimation: Boolean get() = hero.idleAnimation
-    val heroMoveAnimation: Boolean get() = hero.moveAnimation
+    val heroPatternColumn: Int? get() = hero.forcedCell ?: hero.patternColumn
+    val heroIdleAnimation: Boolean get() = hero.idleAnimation || hero.forceWalkAnimation
+    val heroMoveAnimation: Boolean get() = hero.moveAnimation && hero.stepAnimation
     val heroAboveHero: Boolean get() = hero.aboveHero
-    val heroHeightPx: Int get() = kotlin.math.round(hero.heightPx).toInt()
+    val heroHeightPx: Int get() = kotlin.math.round(hero.heightPx + hero.heightOffsetPx).toInt()
     val heroAnimationFrequency: Int get() = hero.animationFrequency
     var heroOpacity: Int
         get() = hero.opacity
@@ -655,12 +666,12 @@ class WolfGameEngine(
             moving = ea.actor.moving,
             walkFrames = ea.actor.walkFrames,
             graphicFile = ea.actor.graphicFile,
-            patternColumn = ea.actor.patternColumn,
-            idleAnimation = ea.actor.idleAnimation,
-            moveAnimation = ea.actor.moveAnimation,
+            patternColumn = ea.actor.forcedCell ?: ea.actor.patternColumn,
+            idleAnimation = ea.actor.idleAnimation || ea.actor.forceWalkAnimation,
+            moveAnimation = ea.actor.moveAnimation && ea.actor.stepAnimation,
             aboveHero = ea.actor.aboveHero,
             animationFrequency = ea.actor.animationFrequency,
-            heightPx = kotlin.math.round(ea.actor.heightPx).toInt(),
+            heightPx = kotlin.math.round(ea.actor.heightPx + ea.actor.heightOffsetPx).toInt(),
         )
     }
 
@@ -678,7 +689,7 @@ class WolfGameEngine(
                 pixelY = state.pixelY + if (actor.shakeFrames > 0) actor.shakeDy * sign else 0,
                 opacity = actor.opacity,
                 colourOffset = colourOffset(actor),
-                heightPx = kotlin.math.round(actor.heightPx).toInt(),
+                heightPx = kotlin.math.round(actor.heightPx + actor.heightOffsetPx).toInt(),
             )
         }
 
@@ -726,12 +737,12 @@ class WolfGameEngine(
             walkFrames = actor.walkFrames,
             opacity = actor.opacity,
             graphicFile = actor.graphicFile,
-            patternColumn = actor.patternColumn,
-            idleAnimation = actor.idleAnimation,
-            moveAnimation = actor.moveAnimation,
+            patternColumn = actor.forcedCell ?: actor.patternColumn,
+            idleAnimation = actor.idleAnimation || actor.forceWalkAnimation,
+            moveAnimation = actor.moveAnimation && actor.stepAnimation,
             aboveHero = actor.aboveHero,
             animationFrequency = actor.animationFrequency,
-            heightPx = kotlin.math.round(actor.heightPx).toInt(),
+            heightPx = kotlin.math.round(actor.heightPx + actor.heightOffsetPx).toInt(),
         )
     }
 
@@ -933,7 +944,7 @@ class WolfGameEngine(
         }
         mapShake.tick(project.fps)
         for (actor in listOf(hero) + followerActors.toList() + eventActors.map { it.actor }) {
-            if (actor.idleAnimation && !actor.moving) {
+            if ((actor.idleAnimation || actor.forceWalkAnimation) && !actor.moving) {
                 actor.walkFrames += actor.animationFrequency
             }
             if (actor.shakeFrames > 0) actor.shakeFrames--
@@ -1356,9 +1367,12 @@ class WolfGameEngine(
     }
 
     /**
-     * 290 toggles: flicker/auto-flash colour (2/3), the type-8 switch
-     * (stored, like the Rust host's toggle map), and the animation
-     * toggles (11 idle, 12 move), which drive the actor flags.
+     * 290 character settings: flicker/auto-flash colour (2/3), forced
+     * sprite cell (5, 1-based, <=0 restores), height offset (6, px,
+     * at once), force walk animation (8), direction (9, numpad),
+     * step animation (10), animation toggles (11 idle, 12 move) and
+     * 13-19 through/above/speed/frequency/animation speed/step
+     * width/standing pattern, which drive the actor flags.
      */
     fun setCharacterToggle(
         target: Int,
@@ -1369,8 +1383,40 @@ class WolfGameEngine(
     ): Boolean {
         val actor = effectActor(target) ?: return false
         actor.effectToggles[kind] = value
-        if (kind == 11) actor.idleAnimation = value != 0
-        if (kind == 12) actor.moveAnimation = value != 0
+        when (kind) {
+            5 -> actor.forcedCell = if (value > 0) value - 1 else null
+            6 -> actor.heightOffsetPx = value.toDouble()
+            8 -> actor.forceWalkAnimation = value.coerceIn(0, 1) != 0
+            9 -> Direction.fromNumpad(value)?.let { direction ->
+                actor.facing = direction.resolveStepFacing(
+                    actor.facing, project.charaDirections == 8,
+                )
+            }
+            10 -> actor.stepAnimation = value != 0
+            11 -> actor.idleAnimation = value != 0
+            12 -> actor.moveAnimation = value != 0
+            13 -> actor.slipThrough = value != 0
+            14 -> actor.aboveHero = value != 0
+            15 -> {
+                actor.moveSpeedSetting = value.coerceIn(0, 6)
+                actor.route?.let { route ->
+                    route.moveSpeed = routeSpeed(
+                        actor.moveSpeedSetting, route.heroSpeedTable,
+                    )
+                }
+            }
+            16 -> actor.moveFrequency = value.coerceIn(0, 6)
+            17 -> actor.animationFrequency = value.coerceIn(0, 16)
+            // Step width: 0 (or 50%) is a half tile, else full.
+            18 -> {
+                actor.halfTileMovement = value == 0 || value == 50
+                actor.route?.halfTileMovement = actor.halfTileMovement
+            }
+            19 -> {
+                actor.basePatternColumn = (value - 1).coerceAtLeast(0)
+                actor.patternColumn = null
+            }
+        }
         if (kind == 2 || kind == 3) {
             if (rgb == Triple(0, 0, 0) || duration <= 0) {
                 actor.flickerDuration = 0
@@ -1658,6 +1704,8 @@ class WolfGameEngine(
             if (route.blockedFrames > giveUpAfter) {
                 route.blockedFrames = 0
                 route.remainingPx = 0.0
+                route.path.clear()
+                route.pathGoal = null
                 route.index++
                 finishStep(actor, route)
             }
@@ -1707,7 +1755,23 @@ class WolfGameEngine(
         }
         // Consume instant steps until a tile step starts or the route ends.
         var guard = 0
-        while (route.index < route.steps.size && guard++ < 256) {
+        while ((route.index < route.steps.size || route.path.isNotEmpty()) && guard++ < 256) {
+            if (route.path.isNotEmpty()) {
+                val goal = route.pathGoal
+                if (goal != null && atPathGoal(actor, goal.first, goal.second, exact = true)) {
+                    route.path.clear()
+                    route.pathGoal = null
+                    continue
+                }
+                val (dx, dy) = route.path.removeFirst()
+                if (route.path.isEmpty()) route.pathGoal = null
+                startTileStep(actor, route, dx, dy)
+                if (route.remainingPx > 0.0) {
+                    advanceMovement(actor, route, isHero)
+                    return
+                }
+                continue
+            }
             val step = route.steps[route.index]
             fun rawArg(index: Int): Int = step.argsU4.getOrNull(index) ?: 0
             fun arg(index: Int = 0): Int = resolveRouteValue(rawArg(index))
@@ -1850,7 +1914,40 @@ class WolfGameEngine(
                     if (direction == null) route.index++
                     else startTileStep(actor, route, direction)
                 }
-                60 -> { warpActor(actor, arg(0), arg(1)); route.index++ }
+                55 -> {
+                    if (step.argsU4.size >= 2) {
+                        addRouteVariable(actor, rawArg(0), arg(1))
+                    }
+                    route.index++
+                }
+                58 -> { actor.heightOffsetPx = arg().toDouble(); route.index++ }
+                // Auto-move pathfinding to a tile: 59 short, 60 short
+                // avoiding characters, 61 deep avoiding characters;
+                // 159-161 plan the same way but walk one step only.
+                // The sample game's "Auto Move [Smart]" route is 60.
+                59, 60, 61, 159, 160, 161 -> {
+                    val goalX = arg(0)
+                    val goalY = arg(1)
+                    val plan = findPath(
+                        actor, goalX, goalY,
+                        avoidCharacters = step.type in listOf(60, 61, 160, 161),
+                        deep = step.type == 61 || step.type == 161,
+                    )
+                    val walk = if (step.type >= 159) plan.take(1) else plan
+                    if (walk.isEmpty()) {
+                        route.index++
+                    } else {
+                        route.path.addAll(walk)
+                        route.pathGoal = goalX to goalY
+                    }
+                }
+                // Jump to a tile: arc height and length grow with the
+                // half-tile distance, less the speed stage.
+                62 -> {
+                    if (!startAbsoluteJump(actor, route, arg(0), arg(1))) {
+                        route.index++
+                    }
+                }
                 else -> {
                     if (reportedUnknownRouteSteps.add(step.type)) {
                         routeUnknownStepHandler(step.type, step.argsU4.toList())
@@ -1864,7 +1961,7 @@ class WolfGameEngine(
                 return
             }
         }
-        if (route.index >= route.steps.size) {
+        if (route.index >= route.steps.size && route.path.isEmpty()) {
             if (route.repeat && route.steps.isNotEmpty()) {
                 route.index = 0
             } else {
@@ -1874,7 +1971,7 @@ class WolfGameEngine(
     }
 
     private fun finishStep(actor: Actor, route: RoutePlayback) {
-        if (route.index >= route.steps.size) {
+        if (route.index >= route.steps.size && route.path.isEmpty()) {
             if (route.repeat && route.steps.isNotEmpty()) {
                 route.index = 0
             } else {
@@ -1893,6 +1990,160 @@ class WolfGameEngine(
 
     private fun resolveRouteValue(raw: Int): Int =
         if (raw >= 1_000_000) routeVariableReader(raw) else raw
+
+
+    /** Step 55: destination += value, wrapping. */
+    private fun addRouteVariable(actor: Actor, rawDestination: Int, value: Int) {
+        // Actor-property destinations (9100000+10*event+field,
+        // 9180000+10*member+field, 9190000+field): field 4 is the
+        // character height, so the add lands on its height offset.
+        val prop = when (rawDestination) {
+            in 9_100_000..9_179_999 -> {
+                val rest = rawDestination - 9_100_000
+                (rest / 10) to (rest % 10)
+            }
+            in 9_180_000..9_189_999 -> {
+                val rest = rawDestination - 9_180_000
+                (-2 - rest / 10) to (rest % 10)
+            }
+            in 9_190_000..9_199_999 ->
+                (currentEventId ?: -1) to (rawDestination - 9_190_000)
+            else -> null
+        }
+        if (prop != null) {
+            if (prop.second == 4) {
+                effectActor(prop.first)?.let { it.heightOffsetPx += value }
+            }
+            return
+        }
+        // Sys34 is the moving character's Y offset.
+        if (rawDestination == 9_000_034) {
+            actor.heightOffsetPx += value
+        }
+        routeVariableWriter(
+            rawDestination,
+            routeVariableReader(rawDestination) + value,
+        )
+    }
+
+    private fun atPathGoal(
+        actor: Actor,
+        goalX: Int,
+        goalY: Int,
+        exact: Boolean = false,
+    ): Boolean {
+        val half = project.tileSize.coerceAtLeast(1) / 2.0
+        val halfX = kotlin.math.round(actor.pixelX / half).toInt()
+        val halfY = kotlin.math.round(actor.pixelY / half).toInt()
+        // Planning treats within half a tile as arrived; consuming a
+        // plan must not stop half a tile short of the goal tile.
+        val tolerance = if (exact) 0 else 1
+        return abs(halfX - goalX * 2) <= tolerance &&
+            abs(halfY - goalY * 2) <= tolerance
+    }
+
+    /**
+     * Breadth-first auto-move plan to a tile. Avoiding characters
+     * treats occupied tiles as walls (the goal stays enterable);
+     * the short form gives up after a bounded search.
+     */
+    private fun findPath(
+        actor: Actor,
+        goalX: Int,
+        goalY: Int,
+        avoidCharacters: Boolean,
+        deep: Boolean,
+    ): List<Pair<Int, Int>> {
+        if (atPathGoal(actor, goalX, goalY)) return emptyList()
+        if (goalX !in 0 until map.width || goalY !in 0 until map.height) {
+            return emptyList()
+        }
+        val ts = project.tileSize.toDouble()
+        val start = floor(actor.pixelX / ts).toInt() to floor(actor.pixelY / ts).toInt()
+        val dirs = mutableListOf(0 to 1, -1 to 0, 1 to 0, 0 to -1)
+        if (project.moveDirections == 8) {
+            dirs += listOf(-1 to 1, 1 to 1, -1 to -1, 1 to -1)
+        }
+        dirs.sortByDescending { (dx, dy) ->
+            (goalX - start.first).coerceIn(-1, 1) * dx +
+                (goalY - start.second).coerceIn(-1, 1) * dy
+        }
+        val budget = if (deep) map.width * map.height else 512
+        val cameFrom = HashMap<Pair<Int, Int>, Pair<Pair<Int, Int>, Pair<Int, Int>>>()
+        val visited = HashSet<Pair<Int, Int>>()
+        val queue = ArrayDeque<Pair<Int, Int>>()
+        visited += start
+        queue.addLast(start)
+        var expansions = 0
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            if (current == (goalX to goalY)) break
+            if (++expansions > budget) return emptyList()
+            for ((dx, dy) in dirs) {
+                val next = (current.first + dx) to (current.second + dy)
+                if (next.first !in 0 until map.width ||
+                    next.second !in 0 until map.height ||
+                    next in visited
+                ) continue
+                if (!actor.slipThrough) {
+                    val terrainOk = if (dx != 0 && dy != 0) {
+                        walkable(next.first, next.second, if (dx > 0) Direction.RIGHT else Direction.LEFT) &&
+                            walkable(next.first, next.second, if (dy > 0) Direction.DOWN else Direction.UP) &&
+                            walkable(next.first, current.second, if (dx > 0) Direction.RIGHT else Direction.LEFT) &&
+                            walkable(current.first, next.second, if (dy > 0) Direction.DOWN else Direction.UP)
+                    } else {
+                        walkable(
+                            next.first, next.second,
+                            Direction.fromDelta(dx, dy) ?: Direction.DOWN,
+                        )
+                    }
+                    if (!terrainOk) continue
+                    if (avoidCharacters && next != (goalX to goalY) &&
+                        occupied(next.first, next.second, self = actor)
+                    ) continue
+                }
+                visited += next
+                cameFrom[next] = current to (dx to dy)
+                queue.addLast(next)
+            }
+        }
+        if ((goalX to goalY) !in cameFrom) return emptyList()
+        val plan = mutableListOf<Pair<Int, Int>>()
+        var current = goalX to goalY
+        while (current != start) {
+            val (previous, dir) = cameFrom.getValue(current)
+            plan += dir
+            current = previous
+        }
+        return plan.reversed()
+    }
+
+    private fun startAbsoluteJump(
+        actor: Actor,
+        route: RoutePlayback,
+        destX: Int,
+        destY: Int,
+    ): Boolean {
+        val ts = project.tileSize.coerceAtLeast(1).toDouble()
+        val tileX = floor(actor.pixelX / ts).toInt()
+        val tileY = floor(actor.pixelY / ts).toInt()
+        if (destX !in 0 until map.width || destY !in 0 until map.height) return false
+        if (destX == tileX && destY == tileY) return false
+        val dx = (destX - tileX) * 2.0
+        val dy = (destY - tileY) * 2.0
+        val peak = ((floor(kotlin.math.hypot(dx, dy)).toInt() -
+            actor.moveSpeedSetting + 15) / 2).coerceAtLeast(1)
+        route.jump = JumpState(
+            fromX = actor.pixelX,
+            fromY = actor.pixelY,
+            toX = destX * ts,
+            toY = destY * ts,
+            frames = peak * 2,
+            peakPx = peak.toDouble(),
+        )
+        actor.moving = true
+        return true
+    }
 
     private fun warpActor(actor: Actor, tileX: Int, tileY: Int) {
         val ts = project.tileSize.toDouble()

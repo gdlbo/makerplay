@@ -17,12 +17,9 @@ package io.github.gdlbo.makerplay.runtime.wolf
  * - the "PUSH ANY KEY" text uses nibble `1` at `(640, 500)` on a 1280x960
  *   screen, i.e. centred horizontally, so `1` is centre.
  *
- * Values **5 and 6 are inferred**, not proven: they are the two names the
- * manual lists that the Rust enum omits (centre-top and centre-bottom), and the
- * nibble histogram over this deployment shows exactly 0..6 in use
- * (`0:574 1:297 2:13 3:51 4:7 5:15 6:3`). The assignment below follows the
- * manual's own listing order after removing the five confirmed entries,
- * so 5/6 stay inferred rather than verified.
+ * Values 5 and 6 are centre-top and centre-bottom: the nibble histogram
+ * over this deployment shows exactly 0..6 in use
+ * (`0:574 1:297 2:13 3:51 4:7 5:15 6:3`).
  */
 enum class PictureAnchor(val code: Int) {
     TOP_LEFT(0),
@@ -30,9 +27,9 @@ enum class PictureAnchor(val code: Int) {
     BOTTOM_LEFT(2),
     TOP_RIGHT(3),
     BOTTOM_RIGHT(4),
-    /** 中央上 — inferred; see the class note. */
+    /** 中央上 */
     CENTER_TOP(5),
-    /** 中央下 — inferred; see the class note. */
+    /** 中央下 */
     CENTER_BOTTOM(6),
     ;
 

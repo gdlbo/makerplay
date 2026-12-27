@@ -207,30 +207,7 @@ pub struct LoopHost {
     pub map_zoom: [i32; 3],
     /// Cursor movement since the previous frame, in game pixels.
     pub mouse_delta: (i32, i32),
-    /// Database field layout for packed database fields read out of
-    /// a save (member names/faces on the save screen); seeded by the
-    /// app from the live database.
-    pub db_positions: Option<std::sync::Arc<Vec<(usize, Vec<Vec<u32>>)>>>,
-    /// Parsed MakerPlay snapshots by path, shared across frames: the
-    /// save screen reads many fields per slot and a snapshot can be
-    /// close to a megabyte of pictures and database rows.
-    pub snapshot_cache: SnapshotCache,
 }
-
-/// Snapshot cache shared between the app and its frame hosts:
-/// path -> (length, modified, parsed snapshot).
-pub type SnapshotCache = std::sync::Arc<
-    std::sync::Mutex<
-        std::collections::HashMap<
-            std::path::PathBuf,
-            (
-                u64,
-                Option<std::time::SystemTime>,
-                std::sync::Arc<crate::save_snapshot::Snapshot>,
-            ),
-        >,
-    >,
->;
 
 /// Basic-input mask bits (125/126 byte 0): confirm, cancel, sub, then
 /// down/left/right/up in the high nibble. Same table as the Kotlin host.
@@ -372,211 +349,6 @@ impl LoopHost {
         None
     }
 
-    /// MakerPlay snapshot behind a save-file name: a numbered slot,
-    /// the system file (slot 0), or a named save file.
-    fn snapshot_for(
-        &self,
-        name: &str,
-    ) -> Option<std::sync::Arc<crate::save_snapshot::Snapshot>> {
-        let root = self.save_root.as_ref()?;
-        let (path, slot) = if let Some(slot) = save_data_slot(name) {
-            (crate::save_snapshot::slot_path(root, slot), Some(slot))
-        } else if crate::named_numbers::normalize_name(name)
-            .is_ok_and(|normalized| normalized.eq_ignore_ascii_case("Save/System.sav"))
-        {
-            (crate::save_snapshot::slot_path(root, 0), Some(0))
-        } else {
-            (crate::save_snapshot::named_path(root, name)?, None)
-        };
-        let metadata = std::fs::metadata(&path).ok()?;
-        let stamp = (metadata.len(), metadata.modified().ok());
-        if let Ok(cache) = self.snapshot_cache.lock() {
-            if let Some((len, modified, snapshot)) = cache.get(&path) {
-                if (*len, *modified) == stamp {
-                    return Some(snapshot.clone());
-                }
-            }
-        }
-        let snapshot = match slot {
-            Some(slot) => crate::save_snapshot::read_slot(root, slot).ok()?,
-            None => crate::save_snapshot::read_named(root, name).ok()?,
-        }?;
-        let snapshot = std::sync::Arc::new(snapshot);
-        if let Ok(mut cache) = self.snapshot_cache.lock() {
-            cache.insert(path, (stamp.0, stamp.1, snapshot.clone()));
-        }
-        Some(snapshot)
-    }
-
-    /// Packed database field out of snapshot rows: bank, type, entry
-    /// and field are packed decimally above 1,000,000,000 (user),
-    /// 1,100,000,000 (changeable) and 1,300,000,000 (system).
-    fn db_field<T>(
-        &self,
-        field: i32,
-        rows: impl Fn(usize, usize, usize) -> Option<T>,
-        string: bool,
-    ) -> Option<T> {
-        let (bank, rest) = match field {
-            1_000_000_000..1_100_000_000 => (2usize, field - 1_000_000_000),
-            1_100_000_000..1_200_000_000 => (0usize, field - 1_100_000_000),
-            1_300_000_000..1_400_000_000 => (1usize, field - 1_300_000_000),
-            _ => return None,
-        };
-        let type_index = (rest / 1_000_000) as usize;
-        let entry = ((rest / 100) % 10_000) as usize;
-        let field_index = (rest % 100) as usize;
-        let positions = self.db_positions.as_ref()?;
-        let position = *positions
-            .iter()
-            .find(|(index, _)| *index == bank)?
-            .1
-            .get(type_index)?
-            .get(field_index)?;
-        let slot = if string {
-            position.checked_sub(crate::wolfformat::STRING_START)? as usize
-        } else {
-            if !(crate::wolfformat::INT_START..crate::wolfformat::STRING_START)
-                .contains(&position)
-            {
-                return None;
-            }
-            (position - crate::wolfformat::INT_START) as usize
-        };
-        let _ = entry;
-        rows(bank, type_index, slot)
-    }
-
-    fn snapshot_number(
-        &self,
-        snapshot: &crate::save_snapshot::Snapshot,
-        field: i32,
-    ) -> Option<i32> {
-        use crate::interpreter::refs::{decode_variable_ref, sys_var_key};
-        match field {
-            // Sys24 in a save file is the occupied flag the basic
-            // system's save/load screen gates on; the engine writes
-            // it as 1 into every save it makes.
-            9_000_024 => Some(1),
-            9_000_000..=9_000_999 => {
-                snapshot.variables.get(&sys_var_key(field - 9_000_000)).copied()
-            }
-            2_000_000..=2_999_999 => snapshot.variables.get(&(field - 2_000_000)).copied(),
-            1_600_000..=1_699_999 => {
-                snapshot.variables.get(&decode_variable_ref(field)).copied()
-            }
-            1_000_000_000.. => self.db_field(
-                field,
-                |bank, type_index, slot| {
-                    let entry = ((field % 1_000_000) / 100) as usize;
-                    snapshot
-                        .database_rows
-                        .iter()
-                        .find(|(index, _)| *index == bank)?
-                        .1
-                        .get(type_index)?
-                        .get(entry)?
-                        .numbers
-                        .get(slot)
-                        .copied()
-                },
-                false,
-            ),
-            _ => None,
-        }
-    }
-
-    fn snapshot_string(
-        &self,
-        snapshot: &crate::save_snapshot::Snapshot,
-        field: i32,
-    ) -> Option<String> {
-        use crate::interpreter::refs::decode_string_ref;
-        match field {
-            3_000_000..=3_999_999 => snapshot.strings.get(&(field - 3_000_000)).cloned(),
-            1_600_000..=1_699_999 => {
-                snapshot.strings.get(&decode_string_ref(field)).cloned()
-            }
-            1_000_000_000.. => self.db_field(
-                field,
-                |bank, type_index, slot| {
-                    let entry = ((field % 1_000_000) / 100) as usize;
-                    snapshot
-                        .database_rows
-                        .iter()
-                        .find(|(index, _)| *index == bank)?
-                        .1
-                        .get(type_index)?
-                        .get(entry)?
-                        .strings
-                        .get(slot)
-                        .cloned()
-                },
-                true,
-            ),
-            _ => None,
-        }
-    }
-
-    fn official_number(
-        &self,
-        parsed: &crate::official_save::PartialSave,
-        field: i32,
-    ) -> Option<i32> {
-        match field {
-            9_000_024 => Some(1),
-            9_000_000..=9_000_999 => {
-                parsed.system_variables.get(&(field - 9_000_000)).copied()
-            }
-            2_000_000..=2_999_999 => {
-                parsed.normal_variables.get(&(field - 2_000_000)).copied()
-            }
-            // An official save carries only the changeable database.
-            1_100_000_000..1_200_000_000 => self.db_field(
-                field,
-                |_, type_index, slot| {
-                    let entry = ((field % 1_000_000) / 100) as usize;
-                    parsed
-                        .user_rows
-                        .get(type_index)?
-                        .get(entry)?
-                        .numbers
-                        .get(slot)
-                        .copied()
-                },
-                false,
-            ),
-            _ => None,
-        }
-    }
-
-    fn official_string(
-        &self,
-        parsed: &crate::official_save::PartialSave,
-        field: i32,
-    ) -> Option<String> {
-        match field {
-            3_000_000..=3_999_999 => {
-                parsed.string_variables.get(&(field - 3_000_000)).cloned()
-            }
-            1_100_000_000..1_200_000_000 => self.db_field(
-                field,
-                |_, type_index, slot| {
-                    let entry = ((field % 1_000_000) / 100) as usize;
-                    parsed
-                        .user_rows
-                        .get(type_index)?
-                        .get(entry)?
-                        .strings
-                        .get(slot)
-                        .cloned()
-                },
-                true,
-            ),
-            _ => None,
-        }
-    }
-
     /// Writable mirrors of a ProFeature path: the deployment folder
     /// (where the game reads `Data/...` back) and the save root (where
     /// writes survive a read-only deployment), like `<<DEL_FILE>>`.
@@ -661,9 +433,6 @@ impl LoopHost {
                 let _ = std::fs::remove_file(crate::save_snapshot::slot_path(root, slot));
             }
         }
-        if let Some(root) = &self.save_root {
-            crate::named_numbers::clear(root, name);
-        }
     }
 
     fn unsupported(&mut self, operation: &str) {
@@ -704,9 +473,13 @@ impl LoopHost {
 
     /// 290 character form: [options, duration, target, range, v1, v2, v3].
     /// Types: 0 flash, 1 shake, 2 flicker switch, 3 auto-flash switch,
-    /// 4 opacity, 7 position shift in pixels (applied at once; scripts
-    /// re-issue it every frame with velocity values), 8 switch, 11/12
-    /// animation toggles. Shift/opacity update the snapshot immediately.
+    /// 4 opacity, 5 forced sprite cell, 6 height offset, 7 position
+    /// shift in pixels (applied at once; scripts re-issue it every
+    /// frame with velocity values), 8 force walk animation, 9
+    /// direction, 10 step animation, 11/12 animation toggles and
+    /// 13-19 through/above/speed/frequency/animation speed/step
+    /// width/standing pattern. Shift/opacity update the snapshot
+    /// immediately.
     fn character_effect(&mut self, command: &EventCommand) {
         let p = &command.params;
         let kind = (p.first().copied().unwrap_or(0) >> 4) & 0xFF;
@@ -735,7 +508,7 @@ impl LoopHost {
                 dx: value(4),
                 dy: value(5),
             }),
-            2 | 3 | 8 | 11 | 12 => self.character_ops.push(CharacterOp::Toggle {
+            2 | 3 | 5 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 => self.character_ops.push(CharacterOp::Toggle {
                 target: key,
                 kind,
                 value: value(4),
@@ -992,9 +765,6 @@ impl Host for LoopHost {
             }
         }
         if let Some(root) = &self.save_root {
-            if crate::named_numbers::exists(root, name) {
-                return true;
-            }
             if let Ok(normalized) = crate::named_numbers::normalize_name(name) {
                 let rel = normalized.strip_prefix("Save/").unwrap_or(&normalized);
                 if root.join(rel).is_file() || root.join(&normalized).is_file() {
@@ -1015,28 +785,20 @@ impl Host for LoopHost {
             .and_then(|root|crate::named_numbers::write(root,name,field,value));
         match result {Ok(())=>true,Err(error)=>{self.unsupported(&error);false}}
     }
-    fn on_read_save_number(&mut self, name: &str, field: i32) -> i32 {
+    fn on_read_save_number(&mut self, name: &str, field:i32) -> i32 {
         if name.trim().is_empty() {
             return 0;
         }
-        // Field writes against this file shadow its saved contents.
         if let Some(root) = &self.save_root {
             match crate::named_numbers::read_or_none(root, name, field) {
                 Ok(Some(value)) => return value,
                 Ok(None) => {}
-                Err(error) => {
-                    self.unsupported(&error);
-                    return 0;
-                }
+                Err(error) => { self.unsupported(&error); return 0; }
             }
         }
-        // The MakerPlay snapshot is the save the player made; a
-        // shipped official file only answers when there is none.
-        if let Some(snapshot) = self.snapshot_for(name) {
-            return self.snapshot_number(&snapshot, field).unwrap_or(0);
-        }
+        // No MakerPlay record yet: a shipped official file still answers.
         self.official_named_save(name)
-            .and_then(|parsed| self.official_number(&parsed, field))
+            .and_then(|parsed| parsed.normal_variables.get(&(field - 2_000_000)).copied())
             .unwrap_or(0)
     }
     fn on_write_save_string(&mut self, name: &str, field:i32, value:&str) -> bool {
@@ -1044,7 +806,7 @@ impl Host for LoopHost {
             .and_then(|root|crate::named_numbers::write_string(root,name,field,value));
         match result {Ok(())=>true,Err(error)=>{self.unsupported(&error);false}}
     }
-    fn on_read_save_string(&mut self, name: &str, field: i32) -> String {
+    fn on_read_save_string(&mut self, name: &str, field:i32) -> String {
         if name.trim().is_empty() {
             return String::new();
         }
@@ -1052,17 +814,11 @@ impl Host for LoopHost {
             match crate::named_numbers::read_string_or_none(root, name, field) {
                 Ok(Some(value)) => return value,
                 Ok(None) => {}
-                Err(error) => {
-                    self.unsupported(&error);
-                    return String::new();
-                }
+                Err(error) => { self.unsupported(&error); return String::new(); }
             }
         }
-        if let Some(snapshot) = self.snapshot_for(name) {
-            return self.snapshot_string(&snapshot, field).unwrap_or_default();
-        }
         self.official_named_save(name)
-            .and_then(|parsed| self.official_string(&parsed, field))
+            .and_then(|parsed| parsed.string_variables.get(&(field - 3_000_000)).cloned())
             .unwrap_or_default()
     }
     fn on_save_file(&mut self, name: &str) -> bool {
@@ -1098,10 +854,6 @@ impl Host for LoopHost {
                 if std::fs::remove_file(crate::save_snapshot::slot_path(root, slot)).is_ok() {
                     deleted = true;
                 }
-            }
-            if crate::named_numbers::exists(root, name) {
-                crate::named_numbers::clear(root, name);
-                deleted = true;
             }
         }
         deleted
@@ -1899,18 +1651,49 @@ mod tests {
     #[test]
     fn empty_effect_range_is_counted_but_existing_picture_effect_is_not_ignored() {
         let effect = || EventCommand { command_type: 290, param_count: 8,
-            params: vec![240, 1, 1599, 1599, 1, 0, 0], branch_depth: 0, strings: vec![], route: None };
+            params: vec![464, 1, 1599, 1599, 1, 0, 0], branch_depth: 0, strings: vec![], route: None };
         let mut app = crate::app::AppState::new(320, 240);
         app.interpreter.start(vec![effect(), picture(1599, "sheet.png", 0)]);
         app.step_native(&[]);
         assert_eq!(app.empty_picture_effects, 1);
         assert!(app.runtime_error.is_none());
-        // An effect type without a compositor model (15 here) leaves
+        // An effect type without a compositor model (29 here) leaves
         // the picture drawn instead of quitting.
         app.interpreter.start(vec![effect()]);
         app.step_native(&[]);
         assert!(app.runtime_error.is_none());
         assert_eq!(app.empty_picture_effects, 1);
+    }
+
+    #[test]
+    fn picture_copy_move_and_blink_effects_apply() {
+        let mut state = crate::app::AppState::new(320, 240);
+        state.interpreter.start(vec![picture(9, "a.png", 0)]);
+        state.step_native(&[]);
+        let effect = |params: Vec<i32>| EventCommand {
+            command_type: 290, param_count: params.len() as u8 + 1,
+            params, branch_depth: 0, strings: vec![], route: None,
+        };
+        // Copy (15) slot 9 into the empty slot 10, then move (16)
+        // slot 9 to 11: the source outside the range disappears.
+        state.interpreter.start(vec![effect(vec![240, 0, 10, 10, 9, 0, 0])]);
+        let host = state.step_native(&[]);
+        assert_eq!(
+            host.pictures.iter().map(|p| p.slot).collect::<Vec<_>>(),
+            vec![9, 10]
+        );
+        state.interpreter.start(vec![effect(vec![256, 0, 11, 11, 9, 0, 0])]);
+        let host = state.step_native(&[]);
+        assert_eq!(
+            host.pictures.iter().map(|p| p.slot).collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+        // One-shot blink (17) runs without error and leaves the
+        // picture drawn.
+        state.interpreter.start(vec![effect(vec![272, 10, 10, 11, 100, 0, -100])]);
+        let host = state.step_native(&[]);
+        assert!(host.error.is_none(), "{:?}", host.error);
+        assert_eq!(host.pictures.len(), 2);
     }
 
     #[test]
@@ -2106,11 +1889,10 @@ use crate::wolfformat::event_command::EventCommand;
             (host.pictures[0].effective_x(), host.pictures[0].effective_zoom_x()),
             (200, 200)
         );
-        // Zoom/angle/opacity corrections (13/14/15) stack as deltas.
+        // Zoom/angle corrections (13/14) stack as deltas.
         state.interpreter.start(vec![
             effect(vec![208, 0, 9, 9, 150, 0, 0]),
             effect(vec![224, 0, 9, 9, 45, 0, 0]),
-            effect(vec![240, 0, 9, 9, -55, 0, 0]),
             // A conversion filter and a z-order, which reset keeps.
             effect(vec![384, 0, 9, 9, 0, 0, 0]),
             effect(vec![448, 0, 9, 9, 3, 0, 0]),
@@ -2118,7 +1900,7 @@ use crate::wolfformat::event_command::EventCommand;
         let host = state.step_native(&[]);
         assert_eq!(host.pictures[0].effective_zoom_x(), 300);
         assert_eq!(host.pictures[0].effective_angle_tenths(), 450);
-        assert_eq!(host.pictures[0].effective_opacity(), 200);
+        assert_eq!(host.pictures[0].effective_opacity(), 255);
         // Relative position (type 11) adds to the shift.
         state.interpreter.start(vec![effect(vec![176, 0, 9, 9, 2, 1, 0])]);
         let host = state.step_native(&[]);
@@ -2241,65 +2023,6 @@ use crate::wolfformat::event_command::EventCommand;
             .unsupported_ops
             .iter()
             .any(|op| op.contains("subcommand 42")));
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn save_screen_fields_read_the_makerplay_snapshot() {
-        use crate::interpreter::database::EntryState;
-        use crate::interpreter::refs::sys_var_key;
-        let base = std::env::temp_dir()
-            .join(format!("wolf-save-fields-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let mut snapshot = crate::save_snapshot::Snapshot {
-            map_name: "Map001".into(),
-            ..Default::default()
-        };
-        snapshot.variables.insert(sys_var_key(29), 3661);
-        snapshot.variables.insert(7, 42);
-        snapshot.strings.insert(3, "hero".into());
-        snapshot.database_rows = vec![(
-            0,
-            vec![vec![EntryState {
-                numbers: vec![5],
-                strings: vec!["Member One".into()],
-            }]],
-        )];
-        crate::save_snapshot::write_slot(&base, 1, &snapshot).unwrap();
-        let mut host = LoopHost {
-            save_root: Some(base.clone()),
-            db_positions: Some(std::sync::Arc::new(vec![(
-                0,
-                vec![vec![1000, 2000]],
-            )])),
-            ..LoopHost::default()
-        };
-        // Occupied flag, play time, normal/string variables and the
-        // packed database fields the save screen draws.
-        assert_eq!(host.on_read_save_number("Save/SaveData01.sav", 9_000_024), 1);
-        assert_eq!(host.on_read_save_number("Save/SaveData01.sav", 9_000_029), 3661);
-        assert_eq!(host.on_read_save_number("Save/SaveData01.sav", 2_000_007), 42);
-        assert_eq!(
-            host.on_read_save_string("Save/SaveData01.sav", 3_000_003),
-            "hero"
-        );
-        assert_eq!(
-            host.on_read_save_number("Save/SaveData01.sav", 1_100_000_000),
-            5
-        );
-        assert_eq!(
-            host.on_read_save_string("Save/SaveData01.sav", 1_100_000_001),
-            "Member One"
-        );
-        // An empty slot reads as empty, and a field write shadows
-        // the snapshot until the slot is rewritten.
-        assert_eq!(host.on_read_save_number("Save/SaveData02.sav", 9_000_024), 0);
-        assert!(host.on_write_save_number("Save/SaveData01.sav", 2_000_007, 9));
-        assert_eq!(host.on_read_save_number("Save/SaveData01.sav", 2_000_007), 9);
-        crate::named_numbers::clear(&base, "Save/SaveData01.sav");
-        assert_eq!(host.on_read_save_number("Save/SaveData01.sav", 2_000_007), 42);
-        assert!(host.on_file_exists("Save/SaveData01.sav"));
-        assert!(!host.on_file_exists("Save/SaveData02.sav"));
         let _ = std::fs::remove_dir_all(&base);
     }
 

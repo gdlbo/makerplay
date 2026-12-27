@@ -307,7 +307,7 @@ class WolfPictureStateTest {
     }
 
     @Test
-    fun additiveCorrectionsAdjustZoomAngleOpacity() {
+    fun additiveCorrectionsAdjustZoomAndAngle() {
         val state = WolfPictureState()
         assertTrue(state.apply(cmd(0x0F, 3, "window.png")))
         fun effect(type: Int, a: Int) = EventCommand(
@@ -323,8 +323,6 @@ class WolfPictureStateTest {
         assertEquals(150, state.all().single().effectiveZoomX)
         assertTrue(state.applyEffect(effect(14, 45)))
         assertEquals(450, state.all().single().effectiveAngleTenths)
-        assertTrue(state.applyEffect(effect(15, -55)))
-        assertEquals(200, state.all().single().effectiveOpacity)
     }
 
     @Test
@@ -339,13 +337,12 @@ class WolfPictureStateTest {
             strings = emptyList(),
             route = null,
         )
-        // Colour (1), zoom about a centre (4), zoom/angle/opacity
-        // corrections (13/14/15), a filter (24) and a z-order (28).
+        // Colour (1), zoom about a centre (4), zoom/angle
+        // corrections (13/14), a filter (24) and a z-order (28).
         state.applyEffect(effect(1, 150, -150, 0))
         state.applyEffect(effect(4, 0, 0, 200))
         state.applyEffect(effect(13, 150))
         state.applyEffect(effect(14, 45))
-        state.applyEffect(effect(15, -55))
         state.applyEffect(effect(24, 0))
         state.applyEffect(effect(28, 3))
         val corrected = state.all().single()
@@ -354,7 +351,6 @@ class WolfPictureStateTest {
         assertEquals(200, corrected.effectiveColourR)
         assertEquals(0, corrected.effectiveColourG)
         assertEquals(450, corrected.effectiveAngleTenths)
-        assertEquals(200, corrected.effectiveOpacity)
         // Reset (25) lands back on the show values; filter and
         // z-order stay until the conversion reset (27) / re-show.
         assertTrue(state.applyEffect(effect(25, 0)))
@@ -551,5 +547,41 @@ class WolfPictureStateTest {
         picture = state.all().single()
         assertEquals(0, picture.shiftX)
         assertEquals(0, picture.shiftY)
+    }
+
+    @Test
+    fun copyMoveAndBlinkPictureEffects() {
+        val state = WolfPictureState()
+        assertTrue(state.apply(cmd(0x0F, 9, "a.png", x = 10, y = 20)))
+        fun effect(type: Int, duration: Int, from: Int, to: Int, a: Int, b: Int = 0, c: Int = 0) =
+            EventCommand(
+                paramCount = 8,
+                commandType = 290,
+                params = intArrayOf(type shl 4, duration, from, to, a, b, c),
+                branchDepth = 0,
+                strings = emptyList(),
+                route = null,
+            )
+        // Draw shift on the source does not travel with the copy.
+        state.applyEffect(effect(2, 0, 9, 9, 7, 3))
+        assertTrue(state.applyEffect(effect(15, 0, 10, 10, 9)))
+        assertEquals(listOf(9, 10), state.all().map { it.slot })
+        assertEquals(0, state.all().first { it.slot == 10 }.shiftX)
+        // Move deletes the source outside the destination range.
+        assertTrue(state.applyEffect(effect(16, 0, 11, 11, 9)))
+        assertEquals(listOf(10, 11), state.all().map { it.slot })
+        // Missing source and self-copy are no-ops.
+        assertFalse(state.applyEffect(effect(15, 0, 1, 2, 99)))
+        assertFalse(state.applyEffect(effect(16, 0, 11, 11, 11)))
+        // One-shot blink peaks mid-way and returns to neutral.
+        assertTrue(state.applyEffect(effect(17, 10, 10, 10, 100, 0, -100)))
+        repeat(5) { state.advanceEffects() }
+        val peak = state.all().first { it.slot == 10 }
+        assertTrue("blink peak ${peak.effectColourR}", peak.effectColourR > 100)
+        assertTrue(peak.effectColourB < -100)
+        repeat(5) { state.advanceEffects() }
+        val done = state.all().first { it.slot == 10 }
+        assertEquals(0, done.effectColourR)
+        assertEquals(0, done.blinkFrames)
     }
 }

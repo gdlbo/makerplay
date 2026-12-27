@@ -119,6 +119,12 @@ class WolfPictureState {
         val pulseDuration: Int = 0,
         val pulsePhase: Int = 0,
         val pulseSaw: Boolean = false,
+        /** One-shot blink (type 17): triangular colour swing, once. */
+        val blinkR: Int = 0,
+        val blinkG: Int = 0,
+        val blinkB: Int = 0,
+        val blinkFrames: Int = 0,
+        val blinkTotal: Int = 0,
         /** Conversion filters (290 types 21-24 and 26), in application order. */
         val filters: List<PictureFilter> = emptyList(),
         /**
@@ -135,7 +141,7 @@ class WolfPictureState {
         val cutRight: Int = -1,
         val cutBottom: Int = -1,
         /**
-         * Opcode-290 correction deltas (types 1, 4, 13, 14, 15), kept
+         * Opcode-290 correction deltas (types 1, 4, 13, 14), kept
          * apart from the show/move values above so the type-25 reset
          * can drop them and land back on exactly what the last
          * show/move set. A fresh show starts neutral; a move keeps
@@ -345,7 +351,8 @@ class WolfPictureState {
         // type: 0 flash, 1 colour correction add, 2 draw shift, 3 shake,
         // 4 zoom about a centre, 5/6 flicker, 7 auto zoom,
         // 8/9/10 pattern switch once/loop/round-trip, 11 relative
-        // position, 12 shift, 13/14/15 zoom/angle/opacity corrections,
+        // position, 12 shift, 13/14 zoom/angle corrections,
+        // 15/16 copy/move picture ID, 17 one-shot blink,
         // 18/19/20 video speed/seek/volume (handled by the video
         // overlay, not picture state), 21-24 and 26 conversion
         // filters, 25 reset effects, 27 conversion reset, 28 z-order.
@@ -362,6 +369,43 @@ class WolfPictureState {
         val p4 = command.params.getOrNull(4) ?: 0
         val p5 = command.params.getOrNull(5) ?: 0
         val p6 = command.params.getOrNull(6) ?: 0
+        if (effectType == 15 || effectType == 16) {
+            // Copy/move picture ID: at once, ignoring delay/duration;
+            // the destination range may be empty. A missing source or
+            // a self-copy alone changes nothing; a move deletes the
+            // source outside the destination range. Destinations lose
+            // the draw shift, corrections and running effects, which
+            // belong to the old slot, not the image.
+            val source = slots[p4] ?: return false
+            if (p4 == from && p4 == to) return false
+            var copied = false
+            for (slot in from..to) {
+                if (slot == p4) continue
+                slots[slot] = source.copy(
+                    slot = slot,
+                    shiftX = 0, shiftY = 0,
+                    correctionColourR = 0, correctionColourG = 0,
+                    correctionColourB = 0,
+                    correctionDx = 0, correctionDy = 0,
+                    correctionZoomX = 0, correctionZoomY = 0,
+                    correctionAngleTenths = 0, correctionOpacity = 0,
+                    delayFrames = 0, tweenFramesLeft = 0,
+                    tweenEraseAfter = false, tweenPatternStep = 0,
+                    patternCycleStart = -1, patternCycleEnd = -1,
+                    shakeFrames = 0, autoZoomDuration = 0,
+                    flashFrames = 0, pulseDuration = 0, blinkFrames = 0,
+                    effectColourR = 0, effectColourG = 0, effectColourB = 0,
+                    filters = emptyList(),
+                )
+                copied = true
+            }
+            if (effectType == 16 && p4 !in from..to) {
+                slots.remove(p4)
+                copied = true
+            }
+            if (copied) revision++
+            return copied
+        }
         var changed = false
         for (slot in from..to) {
             val existing = slots[slot] ?: continue
@@ -465,9 +509,11 @@ class WolfPictureState {
                 14 -> existing.copy(
                     correctionAngleTenths = existing.correctionAngleTenths + p4 * 10,
                 )
-                15 -> existing.copy(
-                    correctionOpacity = (existing.effectiveOpacity + p4)
-                        .coerceIn(0, 255) - existing.opacity,
+                17 -> existing.copy(
+                    blinkR = p4, blinkG = p5, blinkB = p6,
+                    blinkFrames = duration.coerceAtLeast(1),
+                    blinkTotal = duration.coerceAtLeast(1),
+                    effectColourR = 0, effectColourG = 0, effectColourB = 0,
                 )
                 // Conversion filters: irreversible, stack until erase
                 // or conversion reset (27). Text, shape, window and
@@ -505,7 +551,7 @@ class WolfPictureState {
                     correctionAngleTenths = 0, correctionOpacity = 0,
                     shakeFrames = 0,
                     autoZoomDx = 0, autoZoomDy = 0, autoZoomDuration = 0,
-                    flashFrames = 0, pulseDuration = 0,
+                    flashFrames = 0, pulseDuration = 0, blinkFrames = 0,
                     effectColourR = 0, effectColourG = 0, effectColourB = 0,
                     pattern = if (existing.patternCycleStart >= 0) {
                         existing.patternCycleRestore
@@ -548,7 +594,26 @@ class WolfPictureState {
                     autoZoomPhase = (picture.autoZoomPhase + 1) % (picture.autoZoomDuration * 2),
                 )
             }
-            if (picture.flashFrames > 0) {
+            if (picture.blinkFrames > 0) {
+                val total = picture.blinkTotal.coerceAtLeast(1)
+                val elapsed = total - picture.blinkFrames + 1
+                // Triangular: neutral at both ends, peak mid-way.
+                // Channels pack as (v / 2 + 100) clamped to 0..200,
+                // the flicker packing, so the offset swings by
+                // (packed - 100) * 2.55 at the peak.
+                val strength = (total - kotlin.math.abs(total - 2 * elapsed))
+                    .toDouble() / total
+                fun blinkOffset(raw: Int): Int {
+                    val packed = (raw / 2 + 100).coerceIn(0, 200)
+                    return ((packed - 100) * 2.55 * strength).toInt()
+                }
+                picture = picture.copy(
+                    blinkFrames = picture.blinkFrames - 1,
+                    effectColourR = blinkOffset(picture.blinkR),
+                    effectColourG = blinkOffset(picture.blinkG),
+                    effectColourB = blinkOffset(picture.blinkB),
+                )
+            } else if (picture.flashFrames > 0) {
                 val left = picture.flashFrames - 1
                 val total = picture.flashTotal.coerceAtLeast(1)
                 picture = picture.copy(

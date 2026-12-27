@@ -836,11 +836,11 @@ class WolfGameEngineTest {
         engine.routeUnknownStepHandler = { type, args -> reported += type to args }
         engine.queueHeroRoute(
             steps = listOf(
-                routeStep(55, 1),
-                routeStep(58),
-                routeStep(59, 2, 3),
-                routeStep(61),
-                routeStep(55, 9),
+                routeStep(63, 1),
+                routeStep(99),
+                routeStep(162, 2, 3),
+                routeStep(200),
+                routeStep(63, 9),
                 routeStep(45, 90),
             ),
             waitUntilDone = true,
@@ -848,7 +848,7 @@ class WolfGameEngineTest {
         )
         engine.advanceRouteAndEffects()
         assertEquals(
-            listOf(55 to listOf(1), 58 to emptyList(), 59 to listOf(2, 3), 61 to emptyList()),
+            listOf(63 to listOf(1), 99 to emptyList(), 162 to listOf(2, 3), 200 to emptyList()),
             reported,
         )
         // The known step after them still applies.
@@ -931,7 +931,7 @@ class WolfGameEngineTest {
     }
 
     @Test
-    fun approachWarpForwardAndTurnTowardStepsMoveActors() {
+    fun approachAutoMoveForwardAndTurnTowardStepsMoveActors() {
         val npc = event(3, 3, 1, listOf(page(0, graphicFile = "npc.png")))
         val engine = WolfGameEngine(
             project(),
@@ -954,10 +954,17 @@ class WolfGameEngineTest {
         repeat(25) { engine.advanceRouteAndEffects() }
         assertEquals(80.0, engine.eventStates().single().pixelX, 0.001)
 
+        // Step 60 is auto-move pathfinding, not a warp: the NPC
+        // walks to the tile over several frames.
         assertTrue(
-            engine.queueEventRoute(3, listOf(routeStep(60, 3, 3)), skipImpossible = true),
+            engine.queueEventRoute(
+                3,
+                listOf(routeStep(60, 3, 3)),
+                skipImpossible = true,
+                moveSpeedSetting = 8,
+            ),
         )
-        engine.advanceRouteAndEffects()
+        repeat(200) { engine.advanceRouteAndEffects() }
         assertEquals(120.0, engine.eventStates().single().pixelX, 0.001)
         assertEquals(120.0, engine.eventStates().single().pixelY, 0.001)
 
@@ -1167,5 +1174,86 @@ class WolfGameEngineTest {
         assertTrue(engine.routesIdle())
         assertEquals(40.0, engine.playerPixelX, 0.001)
         assertEquals(0, engine.heroHeightPx)
+    }
+
+    @Test
+    fun characterEffectsDriveActorState() {
+        val engine = followerEngine()
+        // Forced cell (5) is 1-based and restores at zero.
+        assertTrue(engine.setCharacterToggle(-2, 5, 3))
+        assertEquals(2, engine.heroPatternColumn)
+        assertTrue(engine.setCharacterToggle(-2, 5, 0))
+        assertEquals(null, engine.heroPatternColumn)
+        // Height offset (6) shows in the drawn height.
+        assertTrue(engine.setCharacterToggle(-2, 6, 12))
+        assertEquals(12, engine.heroHeightPx)
+        // Force walk (8) animates standing; step animation (10) off
+        // holds the move column.
+        assertTrue(engine.setCharacterToggle(-2, 8, 1))
+        assertTrue(engine.heroIdleAnimation)
+        assertTrue(engine.setCharacterToggle(-2, 10, 0))
+        assertFalse(engine.heroMoveAnimation)
+        // Direction (9) takes numpad values.
+        assertTrue(engine.setCharacterToggle(-2, 9, 6))
+        assertEquals(WolfGameEngine.Direction.RIGHT, engine.facing)
+        // Through/above/speed/frequency/animation speed/step width
+        // and standing pattern (13-19) apply without error.
+        for ((kind, value) in listOf(
+            13 to 1, 14 to 1, 15 to 4, 16 to 2, 17 to 5, 18 to 0, 19 to 2,
+        )) {
+            assertTrue("kind $kind", engine.setCharacterToggle(-2, kind, value))
+        }
+        assertTrue(engine.heroAboveHero)
+        assertEquals(5, engine.heroAnimationFrequency)
+    }
+
+    @Test
+    fun autoMoveVariableAddHeightAndAbsoluteJumpSteps() {
+        val engine = followerEngine()
+        val variables = HashMap<Int, Int>()
+        engine.routeVariableReader = { raw -> variables[raw] ?: 0 }
+        engine.routeVariableWriter = { raw, value -> variables[raw] = value }
+        variables[2_000_005] = 10
+        engine.queueHeroRoute(
+            steps = listOf(
+                routeStep(55, 2_000_005, 7),
+                routeStep(55, 9_000_034, 3),
+                routeStep(58, 12),
+                routeStep(60, 3, 1),
+            ),
+            waitUntilDone = true,
+            skipImpossible = true,
+            moveSpeedSetting = 8,
+        )
+        repeat(100) { engine.advanceRouteAndEffects() }
+        assertEquals(17, variables[2_000_005])
+        assertEquals(3, variables[9_000_034])
+        assertEquals(12, engine.heroHeightPx)
+        assertEquals(120.0, engine.playerPixelX, 0.001)
+        assertTrue(engine.routesIdle())
+        // Single-step auto-move walks one tile only.
+        engine.queueHeroRoute(
+            steps = listOf(routeStep(160, 1, 1)),
+            waitUntilDone = true,
+            skipImpossible = true,
+            moveSpeedSetting = 8,
+        )
+        repeat(100) { engine.advanceRouteAndEffects() }
+        assertEquals(80.0, engine.playerPixelX, 0.001)
+        // Absolute jump lands on the named tile.
+        engine.queueHeroRoute(
+            steps = listOf(routeStep(62, 3, 3)),
+            waitUntilDone = true,
+            skipImpossible = true,
+        )
+        var peak = 0
+        repeat(100) {
+            engine.advanceRouteAndEffects()
+            peak = maxOf(peak, engine.heroHeightPx)
+        }
+        assertTrue("jump peak $peak", peak > 12)
+        assertEquals(120.0, engine.playerPixelX, 0.001)
+        assertEquals(120.0, engine.playerPixelY, 0.001)
+        assertEquals(12, engine.heroHeightPx)
     }
 }

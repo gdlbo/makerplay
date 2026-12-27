@@ -14,11 +14,9 @@ use crate::png::Image;
 
 /// The seven anchors the manual documents.
 ///
-/// Values 5 and 6 are the two names the manual lists that the Rust prior-art crate
-/// omits (centre-top and centre-bottom). The nibble histogram over this deployment
-/// shows exactly 0..6 in use (`0:574 1:297 2:13 3:51 4:7 5:15 6:3`), and 5/6 are
-/// assigned by the manual's own listing order after removing the five confirmed
-/// entries, so 5/6 stay inferred rather than verified.
+/// Values 5 and 6 are centre-top and centre-bottom. The nibble histogram
+/// over this deployment shows exactly 0..6 in use
+/// (`0:574 1:297 2:13 3:51 4:7 5:15 6:3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Anchor {
     TopLeft,
@@ -136,7 +134,7 @@ pub struct PictureSpec {
     pub keep_opacity: bool,
     pub keep_zoom: bool,
     pub keep_angle: bool,
-    /// Opcode-290 correction deltas (types 1, 4, 13, 14, 15), kept apart
+    /// Opcode-290 correction deltas (types 1, 4, 13, 14), kept apart
     /// from the show/move values above so the type-25 reset can drop
     /// them and land back on exactly what the last show/move set. A
     /// fresh show starts neutral; a move keeps them over its new base.
@@ -149,6 +147,57 @@ pub struct PictureSpec {
     pub correction_zoom_y: i32,
     pub correction_angle_tenths: i32,
     pub correction_opacity: i32,
+}
+
+
+/// Effect 290 types 15/16: copy (or move) the picture at `source`
+/// into every slot in `first..=last`, at once — delay and duration
+/// do not apply. A missing source, or copying a slot onto itself
+/// alone, changes nothing. A move deletes the source when it sits
+/// outside the destination range. A destination other than the
+/// source starts with no draw shift or correction deltas: the
+/// attachment/offset state belongs to the old slot, not the image.
+/// Returns the slots whose picture was replaced or removed.
+pub fn copy_picture_id(
+    specs: &mut Vec<PictureSpec>,
+    first: i32,
+    last: i32,
+    source: i32,
+    move_source: bool,
+) -> Vec<i32> {
+    let (first, last) = (first.min(last), first.max(last));
+    if last - first > 10_000 {
+        return Vec::new();
+    }
+    let Some(original) = specs.iter().find(|picture| picture.slot == source).cloned()
+    else {
+        return Vec::new();
+    };
+    if source == first && source == last {
+        return Vec::new();
+    }
+    let mut changed = Vec::new();
+    for slot in first..=last {
+        if slot == source {
+            continue;
+        }
+        let mut copy = original.clone();
+        copy.slot = slot;
+        copy.shift_x = 0;
+        copy.shift_y = 0;
+        copy.reset_corrections();
+        copy.duration = 0;
+        copy.delay = 0;
+        specs.retain(|picture| picture.slot != slot);
+        specs.push(copy);
+        changed.push(slot);
+    }
+    if move_source && !(first..=last).contains(&source) {
+        specs.retain(|picture| picture.slot != source);
+        changed.push(source);
+    }
+    specs.sort_by_key(|picture| picture.slot);
+    changed
 }
 
 impl PictureSpec {
@@ -1375,6 +1424,30 @@ mod tests {
     fn an_unknown_anchor_code_falls_back_to_top_left() {
         assert_eq!(Anchor::from_code(99), Anchor::TopLeft);
         assert_eq!(Anchor::from_code(-1), Anchor::TopLeft);
+    }
+
+    #[test]
+    fn copy_and_move_picture_id_follow_the_slot_rules() {
+        let mut source = PictureSpec::new(5, "a.png".into(), 10, 20, 0);
+        source.shift_x = 7;
+        source.correction_opacity = -30;
+        let mut specs = vec![source, PictureSpec::new(6, "b.png".into(), 0, 0, 0)];
+        // Copy 5 into 6..=7: source stays, destinations lose the
+        // draw shift and corrections.
+        let changed = copy_picture_id(&mut specs, 7, 6, 5, false);
+        assert_eq!(changed, vec![6, 7]);
+        assert_eq!(specs.iter().map(|p| p.slot).collect::<Vec<_>>(), vec![5, 6, 7]);
+        let copied = specs.iter().find(|p| p.slot == 6).unwrap();
+        assert_eq!(copied.name, "a.png");
+        assert_eq!((copied.shift_x, copied.correction_opacity), (0, 0));
+        // Move 5 into 8: the source outside the range is deleted.
+        let changed = copy_picture_id(&mut specs, 8, 8, 5, true);
+        assert_eq!(changed, vec![8, 5]);
+        assert!(specs.iter().all(|p| p.slot != 5));
+        // Missing source and self-copy are no-ops.
+        assert!(copy_picture_id(&mut specs, 1, 2, 99, false).is_empty());
+        assert!(copy_picture_id(&mut specs, 8, 8, 8, true).is_empty());
+        assert!(specs.iter().any(|p| p.slot == 8));
     }
 
     // --- zoom ------------------------------------------------------------

@@ -6,10 +6,14 @@
 //! 25 random face, 26-27 face toward/away, 28 variable, 29-31 speed
 //! and frequencies, 32-43 option toggles, 44 graphic, 45 opacity,
 //! 46 sound, 47 wait, 48-49 step size, 50-52/56-57 pattern columns,
-//! 53 approach an event, 54 approach a position and 60 warp to one.
-//! Steps outside that set (55, 58, 59, 61 and up) have no model yet:
-//! playback skips them but reports each one to the host, like an
-//! unhandled opcode, instead of dropping it silently.
+//! 53 approach an event, 54 approach a position, 55 variable add,
+//! 58 height offset, 59-61 auto-move pathfinding to a tile (short /
+//! short avoiding characters / deep avoiding characters; the sample
+//! game's "Auto Move [Smart]" goblin route is step 60), 62 jump to a
+//! tile and 159-161 the same pathfinding as a single step. Steps
+//! outside that set have no model yet: playback skips them but
+//! reports each one to the host, like an unhandled opcode, instead
+//! of dropping it silently.
 
 pub use crate::wolfformat::gamedat::SpeedTable;
 use crate::wolfformat::event_command::{MoveRoute, RouteStep};
@@ -224,8 +228,17 @@ pub struct ActorState {
     pub move_frequency: i32,
     pub animation_frequency: i32,
     pub moving: bool,
-    /// Pixels above the ground (jump arc / height effect).
+    /// Pixels above the ground (jump arc).
     pub height_px: f32,
+    /// Standing height offset in pixels (character effect 6, route
+    /// step 58); adds to the jump arc instead of replacing it.
+    pub height_offset_px: f32,
+    /// Forced sprite pattern column (character effect 5), 0-based.
+    pub forced_cell: Option<i32>,
+    /// Character effect 8: walk cycle runs even while standing.
+    pub force_walk_animation: bool,
+    /// Character effect 10: stepping animates the walk cycle.
+    pub step_animation: bool,
     pub walk_frames: u64,
     pub route: Option<RoutePlayback>,
 }
@@ -253,9 +266,18 @@ impl ActorState {
             animation_frequency: 3,
             moving: false,
             height_px: 0.0,
+            height_offset_px: 0.0,
+            forced_cell: None,
+            force_walk_animation: false,
+            step_animation: true,
             walk_frames: 0,
             route: None,
         }
+    }
+
+    /// Height the sprite draws at: jump arc plus standing offset.
+    pub fn draw_height_px(&self) -> i32 {
+        (self.height_px + self.height_offset_px).round() as i32
     }
 
     pub fn tile(&self, tile_size: i32) -> (i32, i32) {
@@ -270,8 +292,16 @@ impl ActorState {
     /// A diagonal facing on an 8-direction sheet draws from the block
     /// right of the cardinal one, one pattern set over.
     pub fn draw_column(&self, chara_patterns: i32, chara_directions: i32) -> u32 {
-        let animated = (self.moving && self.move_animation)
-            || (!self.moving && self.idle_animation);
+        if let Some(cell) = self.forced_cell {
+            let column = cell.max(0) as u32;
+            return if self.facing.is_diagonal() && chara_directions == 8 {
+                column + if chara_patterns == 5 { 5 } else { 3 }
+            } else {
+                column
+            };
+        }
+        let animated = (self.moving && self.move_animation && self.step_animation)
+            || (!self.moving && (self.idle_animation || self.force_walk_animation));
         let column = if animated {
             walk_column(chara_patterns, self.walk_frames)
         } else {
@@ -329,6 +359,11 @@ pub struct RoutePlayback {
     dir_y: i32,
     blocked_frames: i32,
     jump: Option<JumpState>,
+    /// Remaining auto-move directions (steps 59-61, 159-161), consumed
+    /// one tile step at a time without advancing the step index past
+    /// the pathfinding step until the queue drains.
+    path: std::collections::VecDeque<(i32, i32)>,
+    path_goal: Option<(i32, i32)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -364,6 +399,8 @@ impl RoutePlayback {
             dir_y: 0,
             blocked_frames: 0,
             jump: None,
+            path: std::collections::VecDeque::new(),
+            path_goal: None,
         }
     }
 
@@ -387,6 +424,8 @@ impl RoutePlayback {
             dir_y: 0,
             blocked_frames: 0,
             jump: None,
+            path: std::collections::VecDeque::new(),
+            path_goal: None,
         }
     }
 
@@ -414,6 +453,8 @@ impl RoutePlayback {
             dir_y: 0,
             blocked_frames: 0,
             jump: None,
+            path: std::collections::VecDeque::new(),
+            path_goal: None,
         }
     }
 }
@@ -432,6 +473,16 @@ pub enum RouteEffect {
         calling_event: Option<i32>,
         calling_map: Option<String>,
     },
+    /// Step 55: destination += value (wrapping). The destination may
+    /// name a variable, Sys34 (the actor's Y/height offset) or an
+    /// actor-property reference; the host resolves which.
+    VariableAdd {
+        raw_destination: i32,
+        value: i32,
+        target: RouteTarget,
+        calling_event: Option<i32>,
+        calling_map: Option<String>,
+    },
 }
 
 /// World queries route playback needs for one frame.
@@ -442,6 +493,9 @@ pub trait RouteWorld {
     fn chara_patterns(&self) -> i32;
     /// Character directions in the chip image: 4 or 8.
     fn chara_directions(&self) -> i32 { 4 }
+    /// Movement directions the game allows: 4 or 8. Auto-move only
+    /// plans diagonal steps in an 8-direction game.
+    fn move_directions(&self) -> i32 { 4 }
     fn hero_tile(&self) -> (i32, i32);
     fn event_tile(&self, event_id: i32) -> Option<(i32, i32)>;
     fn walkable(&self, tile_x: i32, tile_y: i32, dir_x: i32, dir_y: i32) -> bool;
@@ -504,7 +558,7 @@ fn start_tile_step(
 }
 
 fn finish_step(actor: &mut ActorState, route: &mut RoutePlayback) {
-    if route.index >= route.steps.len() {
+    if route.index >= route.steps.len() && route.path.is_empty() {
         if route.repeat && !route.steps.is_empty() {
             route.index = 0;
         } else {
@@ -619,9 +673,11 @@ fn advance_movement(
         if route.blocked_frames > give_up_after {
             route.blocked_frames = 0;
             route.remaining_px = 0.0;
+            route.path.clear();
+            route.path_goal = None;
             route.index += 1;
             finish_step(actor, &mut route);
-            if route.index < route.steps.len() || route.repeat {
+            if route.index < route.steps.len() || route.repeat || !route.path.is_empty() {
                 actor.route = Some(route);
             }
             return;
@@ -636,13 +692,123 @@ fn advance_movement(
             route.remaining_px = 0.0;
             route.index += 1;
             finish_step(actor, &mut route);
-            if route.index < route.steps.len() || route.repeat {
+            if route.index < route.steps.len() || route.repeat || !route.path.is_empty() {
                 actor.route = Some(route);
             }
             return;
         }
     }
     actor.route = Some(route);
+}
+
+/// Whether the actor already stands on the goal tile, in half-tile
+/// coordinates so a half-step landing beside the goal still counts.
+/// Consuming a plan passes `exact`, so it does not stop half a tile
+/// short of the goal tile.
+fn at_path_goal(actor: &ActorState, tile_size: i32, goal: (i32, i32), exact: bool) -> bool {
+    let half = (tile_size.max(1) as f32) / 2.0;
+    let half_x = (actor.pixel_x / half).round() as i32;
+    let half_y = (actor.pixel_y / half).round() as i32;
+    let tolerance = if exact { 0 } else { 1 };
+    (half_x - goal.0 * 2).abs() <= tolerance && (half_y - goal.1 * 2).abs() <= tolerance
+}
+
+/// Breadth-first auto-move plan from the actor's tile to `goal`.
+/// `avoid_characters` treats occupied tiles as walls (the goal tile
+/// itself stays enterable, so approaching a character still works);
+/// a slip-through actor ignores terrain and characters alike.
+/// `deep` searches the whole map, the short form gives up after a
+/// bounded number of expansions so a sealed goal costs one frame of
+/// local search, not a full-map scan every route repeat.
+fn find_path(
+    actor: &ActorState,
+    world: &dyn RouteWorld,
+    target: RouteTarget,
+    goal: (i32, i32),
+    avoid_characters: bool,
+    deep: bool,
+) -> Vec<(i32, i32)> {
+    let tile_size = world.tile_size();
+    if at_path_goal(actor, tile_size, goal, false) {
+        return Vec::new();
+    }
+    let (map_w, map_h) = world.map_size();
+    if goal.0 < 0 || goal.1 < 0 || goal.0 >= map_w || goal.1 >= map_h {
+        return Vec::new();
+    }
+    let start = actor.tile(tile_size);
+    let diagonal = world.move_directions() == 8;
+    let mut dirs: Vec<(i32, i32)> = vec![(0, 1), (-1, 0), (1, 0), (0, -1)];
+    if diagonal {
+        dirs.extend([(-1, 1), (1, 1), (-1, -1), (1, -1)]);
+    }
+    // Prefer continuing toward the goal so equal-length plans read
+    // as a walk, not a staircase around the start tile.
+    dirs.sort_by_key(|(dx, dy)| {
+        -((goal.0 - start.0).signum() * dx + (goal.1 - start.1).signum() * dy)
+    });
+    let budget = if deep {
+        (map_w.max(1) * map_h.max(1)) as usize
+    } else {
+        512
+    };
+    let mut came_from: std::collections::HashMap<(i32, i32), ((i32, i32), (i32, i32))> =
+        std::collections::HashMap::new();
+    let mut queue = std::collections::VecDeque::from([start]);
+    let mut visited = std::collections::HashSet::from([start]);
+    let mut expansions = 0usize;
+    while let Some(current) = queue.pop_front() {
+        if current == goal {
+            break;
+        }
+        expansions += 1;
+        if expansions > budget {
+            return Vec::new();
+        }
+        for (dx, dy) in &dirs {
+            let next = (current.0 + dx, current.1 + dy);
+            if next.0 < 0 || next.1 < 0 || next.0 >= map_w || next.1 >= map_h {
+                continue;
+            }
+            if visited.contains(&next) {
+                continue;
+            }
+            if !actor.slip_through {
+                let terrain_ok = if *dx != 0 && *dy != 0 {
+                    world.walkable(next.0, next.1, *dx, 0)
+                        && world.walkable(next.0, next.1, 0, *dy)
+                        && world.walkable(next.0, current.1, *dx, 0)
+                        && world.walkable(current.0, next.1, 0, *dy)
+                } else {
+                    world.walkable(next.0, next.1, *dx, *dy)
+                };
+                if !terrain_ok {
+                    continue;
+                }
+                if avoid_characters
+                    && next != goal
+                    && world.occupied(next.0, next.1, target)
+                {
+                    continue;
+                }
+            }
+            visited.insert(next);
+            came_from.insert(next, (current, (*dx, *dy)));
+            queue.push_back(next);
+        }
+    }
+    if !came_from.contains_key(&goal) {
+        return Vec::new();
+    }
+    let mut plan = Vec::new();
+    let mut current = goal;
+    while current != start {
+        let (previous, dir) = came_from[&current];
+        plan.push(dir);
+        current = previous;
+    }
+    plan.reverse();
+    plan
 }
 
 /// Advances one actor's route by one frame, returning host effects.
@@ -694,8 +860,25 @@ pub fn tick_actor(
     let tile_size = world.tile_size();
     let diagonal_sprites = world.chara_directions() == 8;
     let mut guard = 0;
-    while route.index < route.steps.len() && guard < 256 {
+    while (route.index < route.steps.len() || !route.path.is_empty()) && guard < 256 {
         guard += 1;
+        if !route.path.is_empty() {
+            if route.path_goal.is_some_and(|goal| at_path_goal(actor, tile_size, goal, true)) {
+                route.path.clear();
+                route.path_goal = None;
+                continue;
+            }
+            let (dx, dy) = route.path.pop_front().unwrap();
+            if route.path.is_empty() {
+                route.path_goal = None;
+            }
+            start_tile_step(actor, &mut route, tile_size, dx, dy, diagonal_sprites);
+            if route.remaining_px > 0.0 {
+                advance_movement(actor, route, target, world);
+                return effects;
+            }
+            continue;
+        }
         let step = route.steps[route.index].clone();
         let raw_arg = |index: usize| step.args_u4.get(index).copied().unwrap_or(0);
         let arg = |world: &mut dyn RouteWorld, index: usize| {
@@ -916,13 +1099,69 @@ pub fn tick_actor(
                     _ => route.index += 1,
                 }
             }
-            60 => {
+            55 => {
+                if step.args_u4.len() >= 2 {
+                    effects.push(RouteEffect::VariableAdd {
+                        raw_destination: raw_arg(0),
+                        value: arg(world, 1),
+                        target,
+                        calling_event: route.calling_event,
+                        calling_map: route.calling_map.clone(),
+                    });
+                }
+                route.index += 1;
+            }
+            58 => {
+                actor.height_offset_px = arg(world, 0) as f32;
+                route.index += 1;
+            }
+            // Auto-move pathfinding to a tile: 59 short, 60 short
+            // avoiding characters, 61 deep avoiding characters;
+            // 159-161 plan the same way but walk one step only.
+            59 | 60 | 61 | 159 | 160 | 161 => {
+                let goal = (arg(world, 0), arg(world, 1));
+                let avoid = matches!(step.step_type, 60 | 61 | 160 | 161);
+                let deep = matches!(step.step_type, 61 | 161);
+                let mut plan = find_path(actor, world, target, goal, avoid, deep);
+                if step.step_type >= 159 {
+                    plan.truncate(1);
+                }
+                if plan.is_empty() {
+                    route.index += 1;
+                } else {
+                    route.path = plan.into_iter().collect();
+                    route.path_goal = Some(goal);
+                }
+            }
+            // Jump to a tile: the arc height and length grow with the
+            // half-tile distance, less the speed stage.
+            62 => {
                 let (map_w, map_h) = world.map_size();
-                let tile_x = arg(world, 0).clamp(0, (map_w - 1).max(0));
-                let tile_y = arg(world, 1).clamp(0, (map_h - 1).max(0));
-                actor.pixel_x = tile_x as f32 * tile_size as f32;
-                actor.pixel_y = tile_y as f32 * tile_size as f32;
-                actor.moving = false;
+                let dest = (arg(world, 0), arg(world, 1));
+                let (x, y) = actor.tile(tile_size);
+                if dest.0 >= 0 && dest.1 >= 0 && dest.0 < map_w && dest.1 < map_h
+                    && dest != (x, y)
+                {
+                    let tile = tile_size.max(1) as f32;
+                    let dx = (dest.0 - x) as f32 * 2.0;
+                    let dy = (dest.1 - y) as f32 * 2.0;
+                    let peak = (((dx * dx + dy * dy).sqrt().floor() as i32
+                        - actor.move_speed_setting + 15)
+                        / 2)
+                        .max(1);
+                    route.jump = Some(JumpState {
+                        from_x: actor.pixel_x,
+                        from_y: actor.pixel_y,
+                        to_x: dest.0 as f32 * tile,
+                        to_y: dest.1 as f32 * tile,
+                        frame: 0,
+                        frames: (peak * 2) as u32,
+                        peak_px: peak as f32,
+                    });
+                    actor.moving = true;
+                    actor.route = Some(route);
+                    return effects;
+                }
                 route.index += 1;
             }
             _ => {
@@ -938,7 +1177,7 @@ pub fn tick_actor(
             return effects;
         }
     }
-    if route.index >= route.steps.len() {
+    if route.index >= route.steps.len() && route.path.is_empty() {
         if route.repeat && !route.steps.is_empty() {
             route.index = 0;
             actor.route = Some(route);
@@ -957,11 +1196,12 @@ mod tests {
         variables: std::collections::HashMap<i32, i32>,
         square_feet: Option<(i32, i32)>,
         blocked: Option<(i32, i32)>,
+        occupied_tile: Option<(i32, i32)>,
     }
 
     impl World {
         fn new() -> Self {
-            Self { variables: Default::default(), square_feet: None, blocked: None }
+            Self { variables: Default::default(), square_feet: None, blocked: None, occupied_tile: None }
         }
     }
 
@@ -976,7 +1216,9 @@ mod tests {
         fn walkable(&self, x: i32, y: i32, _dx: i32, _dy: i32) -> bool {
             (0..10).contains(&x) && (0..10).contains(&y) && self.blocked != Some((x, y))
         }
-        fn occupied(&self, _x: i32, _y: i32, _self: RouteTarget) -> bool { false }
+        fn occupied(&self, x: i32, y: i32, _self: RouteTarget) -> bool {
+            self.occupied_tile == Some((x, y))
+        }
         fn square_occupied(&self, half_x: i32, half_y: i32, _self: RouteTarget) -> bool {
             // A 1x1 hitbox blocks the half-row just above its feet.
             self.square_feet.is_some_and(|(feet_x, feet_y)| {
@@ -1075,7 +1317,7 @@ mod tests {
     fn unknown_steps_are_skipped_and_reported() {
         let mut actor = ActorState::new(40.0, 40.0, 1, 3);
         actor.route = Some(RoutePlayback::command(
-            &route(vec![(55, vec![1]), (58, vec![]), (59, vec![2, 3]), (61, vec![]), (45, vec![90])]),
+            &route(vec![(63, vec![1]), (99, vec![]), (200, vec![2, 3]), (45, vec![90])]),
             None,
             3,
             table(),
@@ -1085,10 +1327,9 @@ mod tests {
         assert_eq!(
             effects,
             vec![
-                RouteEffect::UnknownStep { step_type: 55, args: vec![1] },
-                RouteEffect::UnknownStep { step_type: 58, args: vec![] },
-                RouteEffect::UnknownStep { step_type: 59, args: vec![2, 3] },
-                RouteEffect::UnknownStep { step_type: 61, args: vec![] },
+                RouteEffect::UnknownStep { step_type: 63, args: vec![1] },
+                RouteEffect::UnknownStep { step_type: 99, args: vec![] },
+                RouteEffect::UnknownStep { step_type: 200, args: vec![2, 3] },
             ]
         );
         // The known step after them still applies.
@@ -1196,7 +1437,7 @@ mod tests {
     }
 
     #[test]
-    fn approach_and_warp_steps_use_positions() {
+    fn approach_and_auto_move_steps_use_positions() {
         let mut actor = ActorState::new(40.0, 40.0, 1, 6);
         actor.route = Some(RoutePlayback::command(
             &route(vec![(54, vec![3, 1]), (60, vec![4, 4])]),
@@ -1210,6 +1451,118 @@ mod tests {
         }
         assert_eq!((actor.pixel_x, actor.pixel_y), (160.0, 160.0));
         assert!(actor.route.is_none());
+    }
+
+    #[test]
+    fn auto_move_paths_around_a_wall_and_avoids_characters() {
+        // Wall at (2,1): the direct row is sealed, the plan detours.
+        let mut actor = ActorState::new(40.0, 40.0, 1, 6);
+        actor.route = Some(RoutePlayback::command(
+            &route(vec![(60, vec![3, 1])]),
+            None,
+            6,
+            table(),
+        ));
+        let mut world = World::new();
+        world.blocked = Some((2, 1));
+        for _ in 0..40 {
+            tick_actor(&mut actor, RouteTarget::MapEvent(1), &mut world);
+        }
+        assert_eq!((actor.pixel_x, actor.pixel_y), (120.0, 40.0));
+        assert!(actor.route.is_none());
+
+        // A character on the direct row: step 60 routes around it,
+        // step 59 (no avoidance) walks into the blocked tile step
+        // and gives up without reaching the goal.
+        let mut actor = ActorState::new(40.0, 40.0, 1, 6);
+        actor.route = Some(RoutePlayback::command(
+            &route(vec![(60, vec![3, 1])]),
+            None,
+            6,
+            table(),
+        ));
+        let mut world = World::new();
+        world.occupied_tile = Some((2, 1));
+        for _ in 0..40 {
+            tick_actor(&mut actor, RouteTarget::MapEvent(1), &mut world);
+        }
+        assert_eq!((actor.pixel_x, actor.pixel_y), (120.0, 40.0));
+
+        // Single-step form walks exactly one tile toward the goal.
+        let mut actor = ActorState::new(40.0, 40.0, 1, 6);
+        actor.route = Some(RoutePlayback::command(
+            &route(vec![(160, vec![4, 1])]),
+            None,
+            6,
+            table(),
+        ));
+        let mut world = World::new();
+        for _ in 0..40 {
+            tick_actor(&mut actor, RouteTarget::MapEvent(1), &mut world);
+        }
+        assert_eq!((actor.pixel_x, actor.pixel_y), (80.0, 40.0));
+        assert!(actor.route.is_none());
+    }
+
+    #[test]
+    fn variable_add_height_offset_and_absolute_jump_steps() {
+        let mut actor = ActorState::new(40.0, 40.0, 1, 3);
+        actor.route = Some(RoutePlayback::command(
+            &route(vec![
+                (55, vec![2_000_005, 7]),
+                (55, vec![9_000_034, -3]),
+                (58, vec![12]),
+            ]),
+            Some(9),
+            3,
+            table(),
+        ));
+        let mut world = World::new();
+        let effects = tick_actor(&mut actor, RouteTarget::Hero, &mut world);
+        assert_eq!(effects.len(), 2);
+        assert!(matches!(
+            &effects[0],
+            RouteEffect::VariableAdd { raw_destination: 2_000_005, value: 7, .. }
+        ));
+        assert!(matches!(
+            &effects[1],
+            RouteEffect::VariableAdd { raw_destination: 9_000_034, value: -3, .. }
+        ));
+        assert_eq!(actor.height_offset_px, 12.0);
+
+        // Jump to a tile arcs and lands on it.
+        let mut actor = ActorState::new(40.0, 40.0, 1, 3);
+        actor.route = Some(RoutePlayback::command(
+            &route(vec![(62, vec![3, 1])]),
+            None,
+            3,
+            table(),
+        ));
+        let mut peak = 0.0f32;
+        for _ in 0..60 {
+            tick_actor(&mut actor, RouteTarget::Hero, &mut world);
+            peak = peak.max(actor.height_px);
+        }
+        assert!(peak > 0.0, "jump arc peak {peak}");
+        assert_eq!((actor.pixel_x, actor.pixel_y), (120.0, 40.0));
+        assert_eq!(actor.height_px, 0.0);
+        assert!(actor.route.is_none());
+    }
+
+    #[test]
+    fn forced_cell_and_force_walk_drive_the_draw_column() {
+        let mut actor = ActorState::new(40.0, 40.0, 1, 3);
+        assert_eq!(actor.draw_column(3, 4), 1);
+        actor.forced_cell = Some(2);
+        assert_eq!(actor.draw_column(3, 4), 2);
+        actor.forced_cell = None;
+        actor.force_walk_animation = true;
+        actor.walk_frames = 6;
+        assert_eq!(actor.draw_column(3, 4), walk_column(3, 6));
+        actor.step_animation = false;
+        actor.moving = true;
+        actor.force_walk_animation = false;
+        assert_eq!(actor.draw_column(3, 4), 1, "step animation off holds the stand column");
     }
 
     #[test]
