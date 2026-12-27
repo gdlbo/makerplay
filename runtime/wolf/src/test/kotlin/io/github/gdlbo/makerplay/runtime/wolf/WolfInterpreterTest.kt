@@ -118,6 +118,19 @@ class WolfInterpreterTest {
         }
         val proFeatures = mutableListOf<EventCommand>()
         override fun onProFeature(command: EventCommand) { proFeatures.add(command) }
+        val unsupportedSubforms = mutableListOf<String>()
+        override fun onUnsupportedSubform(what: String) { unsupportedSubforms.add(what) }
+        val textFiles = mutableMapOf<String, String>()
+        val writtenFiles = mutableListOf<Pair<String, String>>()
+        var directoryExists = false
+        override fun onDirectoryExists(name: String): Boolean = directoryExists
+        override fun onReadTextFile(name: String): String? = textFiles[name]
+        override fun onWriteTextFile(name: String, content: String): Boolean {
+            writtenFiles.add(name to content)
+            return true
+        }
+        override fun onListDirectory(name: String): List<String>? =
+            if (name == "Save") listOf("a.sav", "b.txt") else null
         var forceInterrupts = 0
         override fun onForceInterruptMain() { forceInterrupts++ }
         override fun onKeyboardPoll(specific: Int?): Int = when {
@@ -228,6 +241,122 @@ class WolfInterpreterTest {
         assertEquals(1160, interpreter.variables[-1_000_024])
         assertEquals(144, interpreter.variables[-1_000_025])
         assertEquals(7, interpreter.variables[-1_000_026])
+    }
+
+@Test
+    fun setVariableBitwiseShiftSqrtAndLowBits() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.variables[20] = 2_000_021
+        interpreter.variables[21] = 77
+        interpreter.variables[22] = 2_000_023
+        interpreter.variables[23] = 55
+        interpreter.start(
+            listOf(
+                cmd(121, params = listOf(1, 0b1100, 0b1010, 0x7000)), // OR = 14
+                cmd(121, params = listOf(2, 0b1100, 0b1010, 0x8000)), // XOR = 6
+                cmd(121, params = listOf(3, 3, 4, 0x9000)), // 3 shl 4 = 48
+                cmd(121, params = listOf(4, -64, -2, 0x9000)), // -64 shr 2 = -16
+                cmd(121, params = listOf(5, 1, 40, 0x9000)), // past width = 0
+                cmd(121, params = listOf(6, 144, 0, 0x0C00)), // sqrt = 12
+                cmd(121, params = listOf(7, -9, 0, 0x0C00)), // sqrt negative = 0
+                cmd(121, params = listOf(8, 5, 5, 0x0900)), // assign 9 + add = set 10
+                cmd(121, params = listOf(9, 999_999, 999_999, 0x0001)), // clamp sum
+                cmd(121, params = listOf(10, 2_000_021, 0, 0x0004)), // literal
+                cmd(121, params = listOf(11, 2_000_020, 0, 0x0020)), // indirect lhs
+                cmd(121, params = listOf(2_000_022, 33, 0, 0x0010)), // indirect dest
+                cmd(121, params = listOf(12, 1, 1, 0xA000)), // unknown calc
+                cmd(121, params = listOf(13, 1, 1, 0x0D00)), // unknown assign
+                cmd(121, params = listOf(12, 1, 1, 0xA000)), // reported once
+            ),
+        )
+        interpreter.tick()
+        assertEquals(14, interpreter.variables[1])
+        assertEquals(6, interpreter.variables[2])
+        assertEquals(48, interpreter.variables[3])
+        assertEquals(-16, interpreter.variables[4])
+        assertEquals(0, interpreter.variables[5])
+        assertEquals(12, interpreter.variables[6])
+        assertEquals(0, interpreter.variables[7])
+        assertEquals(10, interpreter.variables[8])
+        assertEquals(999_999, interpreter.variables[9])
+        assertEquals(2_000_021, interpreter.variables[10])
+        assertEquals(77, interpreter.variables[11])
+        assertEquals(33, interpreter.variables[23])
+        assertNull(interpreter.variables[12])
+        assertNull(interpreter.variables[13])
+        assertEquals(
+            listOf("121 calculation 10", "121 assignment 13"),
+            h.unsupportedSubforms,
+        )
+    }
+
+    @Test
+    fun setStringLineSliceAndFileOperations() {
+        val h = host()
+        h.directoryExists = true
+        h.textFiles["Save/note.txt"] = "file body"
+        val interpreter = WolfInterpreter(h)
+        interpreter.strings[1] = "alpha\nbeta"
+        interpreter.strings[2] = "key=value;rest"
+        interpreter.strings[6] = "a;rest"
+        interpreter.variables[30] = 3_000_031
+        interpreter.start(
+            listOf(
+                cmd(122, params = listOf(3_000_003, 0x0201, 3_000_001)),
+                cmd(122, params = listOf(3_000_002, 0x0A00), strings = listOf("=")),
+                cmd(122, params = listOf(3_000_006, 0x0B00), strings = listOf(";")),
+                cmd(122, params = listOf(3_000_007, 0x0A00), strings = listOf("?")),
+                cmd(122, params = listOf(3_000_008, 0x0500), strings = listOf("Save/note.txt")),
+                cmd(122, params = listOf(3_000_009, 0x0500), strings = listOf("Save/absent.txt")),
+                cmd(
+                    122,
+                    params = listOf(3_000_010, 0x0600),
+                    strings = listOf("Save/out.txt", "written"),
+                ),
+                cmd(122, params = listOf(3_000_011, 0x0700), strings = listOf("Save")),
+                cmd(122, params = listOf(3_000_012, 0x0700), strings = listOf("Nowhere")),
+                cmd(122, params = listOf(3_000_013), strings = listOf("<<GET_DIRECTORY_EXIST>>Save")),
+                cmd(122, params = listOf(2_000_030, 0x10), strings = listOf("indirect")),
+                cmd(122, params = listOf(3_000_003, 0x0C00), strings = listOf("nope")),
+            ),
+        )
+        interpreter.tick()
+        assertEquals("alpha", interpreter.strings[3])
+        assertEquals("alpha\nbeta", interpreter.strings[1])
+        assertEquals("key", interpreter.strings[2])
+        assertEquals("rest", interpreter.strings[6])
+        assertEquals("<<NotFound>>", interpreter.strings[7])
+        assertEquals("file body", interpreter.strings[8])
+        assertEquals("<NoFile>", interpreter.strings[9])
+        assertEquals("1", interpreter.strings[10])
+        assertEquals(listOf("Save/out.txt" to "written"), h.writtenFiles)
+        assertEquals("a.sav\nb.txt", interpreter.strings[11])
+        assertEquals("<NoFile>", interpreter.strings[12])
+        assertEquals("1", interpreter.strings[13])
+        assertEquals("indirect", interpreter.strings[31])
+        assertEquals(listOf("122 operation 12"), h.unsupportedSubforms)
+    }
+
+    @Test
+    fun setVariableExUnknownKindAndOwnedFields() {
+        val h = host()
+        val interpreter = WolfInterpreter(h)
+        interpreter.variables[1] = 41
+        interpreter.start(
+            listOf(
+                cmd(124, params = listOf(1, 0x5000, 7, 7)), // kind 5: 0
+                cmd(124, params = listOf(2, 0x3000, 17)), // common id: none
+                cmd(124, params = listOf(3, 0x3000, 1)), // host other field 1
+                cmd(124, params = listOf(4, 0x0C00, 0)), // kind 0, sqrt assign
+            ),
+        )
+        interpreter.tick()
+        assertEquals(0, interpreter.variables[1])
+        assertEquals(-1, interpreter.variables[2])
+        assertEquals(1001, interpreter.variables[3])
+        assertEquals(0, interpreter.variables[4])
+        assertEquals(listOf("124 kind 5", "124 kind 0"), h.unsupportedSubforms)
     }
 
     @Test

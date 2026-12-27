@@ -147,6 +147,11 @@ class WolfRuntimeBackend(
      */
     private val pointerX = AtomicInteger(-1)
     private val pointerY = AtomicInteger(-1)
+    /** Cursor at the previous frame and movement since, for 124. */
+    private val prevPointerX = AtomicInteger(-1)
+    private val prevPointerY = AtomicInteger(-1)
+    private val mouseDeltaX = AtomicInteger(0)
+    private val mouseDeltaY = AtomicInteger(0)
     private val pointerDown = AtomicBoolean(false)
     private val pointerDownEdges = AtomicInteger(0)
 
@@ -1575,23 +1580,56 @@ class WolfRuntimeBackend(
                         }
                     }
 
-                    override fun onOtherQuery(field: Int): Int? = when (field) {
-                        0 -> {
-                            val name = mapPath.substringAfterLast('/')
-                                .removeSuffix(".mps")
-                            Regex("""^Map0*(\d+)$""", RegexOption.IGNORE_CASE)
-                                .find(name)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: -1
+                    override fun onOtherQuery(field: Int): Int? {
+                        // 0 map id, 1/2 BGM/BGS row, 3/4 position ms,
+                        // 5/6 duration ms, 7/8/9 mouse buttons, 10 wheel,
+                        // 11/12 mouse delta, 13/30 event at the mouse,
+                        // 14 caller event, 15/16 map size, 20/21 mouse
+                        // position, 25 tileset, 26 event count, 29 mouse
+                        // inside, 31 zoom percent, 32/33 zoom centre.
+                        // The rest answer null: the interpreter reports
+                        // the field once and reads 0.
+                        val bgm = audio.channelState(0)
+                        val bgs = audio.channelState(1)
+                        val cursor = onPointerPosition()
+                        return when (field) {
+                            0 -> {
+                                val name = mapPath.substringAfterLast('/')
+                                    .removeSuffix(".mps")
+                                Regex("""^Map0*(\d+)$""", RegexOption.IGNORE_CASE)
+                                    .find(name)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: -1
+                            }
+                            1 -> bgm.first
+                            2 -> bgs.first
+                            3 -> bgm.second
+                            4 -> bgs.second
+                            5 -> bgm.third
+                            6 -> bgs.third
+                            7 -> if (onKeyPoll() == POINTER_KEY_LEFT) 1 else 0
+                            8 -> if (onKeyPoll() == 21) 1 else 0
+                            9 -> if (onKeyPoll() == 22) 1 else 0
+                            10 -> 0
+                            11 -> mouseDeltaX.get()
+                            12 -> mouseDeltaY.get()
+                            13, 30 -> cursor?.let { (x, y) -> engine.eventIdAtScreen(x, y) } ?: -1
+                            14 -> engine.currentEventId ?: -1
+                            15 -> engine.mapSize().first
+                            16 -> engine.mapSize().second
+                            20 -> cursor?.first ?: 0
+                            21 -> cursor?.second ?: 0
+                            25 -> engine.tilesetIdInEffect()
+                            26 -> engine.eventCount()
+                            29 -> {
+                                val (w, h) = engine.screenSize()
+                                if (cursor != null && cursor.first in 0 until w &&
+                                    cursor.second in 0 until h
+                                ) 1 else 0
+                            }
+                            31 -> mapZoom.currentZoom.zoomPercent
+                            32 -> mapZoom.currentZoom.centerX
+                            33 -> mapZoom.currentZoom.centerY
+                            else -> null
                         }
-                        7 -> if (onKeyPoll() == POINTER_KEY_LEFT) 1 else 0
-                        8 -> if (onKeyPoll() == 21) 1 else 0
-                        9 -> if (onKeyPoll() == 22) 1 else 0
-                        10 -> 0
-                        14 -> engine.currentEventId ?: -1
-                        15 -> engine.mapSize().first
-                        16 -> engine.mapSize().second
-                        20 -> onPointerPosition()?.first ?: 0
-                        21 -> onPointerPosition()?.second ?: 0
-                        else -> null
                     }
 
                     override fun onKeyboardPoll(specific: Int?): Int {
@@ -1768,6 +1806,103 @@ class WolfRuntimeBackend(
                             if (file.isFile && file.delete()) deleted = true
                         }
                         return deleted
+                    }
+
+                    /**
+                     * A script-supplied file name as a safe save-relative
+                     * path, mirroring the Rust host: `Save/`/`Data/`
+                     * prefixes stripped, escapes refused. The save
+                     * folder itself (for a listing) is the empty path.
+                     */
+                    private fun saveRelPath(name: String): String? {
+                        val rel = name.trim().trimStart('/').replace("\\", "/")
+                        if (rel.trimEnd('/') == "Save" || rel.trimEnd('/') == "Data/Save") {
+                            return ""
+                        }
+                        val stripped = rel.removePrefix("Save/")
+                            .removePrefix("Data/").removePrefix("Save/")
+                        return stripped.takeIf { isSafeSaveRel(it) }
+                    }
+
+                    /** Shipped `BasicData/*.dat` is never a script file target. */
+                    private fun isProtectedBasicData(rel: String): Boolean =
+                        rel.startsWith("BasicData/", ignoreCase = true) &&
+                            rel.endsWith(".dat", ignoreCase = true)
+
+                    private fun saveDirs(): List<File> = listOf(
+                        LooseGamePaths.resolve(stored.gameRoot, "Data/Save")
+                            ?: File(stored.gameRoot, "Data/Save"),
+                        LooseGamePaths.resolve(stored.gameRoot, "Save")
+                            ?: File(stored.gameRoot, "Save"),
+                        File(stored.gameRoot, "MakerPlaySaves"),
+                    )
+
+                    override fun onDirectoryExists(name: String): Boolean {
+                        val rel = saveRelPath(name) ?: return false
+                        if (saveDirs().any { File(it, rel).isDirectory }) return true
+                        return listOf("Data/Save/$rel", "Save/$rel", "Data/$rel", rel)
+                            .any { dir ->
+                                runCatching { source.list(dir).isNotEmpty() }
+                                    .getOrDefault(false)
+                            }
+                    }
+
+                    override fun onReadTextFile(name: String): String? {
+                        val rel = saveRelPath(name) ?: return null
+                        if (rel.isEmpty() || isProtectedBasicData(rel)) return null
+                        // The save folder shadows the shipped file.
+                        for (dir in saveDirs()) {
+                            val file = File(dir, rel)
+                            if (file.isFile) {
+                                return runCatching { file.readText() }.getOrNull()
+                            }
+                        }
+                        for (candidate in listOf(
+                            "Data/Save/$rel", "Save/$rel", "Data/$rel", rel,
+                        )) {
+                            val bytes = runCatching { source.read(candidate) }.getOrNull()
+                            if (bytes != null) return String(bytes, Charsets.UTF_8)
+                        }
+                        return null
+                    }
+
+                    override fun onWriteTextFile(name: String, content: String): Boolean {
+                        val rel = saveRelPath(name) ?: return false
+                        if (rel.isEmpty() || isProtectedBasicData(rel)) return false
+                        // Writes land in the save folder only, never
+                        // over shipped game data.
+                        return saveDirs().any { dir ->
+                            runCatching {
+                                val file = File(dir, rel)
+                                file.parentFile?.mkdirs()
+                                file.writeText(content)
+                                true
+                            }.getOrDefault(false)
+                        }
+                    }
+
+                    override fun onListDirectory(name: String): List<String>? {
+                        val rel = saveRelPath(name) ?: return null
+                        val names = sortedSetOf<String>()
+                        var found = false
+                        for (dir in saveDirs()) {
+                            val listing = File(dir, rel).list()
+                            if (listing != null) {
+                                found = true
+                                names.addAll(listing)
+                            }
+                        }
+                        for (candidate in listOf(
+                            "Data/Save/$rel", "Save/$rel", "Data/$rel", rel,
+                        )) {
+                            val listing = runCatching { source.list(candidate) }
+                                .getOrDefault(emptyList())
+                            if (listing.isNotEmpty()) {
+                                found = true
+                                names.addAll(listing)
+                            }
+                        }
+                        return if (found) names.toList() else null
                     }
 
                     /**
@@ -3019,7 +3154,10 @@ class WolfRuntimeBackend(
                             return
                         }
                         if (request.isFreeMemory) {
-                            // Freeing the cached entry never stops a voice.
+                            // Releasing every preloaded entry never
+                            // stops a voice.
+                            soundPreloadCache.clear()
+                        } else if (request.isRelease) {
                             soundPreloadCache.remove(request.dataPath)
                         } else if (request.isStop && !request.isPreload) {
                             audio.stopChannel(request.channel, request.fadeFrames)
@@ -3054,6 +3192,10 @@ class WolfRuntimeBackend(
                             )
                             playRequest(request, path)
                         }
+                    }
+
+                    override fun onUnsupportedSubform(what: String) {
+                        android.util.Log.w("WolfRuntime", "unsupported $what")
                     }
 
                     /**
@@ -4338,6 +4480,17 @@ class WolfRuntimeBackend(
                     // matching the Rust mixer's per-frame tick.
                     audio.tick()
                     inputState.tickAuto()
+                    // 124 mouse delta: movement over the last frame.
+                    val px = pointerX.get()
+                    val py = pointerY.get()
+                    mouseDeltaX.set(
+                        if (px >= 0 && prevPointerX.get() >= 0) px - prevPointerX.get() else 0,
+                    )
+                    mouseDeltaY.set(
+                        if (py >= 0 && prevPointerY.get() >= 0) py - prevPointerY.get() else 0,
+                    )
+                    prevPointerX.set(px)
+                    prevPointerY.set(py)
                     delay(tickMillis.milliseconds)
                 }
             }
@@ -4450,7 +4603,8 @@ class WolfRuntimeBackend(
 
     /** Picks the right data source: plain files, or encrypted .wolf archives. */
     internal fun openDataSource(stored: WolfNativeSession): GameDataSource {
-        val hasArchives = hasWolfArchives(stored.gameRoot)
+        val hasArchives = stored.gameRoot.walkTopDown()
+            .any { it.isFile && it.extension.equals("wolf", true) }
         return if (hasArchives) {
             WolfArchiveGameDataSource(stored.gameRoot)
         } else {
@@ -4468,14 +4622,8 @@ class WolfRuntimeBackend(
             GameDataSource.open(root)
         }
         source.use { ds ->
-            val bytes = listOf(
-                GameDataSource.DATA_GAME_DAT,
-                GameDataSource.GAME_DAT,
-                GameDataSource.DATA_RPG_DAT,
-                GameDataSource.RPG_DAT,
-            ).firstNotNullOfOrNull { path ->
-                runCatching { ds.read(path) }.getOrNull()
-            } ?: throw WolfFormatException("Game.dat is missing")
+            val bytes = runCatching { ds.read(GameDataSource.GAME_DAT) }
+                .getOrElse { ds.read(GameDataSource.DATA_GAME_DAT) }
             GameDat.parse(bytes)
         }
     } catch (e: WolfFormatException) {
@@ -4483,12 +4631,7 @@ class WolfRuntimeBackend(
     }
 
     private fun hasWolfArchives(root: File): Boolean =
-        root.walkTopDown().any { it.isFile && it.extension.equals("wolf", true) } ||
-            // 1.x deployments: one root archive named after the game.
-            root.listFiles()?.any {
-                it.isFile && it.extension.equals("data", true) &&
-                    !it.nameWithoutExtension.equals("Game", true)
-            } == true
+        root.walkTopDown().any { it.isFile && it.extension.equals("wolf", true) }
 
     /** Rejects non-WOLF roots early so misrouted MV/MZ games fail loudly here. */
     internal fun validateWolfDeployment(root: File) {
@@ -4498,10 +4641,7 @@ class WolfRuntimeBackend(
         // Game.exe is optional (some distributions omit it); the data files
         // are the authoritative WOLF signature, matching the detector.
         val hasGameData = LooseGamePaths.resolve(root, GAME_DATA)?.isFile == true ||
-            LooseGamePaths.resolve(root, DATA_BASIC_GAME_DATA)?.isFile == true ||
-            LooseGamePaths.resolve(root, "Data/BasicData/RPG.dat")?.isFile == true ||
-            LooseGamePaths.resolve(root, "Data/RPG.dat")?.isFile == true ||
-            hasWolfArchives(root)
+            LooseGamePaths.resolve(root, DATA_BASIC_GAME_DATA)?.isFile == true
         if (!hasGameData) {
             throw IllegalArgumentException(
                 "The imported game is not a WOLF RPG deployment.",

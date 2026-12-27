@@ -184,7 +184,7 @@ class WolfSoundCommandTest {
         )
         // Unknown process type and unknown source type.
         assertTrue(
-            WolfSoundCommand.resolveResource(command(intArrayOf(0x22, 0)), db).isFailure,
+            WolfSoundCommand.resolveResource(command(intArrayOf(0x24, 0)), db).isFailure,
         )
         assertTrue(
             WolfSoundCommand.resolveResource(
@@ -192,7 +192,7 @@ class WolfSoundCommandTest {
                 db,
             ).isFailure,
         )
-        // Channel past SE, missing options, missing database, too many words.
+        // Channel past SE, missing options, missing database.
         assertTrue(
             WolfSoundCommand.resolveResource(command(intArrayOf(0x30, 0)), db).isFailure,
         )
@@ -202,12 +202,12 @@ class WolfSoundCommandTest {
         assertTrue(
             WolfSoundCommand.resolveResource(command(intArrayOf(0x20, 0)), null).isFailure,
         )
-        assertTrue(
-            WolfSoundCommand.resolveResource(
-                command(intArrayOf(0x20, 0, 0, 0, 0, 0, 0, 0, 0)),
-                db,
-            ).isFailure,
-        )
+        // Words past the eighth are ignored, not a rejection.
+        val extra = WolfSoundCommand.resolveResource(
+            command(intArrayOf(0x20, 0, 0, 0, 0, 0, 0, 7, 8, 9)),
+            db,
+        ).getOrThrow()
+        assertEquals("Data/SystemFile/test.mp3", extra.dataPath)
     }
 
     @Test
@@ -218,6 +218,11 @@ class WolfSoundCommandTest {
         ).getOrThrow()
         assertTrue(preload.isPreload)
         assertEquals("Data/SE/hit.ogg", preload.dataPath)
+        val release = WolfSoundCommand.resolveResource(
+            command(intArrayOf(0x122, 0)), db,
+        ).getOrThrow()
+        assertTrue(release.isRelease)
+        assertEquals("Data/SE/hit.ogg", release.dataPath)
         val free = WolfSoundCommand.resolveResource(
             command(intArrayOf(0x123, 0)), db,
         ).getOrThrow()

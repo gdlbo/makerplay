@@ -1,7 +1,8 @@
 //! Sound requests (opcode 140) and their parameter layout.
 //!
 //! The options word packs four fields: process type in bits 0..3 (0
-//! playback, 1 preload, 3 free memory), channel in bits 4..7 (0 BGM, 1
+//! playback, 1 preload, 2 release one preloaded entry, 3 release
+//! every preloaded entry), channel in bits 4..7 (0 BGM, 1
 //! BGS, 2 SE), a signed system-database entry in bits 8..23 (-1 stops
 //! the channel), and the source type in bits 24..31 (0 database entry,
 //! 1 variable naming an entry, 2 filename in `strings[0]`, where an
@@ -14,8 +15,11 @@
 //! volume and frequency in percent (0 means 100; settable in filename
 //! mode, an override when nonzero in database mode), and the loop
 //! point in milliseconds for the looping channels. Any of them may be
-//! a variable reference instead of a literal. A trailing eighth word
-//! written by newer editors is accepted and not applied.
+//! a variable reference instead of a literal. Words past the eighth
+//! (newer editors append more) are accepted and not applied: an extra
+//! word must not silence the whole request. The eighth word itself
+//! (params[7]) is likewise not applied; its meaning is
+//! not established, so it stays unapplied rather than guessed.
 //! `fade_frames` fades a play request in and a stop request out.
 use crate::interpreter::database::{Database, Kind};
 use crate::interpreter::refs::is_variable_ref;
@@ -24,7 +28,8 @@ use crate::wolfformat::event_command::EventCommand;
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundRequest {
     /// Process type: 0 playback, 1 preload into the decode cache,
-    /// 3 free the cached decode. Preload/free never start or stop a voice.
+    /// 2 release the named cached decode, 3 release every cached
+    /// decode. Preload/release never start or stop a voice.
     pub process: i32,
     pub channel: i32,
     /// Database entry, `0xFFFF` for a stop, -1 for a filename request.
@@ -74,15 +79,9 @@ pub fn resolve(
     if command.command_type != 140 {
         return Err("not a sound command".into());
     }
-    if command.params.len() > 8 {
-        return Err(format!(
-            "sound command with {} parameters is not implemented",
-            command.params.len()
-        ));
-    }
     let options = *command.params.first().ok_or("sound command has no options")?;
     let process = options & 0xF;
-    if !matches!(process, 0 | 1 | 3) {
+    if !matches!(process, 0 | 1 | 2 | 3) {
         return Err(format!("sound process type {process} is not implemented"));
     }
     let channel = (options >> 4) & 0xF;
@@ -402,20 +401,27 @@ mod tests {
     fn unsupported_forms_fail_explicitly() {
         let db = database();
         // Unknown process type, unknown source, channel past SE.
-        assert!(resolve_resource(&command(vec![0x22, 0], vec![]), &db).is_err());
+        assert!(resolve_resource(&command(vec![0x24, 0], vec![]), &db).is_err());
         assert!(resolve_resource(&command(vec![0x0300_0020, 0], vec![]), &db).is_err());
         assert!(resolve_resource(&command(vec![0x30, 0], vec![]), &db).is_err());
         assert!(resolve_resource(&command(vec![], vec![]), &db).is_err());
-        assert!(resolve_resource(&command(vec![0x20, 0, 0, 0, 0, 0, 0, 0, 0], vec![]), &db).is_err());
+        // Words past the eighth are ignored, not a rejection.
+        let extra = resolve_resource(
+            &command(vec![0x20, 0, 0, 0, 0, 0, 0, 7, 8, 9], vec![]), &db,
+        ).unwrap();
+        assert_eq!(extra.data_path, "Data/SystemFile/test.mp3");
     }
 
     #[test]
     fn preload_and_free_resolve_like_playback() {
         let db = database();
-        // SE entry 1 with process 1 (preload) and 3 (free memory).
+        // SE entry 1 with process 1 (preload), 2 (release one) and
+        // 3 (release all preloaded; the named entry still resolves).
         let preload = resolve_resource(&command(vec![0x121, 0], vec![]), &db).unwrap();
         assert_eq!((preload.process, preload.channel, preload.data_path.as_str()),
             (1, 2, "Data/SE/hit.ogg"));
+        let release = resolve_resource(&command(vec![0x122, 0], vec![]), &db).unwrap();
+        assert_eq!((release.process, release.data_path.as_str()), (2, "Data/SE/hit.ogg"));
         let free = resolve_resource(&command(vec![0x123, 0], vec![]), &db).unwrap();
         assert_eq!((free.process, free.data_path.as_str()), (3, "Data/SE/hit.ogg"));
         // Filename form keeps its process; an empty name is a no-resource

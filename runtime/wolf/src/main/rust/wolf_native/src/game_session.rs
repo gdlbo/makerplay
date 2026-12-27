@@ -959,25 +959,13 @@ impl GameSession {
     ) -> Result<Self, String> {
         let data = crate::deployment_files::data_dir(root);
         let remap = |path: &str| crate::deployment_files::remap_basic_path(path, folder);
-        // Alpha-era deployments keep Game.dat in the game root; 1.x
-        // deployments without Game.dat keep RPG.dat instead.
-        let project_bytes = crate::deployment_files::read_file(root, &remap("Data/BasicData/Game.dat"))
-            .or_else(|| {
-                folder.is_none().then(|| {
-                    crate::deployment_files::read_file(root, "Game.dat")
-                        .or_else(|| crate::deployment_files::read_file(root, "Data/BasicData/RPG.dat"))
-                        .or_else(|| crate::deployment_files::read_file(root, "Data/RPG.dat"))
-                        .or_else(|| crate::deployment_files::read_file(root, "RPG.dat"))
-                }).flatten()
-            })
-            .ok_or("Game.dat: missing")?;
-        let project = GameDat::parse(&project_bytes)
+        let project = GameDat::parse(&crate::deployment_files::read_file(root, &remap("Data/BasicData/Game.dat")).ok_or("Game.dat: missing")?)
             .map_err(|e| format!("Game.dat: {e}"))?;
         let tilesets = TileSetData::parse(
             &crate::deployment_files::read_file(root, &remap("Data/BasicData/TileSetData.dat")).ok_or("TileSetData: missing")?,
         )
         .map_err(|e| format!("TileSetData: {e}"))?;
-        let map_bytes = crate::deployment_files::read_map_file(root, map_name)
+        let map_bytes = crate::deployment_files::read_file(root, &format!("Data/MapData/{map_name}.mps"))
             .ok_or_else(|| format!("{map_name}.mps: missing"))?;
         let map = MapFile::parse(&map_bytes).map_err(|e| format!("{map_name}.mps: {e}"))?;
 
@@ -1180,8 +1168,11 @@ impl GameSession {
     /// Switches maps, reloading the tileset only when it changes.
     pub fn load_map(&mut self, map_name: &str) -> Result<(), String> {
         let file_name = format!("{map_name}.mps");
-        let bytes = crate::deployment_files::read_map_file(&self.root, map_name)
-            .ok_or_else(|| format!("{file_name}: not found"))?;
+        let bytes = crate::deployment_files::read_file(
+            &self.root,
+            &format!("Data/MapData/{file_name}"),
+        )
+        .ok_or_else(|| format!("{file_name}: not found"))?;
         let map = MapFile::parse(&bytes).map_err(|e| format!("{map_name}.mps: {e}"))?;
         let new_index = map.tileset_id.max(0) as usize;
         self.map = map;
@@ -2333,6 +2324,10 @@ impl GameSession {
     pub fn hero_tile(&self) -> (i32, i32) { self.hero }
     pub fn tile_size(&self) -> i32 { self.project.tile_size.max(1) }
     pub fn map_size(&self) -> (i32, i32) { (self.map.width, self.map.height) }
+    /// Tileset id in effect: the 241 override, else the map's own.
+    pub fn tileset_id(&self) -> i32 {
+        self.chipset_override.map(|index| index as i32).unwrap_or(self.map.tileset_id)
+    }
     pub fn screen_size(&self) -> (i32, i32) {
         (self.project.screen_width, self.project.screen_height)
     }

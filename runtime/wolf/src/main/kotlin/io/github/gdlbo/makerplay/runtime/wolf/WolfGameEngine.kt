@@ -1218,7 +1218,7 @@ class WolfGameEngine(
             1 -> tileY
             2 -> floor(actor.pixelX / (tile / 2.0)).toInt()
             3 -> floor(actor.pixelY * 2 / tile).toInt() - 1
-            4 -> 0
+            4 -> kotlin.math.round(actor.heightPx).toInt()
             5 -> actor.facing.numpad
             6, 28 -> screenX
             7, 29 -> screenY
@@ -1266,6 +1266,24 @@ class WolfGameEngine(
     }
 
     fun mapSize(): Pair<Int, Int> = map.width to map.height
+
+    /** Tileset id in effect: the 241 override, else the map's own. */
+    fun tilesetIdInEffect(): Int = chipState.chipsetOverride ?: map.tilesetId
+
+    /** Map events on the current map. */
+    fun eventCount(): Int = map.events.size
+
+    /** Virtual screen size in pixels. */
+    fun screenSize(): Pair<Int, Int> = project.screenWidth to project.screenHeight
+
+    /** Event id standing under a screen pixel, or -1. */
+    fun eventIdAtScreen(x: Int, y: Int): Int {
+        val tile = project.tileSize.coerceAtLeast(1)
+        val (cameraX, cameraY) = cameraPixel()
+        val tileX = Math.floorDiv(x + cameraX, tile)
+        val tileY = Math.floorDiv(y + cameraY, tile)
+        return eventAt(tileX, tileY)?.eventId ?: -1
+    }
 
     /**
      * 290 character position shift (type 7): pixel offset applied at

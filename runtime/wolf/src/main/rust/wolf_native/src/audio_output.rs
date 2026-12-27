@@ -218,6 +218,29 @@ impl AudioPlayback {
         }
     }
     fn frame_bytes(&self) -> usize { self.audio.channels as usize * 4 }
+    fn duration_ms(&self) -> i32 {
+        if self.audio.sample_rate == 0 {
+            0
+        } else {
+            (self.audio.frames() as u64 * 1000 / u64::from(self.audio.sample_rate)) as i32
+        }
+    }
+    /// Playhead estimate: frames are queued about half a second
+    /// ahead, so subtract what SDL still holds from the queue cursor.
+    fn position_ms(&self) -> i32 {
+        if self.audio.sample_rate == 0 || !self.started {
+            return 0;
+        }
+        let queued = unsafe { SDL_GetAudioStreamQueued(self.stream) }.max(0) as usize;
+        let queued_frames = queued / self.frame_bytes().max(1);
+        let mut playhead = self.cursor as i64 - queued_frames as i64;
+        if playhead < 0 {
+            // The cursor already wrapped into the next loop pass.
+            playhead += (self.loop_end - self.loop_start.min(self.loop_end)) as i64;
+        }
+        let playhead = playhead.clamp(0, self.audio.frames() as i64);
+        (playhead * 1000 / i64::from(self.audio.sample_rate)) as i32
+    }
     /// Queues up to about half a second ahead of the playhead.
     fn enqueue_ahead(&mut self, queued_bytes: i32) -> Result<(), String> {
         let frame_bytes = self.frame_bytes();
@@ -284,6 +307,9 @@ struct Voice {
     envelope: Envelope,
     /// Deployment path, for BGM deduplication.
     identity: String,
+    /// System-database entry, -1 for a filename request; the 124
+    /// BGM/BGS row query reads it back.
+    resource_id: i32,
     frequency_percent: i32,
     looping: bool,
 }
@@ -305,10 +331,27 @@ impl AudioMixer {
         self.voices.clear();
     }
 
+    /// 124 BGM/BGS query state for a looping channel: database row
+    /// (-1 for a filename request or silence), playhead and track
+    /// length in milliseconds.
+    pub fn channel_state(&self, channel: i32) -> (i32, i32, i32) {
+        match self.voices.iter().rev().find(|voice| {
+            voice.channel == channel && voice.looping && !voice.envelope.is_fading_out()
+        }) {
+            Some(voice) => (
+                voice.resource_id,
+                voice.playback.position_ms(),
+                voice.playback.duration_ms(),
+            ),
+            None => (-1, 0, 0),
+        }
+    }
+
     pub fn play(&mut self, root: &std::path::Path, request: &crate::sound_command::SoundRequest) -> Result<(), String> {
-        // Preload decodes into the cache without a voice; free drops the
-        // cached decode. Neither touches playing voices, and a stop-form
-        // operand names no resource to preload or free.
+        // Preload decodes into the cache without a voice; release
+        // drops one cached decode, release-all drops the whole cache.
+        // None of them touches playing voices, and a stop-form operand
+        // names no resource to preload or release.
         match request.process {
             1 => {
                 if request.resource_id != 0xFFFF {
@@ -316,8 +359,12 @@ impl AudioMixer {
                 }
                 return Ok(());
             }
-            3 => {
+            2 => {
                 self.cache.retain(|(path, _)| path != &request.data_path);
+                return Ok(());
+            }
+            3 => {
+                self.cache.clear();
                 return Ok(());
             }
             _ => {}
@@ -406,6 +453,7 @@ impl AudioMixer {
             playback,
             envelope,
             identity: request.data_path.clone(),
+            resource_id: request.resource_id,
             frequency_percent: request.frequency_percent,
             looping: request.looping,
         });

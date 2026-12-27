@@ -52,6 +52,8 @@ pub struct CharacterSnapshot {
     pub shadow: i32,
     /// Direction lock: a pixel shift must not turn the character.
     pub fixed_direction: bool,
+    /// Jump height above the ground in pixels (124 character field 4).
+    pub height_px: i32,
 }
 
 /// One map-shake request: the 280 packed-flags form or the 290
@@ -81,6 +83,10 @@ pub struct MapSnapshot {
     pub passable: std::sync::Arc<Vec<bool>>,
     /// Tile -> event id standing there (smallest id wins).
     pub event_at: std::collections::HashMap<(i32, i32), i32>,
+    /// Tileset id in effect (map's own or the 241 override).
+    pub tileset_id: i32,
+    /// Map events on the current map.
+    pub event_count: i32,
 }
 
 impl MapSnapshot {
@@ -192,6 +198,15 @@ pub struct LoopHost {
     /// Opcode 175 issued this frame: the app stops the game.
     pub end_game: bool,
     pub map_event_calls: Vec<(i32, bool)>,
+    /// 124 BGM/BGS state seeded from the mixer: (row, position ms,
+    /// duration ms); `None` is silence (row -1).
+    pub bgm_state: Option<(i32, i32, i32)>,
+    pub bgs_state: Option<(i32, i32, i32)>,
+    /// 124 map zoom seeded from the transform: (centre x, centre y,
+    /// percent); a zero percent reads as the neutral 100.
+    pub map_zoom: [i32; 3],
+    /// Cursor movement since the previous frame, in game pixels.
+    pub mouse_delta: (i32, i32),
 }
 
 /// Basic-input mask bits (125/126 byte 0): confirm, cancel, sub, then
@@ -205,6 +220,33 @@ const BASIC_INPUT_BITS: [(i32, i32); 7] = [
     (0x40, 6),  // right
     (0x80, 8),  // up
 ];
+
+/// A script-supplied file name as a safe save-relative path: the
+/// `Save/`/`Data/` prefixes scripts write are stripped, and anything
+/// escaping the folder (absolute, drive, `..`, empty parts) is
+/// refused. Shared by the 122 file operations.
+fn save_rel_path(name: &str) -> Option<String> {
+    let rel = name.trim().trim_start_matches('/').replace('\\', "/");
+    // The save folder itself, for a directory listing.
+    if matches!(rel.trim_end_matches('/'), "Save" | "Data/Save") {
+        return Some(String::new());
+    }
+    let rel = rel.strip_prefix("Save/").unwrap_or(&rel);
+    let rel = rel.strip_prefix("Data/").unwrap_or(rel);
+    let rel = rel.strip_prefix("Save/").unwrap_or(rel);
+    if rel.is_empty()
+        || rel.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.contains(':'))
+    {
+        return None;
+    }
+    Some(rel.to_string())
+}
+
+/// Shipped `BasicData/*.dat` databases are never script file targets.
+fn is_protected_basic_data(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.starts_with("basicdata/") && lower.ends_with(".dat")
+}
 
 /// Slot number behind a `SaveDataNN.sav` name, when it has one.
 pub fn save_data_slot(name: &str) -> Option<i32> {
@@ -410,6 +452,7 @@ impl LoopHost {
             held_keyboard: input.held_keyboard().to_vec(),
             map_id: -1,
             move_finished: true,
+            mouse_delta: input.cursor_delta(),
             ..Self::default()
         }
     }
@@ -642,6 +685,19 @@ impl Host for LoopHost {
     fn on_unhandled(&mut self, command: &EventCommand) {
         self.unsupported(&format!("command {}", command.command_type));
     }
+    fn on_unsupported_subform(&mut self, what: &str) {
+        // A known opcode in an unimplemented sub-form degrades to its
+        // fallback value; it must not fail the frame like a wholly
+        // unhandled opcode does.
+        if self.collect_unsupported {
+            let what = what.to_string();
+            if !self.unsupported_ops.contains(&what) {
+                self.unsupported_ops.push(what);
+            }
+        } else {
+            eprintln!("wolf: unsupported {what}");
+        }
+    }
     fn on_pro_feature(&mut self, command: &EventCommand) {
         self.pro_commands.push(command.clone());
         let sub = command.params.first().copied().unwrap_or(-1);
@@ -797,6 +853,107 @@ impl Host for LoopHost {
             }
         }
         deleted
+    }
+    fn on_directory_exists(&mut self, name: &str) -> bool {
+        let Some(rel) = save_rel_path(name) else { return false };
+        if let Some(root) = &self.save_root {
+            if root.join(&rel).is_dir() {
+                return true;
+            }
+        }
+        let Some(root) = self.deployment_root.as_ref() else {
+            return false;
+        };
+        ["Data/Save", "Save", "Data", ""].iter().any(|dir| {
+            let candidate = if dir.is_empty() { rel.clone() } else { format!("{dir}/{rel}") };
+            crate::deployment_files::resolve_dir(root, &candidate).is_some()
+        })
+    }
+    fn on_read_text_file(&mut self, name: &str) -> Option<String> {
+        let rel = save_rel_path(name)?;
+        // The save folder shadows the shipped file of the same name,
+        // like the save probes; shipped text outside Save/ stays
+        // readable, shipped databases are not text a script may read.
+        if is_protected_basic_data(&rel) {
+            return None;
+        }
+        if let Some(root) = &self.save_root {
+            if let Ok(text) = std::fs::read_to_string(root.join(&rel)) {
+                return Some(text);
+            }
+        }
+        let root = self.deployment_root.as_ref()?;
+        for dir in ["Data/Save", "Save", "Data", ""] {
+            let candidate = if dir.is_empty() { rel.clone() } else { format!("{dir}/{rel}") };
+            if let Some(bytes) = crate::deployment_files::read_file(root, &candidate) {
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+        None
+    }
+    fn on_write_text_file(&mut self, name: &str, content: &str) -> bool {
+        let Some(rel) = save_rel_path(name) else { return false };
+        if is_protected_basic_data(&rel) {
+            return false;
+        }
+        // Writes land in the save folder only, never over shipped
+        // game data.
+        let mut written = false;
+        if let Some(root) = &self.save_root {
+            let path = root.join(&rel);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            written = std::fs::write(&path, content).is_ok();
+        }
+        if !written {
+            if let Some(root) = &self.deployment_root {
+                for dir in ["Data/Save", "Save"] {
+                    let path = root.join(dir).join(&rel);
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::write(&path, content).is_ok() {
+                        written = true;
+                        break;
+                    }
+                }
+            }
+        }
+        written
+    }
+    fn on_list_directory(&mut self, name: &str) -> Option<Vec<String>> {
+        let rel = save_rel_path(name)?;
+        let mut names: Vec<String> = Vec::new();
+        let mut found = false;
+        let mut collect = |dir: &std::path::Path| {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                found = true;
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+        };
+        if let Some(root) = &self.save_root {
+            collect(&root.join(&rel));
+        }
+        if let Some(root) = &self.deployment_root {
+            for dir in ["Data/Save", "Save", "Data", ""] {
+                let candidate = if dir.is_empty() { rel.clone() } else { format!("{dir}/{rel}") };
+                if let Some(path) = crate::deployment_files::resolve_dir(root, &candidate) {
+                    collect(&path);
+                }
+            }
+        }
+        if found {
+            names.sort();
+            Some(names)
+        } else {
+            None
+        }
     }
     fn on_auto_input(&mut self, command: &EventCommand) {
         let options=command.params.first().copied().unwrap_or(-1) as u32;
@@ -957,7 +1114,7 @@ impl Host for LoopHost {
             1 => tile_y,
             2 => character.pixel_x.div_euclid(tile / 2),
             3 => (character.pixel_y * 2).div_euclid(tile) - 1,
-            4 => 0,
+            4 => character.height_px,
             5 => character.direction,
             6 | 28 => screen.0,
             7 | 29 => screen.1,
@@ -1045,19 +1202,56 @@ impl Host for LoopHost {
     }
     fn on_other_query(&mut self, field: i32) -> Option<i32> {
         let map = self.map_snapshot.as_ref();
-        // 0 map id, 7/8/9 mouse buttons, 10 wheel, 14 caller event
-        // id, 15/16 map size, 20/21 mouse position.
+        let bgm = self.bgm_state.unwrap_or((-1, 0, 0));
+        let bgs = self.bgs_state.unwrap_or((-1, 0, 0));
+        // Event standing under the cursor: screen pixel to map tile
+        // through the camera, then the snapshot's event grid.
+        let event_at_mouse = match (self.cursor, map) {
+            (Some((x, y)), Some(m)) => {
+                let tile = m.tile_size.max(1);
+                let tile_x = (x + m.camera.0).div_euclid(tile);
+                let tile_y = (y + m.camera.1).div_euclid(tile);
+                m.event_at.get(&(tile_x, tile_y)).copied().unwrap_or(-1)
+            }
+            _ => -1,
+        };
+        // 0 map id, 1/2 BGM/BGS row, 3/4 BGM/BGS position ms,
+        // 5/6 BGM/BGS duration ms, 7/8/9 mouse buttons, 10 wheel,
+        // 11/12 mouse delta, 13/30 event at the mouse, 14 caller
+        // event id, 15/16 map size, 20/21 mouse position, 25 tileset,
+        // 26 event count, 29 mouse inside the screen, 31 map zoom
+        // percent, 32/33 zoom centre. The rest (memory, language,
+        // XInput, frame times, ...) answer None: the interpreter
+        // reports the field once and reads 0.
         Some(match field {
             0 => self.map_id,
+            1 => bgm.0,
+            2 => bgs.0,
+            3 => bgm.1,
+            4 => bgs.1,
+            5 => bgm.2,
+            6 => bgs.2,
             7 => i32::from(self.key == 20),
             8 => i32::from(self.key == 21),
             9 => i32::from(self.key == 22),
             10 => 0,
+            11 => self.mouse_delta.0,
+            12 => self.mouse_delta.1,
+            13 | 30 => event_at_mouse,
             14 => self.current_map_event.unwrap_or(-1),
             15 => map.map(|m| m.width).unwrap_or(0),
             16 => map.map(|m| m.height).unwrap_or(0),
             20 => self.cursor.map(|(x, _)| x).unwrap_or(0),
             21 => self.cursor.map(|(_, y)| y).unwrap_or(0),
+            25 => map.map(|m| m.tileset_id).unwrap_or(0),
+            26 => map.map(|m| m.event_count).unwrap_or(0),
+            29 => {
+                let (w, h) = map.map(|m| m.screen).unwrap_or((0, 0));
+                i32::from(self.cursor.is_some_and(|(x, y)| x >= 0 && y >= 0 && x < w && y < h))
+            }
+            31 => if self.map_zoom[2] == 0 { 100 } else { self.map_zoom[2] },
+            32 => self.map_zoom[0],
+            33 => self.map_zoom[1],
             _ => return None,
         })
     }
@@ -1557,6 +1751,8 @@ use crate::wolfformat::event_command::EventCommand;
             upper_chips: std::sync::Arc::new(vec![0; 15 * 12]),
             passable: std::sync::Arc::new(vec![true; 15 * 12]),
             event_at: [((7, 0), 1)].into_iter().collect(),
+            tileset_id: 3,
+            event_count: 9,
         });
         assert_eq!(host.on_character_query(-2, 0), Some(2));
         assert_eq!(host.on_character_query(-2, 1), Some(3));

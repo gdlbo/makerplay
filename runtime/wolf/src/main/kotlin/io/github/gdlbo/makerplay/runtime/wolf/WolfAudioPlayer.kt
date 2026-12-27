@@ -109,6 +109,8 @@ class WolfAudioPlayer {
         var delayRemaining: Int = 0,
         val loopPointMs: Int = 0,
         var prepared: Boolean = false,
+        /** System-database entry, -1 for a filename request. */
+        val resourceId: Int = -1,
     )
 
     private val voices = ArrayList<Voice>()
@@ -134,6 +136,23 @@ class WolfAudioPlayer {
                     .coerceAtLeast(0),
             )
         }
+
+    /**
+     * 124 BGM/BGS query state for a looping channel: database row
+     * (-1 for a filename request or silence), playhead and track
+     * length in milliseconds.
+     */
+    @Synchronized
+    fun channelState(channel: Int): Triple<Int, Int, Int> {
+        val voice = voices.lastOrNull {
+            it.channel == channel && it.looping && !it.removeAtFadeEnd
+        } ?: return Triple(-1, 0, 0)
+        val position = runCatching { voice.player.currentPosition }.getOrDefault(0)
+            .coerceAtLeast(0)
+        val duration = runCatching { voice.player.duration }.getOrDefault(0)
+            .coerceAtLeast(0)
+        return Triple(voice.resourceId, position, duration)
+    }
 
     /** Plays [request] from a loose file; a stop request stops its channel. */
     @Synchronized
@@ -387,6 +406,7 @@ class WolfAudioPlayer {
                 seekMs = effectiveSeekMs,
                 delayRemaining = request.delayFrames.coerceAtLeast(0),
                 loopPointMs = request.loopPointMs.coerceAtLeast(0),
+                resourceId = request.resourceId,
             )
             created = voice
             // Listeners before prepareAsync: registering after it races the

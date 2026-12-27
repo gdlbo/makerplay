@@ -128,6 +128,24 @@ class WolfInterpreter(
         /** Deletes a runtime save file for 122 DEL_FILE; true when removed. */
         fun onDeleteFile(name: String): Boolean = false
 
+        /** 122 directory probe (`<<GET_DIRECTORY_EXIST>>`); game-relative name. */
+        fun onDirectoryExists(name: String): Boolean = false
+
+        /**
+         * 122 read-file operation: file text, or null when absent.
+         * Hosts keep reads inside the game/save folders.
+         */
+        fun onReadTextFile(name: String): String? = null
+
+        /**
+         * 122 write-file operation. Hosts keep writes inside the save
+         * folder and refuse shipped database files.
+         */
+        fun onWriteTextFile(name: String, content: String): Boolean = false
+
+        /** 122 list-directory operation: entry names, or null when absent. */
+        fun onListDirectory(name: String): List<String>? = null
+
         /** Writes a named save probe file (System.sav / AUTOn.sav markers). */
         fun onSaveFile(name: String): Boolean = false
 
@@ -234,6 +252,14 @@ class WolfInterpreter(
 
         /** Called for opcodes this interpreter does not implement yet. */
         fun onUnhandled(command: EventCommand) {}
+
+        /**
+         * A known opcode in a sub-form this interpreter does not
+         * implement (an operator nibble, a query field). Reported once
+         * per sub-form; execution continues with the documented
+         * fallback, so hosts log it instead of failing the frame.
+         */
+        fun onUnsupportedSubform(what: String) {}
     }
 
     sealed class Blocking {
@@ -279,6 +305,13 @@ class WolfInterpreter(
 
     private val frames = ArrayDeque<Frame>()
     private var blocking: Blocking? = null
+
+    /** Sub-forms already reported, so a per-frame query logs once. */
+    private val reportedSubforms = HashSet<String>()
+
+    private fun reportSubform(what: String) {
+        if (reportedSubforms.add(what)) host.onUnsupportedSubform(what)
+    }
 
     /**
      * Message shown together with the open choice window: a 102
@@ -1508,16 +1541,22 @@ class WolfInterpreter(
     }
 
     private fun setVariable(command: EventCommand) {
-        // Set Variable (121), wolfrpg-map-parser Calculation/Assignment:
-        // params[3] packs the assignment op in bits 8..11 and the calculation
-        // between params[1] and params[2] in bits 12..15.
+        // Set Variable (121): params[3] packs the assignment op in bits
+        // 8..11 and the calculation between params[1] and params[2] in
+        // bits 12..15.
         //   calculation: 0 +, 1 -, 2 *, 3 /, 4 %, 5 bitwise AND,
-        //                6 random in [a, b] inclusive, 15 nothing (a)
+        //                6 random in [a, b] inclusive, 7 bitwise OR,
+        //                8 bitwise XOR, 9 signed shift (left by b,
+        //                right when b is negative), 15 nothing (a)
         //   assignment:  0 =, 1 +=, 2 -=, 3 *=, 4 /=, 5 %=,
         //                6 lower bound (max), 7 upper bound (min), 8 abs,
-        //                9 angle[x10] of slope (a = X, b = Y),
+        //                9 plain set, or angle[x10] of slope (a = X,
+        //                b = Y) when the calculation is 15,
         //                10 sin[x1000] of the calculated angle[x10],
-        //                11 cos[x1000] of it (like 8 abs of the result)
+        //                11 cos[x1000] of it, 12 square root
+        // Low bits: 0 clamps the result to +-999999, 2/3 keep the
+        // left/right operand literal even in a reference range, 4/5/6
+        // dereference the destination/left/right operand one more time.
         // Bit 16 with a fifth parameter applies the same operation to
         // that many further consecutive variables: menu scripts scale a
         // whole x/y/width/height block by the coordinate ratio and then
@@ -1525,6 +1564,11 @@ class WolfInterpreter(
         val p = command.params
         if (p.isEmpty()) return
         val packed = p.getOrElse(3) { 0 }
+        if (packed and 0x02 != 0) {
+            // Real-number mode has no integer-bank equivalent; the
+            // integer result below is what scripts can observe here.
+            reportSubform("121 real-number mode")
+        }
         val extra = if (packed and 0x1_0000 != 0) {
             p.getOrElse(4) { 0 }.coerceIn(0, 100_000)
         } else {
@@ -1535,12 +1579,16 @@ class WolfInterpreter(
         }
     }
 
-    private fun setOneVariable(targetRaw: Int, p: IntArray, packed: Int) {
-        val target = decodeVariableRef(targetRaw)
-        val a = operandValue(p.getOrElse(1) { 0 })
-        val b = operandValue(p.getOrElse(2) { 0 })
-        val assignment = (packed ushr 8) and 0x0F
-        val value = when ((packed ushr 12) and 0x0F) {
+    private fun setOneVariable(targetRawIn: Int, p: IntArray, packed: Int) {
+        fun operand(raw: Int, literal: Boolean, indirect: Boolean): Int = when {
+            literal -> raw
+            indirect -> operandValue(operandValue(raw))
+            else -> operandValue(raw)
+        }
+        val a = operand(p.getOrElse(1) { 0 }, packed and 0x04 != 0, packed and 0x20 != 0)
+        val b = operand(p.getOrElse(2) { 0 }, packed and 0x08 != 0, packed and 0x40 != 0)
+        val calc = (packed ushr 12) and 0x0F
+        val value = when (calc) {
             0 -> a + b
             1 -> a - b
             2 -> a * b
@@ -1548,11 +1596,44 @@ class WolfInterpreter(
             4 -> if (b != 0) a % b else 0
             5 -> a and b
             6 -> randomInRange(a, b)
-            else -> a // 15 nothing, and unknown calculations keep the left side
+            7 -> a or b
+            8 -> a xor b
+            9 -> signedShift(a, b)
+            15 -> a
+            else -> {
+                reportSubform("121 calculation $calc")
+                return
+            }
         }
+        val targetRaw = if (packed and 0x10 != 0) operandValue(targetRawIn) else targetRawIn
+        val target = decodeVariableRef(targetRaw)
+        val assignment = (packed ushr 8) and 0x0F
         val current = if (targetRaw >= 1_000_000_000) varValue(targetRaw) else variables[target] ?: 0
-        val result = when (assignment) {
-            0 -> value
+        val result = when {
+            assignment == 9 && calc == 15 -> angleOfSlope(a, b)
+            assignment == 0 || assignment == 9 -> value
+            assignment in 1..8 || assignment in 10..12 ->
+                applyAssignment(current, value, assignment)
+            else -> {
+                reportSubform("121 assignment $assignment")
+                return
+            }
+        }
+        val clamped = if (packed and 0x01 != 0) {
+            result.coerceIn(-999_999, 999_999)
+        } else {
+            result
+        }
+        if (targetRaw >= 1_000_000_000) {
+            host.database()?.writeRef(targetRaw, clamped)
+        } else {
+            variables[target] = clamped
+        }
+    }
+
+    /** Assignment operators shared by 121 and 124 (see [setVariable]). */
+    private fun applyAssignment(current: Int, value: Int, assignment: Int): Int =
+        when (assignment) {
             1 -> current + value
             2 -> current - value
             3 -> current * value
@@ -1561,17 +1642,23 @@ class WolfInterpreter(
             6 -> maxOf(current, value)
             7 -> minOf(current, value)
             8 -> kotlin.math.abs(value)
-            9 -> angleOfSlope(a, b)
             10 -> sinX1000(value)
             11 -> cosX1000(value)
+            12 -> integerSqrt(value)
             else -> value
         }
-        if (targetRaw >= 1_000_000_000) {
-            host.database()?.writeRef(targetRaw, result)
-        } else {
-            variables[target] = result
-        }
+
+    /** 121 calculation 9: left by [by], arithmetic right when negative. */
+    private fun signedShift(value: Int, by: Int): Int = when {
+        by >= 32 -> 0
+        by <= -32 -> if (value < 0) -1 else 0
+        by >= 0 -> value shl by
+        else -> value shr -by
     }
+
+    /** Floor of the square root; negative inputs read as 0. */
+    private fun integerSqrt(value: Int): Int =
+        if (value <= 0) 0 else kotlin.math.sqrt(value.toDouble()).toInt()
 
     /** Angle[x10] of the slope (x, y); 0 = right, growing clockwise (y down). */
     private fun angleOfSlope(x: Int, y: Int): Int {
@@ -1654,51 +1741,87 @@ class WolfInterpreter(
         // nibble (1 character, 2 position, 3 other, 4 picture). The
         // position kind keeps its field selector in byte 2, so the
         // layer-tag forms read [dest, 0x082000, xRef, yRef] (layer 1)
-        // and [dest, 0x092000, xRef, yRef] (layer 2).
+        // and [dest, 0x092000, xRef, yRef] (layer 2). A kind outside
+        // 1..4 and a field the host cannot answer read as 0 and are
+        // reported once, never as a stray operand value.
         val p = command.params
         if (p.isEmpty()) return
         val header = p.getOrNull(1) ?: 0
         val kind = (header shr 12) and 0x0F
         val value = when (kind) {
-            1 -> host.onCharacterQuery(
-                operandValueHost(p.getOrNull(2) ?: 0),
-                p.getOrNull(3) ?: 0,
-            ) ?: 0
-            2 -> host.onPositionQuery(
-                (header shr 16) and 0xFF,
-                operandValueHost(p.getOrNull(2) ?: 0),
-                operandValueHost(p.getOrNull(3) ?: 0),
-            ) ?: 0
-            3 -> host.onOtherQuery(p.getOrNull(2) ?: 0) ?: 0
-            4 -> host.onPictureQuery(
-                operandValueHost(p.getOrNull(2) ?: 0),
-                p.getOrNull(3) ?: 0,
-            ) ?: 0
-            else -> operandValue(header)
+            1 -> {
+                val field = p.getOrNull(3) ?: 0
+                val answer = host.onCharacterQuery(
+                    operandValueHost(p.getOrNull(2) ?: 0),
+                    field,
+                )
+                if (answer == null && field !in 0..18 && field != 28 && field != 29) {
+                    reportSubform("124 character field $field")
+                }
+                answer ?: 0
+            }
+            2 -> {
+                val field = (header shr 16) and 0xFF
+                val answer = host.onPositionQuery(
+                    field,
+                    operandValueHost(p.getOrNull(2) ?: 0),
+                    operandValueHost(p.getOrNull(3) ?: 0),
+                )
+                if (answer == null) reportSubform("124 position field $field")
+                answer ?: 0
+            }
+            3 -> {
+                val field = p.getOrNull(2) ?: 0
+                // Fields the interpreter itself owns: the running
+                // common event and the program counter.
+                when (field) {
+                    17 -> currentCommonEventId() ?: -1
+                    19 -> frames.lastOrNull()?.pc ?: 0
+                    else -> {
+                        val answer = host.onOtherQuery(field)
+                        if (answer == null) reportSubform("124 other field $field")
+                        answer ?: 0
+                    }
+                }
+            }
+            4 -> {
+                val field = p.getOrNull(3) ?: 0
+                val answer = host.onPictureQuery(
+                    operandValueHost(p.getOrNull(2) ?: 0),
+                    field,
+                )
+                if (answer == null) reportSubform("124 picture field $field")
+                answer ?: 0
+            }
+            else -> {
+                reportSubform("124 kind $kind")
+                0
+            }
+        }
+        val assignment = (header shr 8) and 0x0F
+        if (assignment > 12) {
+            reportSubform("124 assignment $assignment")
+            return
         }
         val dest = decodeVariableRef(p[0])
         val current = variables[dest] ?: 0
-        variables[dest] = when ((header shr 8) and 0x0F) {
-            1 -> current + value
-            2 -> current - value
-            3 -> current * value
-            4 -> if (value != 0) current / value else 0
-            5 -> if (value != 0) current % value else 0
-            6 -> maxOf(current, value)
-            7 -> minOf(current, value)
-            8 -> kotlin.math.abs(value)
-            else -> value
-        }
+        variables[dest] = applyAssignment(current, value, assignment)
     }
 
     private fun setString(command: EventCommand) {
         val p = command.params
         if (p.isEmpty()) return
-        // User-input form: options low nibble 3, params[2] max length.
         val options = p.getOrNull(1) ?: 0
+        // Bit 4: the destination word names a numeric variable holding
+        // the string-variable reference to write.
+        val target = if (options and 0x10 != 0) {
+            decodeStringRef(varValue(p[0]))
+        } else {
+            decodeStringRef(p[0])
+        }
+        // User-input form: options low nibble 3, params[2] max length.
         if ((options and 0x0F) == 3 && command.strings.all { it.isEmpty() }) {
             val maxLength = p.getOrNull(2) ?: 0
-            val target = decodeStringRef(p[0])
             val current = strings[target].orEmpty()
             val value = host.onStringInput(maxLength, current)
             if (value == null) {
@@ -1709,13 +1832,17 @@ class WolfInterpreter(
             return
         }
         // Options low nibble is the source kind (0 literal, 1 string
-        // variable, 2 packed database reference held in a variable);
-        // the next nibble is the operation (0 assign, 1 append, 3 cut
-        // the first line off the source, 4 cut its first character,
-        // 8 delete a substring, 9 replace a substring).
-        val target = decodeStringRef(p[0])
+        // variable, 2 packed database reference held in a variable,
+        // 3 keyboard input above); bits 8..11 are the operation:
+        // 0 assign, 1 append, 2 first line of the source, 3 cut the
+        // first line off the source, 4 cut its first character,
+        // 5 read the named file, 6 write the named file, 7 list the
+        // named directory, 8 delete a substring of the target,
+        // 9 replace a substring, 10/11 the part of the target before /
+        // after the delimiter (the source value).
         val sourceKind = options and 0x0F
         val operation = (options shr 8) and 0x0F
+        if (sourceKind > 3) reportSubform("122 source kind $sourceKind")
         val sourceKey = p.getOrNull(2)?.let(::decodeStringRef)
         val value = when (sourceKind) {
             1 -> sourceKey?.let { strings[it] }.orEmpty()
@@ -1725,10 +1852,17 @@ class WolfInterpreter(
             }
             else -> expandText(command.strings.firstOrNull().orEmpty())
         }
-        if (operation == 0 && sourceKind == 0) {
+        // Hidden pseudo-commands ride in a literal assign (and in the
+        // read-file operation, whose source is the query itself).
+        if ((operation == 0 || operation == 5) && sourceKind == 0) {
             if (value.startsWith("<<GET_FILE_EXIST>>")) {
                 val file = value.removePrefix("<<GET_FILE_EXIST>>").trim()
                 strings[target] = if (host.onFileExists(file)) "1" else "0"
+                return
+            }
+            if (value.startsWith("<<GET_DIRECTORY_EXIST>>")) {
+                val dir = value.removePrefix("<<GET_DIRECTORY_EXIST>>").trim()
+                strings[target] = if (host.onDirectoryExists(dir)) "1" else "0"
                 return
             }
             if (value.startsWith("<<DEL_FILE>>")) {
@@ -1740,7 +1874,9 @@ class WolfInterpreter(
         }
         val current = strings[target].orEmpty()
         strings[target] = when (operation) {
+            0 -> value
             1 -> current + value
+            2 -> value.substringBefore('\n').removeSuffix("\r")
             3, 4 -> {
                 val (head, rest) = if (operation == 3) {
                     val split = value.indexOf('\n')
@@ -1760,13 +1896,33 @@ class WolfInterpreter(
                 if (sourceKey != null && sourceKey != target) strings[sourceKey] = rest
                 head
             }
+            5 -> host.onReadTextFile(value.trim()) ?: "<NoFile>"
+            6 -> {
+                // The file name is the source value; the content rides
+                // in the second string, or is the target's own text
+                // when the command carries no second string.
+                val content = command.strings.getOrNull(1)?.let(::expandText) ?: current
+                if (host.onWriteTextFile(value.trim(), content)) "1" else "0"
+            }
+            7 -> host.onListDirectory(value.trim())?.joinToString("\n") ?: "<NoFile>"
             8 -> if (value.isEmpty()) current else current.replace(value, "")
             9 -> if (value.isEmpty()) {
                 current
             } else {
                 current.replace(value, expandText(command.strings.getOrNull(1).orEmpty()))
             }
-            else -> value
+            10, 11 -> {
+                val index = if (value.isEmpty()) -1 else current.indexOf(value)
+                when {
+                    index < 0 -> "<<NotFound>>"
+                    operation == 10 -> current.substring(0, index)
+                    else -> current.substring(index + value.length)
+                }
+            }
+            else -> {
+                reportSubform("122 operation $operation")
+                return
+            }
         }
     }
 

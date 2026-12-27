@@ -106,6 +106,25 @@ pub trait Host {
     fn on_delete_file(&mut self, _name: &str) -> bool {
         false
     }
+    /// 122 directory probe (`<<GET_DIRECTORY_EXIST>>`); game-relative name.
+    fn on_directory_exists(&mut self, _name: &str) -> bool {
+        false
+    }
+    /// 122 read-file operation: file text, or `None` when absent. Hosts
+    /// keep reads inside the game/save folders.
+    fn on_read_text_file(&mut self, _name: &str) -> Option<String> {
+        None
+    }
+    /// 122 write-file operation. Hosts keep writes inside the save
+    /// folder and refuse shipped database files.
+    fn on_write_text_file(&mut self, _name: &str, _content: &str) -> bool {
+        false
+    }
+    /// 122 list-directory operation: entry names, or `None` when the
+    /// directory is absent.
+    fn on_list_directory(&mut self, _name: &str) -> Option<Vec<String>> {
+        None
+    }
     fn on_write_save_number(&mut self, _name: &str, _field: i32, _value: i32) -> bool { false }
     fn on_read_save_number(&mut self, _name: &str, _field: i32) -> i32 { 0 }
     /// Field form with a string-variable destination/value.
@@ -213,6 +232,11 @@ pub trait Host {
     }
     /// Called for opcodes this interpreter does not implement yet.
     fn on_unhandled(&mut self, _command: &EventCommand) {}
+    /// A known opcode in a sub-form this interpreter does not implement
+    /// (an operator nibble, a query field). Reported once per sub-form;
+    /// execution continues with the documented fallback, so hosts log
+    /// it instead of failing the frame.
+    fn on_unsupported_subform(&mut self, _what: &str) {}
 }
 
 /// One command list being executed.
@@ -341,6 +365,9 @@ pub struct Interpreter {
     /// Last 160 transition selection, for the 162 event lock. Type -2
     /// does not overwrite it.
     transition_config: Option<crate::screen_effect::TransitionConfig>,
+    /// Sub-forms already reported through `on_unsupported_subform`, so a
+    /// per-frame query logs once instead of flooding the log.
+    reported_subforms: std::collections::HashSet<String>,
 }
 
 impl Interpreter {
@@ -379,6 +406,7 @@ impl Interpreter {
             common_self_store: HashMap::new(),
             wolf3: true,
             transition_config: None,
+            reported_subforms: std::collections::HashSet::new(),
         }
     }
 
@@ -952,7 +980,7 @@ impl Interpreter {
             102 => self.show_choices(host, command),
             111 => self.evaluate_number_condition(command),
             112 => self.evaluate_string_condition(command),
-            121 => self.set_variable(command),
+            121 => self.set_variable(host, command),
             122 => self.set_string(host, command),
             123 => self.input_key(host, command),
             124 => self.set_variable_ex(host, command),
@@ -1364,14 +1392,26 @@ impl Interpreter {
             .unwrap_or(0)
     }
 
-    fn set_variable(&mut self, command: &EventCommand) {
+    fn report_subform(&mut self, host: &mut dyn Host, what: String) {
+        if self.reported_subforms.insert(what.clone()) {
+            host.on_unsupported_subform(&what);
+        }
+    }
+
+    fn set_variable(&mut self, host: &mut dyn Host, command: &EventCommand) {
         // Packed word: calculation nibble (bits 12..15) between the two
         // right operands, assignment nibble (bits 8..11) into the target.
         // Calculation: 0 +, 1 -, 2 *, 3 /, 4 %, 5 bitwise AND,
-        // 6 random in the inclusive range, 15 nothing (angle forms).
+        // 6 random in the inclusive range, 7 bitwise OR, 8 bitwise XOR,
+        // 9 signed shift (left by b, right when b is negative),
+        // 15 nothing (the left side alone).
         // Assignment: 0 =, 1 +=, 2 -=, 3 *=, 4 /=, 5 %=, 6 lower bound
         // (keep the larger), 7 upper bound (keep the smaller), 8 absolute,
-        // 9 angle of slope x10, 10 sin x1000, 11 cos x1000.
+        // 9 plain set, or angle of slope x10 when the calculation is 15,
+        // 10 sin x1000, 11 cos x1000, 12 square root.
+        // Low bits: 0 clamps the result to +-999999, 2/3 keep the
+        // left/right operand literal even in a reference range, 4/5/6
+        // dereference the destination/left/right operand one more time.
         // Bit 16 with a fifth parameter applies the same operation to
         // that many further consecutive variables: menu scripts scale a
         // whole x/y/width/height block by the coordinate ratio and then
@@ -1379,22 +1419,36 @@ impl Interpreter {
         let p = command.params.clone();
         let Some(first_raw) = p.first().copied() else { return };
         let packed = p.get(3).copied().unwrap_or(0);
+        if packed & 0x02 != 0 {
+            // Real-number mode has no integer-bank equivalent; the
+            // integer result below is what scripts can observe here.
+            self.report_subform(host, "121 real-number mode".to_string());
+        }
         let extra = if packed & 0x1_0000 != 0 {
             p.get(4).copied().unwrap_or(0).clamp(0, 100_000)
         } else {
             0
         };
         for offset in 0..=extra {
-            self.set_one_variable(first_raw.wrapping_add(offset), &p, packed);
+            self.set_one_variable(host, first_raw.wrapping_add(offset), &p, packed);
         }
     }
 
-    fn set_one_variable(&mut self, target_raw: i32, p: &[i32], packed: i32) {
-        let target = decode_variable_ref(target_raw);
-        let a = self.operand_value(p.get(1).copied().unwrap_or(0));
-        let b = self.operand_value(p.get(2).copied().unwrap_or(0));
-
-        let value = match (packed >> 12) & 0x0F {
+    fn set_one_variable(&mut self, host: &mut dyn Host, target_raw: i32, p: &[i32], packed: i32) {
+        let operand = |this: &mut Self, raw: i32, literal: bool, indirect: bool| {
+            if literal {
+                raw
+            } else if indirect {
+                let inner = this.operand_value(raw);
+                this.operand_value(inner)
+            } else {
+                this.operand_value(raw)
+            }
+        };
+        let a = operand(self, p.get(1).copied().unwrap_or(0), packed & 0x04 != 0, packed & 0x20 != 0);
+        let b = operand(self, p.get(2).copied().unwrap_or(0), packed & 0x08 != 0, packed & 0x40 != 0);
+        let calc = (packed >> 12) & 0x0F;
+        let value = match calc {
             0 => a.wrapping_add(b),
             1 => a.wrapping_sub(b),
             2 => a.wrapping_mul(b),
@@ -1414,39 +1468,40 @@ impl Interpreter {
             }
             5 => a & b,
             6 => self.random_in_range(a, b),
-            _ => a,
+            7 => a | b,
+            8 => a ^ b,
+            9 => signed_shift(a, b),
+            15 => a,
+            _ => {
+                self.report_subform(host, format!("121 calculation {calc}"));
+                return;
+            }
         };
+        let target_raw = if packed & 0x10 != 0 {
+            self.operand_value(target_raw)
+        } else {
+            target_raw
+        };
+        let target = decode_variable_ref(target_raw);
         let current = if target_raw >= 1_000_000_000 {
             self.var_value(target_raw)
         } else {
             self.variables.get(&target).copied().unwrap_or(0)
         };
-        let result = match (packed >> 8) & 0x0F {
-            0 => value,
-            1 => current.wrapping_add(value),
-            2 => current.wrapping_sub(value),
-            3 => current.wrapping_mul(value),
-            4 => {
-                if value != 0 {
-                    current.wrapping_div(value)
-                } else {
-                    0
-                }
+        let assign = (packed >> 8) & 0x0F;
+        let result = match assign {
+            9 if calc == 15 => angle_of_slope(a, b),
+            0 | 9 => value,
+            1..=8 | 10..=12 => apply_assignment(current, value, assign),
+            _ => {
+                self.report_subform(host, format!("121 assignment {assign}"));
+                return;
             }
-            5 => {
-                if value != 0 {
-                    current.wrapping_rem(value)
-                } else {
-                    0
-                }
-            }
-            6 => current.max(value),
-            7 => current.min(value),
-            8 => value.wrapping_abs(),
-            9 => angle_of_slope(a, b),
-            10 => sin_x1000(value),
-            11 => cos_x1000(value),
-            _ => value,
+        };
+        let result = if packed & 0x01 != 0 {
+            result.clamp(-999_999, 999_999)
+        } else {
+            result
         };
         if target_raw >= 1_000_000_000 {
             if let Some(db) = self.database.as_mut() {
@@ -1488,7 +1543,9 @@ impl Interpreter {
         // Header word: byte 0 options, byte 1 packs the assignment
         // operator in its low nibble and the query kind in its high
         // nibble (1 character, 2 position, 3 other, 4 picture). The
-        // position kind keeps its field selector in byte 2.
+        // position kind keeps its field selector in byte 2. A kind
+        // outside 1..=4 and a field the host cannot answer read as 0
+        // and are reported once, never as a stray operand value.
         let p = command.params.clone();
         let Some(dest_raw) = p.first().copied() else { return };
         let header = p.get(1).copied().unwrap_or(0);
@@ -1497,39 +1554,87 @@ impl Interpreter {
             1 => {
                 let target = self.operand_value_host(host, p.get(2).copied().unwrap_or(0));
                 let field = p.get(3).copied().unwrap_or(0);
-                host.on_character_query(target, field).unwrap_or(0)
+                match host.on_character_query(target, field) {
+                    Some(value) => value,
+                    None => {
+                        // A missing character legitimately reads 0; an
+                        // unknown field is a gap worth one log line.
+                        if !matches!(field, 0..=18 | 28 | 29) {
+                            self.report_subform(host, format!("124 character field {field}"));
+                        }
+                        0
+                    }
+                }
             }
             2 => {
                 let field = (header >> 16) & 0xFF;
                 let x = self.operand_value_host(host, p.get(2).copied().unwrap_or(0));
                 let y = self.operand_value_host(host, p.get(3).copied().unwrap_or(0));
-                host.on_position_query(field, x, y).unwrap_or(0)
+                match host.on_position_query(field, x, y) {
+                    Some(value) => value,
+                    None => {
+                        self.report_subform(host, format!("124 position field {field}"));
+                        0
+                    }
+                }
             }
             3 => {
                 let field = p.get(2).copied().unwrap_or(0);
-                host.on_other_query(field).unwrap_or(0)
+                // Fields the interpreter itself owns: the running
+                // common event and the program counter.
+                match field {
+                    17 => self.current_common_event_id().unwrap_or(-1),
+                    19 => self.frames.last().map(|f| f.pc as i32).unwrap_or(0),
+                    _ => match host.on_other_query(field) {
+                        Some(value) => value,
+                        None => {
+                            self.report_subform(host, format!("124 other field {field}"));
+                            0
+                        }
+                    },
+                }
             }
             4 => {
                 let slot = self.operand_value_host(host, p.get(2).copied().unwrap_or(0));
                 let field = p.get(3).copied().unwrap_or(0);
-                host.on_picture_query(slot, field).unwrap_or(0)
+                match host.on_picture_query(slot, field) {
+                    Some(value) => value,
+                    None => {
+                        self.report_subform(host, format!("124 picture field {field}"));
+                        0
+                    }
+                }
             }
-            _ => self.operand_value(header),
+            _ => {
+                self.report_subform(host, format!("124 kind {kind}"));
+                0
+            }
         };
+        let assign = (header >> 8) & 0x0F;
+        if assign > 12 {
+            self.report_subform(host, format!("124 assignment {assign}"));
+            return;
+        }
         let dest = decode_variable_ref(dest_raw);
         let current = self.variables.get(&dest).copied().unwrap_or(0);
-        let result = apply_assignment(current, value, (header >> 8) & 0x0F);
+        let result = apply_assignment(current, value, assign);
         self.variables.insert(dest, result);
     }
 
     fn set_string(&mut self, host: &mut dyn Host, command: &EventCommand) {
-        let Some(target_raw) = command.params.first() else {
+        let Some(target_raw) = command.params.first().copied() else {
             return;
         };
-        let target = decode_string_ref(*target_raw);
+        let options = command.params.get(1).copied().unwrap_or(0);
+        // Bit 4: the destination word names a numeric variable holding
+        // the string-variable reference to write.
+        let target = if options & 0x10 != 0 {
+            decode_string_ref(self.var_value(target_raw))
+        } else {
+            decode_string_ref(target_raw)
+        };
         // User-input form: options byte 0 low nibble 3, params[2] is the
         // maximum length (Misao name entry: [3000001, 8195, 10]).
-        let options = command.params.get(1).copied().unwrap_or(0);
         if options & 0x0F == 3 && command.strings.iter().all(|s| s.is_empty()) {
             let max_length = command.params.get(2).copied().unwrap_or(0);
             let current = self.strings.get(&target).cloned().unwrap_or_default();
@@ -1551,12 +1656,19 @@ impl Interpreter {
             return;
         }
         // Options low nibble is the source kind (0 literal, 1 string
-        // variable, 2 packed database reference held in a variable);
-        // the next nibble is the operation (0 assign, 1 append, 3 cut
-        // the first line off the source, 4 cut its first character,
-        // 8 delete a substring, 9 replace a substring).
+        // variable, 2 packed database reference held in a variable,
+        // 3 keyboard input above); bits 8..11 are the operation:
+        // 0 assign, 1 append, 2 first line of the source, 3 cut the
+        // first line off the source, 4 cut its first character,
+        // 5 read the named file, 6 write the named file, 7 list the
+        // named directory, 8 delete a substring of the target,
+        // 9 replace a substring, 10/11 the part of the target before /
+        // after the delimiter (the source value).
         let source_kind = options & 0x0F;
         let operation = (options >> 8) & 0x0F;
+        if source_kind > 3 {
+            self.report_subform(host, format!("122 source kind {source_kind}"));
+        }
         let source_key = command.params.get(2).map(|raw| decode_string_ref(*raw));
         let value = match source_kind {
             1 => source_key
@@ -1578,10 +1690,16 @@ impl Interpreter {
                 self.expand_text(host, &raw)
             }
         };
-        if operation == 0 && source_kind == 0 {
+        // Hidden pseudo-commands ride in a literal assign (and in the
+        // read-file operation, whose source is the query itself).
+        if (operation == 0 || operation == 5) && source_kind == 0 {
             if let Some(rest) = value.strip_prefix("<<GET_FILE_EXIST>>") {
-                let file = rest.trim();
-                let exists = if host.on_file_exists(file) { "1" } else { "0" };
+                let exists = if host.on_file_exists(rest.trim()) { "1" } else { "0" };
+                self.strings.insert(target, exists.to_string());
+                return;
+            }
+            if let Some(rest) = value.strip_prefix("<<GET_DIRECTORY_EXIST>>") {
+                let exists = if host.on_directory_exists(rest.trim()) { "1" } else { "0" };
                 self.strings.insert(target, exists.to_string());
                 return;
             }
@@ -1598,7 +1716,12 @@ impl Interpreter {
         }
         let current = self.strings.get(&target).cloned().unwrap_or_default();
         let result = match operation {
+            0 => value,
             1 => format!("{current}{value}"),
+            2 => value
+                .split_once('\n')
+                .map(|(line, _)| line.trim_end_matches('\r').to_string())
+                .unwrap_or(value),
             3 | 4 => {
                 let (head, rest) = if operation == 3 {
                     match value.split_once('\n') {
@@ -1619,13 +1742,48 @@ impl Interpreter {
                 }
                 head
             }
+            5 => host
+                .on_read_text_file(value.trim())
+                .unwrap_or_else(|| "<NoFile>".to_string()),
+            6 => {
+                // The file name is the source value; the content rides
+                // in the second string, or is the target's own text
+                // when the command carries no second string.
+                let content = match command.strings.get(1) {
+                    Some(raw) => self.expand_text(host, raw),
+                    None => current.clone(),
+                };
+                if host.on_write_text_file(value.trim(), &content) {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                }
+            }
+            7 => match host.on_list_directory(value.trim()) {
+                Some(names) => names.join("\n"),
+                None => "<NoFile>".to_string(),
+            },
             8 => if value.is_empty() { current } else { current.replace(&value, "") },
             9 => {
                 let replacement_raw = command.strings.get(1).cloned().unwrap_or_default();
                 let replacement = self.expand_text(host, &replacement_raw);
                 if value.is_empty() { current } else { current.replace(&value, &replacement) }
             }
-            _ => value,
+            10 | 11 => {
+                if value.is_empty() {
+                    "<<NotFound>>".to_string()
+                } else {
+                    match current.find(&value) {
+                        Some(index) if operation == 10 => current[..index].to_string(),
+                        Some(index) => current[index + value.len()..].to_string(),
+                        None => "<<NotFound>>".to_string(),
+                    }
+                }
+            }
+            _ => {
+                self.report_subform(host, format!("122 operation {operation}"));
+                return;
+            }
         };
         self.strings.insert(target, result);
     }
@@ -2894,6 +3052,31 @@ fn cos_x1000(angle_x10: i32) -> i32 {
     ((angle_x10 as f64 * std::f64::consts::PI / 1800.0).cos() * 1000.0).round() as i32
 }
 
+/// 121 calculation 9: shift left by `by`, or arithmetic right when
+/// `by` is negative. Shifts past the word width empty it (sign-filled
+/// on the right), matching a 32-bit register.
+fn signed_shift(value: i32, by: i32) -> i32 {
+    if by >= 32 {
+        0
+    } else if by <= -32 {
+        if value < 0 { -1 } else { 0 }
+    } else if by >= 0 {
+        value.wrapping_shl(by as u32)
+    } else {
+        value.wrapping_shr((-by) as u32)
+    }
+}
+
+/// Floor of the square root; negative inputs read as 0, like the
+/// division-by-zero forms.
+fn integer_sqrt(value: i32) -> i32 {
+    if value <= 0 {
+        0
+    } else {
+        (value as f64).sqrt() as i32
+    }
+}
+
 #[derive(Debug, Default)]
 struct ChoiceBodies {
     cases: HashMap<i32, Vec<EventCommand>>,
@@ -3015,7 +3198,10 @@ fn input_key_waits(command: &EventCommand) -> bool {
 }
 
 /// Assignment operators shared by 121 and 124: 0 =, 1 +=, 2 -=, 3 *=,
-/// 4 /=, 5 %=, 6 lower bound, 7 upper bound, 8 absolute.
+/// 4 /=, 5 %=, 6 lower bound, 7 upper bound, 8 absolute, 9 set (the
+/// 121 angle form is handled by its caller), 10 sin x1000, 11 cos
+/// x1000, 12 square root. Unknown operators keep the plain value;
+/// callers that can report them do so before reaching here.
 fn apply_assignment(current: i32, value: i32, operator: i32) -> i32 {
     match operator {
         1 => current.wrapping_add(value),
@@ -3038,6 +3224,9 @@ fn apply_assignment(current: i32, value: i32, operator: i32) -> i32 {
         6 => current.max(value),
         7 => current.min(value),
         8 => value.wrapping_abs(),
+        10 => sin_x1000(value),
+        11 => cos_x1000(value),
+        12 => integer_sqrt(value),
         _ => value,
     }
 }

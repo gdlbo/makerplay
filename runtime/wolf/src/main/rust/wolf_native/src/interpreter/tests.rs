@@ -301,6 +301,10 @@ struct RecordingHost {
     stop_non_picture: Vec<bool>,
     move_during_event: Vec<bool>,
     map_event_calls: Vec<(i32, bool)>,
+    unsupported_subforms: Vec<String>,
+    text_files: std::collections::HashMap<String, String>,
+    written_files: Vec<(String, String)>,
+    directory_exists: bool,
 }
 
 impl RecordingHost {
@@ -348,6 +352,22 @@ impl Host for RecordingHost {
     }
     fn on_file_exists(&mut self, _name: &str) -> bool {
         self.file_exists
+    }
+    fn on_directory_exists(&mut self, _name: &str) -> bool {
+        self.directory_exists
+    }
+    fn on_read_text_file(&mut self, name: &str) -> Option<String> {
+        self.text_files.get(name).cloned()
+    }
+    fn on_write_text_file(&mut self, name: &str, content: &str) -> bool {
+        self.written_files.push((name.to_string(), content.to_string()));
+        true
+    }
+    fn on_list_directory(&mut self, name: &str) -> Option<Vec<String>> {
+        (name == "Save").then(|| vec!["a.sav".to_string(), "b.txt".to_string()])
+    }
+    fn on_unsupported_subform(&mut self, what: &str) {
+        self.unsupported_subforms.push(what.to_string());
     }
     fn on_save_file(&mut self, name: &str) -> bool {
         self.save_files.push(name.to_string());
@@ -654,6 +674,126 @@ fn set_variable_run_assigns_consecutive_slots() {
     assert_eq!(i.variables.get(&-1_000_022), Some(&0));
     assert_eq!(i.variables.get(&-1_000_023), Some(&0));
     assert_eq!(i.variables.get(&-1_000_024), Some(&60));
+}
+
+#[test]
+fn set_variable_bitwise_shift_sqrt_and_low_bits() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.variables.insert(20, 2_000_021);
+    i.variables.insert(21, 77);
+    i.variables.insert(22, 2_000_023);
+    i.variables.insert(23, 55);
+    i.start(vec![
+        p(121, &[1, 0b1100, 0b1010, 0x7000]), // OR = 14
+        p(121, &[2, 0b1100, 0b1010, 0x8000]), // XOR = 6
+        p(121, &[3, 3, 4, 0x9000]),           // 3 << 4 = 48
+        p(121, &[4, -64, -2, 0x9000]),        // -64 >> 2 = -16
+        p(121, &[5, 1, 40, 0x9000]),          // shift past width = 0
+        p(121, &[6, 144, 0, 0x0C00]),         // sqrt(144) = 12
+        p(121, &[7, -9, 0, 0x0C00]),          // sqrt of negative = 0
+        p(121, &[8, 5, 5, 0x0900]),           // assign 9, calc add: plain set 10
+        p(121, &[9, 999_999, 999_999, 0x0001]), // clamp sum to 999999
+        p(121, &[10, 2_000_021, 0, 0x0004]),  // literal left operand
+        p(121, &[11, 2_000_020, 0, 0x0020]),  // indirect left: v20 -> v21 = 77
+        p(121, &[2_000_022, 33, 0, 0x0010]),  // indirect dest: v22 -> v23
+        p(121, &[12, 1, 1, 0xA000]),          // unknown calculation: skipped
+        p(121, &[13, 1, 1, 0x0D00]),          // unknown assignment: skipped
+        p(121, &[12, 1, 1, 0xA000]),          // reported once only
+    ]);
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&1), Some(&14));
+    assert_eq!(i.variables.get(&2), Some(&6));
+    assert_eq!(i.variables.get(&3), Some(&48));
+    assert_eq!(i.variables.get(&4), Some(&-16));
+    assert_eq!(i.variables.get(&5), Some(&0));
+    assert_eq!(i.variables.get(&6), Some(&12));
+    assert_eq!(i.variables.get(&7), Some(&0));
+    assert_eq!(i.variables.get(&8), Some(&10));
+    assert_eq!(i.variables.get(&9), Some(&999_999));
+    assert_eq!(i.variables.get(&10), Some(&2_000_021));
+    assert_eq!(i.variables.get(&11), Some(&77));
+    assert_eq!(i.variables.get(&23), Some(&33));
+    assert_eq!(i.variables.get(&12), None);
+    assert_eq!(i.variables.get(&13), None);
+    assert_eq!(
+        host.unsupported_subforms,
+        vec!["121 calculation 10".to_string(), "121 assignment 13".to_string()]
+    );
+}
+
+#[test]
+fn set_string_line_slice_and_file_operations() {
+    let mut host = RecordingHost::new();
+    host.directory_exists = true;
+    host.text_files.insert("Save/note.txt".to_string(), "file body".to_string());
+    let mut i = interpreter();
+    i.strings.insert(1, "alpha\nbeta".to_string());
+    i.strings.insert(2, "key=value;rest".to_string());
+    i.variables.insert(30, 3_000_031);
+    i.start(vec![
+        // Extract the first line, source untouched (op 2).
+        p(122, &[3_000_003, 0x0201, 3_000_001]),
+        // Slice before / after the delimiter (op 10/11), absent marker.
+        cmd(122, vec![3_000_002, 0x0A00], vec!["="], 0),
+        cmd(122, vec![3_000_006, 0x0B00], vec![";"], 0),
+        cmd(122, vec![3_000_007, 0x0A00], vec!["?"], 0),
+        // Read / write / list files (op 5/6/7) and the missing marker.
+        cmd(122, vec![3_000_008, 0x0500], vec!["Save/note.txt"], 0),
+        cmd(122, vec![3_000_009, 0x0500], vec!["Save/absent.txt"], 0),
+        cmd(122, vec![3_000_010, 0x0600], vec!["Save/out.txt", "written"], 0),
+        cmd(122, vec![3_000_011, 0x0700], vec!["Save"], 0),
+        cmd(122, vec![3_000_012, 0x0700], vec!["Nowhere"], 0),
+        cmd(122, vec![3_000_013], vec!["<<GET_DIRECTORY_EXIST>>Save"], 0),
+        // Indirect destination through v30 (bit 4).
+        cmd(122, vec![2_000_030, 0x10], vec!["indirect"], 0),
+        // Unknown operation leaves the target alone and reports once.
+        cmd(122, vec![3_000_003, 0x0C00], vec!["nope"], 0),
+    ]);
+    i.strings.insert(6, "a;rest".to_string());
+    run(&mut i, &mut host);
+    assert_eq!(i.strings.get(&3).map(String::as_str), Some("alpha"));
+    assert_eq!(i.strings.get(&1).map(String::as_str), Some("alpha\nbeta"));
+    assert_eq!(i.strings.get(&2).map(String::as_str), Some("key"));
+    assert_eq!(i.strings.get(&6).map(String::as_str), Some("rest"));
+    assert_eq!(i.strings.get(&7).map(String::as_str), Some("<<NotFound>>"));
+    assert_eq!(i.strings.get(&8).map(String::as_str), Some("file body"));
+    assert_eq!(i.strings.get(&9).map(String::as_str), Some("<NoFile>"));
+    assert_eq!(i.strings.get(&10).map(String::as_str), Some("1"));
+    assert_eq!(
+        host.written_files,
+        vec![("Save/out.txt".to_string(), "written".to_string())]
+    );
+    assert_eq!(i.strings.get(&11).map(String::as_str), Some("a.sav\nb.txt"));
+    assert_eq!(i.strings.get(&12).map(String::as_str), Some("<NoFile>"));
+    assert_eq!(i.strings.get(&13).map(String::as_str), Some("1"));
+    assert_eq!(i.strings.get(&31).map(String::as_str), Some("indirect"));
+    assert_eq!(
+        host.unsupported_subforms,
+        vec!["122 operation 12".to_string()]
+    );
+}
+
+#[test]
+fn set_variable_ex_unknown_kind_and_owned_fields() {
+    let mut host = RecordingHost::new();
+    let mut i = interpreter();
+    i.variables.insert(1, 41);
+    i.start(vec![
+        p(124, &[1, 0x5000, 7, 7]), // kind 5: 0, reported
+        p(124, &[2, 0x3000, 17]),   // common event id: none running
+        p(124, &[3, 0x3000, 1]),    // other field 1 via host: 1001
+        p(124, &[4, 0x0C00, 0]),    // kind 0 with sqrt assignment on 0
+    ]);
+    run(&mut i, &mut host);
+    assert_eq!(i.variables.get(&1), Some(&0));
+    assert_eq!(i.variables.get(&2), Some(&-1));
+    assert_eq!(i.variables.get(&3), Some(&1001));
+    assert_eq!(i.variables.get(&4), Some(&0));
+    assert_eq!(
+        host.unsupported_subforms,
+        vec!["124 kind 5".to_string(), "124 kind 0".to_string()]
+    );
 }
 
 #[test]

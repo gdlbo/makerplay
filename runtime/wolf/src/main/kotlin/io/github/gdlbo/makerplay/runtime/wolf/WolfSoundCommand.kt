@@ -13,9 +13,10 @@ import io.github.gdlbo.makerplay.wolfformat.EventCommand
  * fade-in length (looping channels), [delayFrames] the wait before an SE
  * starts, [startMs] the playback offset and [loopPointMs] the loop
  * restart offset. A filename request carries [resourceId] -1.
- * [process] is 0 for playback, 1 for preload into the sound cache and
- * 3 for freeing the cached entry; preload/free never start or stop a
- * voice, and a stop-form operand under them names no resource.
+ * [process] is 0 for playback, 1 for preload into the sound cache,
+ * 2 for releasing the named cached entry and 3 for releasing every
+ * cached entry; preload/release never start or stop a voice, and a
+ * stop-form operand under them names no resource.
  */
 data class WolfSoundRequest(
     val channel: Int,
@@ -32,12 +33,14 @@ data class WolfSoundRequest(
 ) {
     val isStop: Boolean get() = resourceId == STOP_RESOURCE_ID
     val isPreload: Boolean get() = process == PROCESS_PRELOAD
+    val isRelease: Boolean get() = process == PROCESS_RELEASE
     val isFreeMemory: Boolean get() = process == PROCESS_FREE_MEMORY
 
     companion object {
         const val STOP_RESOURCE_ID = 0xFFFF
         const val PROCESS_PLAY = 0
         const val PROCESS_PRELOAD = 1
+        const val PROCESS_RELEASE = 2
         const val PROCESS_FREE_MEMORY = 3
     }
 }
@@ -72,7 +75,8 @@ object WolfSoundCommand {
     /**
      * Resolves opcode 140 exactly as the Rust resolver does. The options
      * word packs process type (bits 0..3; 0 playback, 1 preload,
-     * 3 free memory), channel (bits 4..7: 0 BGM, 1 BGS, 2 SE), a signed
+     * 2 release one preloaded entry, 3 release every preloaded entry),
+     * channel (bits 4..7: 0 BGM, 1 BGS, 2 SE), a signed
      * system-database entry (bits 8..23; -1 stops) and the source type
      * (bits 24..31: 0 database entry, 1 variable naming an entry, 2
      * filename in the first string, empty meaning stop). The remaining
@@ -81,8 +85,10 @@ object WolfSoundCommand {
      * and the loop point in milliseconds; any may be a variable
      * reference, read through [readNumber]. [expandFilename] expands
      * string escapes in a filename. [database] is only needed for entry
-     * forms. A trailing eighth word from newer editors is accepted and
-     * not applied.
+     * forms. Words past the eighth are accepted and not applied: an
+     * extra word must not silence the whole request. The eighth word
+     * itself (params[7]) is likewise not applied; its meaning is
+     * not established, so it stays unapplied rather than guessed.
      */
     fun resolve(
         command: EventCommand,
@@ -91,13 +97,10 @@ object WolfSoundCommand {
         expandFilename: (String) -> String,
     ): Result<WolfSoundRequest> = runCatching {
         require(command.commandType == 140) { "not a sound command" }
-        require(command.params.size <= 8) {
-            "sound command with ${command.params.size} parameters is not implemented"
-        }
         val options = command.params.getOrNull(0)
             ?: throw IllegalArgumentException("sound command has no options")
         val process = options and 0xF
-        require(process == 0 || process == 1 || process == 3) {
+        require(process in 0..3) {
             "sound process type $process is not implemented"
         }
         val channel = (options ushr 4) and 0xF

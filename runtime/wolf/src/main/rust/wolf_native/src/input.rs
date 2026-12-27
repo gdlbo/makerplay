@@ -116,6 +116,9 @@ pub struct InputState {
     viewport: Viewport,
     /// Cursor in game pixels; `None` until the first motion or press.
     cursor: Option<(i32, i32)>,
+    /// Cursor movement accumulated since the last frame tick, for the
+    /// 124 mouse-delta query.
+    cursor_delta: (i32, i32),
     left_down: bool,
     right_down: bool,
     middle_down: bool,
@@ -141,6 +144,7 @@ impl InputState {
         Self {
             viewport: Viewport::new(game_width, game_height),
             cursor: None,
+            cursor_delta: (0, 0),
             left_down: false,
             right_down: false,
             middle_down: false,
@@ -167,11 +171,15 @@ impl InputState {
     /// Records a pointer position in **window** pixels.
     pub fn pointer_motion(&mut self, window_x: f32, window_y: f32) {
         let (gx, gy) = self.viewport.to_game(window_x, window_y);
-        self.cursor = Some((gx, gy));
+        self.pointer_motion_game(gx, gy);
     }
 
     /// Records a pointer position already in game pixels.
     pub fn pointer_motion_game(&mut self, game_x: i32, game_y: i32) {
+        if let Some((prev_x, prev_y)) = self.cursor {
+            self.cursor_delta.0 += game_x - prev_x;
+            self.cursor_delta.1 += game_y - prev_y;
+        }
         self.cursor = Some((game_x, game_y));
     }
 
@@ -203,6 +211,11 @@ impl InputState {
 
     pub fn cursor(&self) -> Option<(i32, i32)> {
         self.cursor
+    }
+
+    /// Cursor movement since the previous frame tick, in game pixels.
+    pub fn cursor_delta(&self) -> (i32, i32) {
+        self.cursor_delta
     }
 
     pub fn is_down(&self, button: u8) -> bool {
@@ -302,8 +315,10 @@ impl InputState {
         self.latch_ttl = 0;
     }
 
-    /// Advances the latch TTL by one frame.
+    /// Advances the latch TTL by one frame. The host copies the
+    /// mouse delta before the step, so the accumulator resets here.
     pub fn tick(&mut self) {
+        self.cursor_delta = (0, 0);
         if self.latch_ttl > 0 {
             self.latch_ttl -= 1;
             if self.latch_ttl == 0 {

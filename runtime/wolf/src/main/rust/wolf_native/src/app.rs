@@ -3040,6 +3040,12 @@ impl AppState {
             host.deployment_root = Some(session.deployment_root().to_path_buf());
         }
         host.picture_query_specs = self.picture_specs.clone();
+        #[cfg(all(not(test), not(feature = "headless")))]
+        if let Some(mixer) = &self.audio_mixer {
+            host.bgm_state = Some(mixer.channel_state(0));
+            host.bgs_state = Some(mixer.channel_state(1));
+        }
+        host.map_zoom = self.map_transform.values();
         host.move_finished = self.routes_idle();
         self.fill_character_snapshot(&mut host);
         // Engine-maintained system variables scripts gate on: Sys13 is
@@ -3822,6 +3828,8 @@ impl AppState {
                     upper_chips: std::sync::Arc::new(upper_chips),
                     passable: std::sync::Arc::new(passable),
                     event_at: std::collections::HashMap::new(),
+                    tileset_id: session.tileset_id(),
+                    event_count: map_events.len() as i32,
                 },
             ));
         }
@@ -3843,6 +3851,7 @@ impl AppState {
                 pattern: self.hero_actor.draw_column(patterns, directions) as i32,
                 shadow: 0,
                 fixed_direction: self.hero_actor.fixed_direction,
+                height_px: self.hero_actor.height_px.round() as i32,
             },
         );
         for (index, follower) in self.follower_actors.iter().enumerate() {
@@ -3861,6 +3870,7 @@ impl AppState {
                     pattern: follower.draw_column(patterns, directions) as i32,
                     shadow: 0,
                     fixed_direction: follower.fixed_direction,
+                    height_px: follower.height_px.round() as i32,
                 },
             );
         }
@@ -3915,6 +3925,7 @@ impl AppState {
                     }),
                     shadow,
                     fixed_direction: state.is_some_and(|state| state.actor.fixed_direction),
+                    height_px: state.map_or(0, |state| state.actor.height_px.round() as i32),
                 },
             );
         }
@@ -3925,6 +3936,10 @@ impl AppState {
             snapshot.camera = (-origin.0, -origin.1);
             snapshot.screen = screen;
             snapshot.event_at = event_at;
+            snapshot.event_count = map_events.len() as i32;
+            if let Some(session) = &self.session {
+                snapshot.tileset_id = session.tileset_id();
+            }
             host.map_snapshot = Some(snapshot);
         }
     }
