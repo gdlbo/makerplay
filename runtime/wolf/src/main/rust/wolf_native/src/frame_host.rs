@@ -884,7 +884,9 @@ impl Host for LoopHost {
             self.no_target_routes += 1;
             return;
         };
-        if map_id >= 0 && map_id != self.map_id {
+        // Map 0 (like -1) names the current map in a 130 event move;
+        // treating it as another map parks the NPC off-map for good.
+        if map_id > 0 && map_id != self.map_id {
             self.character_ops.push(CharacterOp::CrossMapTeleport {
                 target: key,
                 map_id,
@@ -1869,6 +1871,18 @@ mod tests {
             target: 4, map_id: 2, tile_x: 3, tile_y: 5,
         }]);
         assert!(host.error.is_none());
+    }
+
+    #[test]
+    fn event_teleport_map_zero_stays_on_current_map() {
+        let mut host = LoopHost::default();
+        host.map_id = 85;
+        host.on_event_teleport(7, 0, 23, 59);
+        assert_eq!(host.character_ops.len(), 1);
+        assert!(matches!(
+            host.character_ops[0],
+            CharacterOp::Teleport { target: 7, .. }
+        ));
     }
 
     #[test]
