@@ -114,8 +114,6 @@ class WolfInterpreter(
         /** Save/load hooks; return true when the operation succeeded. */
         fun onSave(slot: Int): Boolean = true
         fun onLoad(slot: Int): Boolean = false
-        /** 220 SaveLoad: opens the host save/load selection; script continues. */
-        fun onSaveLoad(): Boolean = true
 
         /** Probes a runtime file (Save/..) existence for 122 GET_FILE_EXIST. */
         fun onFileExists(name: String): Boolean = false
@@ -268,6 +266,14 @@ class WolfInterpreter(
 
     private val frames = ArrayDeque<Frame>()
     private var blocking: Blocking? = null
+
+    /**
+     * Message shown together with the open choice window: a 102
+     * directly after a 101 displays both at once instead of waiting
+     * for the message to be dismissed first.
+     */
+    var choiceMessage: String? = null
+        private set
     private var lastLoggedBlocking: String? = null
     private var blockHoldTicks: Int = 0
     var finished: Boolean = true
@@ -599,6 +605,7 @@ class WolfInterpreter(
     }
 
     private fun finishChoice(position: Int, cancel: Boolean) {
+        choiceMessage = null
         blocking = null
         setMessageWindow(null)
         lastChoiceCancel = cancel
@@ -741,7 +748,20 @@ class WolfInterpreter(
             213 -> jumpToLabel(command)
             210 -> callCommonEventById(command, reserve = false)
             211 -> callCommonEventById(command, reserve = true)
-            220 -> host.onSaveLoad()
+            220 -> {
+                // Save/load a slot directly: params[0] is 0 save /
+                // 1 load, params[1] the slot. The basic system draws
+                // its own save screen; a host selection here would
+                // overlap the scripted window.
+                val mode = command.params.getOrNull(0) ?: 0
+                val rawSlot = command.params.getOrNull(1) ?: 0
+                val slot = if (rawSlot >= 1_000_000) varValue(rawSlot) else rawSlot
+                if (mode == 1) {
+                    if (host.onLoad(slot)) stopRun()
+                } else {
+                    host.onSave(slot)
+                }
+            }
             221 -> {
                 // Title/New Game scripts issue field/file 221 probes; only a
                 // full-slot load may replace the live map.
@@ -1117,7 +1137,13 @@ class WolfInterpreter(
         val joined = command.strings.joinToString("\n")
         setMessageWindow(joined)
         val text = expandText(joined).ifBlank { "…" }
-        blocking = Blocking.Message(text)
+        val next = frames.lastOrNull()?.let { it.commands.getOrNull(it.pc) }
+        if (next?.commandType == 102 && next.strings.any { it.isNotBlank() }) {
+            choiceMessage = text
+        } else {
+            choiceMessage = null
+            blocking = Blocking.Message(text)
+        }
         host.onMessage(text)
     }
 
@@ -1142,7 +1168,7 @@ class WolfInterpreter(
         val visible = expanded.withIndex().filter { it.value.isNotBlank() }
         val options = if (visible.isEmpty()) listOf("…") else visible.map { it.value }
         val positions = if (visible.isEmpty()) listOf(0) else visible.map { it.index }
-        setMessageWindow(null)
+        if (choiceMessage == null) setMessageWindow(null)
         blocking = Blocking.Choices(
             options = options,
             optionPositions = positions,

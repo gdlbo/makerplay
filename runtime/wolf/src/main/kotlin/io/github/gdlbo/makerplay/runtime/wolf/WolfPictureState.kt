@@ -69,6 +69,16 @@ class WolfPictureState {
         val tweenOpacityTo: Int = opacity,
         val tweenZoomFrom: Int = zoom,
         val tweenZoomTo: Int = zoom,
+        val tweenZoomYFrom: Int = zoomY,
+        val tweenZoomYTo: Int = zoomY,
+        val tweenXFrom: Int = x,
+        val tweenXTo: Int = x,
+        val tweenYFrom: Int = y,
+        val tweenYTo: Int = y,
+        val tweenAngleFrom: Int = angleTenths,
+        val tweenAngleTo: Int = angleTenths,
+        /** Erase fade: remove the slot when the tween ends. */
+        val tweenEraseAfter: Boolean = false,
         /** Added to the pattern on each advance while frames remain. 0 means no pattern tween. */
         val tweenPatternStep: Int = 0,
         val tweenFramesLeft: Int = 0,
@@ -195,8 +205,20 @@ class WolfPictureState {
             x = picture.x,
             y = picture.y,
             opacity = picture.opacity.coerceIn(0, 255),
-            divisionWidth = picture.divisionWidth.coerceAtLeast(1),
-            divisionHeight = picture.divisionHeight.coerceAtLeast(1),
+            divisionWidth = if (picture.divisionWidth > 64 ||
+                picture.divisionHeight > 64 || parseShape(picture.fileName) != null
+            ) {
+                1
+            } else {
+                picture.divisionWidth.coerceAtLeast(1)
+            },
+            divisionHeight = if (picture.divisionWidth > 64 ||
+                picture.divisionHeight > 64 || parseShape(picture.fileName) != null
+            ) {
+                1
+            } else {
+                picture.divisionHeight.coerceAtLeast(1)
+            },
             pattern = picture.pattern.coerceAtLeast(0),
             isText = picture.isText,
             anchor = picture.anchor,
@@ -209,6 +231,29 @@ class WolfPictureState {
             colourB = picture.colourB,
             shiftX = picture.shiftX,
             shiftY = picture.shiftY,
+            // A saved window/shape picture's division operands are its
+            // pixel box, not a sheet division.
+            displayType = if (!picture.isText &&
+                (picture.divisionWidth > 64 || picture.divisionHeight > 64)
+            ) {
+                4
+            } else {
+                0
+            },
+            fillWidth = if (picture.divisionWidth > 64 ||
+                picture.divisionHeight > 64 || parseShape(picture.fileName) != null
+            ) {
+                picture.divisionWidth
+            } else {
+                null
+            },
+            fillHeight = if (picture.divisionWidth > 64 ||
+                picture.divisionHeight > 64 || parseShape(picture.fileName) != null
+            ) {
+                picture.divisionHeight
+            } else {
+                null
+            },
         )
         revision++
     }
@@ -364,6 +409,7 @@ class WolfPictureState {
     /** Steps opcode-290 tweens one frame. A zero-length effect has already snapped. */
     fun advanceEffects(nonnegativeOnly: Boolean = false) {
         var changed = false
+        val erasedSlots = mutableListOf<Int>()
         for ((slot, original) in slots) {
             if (nonnegativeOnly && slot < 0) continue
             var picture = original
@@ -452,36 +498,70 @@ class WolfPictureState {
                     )
                 }
             }
+            var eraseDone = false
             if (picture.tweenFramesLeft > 0 && picture.tweenFramesTotal > 0) {
                 val left = picture.tweenFramesLeft - 1
                 val done = picture.tweenFramesTotal - left
-                val opacity = if (left == 0) {
-                    picture.tweenOpacityTo
+                fun lerp(from: Int, to: Int): Int = if (left == 0) {
+                    to
                 } else {
-                    picture.tweenOpacityFrom +
-                        (picture.tweenOpacityTo - picture.tweenOpacityFrom) * done /
-                        picture.tweenFramesTotal
+                    from + ((to - from).toLong() * done / picture.tweenFramesTotal).toInt()
                 }
-                val zoom = if (left == 0) {
-                    picture.tweenZoomTo
-                } else {
-                    picture.tweenZoomFrom +
-                        (picture.tweenZoomTo - picture.tweenZoomFrom) * done /
-                        picture.tweenFramesTotal
-                }
+                eraseDone = left == 0 && picture.tweenEraseAfter
                 picture = picture.copy(
-                    opacity = opacity,
-                    zoom = zoom,
+                    x = lerp(picture.tweenXFrom, picture.tweenXTo),
+                    y = lerp(picture.tweenYFrom, picture.tweenYTo),
+                    opacity = lerp(picture.tweenOpacityFrom, picture.tweenOpacityTo),
+                    zoom = lerp(picture.tweenZoomFrom, picture.tweenZoomTo),
+                    zoomY = lerp(picture.tweenZoomYFrom, picture.tweenZoomYTo),
+                    angleTenths = lerp(picture.tweenAngleFrom, picture.tweenAngleTo),
                     tweenFramesLeft = left,
+                    tweenEraseAfter = picture.tweenEraseAfter && left > 0,
                     effectFrames = left,
                 )
             }
-            if (picture != original) {
+            if (eraseDone) {
+                erasedSlots += slot
+                changed = true
+            } else if (picture != original) {
                 slots[slot] = picture
                 changed = true
             }
         }
+        erasedSlots.forEach { slots.remove(it) }
         if (changed) revision++
+    }
+
+    /**
+     * Puts [target] into its slot, tweening from [previous] (or from
+     * transparent for a new slot) over the command's 処理時間.
+     */
+    private fun showWithTween(
+        target: Picture,
+        previous: Picture?,
+        duration: Int,
+        delay: Int,
+    ): Picture {
+        if (duration <= 0 && delay <= 0) return target
+        val from = previous ?: target.copy(opacity = 0)
+        return target.copy(
+            x = from.x,
+            y = from.y,
+            opacity = from.opacity,
+            zoom = from.zoom,
+            zoomY = from.zoomY,
+            angleTenths = from.angleTenths,
+            delayFrames = delay.coerceIn(0, 10_000),
+            tweenXFrom = from.x, tweenXTo = target.x,
+            tweenYFrom = from.y, tweenYTo = target.y,
+            tweenOpacityFrom = from.opacity, tweenOpacityTo = target.opacity,
+            tweenZoomFrom = from.zoom, tweenZoomTo = target.zoom,
+            tweenZoomYFrom = from.zoomY, tweenZoomYTo = target.zoomY,
+            tweenAngleFrom = from.angleTenths, tweenAngleTo = target.angleTenths,
+            tweenFramesLeft = duration.coerceIn(1, 10_000),
+            tweenFramesTotal = duration.coerceIn(1, 10_000),
+            tweenEraseAfter = false,
+        )
     }
 
     /** Applies a picture command; returns true when visible state changed. */
@@ -494,23 +574,107 @@ class WolfPictureState {
         val type = (packed ushr 4) and 0x7
         val process = packed and 0xF
         // Negative ids are background picture layers (behind the map).
-        val slot = command.params.getOrNull(1)?.coerceIn(-99_999, 999_999) ?: return false
+        val slot = command.params.getOrNull(1)?.coerceIn(-999_999, 999_999) ?: return false
         val fileName = command.strings.firstOrNull()?.takeIf { it.isNotBlank() }
-        // Type 2/4 are explicit text; also treat non-path labels (New Game) as text.
+        // Type 2 is text; 3/4 are window pictures (file / file-from-string).
         val looksLikePath = fileName != null && (
             fileName.contains('/') || fileName.contains('\\') ||
                 fileName.substringAfterLast('.').lowercase() in IMAGE_EXTS
             )
-        val isText = type == 2 || type == 4
+        val isText = type == 2
+        val previous = slots[slot]
+        // -1000000 is "same as before", not a value: taking it literally
+        // rotated moved pictures by -100000 degrees.
+        fun sameOr(raw: Int?, fallback: Int): Int =
+            raw?.takeIf { it != -1_000_000 } ?: fallback
+        val blendMode = PictureOptions.decode(packed).blendMode.let {
+            if (it == PictureBlend.SAME) previous?.blendMode ?: PictureBlend.NORMAL else it
+        }
+        val zoomMode = (packed ushr 20) and 0xF
+        val targetZoom = if (zoomMode == 4) {
+            previous?.zoom ?: 100
+        } else {
+            command.params.getOrNull(9)?.takeIf { it in 0..1000 } ?: previous?.zoom ?: 100
+        }
+        val targetZoomY = when {
+            zoomMode == 4 -> previous?.zoomY ?: targetZoom
+            zoomMode == 3 -> command.params.getOrNull(18)?.takeIf { it in 0..1000 }
+                ?: previous?.zoomY ?: targetZoom
+            else -> targetZoom
+        }
+        val targetAngle = sameOr(command.params.getOrNull(10), previous?.angleTenths ?: 0)
+        val targetOpacity = normalizeOpacity(
+            command.params.getOrNull(6), previous?.opacity ?: 255,
+        )
+        val targetPattern = command.params.getOrNull(5)
+            ?.takeIf { it != -1_000_000 }?.coerceAtLeast(1)?.minus(1)
+            ?: previous?.pattern ?: 0
+        val duration = command.params.getOrNull(13)?.coerceIn(0, 10_000) ?: 0
+        val delay = command.params.getOrNull(14)?.coerceIn(0, 10_000) ?: 0
         return when {
-            // Process 2 is the documented erase; some fade scripts also send 3.
-            process == 2 || process == 3 || (process == 0 && fileName == null && !isText) -> {
-                if (slots.remove(slot) != null) {
-                    revision++
-                    true
+            // Process 3 clears the pending processing queue; the picture
+            // stays. Erasing it here made windows vanish before redraw.
+            process == 3 -> {
+                val endpoint = if (packed and 0x0100_0000 != 0) {
+                    command.params.getOrNull(2) ?: slot
                 } else {
-                    false
+                    slot
                 }
+                var changed = false
+                for (target in minOf(slot, endpoint)..maxOf(slot, endpoint)) {
+                    val existing = slots[target] ?: continue
+                    if (existing.tweenFramesLeft > 0 || existing.delayFrames > 0) {
+                        slots[target] = existing.copy(
+                            tweenFramesLeft = 0, delayFrames = 0,
+                            tweenEraseAfter = false,
+                        )
+                        changed = true
+                    }
+                }
+                if (changed) revision++
+                changed
+            }
+            process == 2 || (process == 0 && fileName == null && !isText) -> {
+                val endpoint = if (process == 2 && packed and 0x0100_0000 != 0) {
+                    command.params.getOrNull(5) ?: slot
+                } else {
+                    slot
+                }
+                val eraseDuration = if (process == 2) {
+                    command.params.getOrNull(2)?.coerceIn(0, 10_000) ?: 0
+                } else {
+                    0
+                }
+                val eraseDelay = if (process == 2) {
+                    command.params.getOrNull(3)?.coerceIn(0, 10_000) ?: 0
+                } else {
+                    0
+                }
+                var changed = false
+                for (target in minOf(slot, endpoint)..maxOf(slot, endpoint)) {
+                    val existing = slots[target] ?: continue
+                    changed = true
+                    if (eraseDuration > 0 || eraseDelay > 0) {
+                        // Fade out, then remove (advanceEffects).
+                        slots[target] = existing.copy(
+                            delayFrames = eraseDelay,
+                            tweenXFrom = existing.x, tweenXTo = existing.x,
+                            tweenYFrom = existing.y, tweenYTo = existing.y,
+                            tweenOpacityFrom = existing.opacity, tweenOpacityTo = 0,
+                            tweenZoomFrom = existing.zoom, tweenZoomTo = existing.zoom,
+                            tweenZoomYFrom = existing.zoomY, tweenZoomYTo = existing.zoomY,
+                            tweenAngleFrom = existing.angleTenths,
+                            tweenAngleTo = existing.angleTenths,
+                            tweenFramesLeft = eraseDuration.coerceAtLeast(1),
+                            tweenFramesTotal = eraseDuration.coerceAtLeast(1),
+                            tweenEraseAfter = true,
+                        )
+                    } else {
+                        slots.remove(target)
+                    }
+                }
+                if (changed) revision++
+                changed
             }
             process == 1 -> {
                 // Move: reposition the existing picture. 相対モード (bit 16 of the
@@ -527,18 +691,34 @@ class WolfPictureState {
                     currentX = existing.x,
                     currentY = existing.y,
                 )
-                val opacity = normalizeOpacity(command.params.getOrNull(6), existing.opacity)
-                slots[slot] = existing.copy(
+                val windowMove = type == 3 || type == 4
+                val target = existing.copy(
                     x = x,
                     y = y,
                     // Anchor code 0 in a move means "same as before".
                     anchor = ((packed ushr 12) and 0xF).takeIf { it != 0 } ?: existing.anchor,
-                    opacity = opacity,
-                    zoom = command.params.getOrNull(9)?.takeIf { it in 0..1000 } ?: existing.zoom,
-                    angleTenths = command.params.getOrNull(10) ?: existing.angleTenths,
-                    blendMode = PictureOptions.decode(packed).blendMode,
-                    displayType = documentedDisplayType(packed),
+                    opacity = targetOpacity,
+                    zoom = targetZoom,
+                    zoomY = targetZoomY,
+                    angleTenths = targetAngle,
+                    blendMode = blendMode,
+                    // A plain move keeps the shown picture's window box;
+                    // a window-form move resizes it.
+                    displayType = if (windowMove) 4 else existing.displayType,
+                    fillWidth = if (windowMove) {
+                        command.params.getOrNull(3)?.takeIf { it > 0 }?.coerceIn(1, 8192)
+                            ?: existing.fillWidth
+                    } else {
+                        existing.fillWidth
+                    },
+                    fillHeight = if (windowMove) {
+                        command.params.getOrNull(4)?.takeIf { it > 0 }?.coerceIn(1, 8192)
+                            ?: existing.fillHeight
+                    } else {
+                        existing.fillHeight
+                    },
                 )
+                slots[slot] = showWithTween(target, existing, duration, delay)
                 revision++
                 true
             }
@@ -553,13 +733,13 @@ class WolfPictureState {
                     (255 + PictureBlend.engineColourChannel(value)).coerceIn(0, 255)
                 }
                 if (isScreenshot(fileName)) captureRevision++
-                slots[slot] = Picture(
+                slots[slot] = showWithTween(Picture(
                     slot = slot,
                     fileName = fileName,
                     x = x,
                     y = y,
                     anchor = (packed ushr 12) and 0xF,
-                    opacity = normalizeOpacity(command.params.getOrNull(6), 255),
+                    opacity = targetOpacity,
                     divisionWidth = if (isScreenshot(fileName)) {
                         command.params.getOrNull(3)?.coerceIn(1, 64) ?: 1
                     } else {
@@ -570,12 +750,13 @@ class WolfPictureState {
                     } else {
                         1
                     },
-                    pattern = command.params.getOrNull(5)?.coerceAtLeast(1)?.minus(1) ?: 0,
-                    zoom = command.params.getOrNull(9)?.takeIf { it in 0..1000 } ?: 100,
-                    angleTenths = command.params.getOrNull(10) ?: 0,
+                    pattern = targetPattern,
+                    zoom = targetZoom,
+                    zoomY = targetZoomY,
+                    angleTenths = targetAngle,
                     colourR = colour(15), colourG = colour(16), colourB = colour(17),
-                    blendMode = PictureOptions.decode(packed).blendMode,
-                    displayType = documentedDisplayType(packed),
+                    blendMode = blendMode,
+                    displayType = 0,
                     isText = true,
                     fillWidth = command.params.getOrNull(3)?.takeIf { it != 0 }
                         ?.coerceIn(-4096, 4096),
@@ -584,14 +765,13 @@ class WolfPictureState {
                     fillColor = (0xFF shl 24) or (channel(colour(15)) shl 16) or
                         (channel(colour(16)) shl 8) or channel(colour(17)),
                     captureRevision = captureRevision,
-                )
+                ), previous, duration, delay)
                 revision++
                 true
             }
             isText && fileName != null -> {
                 val x = command.params.getOrNull(7) ?: command.params.getOrNull(2) ?: 0
                 val y = command.params.getOrNull(8) ?: command.params.getOrNull(3) ?: 0
-                val opacity = normalizeOpacity(command.params.getOrNull(6), 255)
                 val square = isSquarePrimitive(fileName)
                 val fillW = if (square) command.params.getOrNull(3)?.takeIf { it > 0 } else null
                 val fillH = if (square) command.params.getOrNull(4)?.takeIf { it > 0 } else null
@@ -603,18 +783,29 @@ class WolfPictureState {
                 } else {
                     null
                 }
-                slots[slot] = Picture(
+                slots[slot] = showWithTween(Picture(
                     slot = slot,
                     fileName = fileName,
                     x = x,
                     y = y,
                     anchor = (packed ushr 12) and 0xF,
-                    opacity = opacity,
+                    opacity = targetOpacity,
+                    pattern = targetPattern,
+                    zoom = targetZoom,
+                    zoomY = targetZoomY,
+                    angleTenths = targetAngle,
+                    colourR = command.params.getOrNull(15)?.takeIf { it != -1_000_000 }
+                        ?: PictureBlend.COLOUR_NEUTRAL,
+                    colourG = command.params.getOrNull(16)?.takeIf { it != -1_000_000 }
+                        ?: PictureBlend.COLOUR_NEUTRAL,
+                    colourB = command.params.getOrNull(17)?.takeIf { it != -1_000_000 }
+                        ?: PictureBlend.COLOUR_NEUTRAL,
+                    blendMode = blendMode,
                     isText = true,
                     fillWidth = fillW,
                     fillHeight = fillH,
                     fillColor = fillColor,
-                )
+                ), previous, duration, delay)
                 revision++
                 true
             }
@@ -622,33 +813,44 @@ class WolfPictureState {
                 val cut = parseCut(fileName)
                 val x = command.params.getOrNull(7) ?: command.params.getOrNull(2) ?: 0
                 val y = command.params.getOrNull(8) ?: command.params.getOrNull(3) ?: 0
-                val opacity = normalizeOpacity(command.params.getOrNull(6), 255)
-                slots[slot] = Picture(
+                val windowPicture = type == 3 || type == 4 ||
+                    (command.params.getOrNull(3) ?: 0) > 64 ||
+                    (command.params.getOrNull(4) ?: 0) > 64
+                slots[slot] = showWithTween(Picture(
                     slot = slot,
                     fileName = cut?.getOrNull(4) as? String ?: fileName,
                     x = x,
                     y = y,
                     anchor = (packed ushr 12) and 0xF,
-                    opacity = opacity,
+                    opacity = targetOpacity,
                     cutLeft = cut?.getOrNull(0) as? Int ?: -1,
                     cutTop = cut?.getOrNull(1) as? Int ?: -1,
                     cutRight = cut?.getOrNull(2) as? Int ?: -1,
                     cutBottom = cut?.getOrNull(3) as? Int ?: -1,
-                    divisionWidth = command.params.getOrNull(3)?.coerceIn(1, 64) ?: 1,
-                    divisionHeight = command.params.getOrNull(4)?.coerceIn(1, 64) ?: 1,
-                    // Window pictures pass their pixel box in the division
-                    // operands; a real sheet division never exceeds 64.
-                    fillWidth = command.params.getOrNull(3)
-                        ?.takeIf { it > 64 || (command.params.getOrNull(4) ?: 0) > 64 }
-                        ?.coerceIn(1, 8192),
-                    fillHeight = command.params.getOrNull(4)
-                        ?.takeIf { it > 64 || (command.params.getOrNull(3) ?: 0) > 64 }
-                        ?.coerceIn(1, 8192),
+                    divisionWidth = if (windowPicture) 1 else {
+                        command.params.getOrNull(3)?.coerceIn(1, 64) ?: 1
+                    },
+                    divisionHeight = if (windowPicture) 1 else {
+                        command.params.getOrNull(4)?.coerceIn(1, 64) ?: 1
+                    },
+                    // Window pictures (type 3/4) pass their pixel box in
+                    // the division operands whatever its size.
+                    fillWidth = if (windowPicture) {
+                        command.params.getOrNull(3)?.takeIf { it > 0 }?.coerceIn(1, 8192)
+                    } else {
+                        null
+                    },
+                    fillHeight = if (windowPicture) {
+                        command.params.getOrNull(4)?.takeIf { it > 0 }?.coerceIn(1, 8192)
+                    } else {
+                        null
+                    },
                     // Engine sub_9988E0 indexes its frame table with pattern - 1.
                     // Keep Picture.pattern zero-based for both compositors.
-                    pattern = command.params.getOrNull(5)?.coerceAtLeast(1)?.minus(1) ?: 0,
-                    zoom = command.params.getOrNull(9)?.takeIf { it in 0..1000 } ?: 100,
-                    angleTenths = command.params.getOrNull(10) ?: 0,
+                    pattern = targetPattern,
+                    zoom = targetZoom,
+                    zoomY = targetZoomY,
+                    angleTenths = targetAngle,
                     // params[15..17] carry R/G/B in the engine's percent scale.
                     // They were previously declared and read by the renderer but
                     // never assigned here, so colour correction could not trigger.
@@ -658,15 +860,9 @@ class WolfPictureState {
                         ?: PictureBlend.COLOUR_NEUTRAL,
                     colourB = command.params.getOrNull(17)?.takeIf { it != -1_000_000 }
                         ?: PictureBlend.COLOUR_NEUTRAL,
-                    blendMode = PictureOptions.decode(packed).blendMode,
-                    displayType = if ((command.params.getOrNull(3) ?: 0) > 64 ||
-                        (command.params.getOrNull(4) ?: 0) > 64
-                    ) {
-                        4
-                    } else {
-                        documentedDisplayType(packed)
-                    },
-                )
+                    blendMode = blendMode,
+                    displayType = if (windowPicture) 4 else documentedDisplayType(packed),
+                ), previous, duration, delay)
                 revision++
                 true
             }
@@ -755,7 +951,6 @@ class WolfPictureState {
 
     companion object {
         private const val MAX_PATH_CACHE = 512
-        private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "bmp", "gif", "webp")
 
         /**
          * wolfrpg-map-parser Options::anchor — bits 12..15 of params[0]

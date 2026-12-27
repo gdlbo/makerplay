@@ -229,7 +229,6 @@ struct RecordingHost {
     chip_changes: Vec<i32>,
     ban_input: Vec<bool>,
     auto_inputs: Vec<i32>,
-    save_loads: i32,
     return_to_title: i32,
     end_games: i32,
     key_poll_result: i32,
@@ -288,10 +287,6 @@ impl Host for RecordingHost {
     }
     fn on_load(&mut self, slot: i32) -> bool {
         self.loads.push(slot);
-        true
-    }
-    fn on_save_load(&mut self) -> bool {
-        self.save_loads += 1;
         true
     }
     fn on_file_exists(&mut self, _name: &str) -> bool {
@@ -878,6 +873,40 @@ fn name_entry_blocks_until_submitted() {
     i.tick_default(&mut host);
     assert_eq!(i.strings.get(&1), Some(&"Hero".to_string()));
     assert_eq!(i.strings.get(&2), Some(&"done".to_string()));
+}
+
+#[test]
+fn a_choice_right_after_a_message_shows_both_at_once() {
+    let mut i = interpreter();
+    let message = EventCommand {
+        param_count: 1,
+        command_type: 101,
+        params: vec![],
+        branch_depth: 0,
+        strings: vec!["Which one?".into()],
+        route: None,
+    };
+    let choices = EventCommand {
+        param_count: 1,
+        command_type: 102,
+        params: vec![2],
+        branch_depth: 0,
+        strings: vec!["A".into(), "B".into()],
+        route: None,
+    };
+    i.start(vec![message, choices]);
+    let mut host = RecordingHost::new();
+    i.tick_default(&mut host);
+    // No dismiss press needed: the choice is already up, with the
+    // question retained and Sys12 still raised for the window frame.
+    assert!(matches!(i.blocking(), Some(Blocking::Choices(_))));
+    assert_eq!(i.choice_message(), Some("Which one?"));
+    assert_eq!(
+        i.variables.get(&crate::interpreter::refs::sys_var_key(12)),
+        Some(&1)
+    );
+    i.choose(1);
+    assert_eq!(i.choice_message(), None);
 }
 
 #[test]
@@ -1561,10 +1590,11 @@ fn engine_hooks_fire_for_database_party_effects_and_flow() {
 fn auto_input_and_save_load_reach_their_hooks() {
     let mut host = RecordingHost::new();
     let mut i = interpreter();
-    i.start(vec![p(125, &[1, 0]), m(220)]);
+    // 220 saves a slot directly; it opens no host UI.
+    i.start(vec![p(125, &[1, 0]), p(220, &[0, 45])]);
     run(&mut i, &mut host);
     assert_eq!(host.auto_inputs.len(), 1);
-    assert_eq!(host.save_loads, 1);
+    assert_eq!(host.saves, vec![45]);
     assert!(host.unhandled.is_empty(), "125/220 must not be unhandled");
 }
 

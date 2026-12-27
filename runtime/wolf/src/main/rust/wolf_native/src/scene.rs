@@ -89,8 +89,8 @@ impl Camera {
         let hero_x = tile_x * tile_size + tile_size / 2;
         let hero_y = tile_y * tile_size + tile_size / 2;
         Self {
-            x: (hero_x - width / 2).clamp(0, (map_w - width).max(0)),
-            y: (hero_y - height / 2).clamp(0, (map_h - height).max(0)),
+            x: clamp_axis(hero_x - width / 2, map_w, width),
+            y: clamp_axis(hero_y - height / 2, map_h, height),
             width,
             height,
         }
@@ -108,21 +108,32 @@ impl Camera {
         let map_w = map.width * tile_size;
         let map_h = map.height * tile_size;
         Self {
-            x: (pixel_x + tile_size / 2 - width / 2).clamp(0, (map_w - width).max(0)),
-            y: (pixel_y + tile_size / 2 - height / 2).clamp(0, (map_h - height).max(0)),
+            x: clamp_axis(pixel_x + tile_size / 2 - width / 2, map_w, width),
+            y: clamp_axis(pixel_y + tile_size / 2 - height / 2, map_h, height),
             width,
             height,
         }
     }
 }
 
+/// Camera origin on one axis: clamped to the map, or centred on it
+/// when the map is smaller than the viewport (a small room sits in the
+/// middle of the screen with black around it, not in the corner).
+pub fn clamp_axis(origin: i32, map_extent: i32, view_extent: i32) -> i32 {
+    if map_extent <= view_extent {
+        (map_extent - view_extent) / 2
+    } else {
+        origin.clamp(0, map_extent - view_extent)
+    }
+}
+
 /// Fills the frame with the composer's backdrop colour.
-fn backdrop(width: u32, height: u32) -> Image {
+pub fn backdrop(width: u32, height: u32) -> Image {
     let mut image = Image::new(width, height);
     for chunk in image.rgba.chunks_exact_mut(4) {
-        chunk[0] = 0x10;
-        chunk[1] = 0x10;
-        chunk[2] = 0x18;
+        chunk[0] = 0;
+        chunk[1] = 0;
+        chunk[2] = 0;
         chunk[3] = 0xFF;
     }
     image
@@ -268,6 +279,16 @@ pub fn compose_ground(options: &ComposeOptions) -> (Image, Vec<OverheadCell>) {
     let width = options.camera.width.max(1) as u32;
     let height = options.camera.height.max(1) as u32;
     let mut frame = backdrop(width, height);
+    let overhead = compose_ground_onto(options, &mut frame);
+    (frame, overhead)
+}
+
+/// Ground pass onto an existing frame, so background pictures (negative
+/// slots) can sit under the map chips and show through transparent
+/// tile pixels.
+pub fn compose_ground_onto(options: &ComposeOptions, frame: &mut Image) -> Vec<OverheadCell> {
+    let width = options.camera.width.max(1) as u32;
+    let height = options.camera.height.max(1) as u32;
     let mut overhead = Vec::new();
 
     let tile = options.tile_size.max(1);
@@ -298,11 +319,11 @@ pub fn compose_ground(options: &ComposeOptions) -> (Image, Vec<OverheadCell>) {
                     });
                     continue;
                 }
-                draw_cell(&mut frame, options.tiles, raw, dst_x, dst_y, tile, options.frame_index);
+                draw_cell(frame, options.tiles, raw, dst_x, dst_y, tile, options.frame_index);
             }
         }
     }
-    (frame, overhead)
+    overhead
 }
 
 /// Columns in a chara sheet for the project's layout settings: patterns
@@ -431,6 +452,55 @@ pub fn draw_chara_chip_tinted(
     }
 }
 
+/// Draws a character shadow cell on the ground. The shadow sheet uses
+/// the same row/column layout as the chara sheet but wider cells, so it
+/// scales by the chara cell's tile factor and centres on the tile.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_shadow_chip(
+    frame: &mut Image,
+    shadow: &Image,
+    chara: &Image,
+    anchor_x: i32,
+    anchor_y: i32,
+    tile_size: u32,
+    row: u32,
+    col: u32,
+    opacity: i32,
+    cols: u32,
+) {
+    if opacity <= 0 { return; }
+    let cols = cols.max(1);
+    let cell_w = (shadow.width / cols).max(1);
+    let cell_h = (shadow.height / 4).max(1);
+    let chara_cell_w = (chara.width / cols).max(1);
+    let dst_w = ((cell_w * tile_size.max(1)) / chara_cell_w).max(1);
+    let dst_h = ((cell_h * dst_w) / cell_w).max(1);
+    let dst_x = anchor_x + (tile_size as i32 - dst_w as i32) / 2;
+    let dst_y = anchor_y - dst_h as i32;
+    let src_x = col.min(cols - 1) * cell_w;
+    let src_y = row.min(3) * cell_h;
+    let opacity = opacity.min(255) as u32;
+    for r in 0..dst_h {
+        let ty = dst_y + r as i32;
+        if ty < 0 || ty >= frame.height as i32 { continue; }
+        let sy = src_y + r * cell_h / dst_h;
+        for c in 0..dst_w {
+            let tx = dst_x + c as i32;
+            if tx < 0 || tx >= frame.width as i32 { continue; }
+            let sx = src_x + c * cell_w / dst_w;
+            let src = shadow.pixel(sx, sy);
+            let a = src[3] as u32 * opacity / 255;
+            if a == 0 { continue; }
+            let di = ((ty as usize) * (frame.width as usize) + (tx as usize)) * 4;
+            let ia = 255 - a;
+            for ch in 0..3 {
+                frame.rgba[di + ch] =
+                    ((src[ch] as u32 * a + frame.rgba[di + ch] as u32 * ia) / 255) as u8;
+            }
+        }
+    }
+}
+
 /// A layer-1/2 chip deferred to the overhead pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverheadCell {
@@ -552,7 +622,7 @@ mod tests {
             frame_index: 0,
         });
         assert_eq!((frame.width, frame.height), (80, 80));
-        assert_eq!(frame.pixel(0, 0), [0x10, 0x10, 0x18, 0xFF]);
+        assert_eq!(frame.pixel(0, 0), [0, 0, 0, 0xFF], "outside the map is black");
     }
 
     #[test]
@@ -802,6 +872,11 @@ mod tests {
         assert_eq!((cam.x, cam.y), (0, 0));
         let cam = Camera::follow(&map, 9, 9, 40, 400, 400);
         assert_eq!((cam.x, cam.y), (0, 0), "a map exactly the viewport size cannot scroll");
+        // A map smaller than the viewport centres instead of hugging
+        // the top-left corner.
+        let small = empty_map(5, 4);
+        let cam = Camera::follow_px(&small, 0, 0, 40, 400, 400);
+        assert_eq!((cam.x, cam.y), (-100, -120));
         let map2 = empty_map(40, 40);
         let cam = Camera::follow(&map2, 39, 39, 40, 400, 400);
         assert_eq!(cam.x, 40 * 40 - 400);

@@ -127,7 +127,8 @@ data class GameDat(
             afterStrings.readU4() // unknown
 
             // Editor 2.10 writes only 16 u16 settings and stores no screen
-            // size at all; those games run at the editor's fixed 640x480.
+            // size at all; the v2 editor fixes the view at 20x15 tiles, so
+            // the screen follows the tile size (16 -> 320x240, 32 -> 640x480).
             val u16Count = afterStrings.readCount("Game.dat u16 settings").also {
                 val minCount = if (v3) 19 else 16
                 if (it < minCount) {
@@ -146,8 +147,8 @@ data class GameDat(
                 }
             }
             if (u16Count < 19) {
-                width = 640
-                height = 480
+                width = tileSize * 20
+                height = tileSize * 15
             } else if (width <= 0 || height <= 0 || width > 16384 || height > 16384) {
                 throw WolfFormatException("Unreasonable Game.dat resolution ${width}x$height")
             }

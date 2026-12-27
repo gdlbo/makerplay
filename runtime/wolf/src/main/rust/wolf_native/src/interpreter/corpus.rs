@@ -205,10 +205,6 @@ impl Host for TraceHost {
         self.lines.push(format!("LOAD:{slot}"));
         true
     }
-    fn on_save_load(&mut self) -> bool {
-        self.lines.push("SAVELOAD".to_string());
-        true
-    }
     fn on_move(&mut self, command: &EventCommand) {
         self.lines.push(format!("MOVE:{}", command.command_type));
     }

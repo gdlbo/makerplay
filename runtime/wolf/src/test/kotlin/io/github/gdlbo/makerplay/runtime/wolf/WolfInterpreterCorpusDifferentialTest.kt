@@ -82,7 +82,6 @@ class WolfInterpreterCorpusDifferentialTest {
         }
         override fun onSave(slot: Int): Boolean { lines += "SAVE:$slot"; return true }
         override fun onLoad(slot: Int): Boolean { lines += "LOAD:$slot"; return true }
-        override fun onSaveLoad(): Boolean { lines += "SAVELOAD"; return true }
         override fun onMove(command: EventCommand) { lines += "MOVE:${command.commandType}" }
         override fun onMoveFinished(): Boolean = true
         override fun onDatabase(command: EventCommand) {

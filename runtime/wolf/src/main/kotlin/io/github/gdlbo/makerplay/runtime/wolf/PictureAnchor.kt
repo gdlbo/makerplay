@@ -49,8 +49,8 @@ enum class PictureAnchor(val code: Int) {
     val yFactor: Double
         get() = when (this) {
             TOP_LEFT, TOP_RIGHT, CENTER_TOP -> 0.0
-            CENTER, BOTTOM_LEFT, BOTTOM_RIGHT -> 0.5
-            CENTER_BOTTOM -> 1.0
+            CENTER -> 0.5
+            BOTTOM_LEFT, BOTTOM_RIGHT, CENTER_BOTTOM -> 1.0
         }
 
     companion object {

@@ -61,12 +61,15 @@ at 30 key ok tap
 at 90 key down tap
 at 120 click 160 120
 at 200 move 320 240
+at 300 call-common 447
 every 45 key ok tap
 ```
 
 Keys: `ok`, `cancel`, `up`, `down`, `left`, `right`, `menu`, `shift`.
 Click/move coordinates are game pixels. A tap is down one frame, up
-the next.
+the next. `call-common <id>` starts a common event in place of the
+foreground event, for reaching screens that normal play takes long to
+walk to.
 
 ## How it links
 

@@ -32,6 +32,8 @@ pub struct Font {
     line_gap: f32,
     /// Cached glyph coverage bitmaps, keyed by character.
     glyphs: HashMap<char, Glyph>,
+    /// Cached resized copies for inline `\f[n]` sizes, keyed by whole pixels.
+    variants: HashMap<i32, Box<Font>>,
 }
 
 /// A rasterized glyph: an 8-bit coverage mask plus its placement.
@@ -80,6 +82,7 @@ impl Font {
             size,
             data,
             glyphs: HashMap::new(),
+            variants: HashMap::new(),
         })
     }
 
@@ -89,6 +92,21 @@ impl Font {
 
     pub fn resized(&self, size: f32) -> Option<Self> {
         Self::from_bytes(self.data.clone(), size).ok()
+    }
+
+    /// Font at another pixel size, cached: inline `\f[n]` runs redraw
+    /// every frame, so rebuilding (and re-rasterizing) per frame is waste.
+    pub fn variant(&mut self, size: f32) -> &mut Font {
+        let key = size.round() as i32;
+        if (self.size - size).abs() < 0.5 {
+            return self;
+        }
+        if !self.variants.contains_key(&key) {
+            let made = Self::from_bytes(self.data.clone(), key as f32)
+                .unwrap_or_else(|_| Self::from_bytes(self.data.clone(), self.size).expect("base font parses"));
+            self.variants.insert(key, Box::new(made));
+        }
+        self.variants.get_mut(&key).expect("just inserted")
     }
 
     pub fn covers(&self, c: char) -> bool {
@@ -105,9 +123,13 @@ impl Font {
         self.descent
     }
 
-    /// Line height including the font's own gap.
+    /// Line height. The original advances lines by about 1.2em, not
+    /// the font's full ascent+descent+gap (1.45em for Noto CJK):
+    /// profile sections and message windows are laid out for the
+    /// tighter spacing and the second line slid under the next
+    /// section header at the font's own metrics.
     pub fn line_height(&self) -> f32 {
-        (self.ascent + self.descent + self.line_gap).max(1.0)
+        (self.size * 1.2).max(1.0)
     }
 
     /// Glyph for a character, rasterizing and caching on first use.
@@ -344,6 +366,26 @@ impl Default for TextStyle {
 /// WOLF message boxes are fixed-width and wrap on any character (Japanese has no
 /// spaces), so this wraps per character and prefers breaking at spaces when one is
 /// available in the last third of the line.
+/// Characters that must not start a line (kinsoku): closing punctuation,
+/// small kana, the prolonged sound mark and closing brackets.
+pub fn kinsoku_no_start(c: char) -> bool {
+    matches!(c,
+        '、' | '。' | '，' | '．' | '・' | '：' | '；' | '？' | '！'
+        | 'ゝ' | 'ゞ' | 'ー' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'っ'
+        | 'ゃ' | 'ゅ' | 'ょ' | 'ゎ' | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ'
+        | 'ッ' | 'ャ' | 'ュ' | 'ョ' | 'ヮ' | 'ヵ' | 'ヶ'
+        | ')' | ']' | '}' | '）' | '〕' | '］' | '｝' | '〉' | '》'
+        | '」' | '』' | '】' | '〙' | '〗' | '’' | '”' | '｣'
+        | '%' | '‰' | '°' | '…' | '‥' | ',' | '.' | ':' | ';' | '?' | '!')
+}
+
+/// Characters that must not end a line: opening brackets.
+pub fn kinsoku_no_end(c: char) -> bool {
+    matches!(c,
+        '(' | '[' | '{' | '（' | '〔' | '［' | '｛' | '〈' | '《'
+        | '「' | '『' | '【' | '〘' | '〖' | '‘' | '“' | '｢')
+}
+
 pub fn wrap(font: &mut Font, text: &str, width: Option<f32>) -> Vec<String> {
     let Some(width) = width else {
         return text.split('\n').map(|s| s.to_string()).collect();
@@ -353,36 +395,54 @@ pub fn wrap(font: &mut Font, text: &str, width: Option<f32>) -> Vec<String> {
     }
     let mut out = Vec::new();
     for paragraph in text.split('\n') {
-        let mut line = String::new();
+        let mut line: Vec<char> = Vec::new();
         let mut line_w = 0.0f32;
-        let mut last_space: Option<usize> = None;
         for c in paragraph.chars() {
             let adv = font.advance(c);
             if line_w + adv > width && !line.is_empty() {
-                // Prefer a space break if there is one reasonably far along.
-                if let Some(pos) = last_space {
-                    if pos * 2 >= line.len() {
-                        let (head, tail) = line.split_at(pos);
-                        out.push(head.to_string());
-                        line = tail.trim_start().to_string();
-                        line_w = font.measure(&line);
-                        last_space = line.find(' ');
-                        line.push(c);
-                        line_w += adv;
-                        continue;
+                // Prefer a space break if there is one reasonably far along
+                // and it does not strand a kinsoku character.
+                let space = line.iter().rposition(|&ch| ch == ' ');
+                if let Some(pos) = space {
+                    if pos * 2 >= line.len()
+                        && line.get(pos + 1).is_none_or(|&ch| !kinsoku_no_start(ch))
+                    {
+                        let tail: Vec<char> = line.drain(pos + 1..).collect();
+                        line.truncate(pos);
+                        out.push(line.iter().collect());
+                        line = tail;
+                        line_w = line.iter().map(|&ch| font.advance(ch)).sum();
+                        if line_w + adv <= width {
+                            line.push(c);
+                            line_w += adv;
+                            continue;
+                        }
                     }
                 }
-                out.push(std::mem::take(&mut line));
-                line_w = 0.0;
-                last_space = None;
+                // Kinsoku: a closing mark may not open the next line and an
+                // opening bracket may not close this one, so the last
+                // character moves down with it (oidashi) instead.
+                let mut carry: Vec<char> = Vec::new();
+                if (kinsoku_no_start(c)
+                    || line.last().is_some_and(|&ch| kinsoku_no_end(ch)))
+                    && line.len() >= 2
+                {
+                    carry.push(line.pop().expect("len checked"));
+                    if line.last().is_some_and(|&ch| kinsoku_no_end(ch)) && line.len() >= 2 {
+                        carry.insert(0, line.pop().expect("len checked"));
+                    }
+                }
+                out.push(line.iter().collect());
+                line = carry;
+                line_w = line.iter().map(|&ch| font.advance(ch)).sum();
             }
-            if c == ' ' {
-                last_space = Some(line.len());
+            if c == ' ' && line.is_empty() {
+                continue;
             }
             line.push(c);
             line_w += adv;
         }
-        out.push(line);
+        out.push(line.iter().collect());
     }
     out
 }
@@ -460,6 +520,598 @@ fn blit_mask(frame: &mut Image, glyph: &Glyph, x: i32, y: i32, colour: [u8; 4]) 
             let src = [colour[0], colour[1], colour[2], alpha];
             let out = crate::picture::blend(dst, src, crate::picture::BLEND_NORMAL);
             frame.rgba[i..i + 4].copy_from_slice(&out);
+        }
+    }
+}
+
+// --- Inline markup (\f, \c, \ax, <R>, ruby, ...) ---------------------------
+//
+// Menu and profile text pictures are built from these codes: a label, then
+// `\ax[width]`, a newline, `<R>\ay[0]` and the value right-aligned over the
+// label's line. Stripping the codes (the old behaviour) stacked the value
+// under the label at the base font size, which is how profile text ended
+// up wider than its panel.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlacedGlyph {
+    pub x: f32,
+    /// Top of the glyph's line, relative to the text origin.
+    pub y: f32,
+    pub ch: Option<char>,
+    pub size: f32,
+    pub colour: [u8; 4],
+    pub edge: bool,
+    /// Typewriter order: glyphs sharing an index appear together (ruby).
+    pub reveal_index: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RichLayout {
+    pub width: f32,
+    pub height: f32,
+    pub lines: usize,
+    pub visible_chars: usize,
+    pub glyphs: Vec<PlacedGlyph>,
+}
+
+/// Fallback `\c[n]` colours when the game's System DB palette is unknown.
+const DEFAULT_PALETTE: [[u8; 3]; 8] = [
+    [255, 255, 255],
+    [130, 130, 210],
+    [210, 130, 130],
+    [130, 210, 130],
+    [210, 210, 130],
+    [210, 130, 210],
+    [130, 210, 210],
+    [170, 170, 170],
+];
+
+fn palette_colour(palette: &[[u8; 3]], index: i32, fallback: [u8; 4]) -> [u8; 4] {
+    let rgb = if palette.is_empty() {
+        DEFAULT_PALETTE.get(index as usize)
+    } else {
+        palette.get(index as usize)
+    };
+    match rgb {
+        Some([r, g, b]) => [*r, *g, *b, fallback[3]],
+        None => fallback,
+    }
+}
+
+enum RichEvent {
+    Glyph { ch: char, size: f32, colour: Option<i32>, edge: bool, spacing: f32 },
+    Ruby { base: String, ruby: String, size: f32, colour: Option<i32>, edge: bool },
+    Icon { size: f32 },
+    Newline,
+    AnchorX(f32),
+    AnchorY(f32),
+    ShiftX(f32),
+    ShiftY(f32),
+    Align(Align),
+    LineSpace(f32),
+    LineMax(f32),
+}
+
+/// Message-flow controls embedded in the text, at a visible-char position.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MessageControl {
+    /// `\>` / `\<`: instant display on/off.
+    Instant(bool),
+    /// `\!`: pause until a button press.
+    Pause,
+    /// `\.`: wait a quarter second.
+    Wait,
+    /// `\^`: close without input once fully shown.
+    AutoClose,
+    /// `\sp[n]`: typing speed, characters per second.
+    Speed(f32),
+}
+
+fn parse_rich(text: &str, base_size: f32) -> (Vec<RichEvent>, Vec<(usize, MessageControl)>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut events = Vec::new();
+    let mut controls = Vec::new();
+    let mut visible = 0usize;
+    let mut size = base_size;
+    let mut colour: Option<i32> = None;
+    let mut edge = false;
+    let mut spacing = 0.0f32;
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\n' {
+            events.push(RichEvent::Newline);
+            at_line_start = true;
+            i += 1;
+            continue;
+        }
+        if c == '@' && at_line_start {
+            // @NN face/window prefix.
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 {
+                i = j;
+                continue;
+            }
+        }
+        if c == '<' {
+            // <L>/<C>/<R> alignment; other angle tags are not literal text.
+            if let Some(close) = (i + 1..chars.len().min(i + 16)).find(|&k| chars[k] == '>') {
+                let tag: String = chars[i + 1..close].iter().collect();
+                match tag.as_str() {
+                    "L" => events.push(RichEvent::Align(Align::Left)),
+                    "C" => events.push(RichEvent::Align(Align::Center)),
+                    "R" => events.push(RichEvent::Align(Align::Right)),
+                    _ => {}
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        if c == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            match next {
+                '\\' => {
+                    events.push(RichEvent::Glyph { ch: '\\', size, colour, edge, spacing });
+                    visible += 1;
+                    at_line_start = false;
+                    i += 2;
+                    continue;
+                }
+                '>' => { controls.push((visible, MessageControl::Instant(true))); i += 2; continue; }
+                '<' => { controls.push((visible, MessageControl::Instant(false))); i += 2; continue; }
+                '!' => { controls.push((visible, MessageControl::Pause)); i += 2; continue; }
+                '.' => { controls.push((visible, MessageControl::Wait)); i += 2; continue; }
+                '^' => { controls.push((visible, MessageControl::AutoClose)); i += 2; continue; }
+                'E' if !matches!(chars.get(i + 2), Some(ch) if ch.is_ascii_alphabetic()) => {
+                    edge = true; i += 2; continue;
+                }
+                'N' if !matches!(chars.get(i + 2), Some(ch) if ch.is_ascii_alphabetic()) => {
+                    edge = false; i += 2; continue;
+                }
+                'A' if matches!(chars.get(i + 2), Some('+') | Some('-')) => { i += 3; continue; }
+                _ => {}
+            }
+            // Bracketed directive: \name[arg] or \-[arg].
+            let mut j = i + 1;
+            if chars[j] == '-' {
+                j += 1;
+            } else {
+                while j < chars.len() && chars[j].is_ascii_alphanumeric() {
+                    j += 1;
+                }
+            }
+            if j > i + 1 && j < chars.len() && chars[j] == '[' {
+                if let Some(close) = (j + 1..chars.len()).find(|&k| chars[k] == ']') {
+                    let name: String = chars[i + 1..j].iter().collect();
+                    let arg: String = chars[j + 1..close].iter().collect();
+                    let num: f32 = arg.trim().parse().unwrap_or(0.0);
+                    match name.as_str() {
+                        "f" => size = if num <= 0.0 { base_size } else { num.clamp(6.0, 96.0) },
+                        "c" => colour = Some(num as i32),
+                        "m" => events.push(RichEvent::LineMax(num)),
+                        "ax" => events.push(RichEvent::AnchorX(num)),
+                        "ay" => events.push(RichEvent::AnchorY(num)),
+                        "mx" => events.push(RichEvent::ShiftX(num)),
+                        "my" => events.push(RichEvent::ShiftY(num)),
+                        "space" => events.push(RichEvent::LineSpace(num)),
+                        "-" => spacing = num,
+                        "sp" => controls.push((visible, MessageControl::Speed(num))),
+                        "r" => {
+                            let mut parts = arg.splitn(2, ',');
+                            let base = parts.next().unwrap_or_default().to_string();
+                            let ruby = parts.next().unwrap_or_default().to_string();
+                            visible += base.chars().count();
+                            at_line_start = false;
+                            events.push(RichEvent::Ruby { base, ruby, size, colour, edge });
+                        }
+                        "i" | "img" => {
+                            visible += 1;
+                            at_line_start = false;
+                            events.push(RichEvent::Icon { size });
+                        }
+                        // \font[n] (sub-font), \self/\v leftovers and unknown
+                        // codes carry no glyphs of their own.
+                        _ => {}
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
+            // A lone backslash before a letter is a bare directive (\EVer
+            // is handled above only when E is not followed by a letter;
+            // \E at a word start still styles the word).
+            if next == 'E' || next == 'N' {
+                edge = next == 'E';
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        events.push(RichEvent::Glyph { ch: c, size, colour, edge, spacing });
+        visible += 1;
+        at_line_start = false;
+        i += 1;
+    }
+    (events, controls)
+}
+
+/// Controls (`\>`, `\!`, `\.`, `\^`, `\sp[n]`) with visible-char positions.
+pub fn message_controls(text: &str) -> Vec<(usize, MessageControl)> {
+    parse_rich(text, 1.0).1
+}
+
+/// Visible character count with markup removed (ruby counts its base).
+pub fn visible_char_count(text: &str) -> usize {
+    parse_rich(text, 1.0)
+        .0
+        .iter()
+        .map(|e| match e {
+            RichEvent::Glyph { .. } | RichEvent::Icon { .. } => 1,
+            RichEvent::Ruby { base, .. } => base.chars().count(),
+            _ => 0,
+        })
+        .sum()
+}
+
+struct LineBuf {
+    glyphs: Vec<PlacedGlyph>,
+    align: Align,
+    max_size: f32,
+    line_max: Option<f32>,
+    space_h: Option<f32>,
+    y: f32,
+    extent: f32,
+}
+
+/// Lays out marked-up text. `wrap_width` wraps like the message window;
+/// `None` keeps explicit lines only, as string pictures do.
+pub fn rich_layout(
+    font: &mut Font,
+    text: &str,
+    wrap_width: Option<f32>,
+    colour: [u8; 4],
+    palette: &[[u8; 3]],
+) -> RichLayout {
+    let base = font.size();
+    let ratio = font.line_height() / base.max(1.0);
+    let (events, _) = parse_rich(text, base);
+    let advance = |font: &mut Font, ch: char, size: f32| font.advance(ch) * size / base;
+
+    let mut lines: Vec<LineBuf> = Vec::new();
+    let mut line = LineBuf {
+        glyphs: Vec::new(),
+        align: Align::Left,
+        max_size: base,
+        line_max: None,
+        space_h: None,
+        y: 0.0,
+        extent: 0.0,
+    };
+    let mut pen_x = 0.0f32;
+    let mut y_offset = 0.0f32;
+    let mut reveal = 0usize;
+
+    let line_height = |line: &LineBuf| -> f32 {
+        let size = line.line_max.map_or(line.max_size, |m| line.max_size.min(m));
+        size * ratio
+    };
+
+    for event in events {
+        match event {
+            RichEvent::Align(a) => line.align = a,
+            RichEvent::LineSpace(h) => line.space_h = Some(h),
+            RichEvent::LineMax(m) => line.line_max = Some(m),
+            RichEvent::AnchorX(x) => {
+                pen_x = x;
+                line.extent = line.extent.max(x);
+            }
+            RichEvent::AnchorY(y) => {
+                let delta = y - line.y;
+                for g in &mut line.glyphs {
+                    g.y += delta;
+                }
+                line.y = y;
+            }
+            RichEvent::ShiftX(x) => pen_x += x,
+            RichEvent::ShiftY(y) => y_offset += y,
+            RichEvent::Newline => {
+                let advance_y = line.space_h.unwrap_or_else(|| line_height(&line));
+                let next_y = line.y + advance_y;
+                lines.push(std::mem::replace(
+                    &mut line,
+                    LineBuf {
+                        glyphs: Vec::new(),
+                        align: Align::Left,
+                        max_size: base,
+                        line_max: None,
+                        space_h: None,
+                        y: next_y,
+                        extent: 0.0,
+                    },
+                ));
+                pen_x = 0.0;
+                y_offset = 0.0;
+            }
+            RichEvent::Glyph { ch, size, colour: idx, edge, spacing } => {
+                let adv = (advance(font, ch, size) - spacing).max(0.0);
+                if let Some(wrap) = wrap_width {
+                    if pen_x + adv > wrap && !line.glyphs.is_empty() && pen_x > 0.0 {
+                        // Kinsoku carry, as in `wrap`.
+                        let mut carry: Vec<PlacedGlyph> = Vec::new();
+                        let last_ch = line.glyphs.last().and_then(|g| g.ch);
+                        if (kinsoku_no_start(ch)
+                            || last_ch.is_some_and(kinsoku_no_end))
+                            && line.glyphs.len() >= 2
+                        {
+                            carry.push(line.glyphs.pop().expect("len checked"));
+                            if line.glyphs.last().and_then(|g| g.ch).is_some_and(kinsoku_no_end)
+                                && line.glyphs.len() >= 2
+                            {
+                                carry.insert(0, line.glyphs.pop().expect("len checked"));
+                            }
+                        }
+                        let advance_y = line.space_h.unwrap_or_else(|| line_height(&line));
+                        let next_y = line.y + advance_y;
+                        let align = line.align;
+                        lines.push(std::mem::replace(
+                            &mut line,
+                            LineBuf {
+                                glyphs: Vec::new(),
+                                align,
+                                max_size: base,
+                                line_max: None,
+                                space_h: None,
+                                y: next_y,
+                                extent: 0.0,
+                            },
+                        ));
+                        pen_x = 0.0;
+                        for mut g in carry {
+                            let g_adv = g.ch.map_or(g.size, |c| advance(font, c, g.size));
+                            g.x = pen_x;
+                            g.y = line.y;
+                            pen_x += g_adv;
+                            line.max_size = line.max_size.max(g.size);
+                            line.glyphs.push(g);
+                        }
+                    }
+                }
+                if ch == ' ' && line.glyphs.is_empty() && pen_x == 0.0 {
+                    reveal += 1;
+                    continue;
+                }
+                line.max_size = line.max_size.max(size);
+                line.glyphs.push(PlacedGlyph {
+                    x: pen_x,
+                    y: line.y + y_offset,
+                    ch: Some(ch),
+                    size,
+                    colour: idx.map_or(colour, |n| palette_colour(palette, n, colour)),
+                    edge,
+                    reveal_index: reveal,
+                });
+                reveal += 1;
+                pen_x += adv;
+                line.extent = line.extent.max(pen_x);
+            }
+            RichEvent::Icon { size } => {
+                line.max_size = line.max_size.max(size);
+                line.glyphs.push(PlacedGlyph {
+                    x: pen_x,
+                    y: line.y + y_offset,
+                    ch: None,
+                    size,
+                    colour,
+                    edge: false,
+                    reveal_index: reveal,
+                });
+                reveal += 1;
+                pen_x += size;
+                line.extent = line.extent.max(pen_x);
+            }
+            RichEvent::Ruby { base: base_text, ruby, size, colour: idx, edge } => {
+                let base_w: f32 = base_text.chars().map(|c| advance(font, c, size)).sum();
+                let ruby_size = (size * 0.5).max(6.0);
+                let ruby_w: f32 = ruby.chars().map(|c| advance(font, c, ruby_size)).sum();
+                let cell = base_w.max(ruby_w);
+                line.max_size = line.max_size.max(size);
+                let col = idx.map_or(colour, |n| palette_colour(palette, n, colour));
+                let mut x = pen_x + (cell - base_w) / 2.0;
+                for ch in base_text.chars() {
+                    line.glyphs.push(PlacedGlyph {
+                        x,
+                        y: line.y + y_offset,
+                        ch: Some(ch),
+                        size,
+                        colour: col,
+                        edge,
+                        reveal_index: reveal,
+                    });
+                    reveal += 1;
+                    x += advance(font, ch, size);
+                }
+                let ruby_colour = palette_colour(palette, 13, col);
+                let mut rx = pen_x + (cell - ruby_w) / 2.0;
+                for ch in ruby.chars() {
+                    line.glyphs.push(PlacedGlyph {
+                        x: rx,
+                        y: line.y + y_offset - ruby_size * 0.95,
+                        ch: Some(ch),
+                        size: ruby_size,
+                        colour: ruby_colour,
+                        edge: false,
+                        reveal_index: reveal.saturating_sub(1),
+                    });
+                    rx += advance(font, ch, ruby_size);
+                }
+                pen_x += cell;
+                line.extent = line.extent.max(pen_x);
+            }
+        }
+    }
+    lines.push(line);
+
+    let extent = lines.iter().map(|l| l.extent).fold(0.0f32, f32::max);
+    // Alignment targets the wrap width, but the reported width is the
+    // drawn extent: reporting the wrap width made choice frames span
+    // most of the screen.
+    let width = wrap_width.unwrap_or(extent);
+    let mut out = RichLayout {
+        width: extent,
+        lines: lines.len(),
+        visible_chars: reveal,
+        ..Default::default()
+    };
+    for line in lines {
+        let offset = match line.align {
+            Align::Left => 0.0,
+            Align::Center => ((width - line.extent) / 2.0).max(0.0),
+            Align::Right => (width - line.extent).max(0.0),
+        };
+        out.height = out.height.max(line.y + line_height(&line));
+        for mut g in line.glyphs {
+            g.x += offset;
+            out.glyphs.push(g);
+        }
+    }
+    out
+}
+
+/// Draws marked-up text; `reveal` caps typewriter progress in visible
+/// characters (`None` draws everything).
+pub fn draw_rich_text(
+    frame: &mut Image,
+    font: &mut Font,
+    text: &str,
+    x: i32,
+    y: i32,
+    wrap_width: Option<f32>,
+    colour: [u8; 4],
+    palette: &[[u8; 3]],
+    reveal: Option<usize>,
+) -> RichLayout {
+    let layout = rich_layout(font, text, wrap_width, colour, palette);
+    let ascent_ratio = font.ascent() / font.size().max(1.0);
+    for g in &layout.glyphs {
+        if reveal.is_some_and(|r| g.reveal_index >= r) {
+            continue;
+        }
+        let Some(ch) = g.ch else { continue };
+        let variant = font.variant(g.size);
+        let glyph = variant.glyph(ch).clone();
+        if glyph.width == 0 {
+            continue;
+        }
+        let gx = x + g.x.round() as i32 + glyph.bearing_x;
+        let baseline = y as f32 + g.y + g.size * ascent_ratio;
+        let gy = baseline.round() as i32 - glyph.bearing_y;
+        if g.edge {
+            let edge_colour = [0, 0, 0, g.colour[3]];
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                blit_mask(frame, &glyph, gx + dx, gy + dy, edge_colour);
+            }
+        }
+        blit_mask(frame, &glyph, gx, gy, g.colour);
+    }
+    layout
+}
+
+#[cfg(test)]
+mod rich_tests {
+    use super::*;
+
+    fn font() -> Option<Font> {
+        Font::load(
+            std::path::Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            20.0,
+        )
+        .ok()
+    }
+
+    #[test]
+    fn ax_and_right_align_put_the_value_over_the_label_line() {
+        let Some(mut font) = font() else { return };
+        // The menu pattern: label, fixed width, value right-aligned on
+        // the same visual line via \ay[0].
+        let layout = rich_layout(
+            &mut font,
+            "HP\\ax[200]\n<R>\\ay[0]230",
+            None,
+            [255, 255, 255, 255],
+            &[],
+        );
+        assert!((layout.width - 200.0).abs() < 0.5, "width {}", layout.width);
+        let value: Vec<_> = layout.glyphs.iter().filter(|g| g.ch == Some('2')).collect();
+        assert_eq!(value.len(), 1);
+        assert!(value[0].x > 150.0, "value x {}", value[0].x);
+        assert!(value[0].y.abs() < 0.5, "value y {}", value[0].y);
+        // One visual line tall, not two stacked lines.
+        assert!(layout.height < 40.0, "height {}", layout.height);
+    }
+
+    #[test]
+    fn inline_font_size_shrinks_following_text() {
+        let Some(mut font) = font() else { return };
+        let big = rich_layout(&mut font, "abcd", None, [255; 4], &[]);
+        let small = rich_layout(&mut font, "\\f[10]abcd", None, [255; 4], &[]);
+        assert!(small.width < big.width * 0.6, "{} vs {}", small.width, big.width);
+    }
+
+    #[test]
+    fn ruby_keeps_the_base_text() {
+        let Some(mut font) = font() else { return };
+        let layout = rich_layout(&mut font, "\\r[ab,xy]c", None, [255; 4], &[]);
+        let chars: Vec<char> = layout.glyphs.iter().filter_map(|g| g.ch).collect();
+        assert!(chars.contains(&'a') && chars.contains(&'b') && chars.contains(&'c'));
+        assert_eq!(layout.visible_chars, 3);
+        assert_eq!(visible_char_count("\\r[ab,xy]c"), 3);
+    }
+
+    #[test]
+    fn controls_carry_visible_positions() {
+        let controls = message_controls("ab\\>cd\\<e\\.f\\!g\\^");
+        assert_eq!(
+            controls,
+            vec![
+                (2, MessageControl::Instant(true)),
+                (4, MessageControl::Instant(false)),
+                (5, MessageControl::Wait),
+                (6, MessageControl::Pause),
+                (7, MessageControl::AutoClose),
+            ]
+        );
+        assert_eq!(visible_char_count("ab\\>cd"), 4);
+    }
+
+    #[test]
+    fn kinsoku_keeps_closing_marks_off_line_starts() {
+        let Some(mut font) = font() else { return };
+        // Each kana advances 10px at size 20 in the fallback metric.
+        let lines = wrap(&mut font, "あいうえお。かき", Some(50.0));
+        for line in &lines {
+            assert!(
+                !line.chars().next().is_some_and(kinsoku_no_start),
+                "line starts with a closing mark: {lines:?}"
+            );
+        }
+        let lines = wrap(&mut font, "あいうえ「かきく", Some(50.0));
+        for line in &lines {
+            assert!(
+                !line.chars().last().is_some_and(kinsoku_no_end),
+                "line ends with an opening bracket: {lines:?}"
+            );
         }
     }
 }

@@ -46,6 +46,7 @@ struct Options {
     game_dir: PathBuf,
     frames: u64,
     map: Option<String>,
+    hero: Option<(i32, i32)>,
     script: Option<PathBuf>,
     auto_ok_every: u64,
     shot_every: u64,
@@ -68,6 +69,7 @@ fn parse_options() -> Result<Options, String> {
         game_dir: PathBuf::new(),
         frames: 600,
         map: None,
+        hero: None,
         script: None,
         auto_ok_every: 0,
         shot_every: 120,
@@ -88,6 +90,14 @@ fn parse_options() -> Result<Options, String> {
         match arg.as_str() {
             "--frames" => opts.frames = value("--frames")?.parse().map_err(|_| "bad --frames")?,
             "--map" => opts.map = Some(value("--map")?),
+            "--hero" => {
+                let text = value("--hero")?;
+                let (x, y) = text.split_once(',').ok_or("bad --hero, want X,Y")?;
+                opts.hero = Some((
+                    x.trim().parse().map_err(|_| "bad --hero")?,
+                    y.trim().parse().map_err(|_| "bad --hero")?,
+                ));
+            }
             "--script" => opts.script = Some(PathBuf::from(value("--script")?)),
             "--auto-ok-every" => {
                 opts.auto_ok_every = value("--auto-ok-every")?.parse().map_err(|_| "bad --auto-ok-every")?
@@ -218,10 +228,15 @@ enum Action {
     Key(i32, bool),
     Click(i32, i32),
     Move(i32, i32),
+    /// Start a common event by id, replacing the foreground event. For
+    /// reaching screens (battle, menus) that normal play takes long to
+    /// walk to; the event runs with its default self variables.
+    CallCommon(i32),
 }
 
 /// Script lines: `at <frame> key <name> tap|down|up`,
 /// `at <frame> click <x> <y>`, `at <frame> move <x> <y>`,
+/// `at <frame> call-common <id>`,
 /// `every <n> key <name> tap`. `#` starts a comment.
 fn parse_script(text: &str) -> Result<Vec<(u64, Option<u64>, Action)>, String> {
     let key_code = |name: &str| match name {
@@ -276,7 +291,10 @@ fn parse_script(text: &str) -> Result<Vec<(u64, Option<u64>, Action)>, String> {
                 x.parse().map_err(|_| bad("bad x"))?,
                 y.parse().map_err(|_| bad("bad y"))?,
             ),
-            _ => return Err(bad("expected key/click/move")),
+            ["call-common", id] => Action::CallCommon(
+                id.parse().map_err(|_| bad("bad common event id"))?,
+            ),
+            _ => return Err(bad("expected key/click/move/call-common")),
         };
         out.push((at, every, action));
     }
@@ -292,6 +310,11 @@ fn apply(state: &mut AppState, action: &Action) {
             state.input.set_button(1, true);
         }
         Action::Move(x, y) => state.input.pointer_motion_game(*x, *y),
+        Action::CallCommon(id) => {
+            if !state.interpreter.start_common_event(*id) {
+                eprintln!("call-common: no common event {id}");
+            }
+        }
     }
 }
 
@@ -391,9 +414,9 @@ fn run(opts: &Options) -> i32 {
         return if summary.is_healthy() { 0 } else { 3 };
     }
     let (map, hero_start) = match &opts.map {
-        Some(map) => (map.clone(), None),
+        Some(map) => (map.clone(), opts.hero),
         None => match pick_map(&root) {
-            Ok(start) => (start.map_name, start.hero),
+            Ok(start) => (start.map_name, opts.hero.or(start.hero)),
             Err(error) => {
                 eprintln!("{error}");
                 return 3;
@@ -580,8 +603,11 @@ fn run(opts: &Options) -> i32 {
             .iter()
             .map(|spec| {
                 format!(
-                    "picture slot={} name={:?} at {},{} option={} window={:?}",
-                    spec.slot, spec.name, spec.x, spec.y, spec.option, spec.window_size
+                    "picture slot={} name={:?} at {},{} option={} window={:?} \
+                     opacity={} zoom={}x{} angle={} pattern={}/{}x{}",
+                    spec.slot, spec.name, spec.x, spec.y, spec.option, spec.window_size,
+                    spec.opacity, spec.zoom_x, spec.zoom_y, spec.angle_tenths,
+                    spec.pattern, spec.columns, spec.rows
                 )
             })
             .collect();

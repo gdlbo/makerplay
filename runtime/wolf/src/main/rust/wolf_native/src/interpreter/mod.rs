@@ -96,10 +96,6 @@ pub trait Host {
     fn on_load(&mut self, _slot: i32) -> bool {
         false
     }
-    /// 220 SaveLoad: opens the host save/load selection; the script continues.
-    fn on_save_load(&mut self) -> bool {
-        true
-    }
     fn on_file_exists(&mut self, _name: &str) -> bool {
         false
     }
@@ -311,6 +307,10 @@ pub struct Interpreter {
     /// same LCG as the Kotlin interpreter so the corpus stays in lockstep.
     pub random_state: i32,
     pending_choice_positions: Vec<i32>,
+    /// Message shown together with the open choice window: a 102
+    /// directly after a 101 displays both at once instead of waiting
+    /// for the message to be dismissed first.
+    choice_message: Option<String>,
     pending_choice_cancel_mode: i32,
     pending_choice_cancel_choice: i32,
     pending_choice_extra: i32,
@@ -350,6 +350,7 @@ impl Interpreter {
             pending_teleport: None,
             random_state: DEFAULT_RANDOM_SEED,
             pending_choice_positions: Vec::new(),
+            choice_message: None,
             pending_choice_cancel_mode: 0,
             pending_choice_cancel_choice: -1,
             pending_choice_extra: 0,
@@ -618,6 +619,11 @@ impl Interpreter {
         self.strings.insert(target_key, value);
     }
 
+    /// Message displayed alongside the open choice window, if any.
+    pub fn choice_message(&self) -> Option<&str> {
+        self.choice_message.as_deref()
+    }
+
     /// Dismisses the current message window.
     pub fn advance(&mut self) {
         if matches!(self.blocking, Some(Blocking::Message(_))) {
@@ -741,6 +747,7 @@ impl Interpreter {
         if self.pending_choice_extra & if left { 0x01 } else { 0x02 } == 0 {
             return false;
         }
+        self.choice_message = None;
         self.blocking = None;
         self.set_message_window(None);
         self.last_choice_cancel = false;
@@ -759,6 +766,7 @@ impl Interpreter {
         if self.pending_choice_extra & 0x04 == 0 {
             return false;
         }
+        self.choice_message = None;
         self.blocking = None;
         self.set_message_window(None);
         self.last_choice_cancel = false;
@@ -769,6 +777,7 @@ impl Interpreter {
     }
 
     fn finish_choice(&mut self, position: i32, cancel: bool) {
+        self.choice_message = None;
         self.blocking = None;
         self.set_message_window(None);
         self.last_choice_cancel = cancel;
@@ -945,7 +954,26 @@ impl Interpreter {
             210 => self.call_common_event_by_id(host, command, false),
             211 => self.call_common_event_by_id(host, command, true),
             220 => {
-                host.on_save_load();
+                // Save/load a slot directly: params[0] is 0 save /
+                // 1 load, params[1] the slot (literal or variable).
+                // The basic system draws its own save screen around
+                // this; opening a host selection here overlapped the
+                // scripted window (Alegria's gallery init saves slot
+                // 45 right before the difficulty choice).
+                let mode = command.params.first().copied().unwrap_or(0);
+                let raw_slot = command.params.get(1).copied().unwrap_or(0);
+                let slot = if is_variable_ref(raw_slot) {
+                    self.var_value(raw_slot)
+                } else {
+                    raw_slot
+                };
+                if mode == 1 {
+                    if host.on_load(slot) {
+                        self.stop_run();
+                    }
+                } else {
+                    host.on_save(slot);
+                }
             }
             221 => self.load_or_probe(host, command),
             222 => self.save_or_marker(host, command),
@@ -1016,6 +1044,28 @@ impl Interpreter {
 
     // --- messages, choices, input -------------------------------------------
 
+    /// `\c[n]` colours from System DB type 12 (text colours).
+    pub fn text_palette(&self) -> Vec<[u8; 3]> {
+        let Some(database) = self.database.as_ref() else {
+            return Vec::new();
+        };
+        let Some(bank) = database.bank(database::Kind::System) else {
+            return Vec::new();
+        };
+        let Some(colours) = bank.type_at(12) else {
+            return Vec::new();
+        };
+        (0..colours.entries.len())
+            .map(|entry| {
+                [
+                    colours.read_number(entry, 0).clamp(0, 255) as u8,
+                    colours.read_number(entry, 1).clamp(0, 255) as u8,
+                    colours.read_number(entry, 2).clamp(0, 255) as u8,
+                ]
+            })
+            .collect()
+    }
+
     fn expand_text(&mut self, host: &mut dyn Host, text: &str) -> String {
         let mut local = interpolate(text, &self.variables, &self.strings);
         // Database tags (\sdb[t:e:f] etc.) resolve against the live
@@ -1081,7 +1131,24 @@ impl Interpreter {
         } else {
             expanded
         };
-        self.blocking = Some(Blocking::Message(text.clone()));
+        // A choice command directly after the message shows both at
+        // once; blocking on the message first would make the player
+        // dismiss it and then face the choices with no question.
+        let next_is_choice = self.frames.last().is_some_and(|frame| {
+            frame
+                .commands
+                .get(frame.pc)
+                .is_some_and(|next| {
+                    next.command_type == 102
+                        && next.strings.iter().any(|s| !s.trim().is_empty())
+                })
+        });
+        if next_is_choice {
+            self.choice_message = Some(text.clone());
+        } else {
+            self.choice_message = None;
+            self.blocking = Some(Blocking::Message(text.clone()));
+        }
         host.on_message(&text);
     }
 
@@ -1120,8 +1187,11 @@ impl Interpreter {
         }
         self.pending_choice_positions = positions;
         // Sys12 tracks the message window only; a choice on its own
-        // (title menu) must not summon the basic system's message frame.
-        self.set_message_window(None);
+        // (title menu) must not summon the basic system's message
+        // frame. With a retained message the frame stays up.
+        if self.choice_message.is_none() {
+            self.set_message_window(None);
+        }
         self.blocking = Some(Blocking::Choices(options.clone()));
         host.on_choices(&options);
     }

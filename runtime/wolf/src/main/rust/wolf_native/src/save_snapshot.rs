@@ -301,6 +301,18 @@ fn encode(snapshot: &Snapshot) -> Vec<u8> {
             w.text(value);
         }
     }
+    let windows: Vec<(usize, (i32, i32))> = snapshot
+        .pictures
+        .iter()
+        .enumerate()
+        .filter_map(|(index, picture)| picture.window_size.map(|size| (index, size)))
+        .collect();
+    w.count(windows.len());
+    for (index, (width, height)) in windows {
+        w.count(index);
+        w.i32(width);
+        w.i32(height);
+    }
     w.out
 }
 
@@ -356,6 +368,11 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
             // it is not part of the snapshot format.
             shift_x: 0,
             shift_y: 0,
+            duration: 0,
+            delay: 0,
+            keep_opacity: false,
+            keep_zoom: false,
+            keep_angle: false,
         });
     }
     for _ in 0..r.count()? {
@@ -433,6 +450,21 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
         }
         snapshot.event_self_strings.push((key, bank));
     }
+    // Trailing section (absent in older snapshots): easy-window boxes,
+    // parallel to `pictures`. Without it a restored message frame
+    // collapses to its tile's native size.
+    if r.offset < r.bytes.len() {
+        for _ in 0..r.count()? {
+            let index = r.count()?;
+            let (w, h) = (r.i32()?, r.i32()?);
+            if w > 0 && h > 0 {
+                if let Some(picture) = snapshot.pictures.get_mut(index) {
+                    picture.window_size = Some((w, h));
+                    picture.display_type = 4;
+                }
+            }
+        }
+    }
     Ok(snapshot)
 }
 
@@ -456,13 +488,29 @@ mod tests {
             movement_banned_keys: vec![2, 8],
             hero_graphic: Some("Data/CharaChip/hero.png".into()),
             party_hero_visible: false,
-            pictures: vec![PictureSpec::new(
-                90,
-                "Data/Picture/stand.png".into(),
-                100,
-                50,
-                0,
-            )],
+            pictures: vec![{
+                let mut frame = PictureSpec::new(
+                    19500,
+                    "Data/Picture/window.png".into(),
+                    640,
+                    600,
+                    4096,
+                );
+                frame.display_type = 4;
+                frame.window_size = Some((1010, 210));
+                frame
+            }, {
+                let mut picture = PictureSpec::new(
+                    90,
+                    "Data/Picture/window.png".into(),
+                    100,
+                    50,
+                    0,
+                );
+                picture.display_type = 4;
+                picture.window_size = Some((640, 200));
+                picture
+            }],
             event_positions: HashMap::from([(5, (96, 128))]),
             event_opacities: HashMap::from([(5, 128)]),
             event_directions: HashMap::from([(5, 4)]),

@@ -31,9 +31,9 @@ class PictureAnchorTest {
 
         assertEquals("top-left keeps its top-left at x,y", 500 to 300, place(PictureAnchor.TOP_LEFT))
         assertEquals("centre puts the middle at x,y", 400 to 250, place(PictureAnchor.CENTER))
-        assertEquals("bottom-left puts the bottom-left at x,y", 500 to 250, place(PictureAnchor.BOTTOM_LEFT))
+        assertEquals("bottom-left puts the bottom-left at x,y", 500 to 200, place(PictureAnchor.BOTTOM_LEFT))
         assertEquals("top-right puts the top-right at x,y", 300 to 300, place(PictureAnchor.TOP_RIGHT))
-        assertEquals("bottom-right puts the bottom-right at x,y", 300 to 250, place(PictureAnchor.BOTTOM_RIGHT))
+        assertEquals("bottom-right puts the bottom-right at x,y", 300 to 200, place(PictureAnchor.BOTTOM_RIGHT))
         assertEquals("centre-top puts the top-centre at x,y", 400 to 300, place(PictureAnchor.CENTER_TOP))
         assertEquals("centre-bottom puts the bottom-centre at x,y", 400 to 200, place(PictureAnchor.CENTER_BOTTOM))
     }

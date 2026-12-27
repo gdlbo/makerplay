@@ -220,6 +220,8 @@ pub struct ActorState {
     pub move_frequency: i32,
     pub animation_frequency: i32,
     pub moving: bool,
+    /// Pixels above the ground (jump arc / height effect).
+    pub height_px: f32,
     pub walk_frames: u64,
     pub route: Option<RoutePlayback>,
 }
@@ -246,6 +248,7 @@ impl ActorState {
             move_frequency: 0,
             animation_frequency: 3,
             moving: false,
+            height_px: 0.0,
             walk_frames: 0,
             route: None,
         }
@@ -319,6 +322,18 @@ pub struct RoutePlayback {
     dir_x: i32,
     dir_y: i32,
     blocked_frames: i32,
+    jump: Option<JumpState>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct JumpState {
+    from_x: f32,
+    from_y: f32,
+    to_x: f32,
+    to_y: f32,
+    frame: u32,
+    frames: u32,
+    peak_px: f32,
 }
 
 impl RoutePlayback {
@@ -341,6 +356,7 @@ impl RoutePlayback {
             dir_x: 0,
             dir_y: 0,
             blocked_frames: 0,
+            jump: None,
         }
     }
 
@@ -362,6 +378,7 @@ impl RoutePlayback {
             dir_x: 0,
             dir_y: 0,
             blocked_frames: 0,
+            jump: None,
         }
     }
 
@@ -387,6 +404,7 @@ impl RoutePlayback {
             dir_x: 0,
             dir_y: 0,
             blocked_frames: 0,
+            jump: None,
         }
     }
 }
@@ -569,12 +587,51 @@ pub fn tick_actor(
         actor.route = Some(route);
         return effects;
     }
+    if let Some(mut jump) = route.jump {
+        jump.frame += 1;
+        let t = (jump.frame as f32 / jump.frames.max(1) as f32).min(1.0);
+        actor.pixel_x = jump.from_x + (jump.to_x - jump.from_x) * t;
+        actor.pixel_y = jump.from_y + (jump.to_y - jump.from_y) * t;
+        actor.height_px = 4.0 * jump.peak_px * t * (1.0 - t);
+        actor.moving = true;
+        if jump.frame >= jump.frames {
+            actor.pixel_x = jump.to_x;
+            actor.pixel_y = jump.to_y;
+            actor.height_px = 0.0;
+            route.jump = None;
+            route.index += 1;
+            actor.route = Some(route);
+            let mut route = actor.route.take().unwrap();
+            finish_step(actor, &mut route);
+            if actor.route.is_none() && (route.index < route.steps.len() || route.repeat) {
+                actor.route = Some(route);
+            }
+            return effects;
+        }
+        route.jump = Some(jump);
+        actor.route = Some(route);
+        return effects;
+    }
     if route.remaining_px > 0.0 {
         let diagonal = route.dir_x != 0 && route.dir_y != 0;
         let per_axis = route.move_speed * if diagonal { 0.7071 } else { 1.0 };
         let distance = per_axis.min(route.remaining_px);
         let before = (actor.pixel_x, actor.pixel_y);
-        let moved = try_move(actor, world, target, route.dir_x, route.dir_y, distance);
+        let mut moved = try_move(actor, world, target, route.dir_x, route.dir_y, distance);
+        if moved <= 0.001 && route.dir_x != 0 && route.dir_y != 0 {
+            // Blocked diagonal slides along the wall.
+            for (sx, sy) in [(route.dir_x, 0), (0, route.dir_y)] {
+                moved = try_move(actor, world, target, sx, sy, distance);
+                if moved > 0.001 {
+                    if !actor.fixed_direction {
+                        if let Some(direction) = Direction::from_delta(sx, sy) {
+                            actor.facing = direction;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         if moved <= 0.001 {
             route.blocked_frames += 1;
             let give_up_after = if route.skip_impossible {
@@ -692,9 +749,26 @@ pub fn tick_actor(
                 let (x, y) = actor.tile(tile_size);
                 let (map_w, map_h) = world.map_size();
                 let dest = (x + arg(world, 0), y + arg(world, 1));
-                if dest.0 >= 0 && dest.1 >= 0 && dest.0 < map_w && dest.1 < map_h {
-                    actor.pixel_x = dest.0 as f32 * tile_size as f32;
-                    actor.pixel_y = dest.1 as f32 * tile_size as f32;
+                if dest.0 >= 0 && dest.1 >= 0 && dest.0 < map_w && dest.1 < map_h
+                    && dest != (x, y)
+                {
+                    let tile = tile_size.max(1) as f32;
+                    let dist_tiles = ((dest.0 - x) as f32).hypot((dest.1 - y) as f32);
+                    let frames = ((dist_tiles * 18.0 * world.fps().max(1) as f32 / 60.0)
+                        .round() as u32)
+                        .clamp(12, 90);
+                    route.jump = Some(JumpState {
+                        from_x: actor.pixel_x,
+                        from_y: actor.pixel_y,
+                        to_x: dest.0 as f32 * tile,
+                        to_y: dest.1 as f32 * tile,
+                        frame: 0,
+                        frames,
+                        peak_px: (tile * (0.5 + 0.25 * dist_tiles)).min(tile * 1.5),
+                    });
+                    actor.moving = true;
+                    actor.route = Some(route);
+                    return effects;
                 }
                 route.index += 1;
             }
@@ -862,11 +936,12 @@ mod tests {
     struct World {
         variables: std::collections::HashMap<i32, i32>,
         square_feet: Option<(i32, i32)>,
+        blocked: Option<(i32, i32)>,
     }
 
     impl World {
         fn new() -> Self {
-            Self { variables: Default::default(), square_feet: None }
+            Self { variables: Default::default(), square_feet: None, blocked: None }
         }
     }
 
@@ -879,7 +954,7 @@ mod tests {
         fn hero_tile(&self) -> (i32, i32) { (5, 5) }
         fn event_tile(&self, _event_id: i32) -> Option<(i32, i32)> { Some((3, 1)) }
         fn walkable(&self, x: i32, y: i32, _dx: i32, _dy: i32) -> bool {
-            (0..10).contains(&x) && (0..10).contains(&y)
+            (0..10).contains(&x) && (0..10).contains(&y) && self.blocked != Some((x, y))
         }
         fn occupied(&self, _x: i32, _y: i32, _self: RouteTarget) -> bool { false }
         fn square_occupied(&self, half_x: i32, half_y: i32, _self: RouteTarget) -> bool {
@@ -1107,5 +1182,49 @@ mod tests {
             tick_actor(&mut actor, RouteTarget::Hero, &mut world);
         }
         assert!(actor.pixel_x < 100.0, "blocked at {}", actor.pixel_x);
+    }
+
+    #[test]
+    fn jump_arcs_instead_of_teleporting() {
+        let mut actor = ActorState::new(40.0, 40.0, 1, 4);
+        actor.route = Some(RoutePlayback::command(
+            &route(vec![(21, vec![2, 0])]),
+            None,
+            4,
+        ));
+        let mut world = World::new();
+        let mut peak = 0.0f32;
+        let mut frames = 0;
+        while actor.route.is_some() && frames < 200 {
+            tick_actor(&mut actor, RouteTarget::Hero, &mut world);
+            peak = peak.max(actor.height_px);
+            frames += 1;
+        }
+        assert!(frames > 10, "jump took {frames} frames");
+        assert!(peak > 10.0, "peak height {peak}");
+        assert_eq!((actor.pixel_x, actor.pixel_y), (120.0, 40.0));
+        assert_eq!(actor.height_px, 0.0);
+    }
+
+    #[test]
+    fn blocked_diagonal_slides_along_the_wall() {
+        // Down-right from (1,1) with (2,2) and (2,1) blocked: the
+        // vertical component is open, so the actor slides down.
+        let mut actor = ActorState::new(40.0, 40.0, 1, 4);
+        actor.route = Some(RoutePlayback::command(
+            &route(vec![(5, vec![])]),
+            None,
+            4,
+        ));
+        let mut world = World::new();
+        world.blocked = Some((2, 1));
+        // (2,2) itself is open but the diagonal detour through (2,1)
+        // is not; sliding right is blocked, sliding down works.
+        for _ in 0..200 {
+            if actor.route.is_none() { break; }
+            tick_actor(&mut actor, RouteTarget::Hero, &mut world);
+        }
+        assert_eq!(actor.pixel_x, 40.0);
+        assert!(actor.pixel_y > 40.0, "slid down to {}", actor.pixel_y);
     }
 }

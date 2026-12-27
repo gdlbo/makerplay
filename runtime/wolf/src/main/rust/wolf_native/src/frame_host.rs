@@ -25,7 +25,8 @@ pub struct ScrollCommand {
 }
 
 pub enum PictureOp {
-    Erase(i32,i32),
+    /// Slot range, fade-out frames (params[2]), delay frames (params[3]).
+    Erase(i32,i32,i32,i32),
     ResetEffects(i32,i32),
     Update(PictureSpec),
     Move(PictureSpec),
@@ -444,7 +445,7 @@ impl LoopHost {
                 dx: value(4),
                 dy: value(5),
             }),
-            2 | 3 | 11 | 12 => self.character_ops.push(CharacterOp::Toggle {
+            2 | 3 | 8 | 11 | 12 => self.character_ops.push(CharacterOp::Toggle {
                 target: key,
                 kind,
                 value: value(4),
@@ -499,16 +500,37 @@ impl Host for LoopHost {
             } else {slot};
             let (from,to)=(slot.min(endpoint),slot.max(endpoint));
             if process==2 {
-                self.picture_ops.push(PictureOp::Erase(from,to));
+                let duration = command.params.get(2).copied().unwrap_or(0).clamp(0, 10_000);
+                let delay = command.params.get(3).copied().unwrap_or(0).clamp(0, 10_000);
+                self.picture_ops.push(PictureOp::Erase(from,to,duration,delay));
                 self.pictures.push(PictureSpec::new(slot,String::new(),0,0,option));
             } else {self.picture_ops.push(PictureOp::ResetEffects(from,to));}
             return;
         }
+        // Picture type (bits 4..6): 0 file, 1 file-from-string, 2 text,
+        // 3 window file, 4 window-from-string. Window types carry their
+        // pixel box in the division operands whatever its size; the
+        // >64 heuristic in from_params alone missed small windows and
+        // divided them into 1px cells.
+        let picture_type = (option >> 4) & 0x7;
+        let apply_window_type = |spec: &mut PictureSpec| {
+            if picture_type == 3 || picture_type == 4 {
+                let width = command.params.get(3).copied().unwrap_or(0);
+                let height = command.params.get(4).copied().unwrap_or(0);
+                if width > 0 && height > 0 {
+                    spec.window_size = Some((width.clamp(1, 8192), height.clamp(1, 8192)));
+                }
+                spec.display_type = 4;
+                spec.columns = 1;
+                spec.rows = 1;
+            }
+        };
         if process==1 {
             // Move carries the same opacity/zoom/angle/anchor/blend fields
             // as show; the app merges it into the shown picture.
-            self.picture_ops.push(PictureOp::Move(
-                PictureSpec::from_params(&command.params, String::new())));
+            let mut spec = PictureSpec::from_params(&command.params, String::new());
+            apply_window_type(&mut spec);
+            self.picture_ops.push(PictureOp::Move(spec));
             return;
         }
         let mut name = command.strings.first().filter(|s| !s.trim().is_empty()).cloned().unwrap_or_default();
@@ -530,7 +552,18 @@ impl Host for LoopHost {
         } else if (option >> 4) & 15 == 2 && !name.is_empty() {
             name=format!("@text:{}",name.as_bytes().iter().map(|byte|format!("{byte:02x}")).collect::<String>());
         }
-        let spec = PictureSpec::from_params(&command.params, name);
+        let mut spec = PictureSpec::from_params(&command.params, name);
+        if spec.name.starts_with("@shape:") || spec.name.starts_with("@text:") {
+            // Shape size / text raster is the picture itself; the size
+            // operands are not a sheet division. Dividing a 40x10 gauge
+            // by 40x10 left a single pixel.
+            spec.columns = 1;
+            spec.rows = 1;
+            spec.display_type = 0;
+            spec.window_size = None;
+        } else {
+            apply_window_type(&mut spec);
+        }
         self.picture_ops.push(PictureOp::Update(spec.clone()));
         self.pictures.push(spec);
     }
@@ -562,10 +595,11 @@ impl Host for LoopHost {
         }
         self.character_ops.push(CharacterOp::Teleport { target: key, pixel_x, pixel_y });
     }
-    fn on_string_input(&mut self, _max_length: i32, current: &str) -> Option<String> {
-        Some(self.text_input.take().unwrap_or_else(|| {
-            if current.trim().is_empty() { "Hero".to_string() } else { current.to_string() }
-        }))
+    fn on_string_input(&mut self, _max_length: i32, _current: &str) -> Option<String> {
+        // Only a queued answer (headless --text-input, host dialog)
+        // resolves the form; otherwise it blocks and the name-entry
+        // window draws instead of silently naming the hero.
+        self.text_input.take()
     }
     fn on_key_poll(&mut self) -> i32 {
         if self.auto_key != 0 {
@@ -634,10 +668,6 @@ impl Host for LoopHost {
             return false;
         }
         self.save_requests.push(SaveRequest::Load(slot));
-        true
-    }
-    fn on_save_load(&mut self) -> bool {
-        self.save_requests.push(SaveRequest::Selection);
         true
     }
     fn on_file_exists(&mut self, name: &str) -> bool {
@@ -1087,6 +1117,83 @@ mod tests {
         state.interpreter.start(vec![picture(13,"d.png",0)]);
         let host=state.step_native(&[]);
         assert_eq!(host.pictures.iter().map(|p|p.slot).collect::<Vec<_>>(),vec![10,13]);
+    }
+
+    #[test]
+    fn small_shape_and_small_window_are_not_divided_into_cells() {
+        let mut host = LoopHost::default();
+        // A 40x10 gauge: params[3]/[4] are its size, not a sheet division.
+        let mut gauge = picture(7, "<SQUARE>", 0);
+        gauge.params = vec![0, 7, 0, 40, 10, 1, 255, 0, 0, 100, 0];
+        host.on_picture(&gauge);
+        let spec = &host.pictures[0];
+        assert_eq!(spec.name, "@shape:square:40:10");
+        assert_eq!((spec.columns, spec.rows, spec.display_type), (1, 1, 0));
+        assert_eq!(spec.window_size, None);
+        // A 48x48 window (type 3): the box is small, still a window.
+        let mut window = picture(8, "window.png", 0x30);
+        window.params = vec![0x30, 8, 0, 48, 48, 1, 255, 0, 0, 100, 0];
+        host.on_picture(&window);
+        let spec = &host.pictures[1];
+        assert_eq!(spec.window_size, Some((48, 48)));
+        assert_eq!((spec.columns, spec.rows, spec.display_type), (1, 1, 4));
+    }
+
+    #[test]
+    fn timed_move_and_erase_tween_instead_of_snapping() {
+        let mut state = crate::app::AppState::new(320, 240);
+        let mut show = picture(9, "a.png", 0);
+        show.params = vec![0, 9, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        state.interpreter.start(vec![show]);
+        state.step_native(&[]);
+        // Move to (100, 50) over 10 frames, sentinels elsewhere.
+        let mut mv = picture(9, "", 1);
+        mv.params = vec![1, 9, 0, 0, 0, -1_000_000, -1_000_000, 100, 50,
+            -1_000_000, -1_000_000, 0, 16_777_216, 10];
+        state.interpreter.start(vec![mv]);
+        let host = state.step_native(&[]);
+        assert_eq!((host.pictures[0].x, host.pictures[0].y), (0, 0),
+            "the move starts from the current position");
+        let mut host = state.step_native(&[]);
+        for _ in 0..4 { host = state.step_native(&[]); }
+        assert_eq!((host.pictures[0].x, host.pictures[0].y), (50, 25));
+        for _ in 0..5 { host = state.step_native(&[]); }
+        assert_eq!((host.pictures[0].x, host.pictures[0].y), (100, 50));
+        // Erase over 4 frames fades opacity, then removes the slot.
+        let mut erase = picture(9, "", 2);
+        erase.params = vec![2, 9, 4];
+        state.interpreter.start(vec![erase]);
+        let host = state.step_native(&[]);
+        assert_eq!(host.pictures.len(), 1);
+        let mut host = state.step_native(&[]);
+        assert!(host.pictures[0].opacity < 255 && host.pictures[0].opacity > 0);
+        for _ in 0..3 { host = state.step_native(&[]); }
+        assert!(host.pictures.is_empty(), "slot removed after the fade");
+    }
+
+    #[test]
+    fn pattern_cycle_once_restores_the_original_pattern() {
+        let mut state = crate::app::AppState::new(320, 240);
+        let mut show = picture(9, "sheet.png", 0);
+        show.params = vec![0, 9, 0, 4, 1, 2, 255, 0, 0, 100, 0];
+        state.interpreter.start(vec![show]);
+        state.step_native(&[]);
+        // Effect type 8 (once), patterns 1..2, one frame each.
+        let effect = EventCommand { command_type: 290, param_count: 8,
+            params: vec![128, 1, 9, 9, 1, 2, 0, 0],
+            branch_depth: 0, strings: vec![], route: None };
+        state.interpreter.start(vec![effect]);
+        // Unchanged frames publish an empty picture list; keep the last
+        // published state.
+        let mut pattern = None;
+        for _ in 0..8 {
+            let host = state.step_native(&[]);
+            if let Some(picture) = host.pictures.first() {
+                pattern = Some(picture.pattern);
+            }
+        }
+        assert_eq!(pattern, Some(1),
+            "back to the pattern the picture was shown with");
     }
 
     #[test]

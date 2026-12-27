@@ -31,6 +31,7 @@ pub struct EventSprite {
     pub col: u32,
     pub opacity: i32,
     pub above_hero: bool,
+    pub height_px: i32,
 }
 
 /// One party follower sprite, nearest the leader first in the list.
@@ -42,6 +43,7 @@ pub struct FollowerSprite {
     pub col: u32,
     pub opacity: i32,
     pub above_hero: bool,
+    pub height_px: i32,
 }
 
 /// Parses one `fol=<file>|<pixelX>|<pixelY>|<row>|<col>|<opacity>[|<above>|<r>,<g>,<b>]` value.
@@ -62,6 +64,7 @@ fn parse_follower(value: &str) -> Option<(String, FollowerSprite)> {
             col: num(4, 1).max(0) as u32,
             opacity: num(5, 255).clamp(0, 255),
             above_hero: parts.get(6).is_some_and(|value| value.trim() == "1"),
+            height_px: 0,
         },
     ))
 }
@@ -87,13 +90,6 @@ enum EntityKind {
 /// Draws the message box: a translucent panel with a light border.
 /// Removes Wolf inline text codes (`<C>`, `<R>`, ...) for plain rendering,
 /// mirroring Kotlin `WolfText`.
-fn parse_font_size_tag(text: &str) -> Option<f32> {
-    let start = text.find("\\f[")? + 3;
-    let end = text[start..].find(']')? + start;
-    let size: f32 = text[start..end].trim().parse().ok()?;
-    (6.0..=96.0).contains(&size).then_some(size)
-}
-
 fn strip_text_tags(text: &str) -> String {
     // Angle tags (`<C>`) and backslash directives (`\font[1]`, `\f[36]`,
     // `\self[1]`, `\c[..]`) are presentation markup, not literal text;
@@ -164,6 +160,23 @@ fn strip_text_tags(text: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+/// Blinking ▼ shown when a message waits for a confirm press.
+fn draw_continue_indicator(frame: &mut Image, x: i32, y: i32, scale: f32) {
+    let w = (14.0 * scale).round().max(8.0) as i32;
+    let h = (9.0 * scale).round().max(5.0) as i32;
+    for row in 0..h {
+        let inset = row * w / (2 * h.max(1));
+        for col in inset..(w - inset) {
+            let (px, py) = (x + col, y + row);
+            if px < 0 || py < 0 || px >= frame.width as i32 || py >= frame.height as i32 {
+                continue;
+            }
+            let i = ((py as usize) * (frame.width as usize) + px as usize) * 4;
+            frame.rgba[i..i + 4].copy_from_slice(&[255, 240, 200, 255]);
+        }
+    }
 }
 
 fn draw_message_box(frame: &mut Image, x: i32, y: i32, w: i32, h: i32) {
@@ -252,16 +265,16 @@ mod picture_cell_tests {
 
     #[test]
     fn generated_fill_preserves_size_and_argb_channels() {
-        let image = generated_picture("@fill:3:2:-2146360781", None).unwrap();
+        let image = generated_picture("@fill:3:2:-2146360781", None, &[]).unwrap();
         assert_eq!((image.width, image.height), (3, 2));
         assert_eq!(image.pixel(2, 1), [0x11, 0x22, 0x33, 0x80]);
         // Empty gauges reach zero size in battle and menu scripts; that
         // is an invisible picture, not a fatal error.
-        let empty = generated_picture("@fill:0:2:0", None).unwrap();
+        let empty = generated_picture("@fill:0:2:0", None, &[]).unwrap();
         assert_eq!((empty.width, empty.height, empty.pixel(0, 0)[3]), (1, 1, 0));
-        let empty_shape = generated_picture("@shape:square:0:40", None).unwrap();
+        let empty_shape = generated_picture("@shape:square:0:40", None, &[]).unwrap();
         assert_eq!((empty_shape.width, empty_shape.pixel(0, 0)[3]), (1, 0));
-        let clamped = generated_picture("@fill:50000:2:0", None).unwrap();
+        let clamped = generated_picture("@fill:50000:2:0", None, &[]).unwrap();
         assert_eq!(clamped.width, 4096);
     }
 
@@ -275,7 +288,7 @@ mod picture_cell_tests {
     #[test]
     fn text_pictures_reject_invalid_encoding_and_missing_fonts() {
         for value in ["@text:f", "@text:zz", "@text:ff", "@text:61"] {
-            assert!(generated_picture(value, None).is_err());
+            assert!(generated_picture(value, None, &[]).is_err());
         }
     }
 
@@ -314,6 +327,7 @@ mod follower_tests {
                 col: 0,
                 opacity: 128,
                 above_hero: false,
+                height_px: 0,
             }
         );
         // Above-hero flag rides before the colour offset triple.
@@ -364,7 +378,7 @@ fn map_name_for_id(names: &[String], id: i32) -> Option<String> {
     })
 }
 
-fn generated_picture(spec: &str, font: Option<&mut Font>) -> Result<Image, String> {
+fn generated_picture(spec: &str, font: Option<&mut Font>, palette: &[[u8; 3]]) -> Result<Image, String> {
     if let Some(value) = spec.strip_prefix("@shape:") {
         // @shape:<descriptor>:<width>:<height>; the descriptor itself may
         // contain ':' (line thickness, gradient colours).
@@ -409,24 +423,25 @@ fn generated_picture(spec: &str, font: Option<&mut Font>) -> Result<Image, Strin
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
         .collect::<Result<Vec<_>, _>>().map_err(|_| "invalid text picture hex")?;
     let raw_text = String::from_utf8(bytes).map_err(|_| "invalid text picture UTF-8")?;
-    let text = strip_text_tags(&raw_text);
     let font = font.ok_or("no font available for text picture")?;
-    // \f[n] sets the text picture's font size in pixels.
-    let mut resized;
-    let font = match parse_font_size_tag(&raw_text)
-        .and_then(|size| font.resized(size))
-    {
-        Some(f) => {
-            resized = f;
-            &mut resized
-        }
-        None => font,
-    };
-    let lines: Vec<_> = text.split('\n').collect();
-    let width = lines.iter().map(|line| font.measure(line).ceil() as u32).max().unwrap_or(1).clamp(1, 4096);
-    let height = (font.line_height() * lines.len() as f32).ceil().clamp(1.0, 4096.0) as u32;
+    // Inline markup carries the layout: \f[n] sizes, \ax/\ay anchors,
+    // <R> right-aligned values and \c[n] colours. Measuring the stripped
+    // text at one size made menu/profile pictures wider than their panel.
+    let layout = text::rich_layout(font, &raw_text, None, [255, 255, 255, 255], palette);
+    let width = (layout.width.ceil() as u32).clamp(1, 4096);
+    let height = (layout.height.ceil() as u32).clamp(1, 4096);
     let mut image = Image::new(width, height);
-    text::draw_text(&mut image, font, &text, 0, 0, &TextStyle::default());
+    text::draw_rich_text(
+        &mut image,
+        font,
+        &raw_text,
+        0,
+        0,
+        None,
+        [255, 255, 255, 255],
+        palette,
+        None,
+    );
     Ok(image)
 }
 
@@ -542,9 +557,12 @@ impl ImageCache {
 
 /// Message/choice window geometry from the system variables scripts set:
 /// Sys1/2 message X/Y, Sys3/4 choice X/Y, Sys8 font size, Sys14 choice
-/// window frame on/off, Sys26/27 choice margins. Zero means unset, and
-/// the generic bottom box geometry applies instead.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+/// window frame on/off, Sys22 choice cursor mode (0 normal, 1 additive),
+/// Sys26/27 choice margins. Zero means unset, and the generic bottom
+/// box geometry applies instead. Sys14 defaults on in the engine: most
+/// games never write it, so an absent value must not hide the frame.
+/// Sys9 message speed and Sys10 initial message wait ride along too.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WindowLayout {
     pub message_x: i32,
     pub message_y: i32,
@@ -552,8 +570,50 @@ pub struct WindowLayout {
     pub choice_y: i32,
     pub font_size: i32,
     pub choice_window: i32,
+    pub choice_cursor_mode: i32,
+    /// Sys40/41: name-entry text position; 0 means centred.
+    pub input_x: i32,
+    pub input_y: i32,
     pub choice_margin_x: i32,
     pub choice_margin_y: i32,
+    /// Sys9 message speed, characters per second (0 = instant).
+    pub message_speed: i32,
+    /// Sys10 frames to wait before the first character.
+    pub message_wait: i32,
+}
+
+impl Default for WindowLayout {
+    fn default() -> Self {
+        Self {
+            message_x: 0,
+            message_y: 0,
+            choice_x: 0,
+            choice_y: 0,
+            font_size: 0,
+            choice_window: 1,
+            choice_cursor_mode: 0,
+            input_x: 0,
+            input_y: 0,
+            choice_margin_x: 0,
+            choice_margin_y: 0,
+            message_speed: 0,
+            message_wait: 0,
+        }
+    }
+}
+
+/// Draws a 9-slice window/cursor image into `rect` (x, y, w, h).
+/// Corners keep a third of the source, as easy-window pictures do.
+pub fn draw_window_image(frame: &mut Image, sheet: &Image, rect: (i32, i32, i32, i32), blend: i32) {
+    let (x, y, w, h) = rect;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let mut draw = PictureDraw::new(0, x, y);
+    draw.display_type = 4;
+    draw.target_size = Some((w, h));
+    draw.blend = blend;
+    picture::draw_picture(frame, sheet, &draw);
 }
 
 /// A loaded game, ready to compose frames.
@@ -588,6 +648,11 @@ pub struct GameSession {
     hero_opacity: u8,
     hero_visible: bool,
     hero_above_hero: bool,
+    hero_shake_offset: (i32, i32),
+    hero_height_px: i32,
+    hero_shadow_sheet: Option<Image>,
+    event_shadow_sheets: Vec<Option<Image>>,
+    follower_shadow_sheets: Vec<Option<Image>>,
     frame_index: u32,
     /// Decoded starting-hero sheet, if the project names one.
     hero_sheet: Option<Image>,
@@ -597,6 +662,8 @@ pub struct GameSession {
     picture_shakes: std::collections::HashMap<i32, (i32, i32, i32)>,
     /// Effect 290 auto zoom by slot: (dx percent, dy percent, duration, phase).
     picture_auto_zooms: std::collections::HashMap<i32, (i32, i32, i32, i32)>,
+    /// Conversion filters by slot, in application order.
+    picture_filters: std::collections::HashMap<i32, Vec<crate::picture_effect::PictureFilter>>,
     /// Character colour offsets by event id (290 flash/flicker), and hero.
     /// Parallel to `events` (the order set_events_px received them).
     event_colour_offsets: Vec<[i32; 3]>,
@@ -622,6 +689,27 @@ pub struct GameSession {
     /// Which choice row is highlighted.
     selected_choice: i32,
     window_layout: WindowLayout,
+    /// System database type 10 entry 1: the choice window image.
+    choice_window_image: Option<Image>,
+    /// System database type 10 entry 2: the choice cursor image.
+    choice_cursor_image: Option<Image>,
+    /// Name-entry (122) form to draw: current text and max length.
+    name_entry: Option<(String, i32)>,
+    /// Host save/load selection lines (`>` marks the cursor row).
+    /// Drawn as its own centred window, not through the message
+    /// overlay: reusing that inherited the scripted message/choice
+    /// position and left the list floating with no frame.
+    save_selection: Vec<String>,
+    /// `\c[n]` colours from System DB type 12, when known.
+    text_palette: Vec<[u8; 3]>,
+    /// Typewriter progress in visible characters.
+    message_reveal: f32,
+    message_age: u32,
+    message_wait_left: i32,
+    message_paused: bool,
+    message_controls_done: usize,
+    message_speed_override: Option<f32>,
+    blink_frames: u32,
     /// Extra camera offset from the engine (shake/scroll), in pixels.
     map_transform: [i32;3],
     shake_extra: (i32, i32),
@@ -663,6 +751,7 @@ impl GameSession {
             colour_pulses: std::collections::HashMap::new(),
             picture_shakes: std::collections::HashMap::new(),
             picture_auto_zooms: std::collections::HashMap::new(),
+            picture_filters: std::collections::HashMap::new(),
             event_colour_offsets: Vec::new(),
             hero_colour_offset: [0; 3],
             follower_colour_offsets: Vec::new(),
@@ -677,6 +766,18 @@ impl GameSession {
             choices: Vec::new(),
             selected_choice: 0,
             window_layout: WindowLayout::default(),
+            choice_window_image: None,
+            choice_cursor_image: None,
+            name_entry: None,
+            save_selection: Vec::new(),
+            text_palette: Vec::new(),
+            message_reveal: 0.0,
+            message_age: 0,
+            message_wait_left: 0,
+            message_paused: false,
+            message_controls_done: 0,
+            message_speed_override: None,
+            blink_frames: 0,
             map_transform: [0,0,100],
             shake_extra: (0, 0),
             camera_lock: crate::camera_lock::CameraLock::default(),
@@ -699,6 +800,11 @@ impl GameSession {
             hero_opacity: 255,
             hero_visible: true,
             hero_above_hero: false,
+            hero_shake_offset: (0, 0),
+            hero_height_px: 0,
+            hero_shadow_sheet: None,
+            event_shadow_sheets: Vec::new(),
+            follower_shadow_sheets: Vec::new(),
             frame_index: 0,
             frame: None,
             frame_version: 0,
@@ -774,6 +880,33 @@ impl GameSession {
             session.hero_sheet = session.cache.get(&data, rel).cloned();
             if session.hero_sheet.is_none() {
                 session.last_error = format!("hero sheet {rel} could not be decoded");
+            }
+        }
+        // Choice window/cursor graphics: system database type 10,
+        // entries 1 and 2. An empty name (Misao) means no window frame;
+        // the cursor bar still draws.
+        if let Some(bytes) =
+            crate::deployment_files::read_file(root, "Data/BasicData/SysDatabase.dat")
+        {
+            if let Ok(db) = crate::wolfformat::database::DataBaseDat::parse(&bytes) {
+                let entry_image = |session: &mut Self, entry: usize| -> Option<Image> {
+                    let name = db
+                        .types
+                        .get(10)?
+                        .entries
+                        .get(entry)?
+                        .strings
+                        .first()?
+                        .trim()
+                        .replace('\\', "/");
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let rel = strip_data_prefix(&name);
+                    session.cache.get(&data, rel).cloned()
+                };
+                session.choice_window_image = entry_image(&mut session, 1);
+                session.choice_cursor_image = entry_image(&mut session, 2);
             }
         }
         Ok(session)
@@ -883,6 +1016,21 @@ impl GameSession {
         }
         self.invalidate();
     }
+    pub fn apply_picture_filter(
+        &mut self,
+        slot: i32,
+        filter: crate::picture_effect::PictureFilter,
+    ) {
+        self.picture_filters.entry(slot).or_default().push(filter);
+        self.invalidate();
+    }
+
+    pub fn clear_picture_filters(&mut self, slot: i32) {
+        if self.picture_filters.remove(&slot).is_some() {
+            self.invalidate();
+        }
+    }
+
     pub fn clear_picture_effects(&mut self, slot: i32) {
         self.colour_pulses.remove(&slot);
         self.picture_shakes.remove(&slot);
@@ -1018,7 +1166,7 @@ impl GameSession {
             let generated = name.starts_with("@text:") || name.starts_with("@fill:")
                 || name.starts_with("@shape:");
             if generated && !self.cache.images.contains_key(&name) {
-                match generated_picture(&name, self.font.as_mut()) {
+                match generated_picture(&name, self.font.as_mut(), &self.text_palette.clone()) {
                     Ok(image) => {
                         if self.cache.bytes + image.rgba.len() > MAX_CACHE_BYTES {
                             self.cache.clear();
@@ -1066,10 +1214,15 @@ impl GameSession {
                 self.last_error = format!("picture sheet {rel} could not be decoded");
                 continue;
             };
-            let sheet = match cut {
+            let mut sheet = match cut {
                 Some((left, top, right, bottom)) => crop_image(&sheet, left, top, right, bottom),
                 None => sheet,
             };
+            if let Some(filters) = self.picture_filters.get(&spec.slot) {
+                for filter in filters {
+                    crate::picture_effect::apply_picture_filter(&mut sheet, *filter);
+                }
+            }
             let sheet = picture_cell(&sheet, spec.columns, spec.rows, spec.pattern);
             let mut spec = spec.clone();
             // "Same as before" blend/zoom resolve against the slot's
@@ -1140,6 +1293,7 @@ impl GameSession {
                 col: *col,
                 opacity: (*opacity).clamp(0, 255),
                 above_hero: *above_hero,
+                height_px: 0,
             });
             sheets.push(Some(sheet));
         }
@@ -1220,9 +1374,15 @@ impl GameSession {
         let value = message.unwrap_or_default();
         if self.message != value {
             self.message = value;
-            // A new message means no choice window is open any more.
-            self.choices.clear();
-            self.selected_choice = 0;
+            // Choices are cleared explicitly by the caller: a choice
+            // right after a message shows both at once, so setting
+            // the message must not drop the choice window.
+            self.message_reveal = 0.0;
+            self.message_age = 0;
+            self.message_wait_left = self.window_layout.message_wait.max(0);
+            self.message_paused = false;
+            self.message_controls_done = 0;
+            self.message_speed_override = None;
             // The cached scene has no message box in it; only the
             // presented version moves.
             self.frame_version = self.frame_version.wrapping_add(1);
@@ -1240,6 +1400,142 @@ impl GameSession {
 
     pub fn choices(&self) -> &[String] {
         &self.choices
+    }
+
+    /// Sets the name-entry form drawn over the scene, or clears it.
+    pub fn set_name_entry(&mut self, entry: Option<(String, i32)>) {
+        if self.name_entry != entry {
+            self.name_entry = entry;
+            self.invalidate();
+        }
+    }
+
+    /// Sets the host save/load selection lines; empty clears it.
+    pub fn set_save_selection(&mut self, lines: Vec<String>) {
+        if self.save_selection != lines {
+            self.save_selection = lines;
+            self.frame_version = self.frame_version.wrapping_add(1);
+        }
+    }
+
+    pub fn choice_window_image(&self) -> Option<&Image> {
+        self.choice_window_image.as_ref()
+    }
+
+    pub fn choice_cursor_image(&self) -> Option<&Image> {
+        self.choice_cursor_image.as_ref()
+    }
+
+    pub fn set_text_palette(&mut self, palette: Vec<[u8; 3]>) {
+        if self.text_palette != palette {
+            self.text_palette = palette;
+            self.frame_version = self.frame_version.wrapping_add(1);
+        }
+    }
+
+    fn message_total(&self) -> usize {
+        text::visible_char_count(&self.message)
+    }
+
+    /// True once every character is on screen (or speed is instant).
+    pub fn message_fully_shown(&self) -> bool {
+        self.message.is_empty()
+            || (self.window_layout.message_speed <= 0 && self.message_speed_override.is_none())
+            || self.message_reveal >= self.message_total() as f32
+    }
+
+    /// `\^`: the message closes itself once fully shown.
+    pub fn message_auto_close(&self) -> bool {
+        self.message_fully_shown()
+            && text::message_controls(&self.message)
+                .iter()
+                .any(|(_, c)| *c == text::MessageControl::AutoClose)
+    }
+
+    /// A confirm press while text is still typing (or paused at `\!`)
+    /// completes/resumes it instead of closing the window. Returns true
+    /// when the press was consumed that way.
+    pub fn complete_message(&mut self) -> bool {
+        if self.message.is_empty() || self.message_fully_shown() && !self.message_paused {
+            return false;
+        }
+        if self.message_paused {
+            self.message_paused = false;
+            return true;
+        }
+        self.message_reveal = self.message_total() as f32;
+        self.message_wait_left = 0;
+        true
+    }
+
+    /// One frame of typewriter progress (Sys9 speed, Sys10 first wait,
+    /// `\>` instant spans, `\.` quarter-second waits, `\!` pauses,
+    /// `\sp[n]` speed changes).
+    pub fn tick_message(&mut self) {
+        self.blink_frames = self.blink_frames.wrapping_add(1);
+        if self.message.is_empty() {
+            return;
+        }
+        self.message_age += 1;
+        self.frame_version = self.frame_version.wrapping_add(1);
+        if self.message_wait_left > 0 {
+            self.message_wait_left -= 1;
+            return;
+        }
+        if self.message_paused || self.message_fully_shown() {
+            return;
+        }
+        let fps = self.project.fps.clamp(1, 240) as f32;
+        let controls = text::message_controls(&self.message);
+        // Instant spans and speed changes at the current position apply
+        // before this frame's characters.
+        loop {
+            let Some(&(pos, control)) = controls.get(self.message_controls_done) else {
+                break;
+            };
+            if (pos as f32) > self.message_reveal {
+                break;
+            }
+            self.message_controls_done += 1;
+            match control {
+                text::MessageControl::Instant(true) => {
+                    let end = controls[self.message_controls_done..]
+                        .iter()
+                        .find(|(_, c)| *c == text::MessageControl::Instant(false))
+                        .map_or(self.message_total(), |(p, _)| *p);
+                    self.message_reveal = self.message_reveal.max(end as f32);
+                }
+                text::MessageControl::Speed(speed) => {
+                    self.message_speed_override = Some(speed);
+                }
+                text::MessageControl::Wait => {
+                    self.message_wait_left = (fps / 4.0).round() as i32;
+                    return;
+                }
+                text::MessageControl::Pause => {
+                    self.message_paused = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let speed = self
+            .message_speed_override
+            .unwrap_or(self.window_layout.message_speed as f32);
+        if speed <= 0.0 {
+            self.message_reveal = self.message_total() as f32;
+            return;
+        }
+        let mut next = self.message_reveal + speed / fps;
+        // Stop exactly at the next wait/pause so it is not skipped over.
+        if let Some(&(pos, control)) = controls.get(self.message_controls_done) {
+            if matches!(control, text::MessageControl::Wait | text::MessageControl::Pause)
+                && next >= pos as f32
+            {
+                next = pos as f32;
+            }
+        }
+        self.message_reveal = next.min(self.message_total() as f32);
     }
 
     pub fn set_window_layout(&mut self, layout: WindowLayout) {
@@ -1524,8 +1820,16 @@ impl GameSession {
                 continue;
             }
             let (zx, zy) = draw.effective_zoom();
-            let w = (sheet.width as f32 * zx).round().max(1.0) as i32;
-            let h = (sheet.height as f32 * zy).round().max(1.0) as i32;
+            // A window picture's bounds are its box, not the tile sheet
+            // it was sliced from.
+            let (base_w, base_h) = if draw.display_type == 4 {
+                draw.target_size
+                    .unwrap_or((sheet.width as i32, sheet.height as i32))
+            } else {
+                (sheet.width as i32, sheet.height as i32)
+            };
+            let w = (base_w as f32 * zx).round().max(1.0) as i32;
+            let h = (base_h as f32 * zy).round().max(1.0) as i32;
             if draw.is_rotated() {
                 // Axis-aligned bounds of the corners rotated about the anchor.
                 let angle = (draw.angle_tenths as f32) * std::f32::consts::PI / 1800.0;
@@ -1573,6 +1877,70 @@ impl GameSession {
             self.hero_above_hero = above;
             self.invalidate();
         }
+    }
+
+    pub fn set_hero_shake_offset(&mut self, dx: i32, dy: i32) {
+        if self.hero_shake_offset != (dx, dy) {
+            self.hero_shake_offset = (dx, dy);
+            self.invalidate();
+        }
+    }
+
+    pub fn set_hero_height_px(&mut self, height_px: i32) {
+        if self.hero_height_px != height_px {
+            self.hero_height_px = height_px;
+            self.invalidate();
+        }
+    }
+
+    /// Shadow sheets parallel to events/followers plus the hero's.
+    /// Names resolve like chara graphics; empty means no shadow.
+    pub fn set_shadow_sheets(
+        &mut self,
+        hero: Option<&str>,
+        events: &[Option<String>],
+        followers: &[Option<String>],
+    ) {
+        let data = crate::deployment_files::data_dir(&self.root);
+        let load = |cache: &mut ImageCache, name: Option<&str>| -> Option<Image> {
+            let name = name?.trim();
+            if name.is_empty() { return None; }
+            let rel = strip_data_prefix(name);
+            cache.get(&data, rel).cloned()
+                .or_else(|| cache.get(&data, &format!("CharaChip/{rel}")).cloned())
+        };
+        let hero_sheet = load(&mut self.cache, hero);
+        let event_sheets: Vec<_> = events.iter().map(|n| load(&mut self.cache, n.as_deref())).collect();
+        let follower_sheets: Vec<_> = followers.iter().map(|n| load(&mut self.cache, n.as_deref())).collect();
+        let same = |a: &Option<Image>, b: &Option<Image>| match (a, b) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x.width == y.width && x.height == y.height && x.rgba == y.rgba,
+            _ => false,
+        };
+        let changed = !same(&self.hero_shadow_sheet, &hero_sheet)
+            || self.event_shadow_sheets.len() != event_sheets.len()
+            || self.event_shadow_sheets.iter().zip(&event_sheets).any(|(a, b)| !same(a, b))
+            || self.follower_shadow_sheets.len() != follower_sheets.len()
+            || self.follower_shadow_sheets.iter().zip(&follower_sheets).any(|(a, b)| !same(a, b));
+        if changed {
+            self.hero_shadow_sheet = hero_sheet;
+            self.event_shadow_sheets = event_sheets;
+            self.follower_shadow_sheets = follower_sheets;
+            self.invalidate();
+        }
+    }
+
+    /// Heights parallel to the drawn events/followers (jump arc and
+    /// character height effect), in pixels above the ground.
+    pub fn set_entity_heights(&mut self, events: &[i32], followers: &[i32]) {
+        let mut changed = false;
+        for (event, height) in self.events.iter_mut().zip(events.iter()) {
+            if event.height_px != *height { event.height_px = *height; changed = true; }
+        }
+        for (follower, height) in self.followers.iter_mut().zip(followers.iter()) {
+            if follower.height_px != *height { follower.height_px = *height; changed = true; }
+        }
+        if changed { self.invalidate(); }
     }
 
     pub fn set_hero_opacity(&mut self, opacity: u8) {
@@ -1967,9 +2335,36 @@ impl GameSession {
         } else {
             self.walkable(dest.0, dest.1, dx, dy)
         };
+        let mut dest = dest;
         if solid_event || !terrain_ok {
-            self.invalidate();
-            return Err(dest);
+            // A blocked diagonal slides along the wall: try the
+            // horizontal component, then the vertical one.
+            let mut slid = None;
+            if dx != 0 && dy != 0 {
+                for (sx, sy) in [(dx, 0), (0, dy)] {
+                    let candidate = (self.hero.0 + sx, self.hero.1 + sy);
+                    let occupied = self.events.iter().any(|e| {
+                        e.opacity > 0 && (e.tile_x, e.tile_y) == candidate
+                    });
+                    if !occupied && self.walkable(candidate.0, candidate.1, sx, sy) {
+                        slid = Some((candidate, sx, sy));
+                        break;
+                    }
+                }
+            }
+            match slid {
+                Some((candidate, sx, sy)) => {
+                    dest = candidate;
+                    if let Some(step) = crate::move_route::Direction::from_delta(sx, sy) {
+                        self.hero_direction = step.numpad();
+                        self.hero_row = step.row();
+                    }
+                }
+                None => {
+                    self.invalidate();
+                    return Err(dest);
+                }
+            }
         }
         let tile = self.project.tile_size.max(1);
         if self.hero_pixel.0 < 0 {
@@ -1992,6 +2387,11 @@ impl GameSession {
             px = self.hero.0 as f32 * tile;
             py = self.hero.1 as f32 * tile;
         }
+        // Diagonal steps cover the same distance per frame as cardinal
+        // ones, matching route movement.
+        let diagonal = (target.0 as f32 - px).abs() > 0.01
+            && (target.1 as f32 - py).abs() > 0.01;
+        let speed = if diagonal { speed * 0.7071 } else { speed };
         let step = |from: f32, to: i32| {
             let to = to as f32;
             if (to - from).abs() <= speed { to } else { from + speed * (to - from).signum() }
@@ -2145,7 +2545,15 @@ impl GameSession {
     }
 
     fn draw_pictures(&self, image: &mut Image, nonnegative: Option<bool>) {
-        for (draw, sheet) in self.pictures.iter().zip(self.picture_sheets.iter()) {
+        // Larger slot draws on top, whatever order the specs arrived in
+        // (a re-shown low slot must not jump over higher ones).
+        let mut ordered: Vec<(&PictureDraw, &Option<Image>)> = self
+            .pictures
+            .iter()
+            .zip(self.picture_sheets.iter())
+            .collect();
+        ordered.sort_by_key(|(draw, _)| draw.slot);
+        for (draw, sheet) in ordered {
             if let Some(nonnegative) = nonnegative {
                 if (draw.slot >= 0) != nonnegative {
                     continue;
@@ -2211,6 +2619,10 @@ impl GameSession {
         let (locked_x,locked_y)=self.camera_lock.apply(camera.x,camera.y);
         camera.x=self.scene_camera.0.unwrap_or(locked_x);
         camera.y=self.scene_camera.1.unwrap_or(locked_y);
+        // Scroll/lock anchors stay inside the map, and a map smaller
+        // than the viewport stays centred whatever they asked for.
+        camera.x = scene::clamp_axis(camera.x, self.map.width * tile as i32, width);
+        camera.y = scene::clamp_axis(camera.y, self.map.height * tile as i32, height);
         // Engine shake/scroll shifts the viewport without moving the hero.
         camera.x += self.camera_extra.0 + self.shake_extra.0;
         camera.y += self.camera_extra.1 + self.shake_extra.1;
@@ -2248,7 +2660,17 @@ impl GameSession {
             // Autotile sheets advance one frame per 16 engine ticks.
             frame_index: self.frame_index / 16,
         };
-        let (mut image, overhead) = scene::compose_ground(&options);
+        // Negative slots are background pictures under the map chips;
+        // drawing them with the foreground pass covered the map and
+        // every character standing on it.
+        let mut image = scene::backdrop(
+            options.camera.width.max(1) as u32,
+            options.camera.height.max(1) as u32,
+        );
+        if nonnegative_pictures != Some(true) {
+            self.draw_pictures(&mut image, Some(false));
+        }
+        let overhead = scene::compose_ground_onto(&options, &mut image);
         // Entities draw between the ground and the overhead pass, so a tree canopy
         // covers a sprite standing behind it. Y-sorted: a sprite lower on the map
         // draws in front, which is what makes the original's depth read correctly.
@@ -2262,23 +2684,25 @@ impl GameSession {
             col: u32,
             opacity: i32,
             colour_offset: [i32; 3],
+            above: bool,
+            height_px: i32,
+            shadow: Option<&'a Image>,
         }
         let mut entities: Vec<Entity> = Vec::new();
         if let Some(sheet) = self.hero_sheet.as_ref().filter(|_| self.hero_visible) {
             entities.push(Entity {
-                y_sort: if self.hero_above_hero {
-                    i32::MAX / 2
-                } else {
-                    hero_py + tile as i32
-                },
+                y_sort: hero_py + tile as i32,
                 order: entity_order(EntityKind::Hero),
                 sheet,
-                pixel_x: hero_px,
-                pixel_y: hero_py,
+                pixel_x: hero_px + self.hero_shake_offset.0,
+                pixel_y: hero_py + self.hero_shake_offset.1,
                 row: self.hero_row,
                 col: self.hero_col,
                 opacity: i32::from(self.hero_opacity),
                 colour_offset: self.hero_colour_offset,
+                above: self.hero_above_hero,
+                height_px: self.hero_height_px,
+                shadow: self.hero_shadow_sheet.as_ref(),
             });
         }
         if self.hero_visible {
@@ -2290,11 +2714,7 @@ impl GameSession {
             {
                 if let Some(sheet) = sheet {
                     entities.push(Entity {
-                        y_sort: if follower.above_hero {
-                            i32::MAX / 2
-                        } else {
-                            follower.pixel_y + tile as i32
-                        },
+                        y_sort: follower.pixel_y + tile as i32,
                         order: entity_order(EntityKind::Follower(index)),
                         sheet,
                         pixel_x: follower.pixel_x,
@@ -2304,6 +2724,9 @@ impl GameSession {
                         opacity: follower.opacity,
                         colour_offset: self.follower_colour_offsets
                             .get(index).copied().unwrap_or([0; 3]),
+                        above: follower.above_hero,
+                        height_px: follower.height_px,
+                        shadow: self.follower_shadow_sheets.get(index).and_then(|s| s.as_ref()),
                     });
                 }
             }
@@ -2321,7 +2744,7 @@ impl GameSession {
                     event.tile_y * tile as i32
                 };
                 entities.push(Entity {
-                    y_sort: if event.above_hero { i32::MAX / 2 } else { py + tile as i32 },
+                    y_sort: py + tile as i32,
                     order: entity_order(EntityKind::Event),
                     sheet,
                     pixel_x: px,
@@ -2331,27 +2754,55 @@ impl GameSession {
                     opacity: event.opacity,
                     colour_offset: self.event_colour_offsets
                         .get(index).copied().unwrap_or([0; 3]),
+                    above: event.above_hero,
+                    height_px: event.height_px,
+                    shadow: self.event_shadow_sheets.get(index).and_then(|s| s.as_ref()),
                 });
             }
         }
         entities.sort_by_key(|e| (e.y_sort, e.order));
-        for entity in entities {
-            let px = entity.pixel_x - camera.x;
-            let py = entity.pixel_y - camera.y;
+        let cols = scene::chara_columns(self.project.chara_directions, self.project.chara_patterns);
+        // Shadows stay on the ground under every character, even one
+        // raised by a jump or the height effect.
+        for entity in &entities {
+            if let Some(shadow) = entity.shadow {
+                scene::draw_shadow_chip(
+                    &mut image,
+                    shadow,
+                    entity.sheet,
+                    entity.pixel_x - camera.x,
+                    entity.pixel_y - camera.y + tile as i32,
+                    tile,
+                    entity.row,
+                    entity.col,
+                    entity.opacity,
+                    cols,
+                );
+            }
+        }
+        let draw_entity = |image: &mut Image, entity: &Entity| {
             scene::draw_chara_chip_tinted(
-                &mut image,
+                image,
                 entity.sheet,
-                px,
-                py + tile as i32,
+                entity.pixel_x - camera.x,
+                entity.pixel_y - camera.y + tile as i32 - entity.height_px,
                 tile,
                 entity.row,
                 entity.col,
                 entity.opacity,
-                scene::chara_columns(self.project.chara_directions, self.project.chara_patterns),
+                cols,
                 entity.colour_offset,
             );
+        };
+        for entity in entities.iter().filter(|e| !e.above) {
+            draw_entity(&mut image, entity);
         }
         scene::compose_overhead(&mut image, &tiles, &overhead, tile, self.frame_index / 16);
+        // Above-hero characters draw over the overhead chips too; a
+        // canopy must not cover a sprite the game put in front.
+        for entity in entities.iter().filter(|e| e.above) {
+            draw_entity(&mut image, entity);
+        }
         if zoom != 100 {
             let original = image;
             image = Image::new(width.max(1) as u32, height.max(1) as u32);
@@ -2367,7 +2818,9 @@ impl GameSession {
                 image.rgba[index..index+4].copy_from_slice(&pixel);
             }}
         }
-        self.draw_pictures(&mut image, nonnegative_pictures);
+        if nonnegative_pictures != Some(false) {
+            self.draw_pictures(&mut image, Some(true));
+        }
         self.frame = Some(image);
         self.frame_version = self.frame_version.wrapping_add(1);
         (
@@ -2381,228 +2834,443 @@ impl GameSession {
         // The message box draws last, in-frame, as the original does.
         let frame_w = image.width as i32;
         let frame_h = image.height as i32;
-        if !self.message.is_empty() || !self.choices.is_empty() {
-            let layout = self.window_layout;
-            // Sys8 is the basic font size scripts set before showing a
-            // window; honour it instead of the frame-derived default.
-            if (6..=96).contains(&layout.font_size) {
-                if let Some(font) = self.font.as_ref() {
-                    if (font.size() - layout.font_size as f32).abs() > 0.5 {
-                        if let Some(resized) = font.resized(layout.font_size as f32) {
-                            self.font = Some(resized);
-                        }
-                    }
+        if self.message.is_empty() && self.choices.is_empty() && self.name_entry.is_none() && self.save_selection.is_empty() {
+            return;
+        }
+        let layout = self.window_layout;
+        // Sys8 is the basic font size scripts set before showing a
+        // window; honour it instead of the frame-derived default, and
+        // restore the default when a later window leaves it unset
+        // instead of keeping the previous game's size forever.
+        let target_size = if (6..=96).contains(&layout.font_size) {
+            layout.font_size as f32
+        } else {
+            (frame_h as f32 * 28.0 / 960.0).clamp(12.0, 28.0)
+        };
+        if let Some(font) = self.font.as_ref() {
+            if (font.size() - target_size).abs() > 0.5 {
+                if let Some(resized) = font.resized(target_size) {
+                    self.font = Some(resized);
                 }
             }
-            // Geometry scales with the frame: the 1280x960 layout constants
-            // would cover half of a 320x240 screen.
-            let scale = (frame_h as f32 / 960.0).clamp(0.25, 1.0);
-            let margin = (24.0 * scale).round().max(6.0) as i32;
-            let pad = (16.0 * scale).round().max(6.0) as i32;
-            // A face graphic drawn by the game's own common event sits
-            // over one side of the window; inset the text past its drawn
-            // bounds instead of drawing over the portrait. A portrait on
-            // the right narrows the wrap width instead of shifting text.
-            let (mut face_inset, mut right_inset) = (0, 0);
-            // The game's own message-window picture replaces the generic
-            // box; drawing both buries the native frame.
-            let mut native_window: Option<(i32, i32, i32, i32)> = None;
-            for (draw, sheet) in self.pictures.iter().zip(self.picture_sheets.iter()) {
-                let Some(sheet) = sheet else { continue };
-                if draw.slot < 10_000 || draw.opacity <= 0 {
-                    continue;
-                }
-                if let Some((w, h)) = draw.target_size {
-                    if w > frame_w / 2 && draw.y > frame_h / 2 {
-                        let (left, top) = draw.anchor.top_left(draw.x, draw.y, w, h);
-                        native_window = Some((left, top, w, h));
-                    }
-                    continue;
-                }
-                let dw = sheet.width as i32 * draw.zoom_x.max(0) / 100;
-                let dh = sheet.height as i32 * draw.zoom_y.max(0) / 100;
-                if dh <= frame_h / 3 || dw <= 0 {
-                    continue;
-                }
-                let (left, top) = draw.anchor.top_left(draw.x, draw.y, dw, dh);
-                if top + dh < frame_h / 2 {
-                    continue;
-                }
-                if left < frame_w / 3 {
-                    face_inset = face_inset.max(
-                        (left + dw - margin - pad).clamp(0, frame_w / 3),
+        }
+        // Geometry scales with the frame: the 1280x960 layout constants
+        // would cover half of a 320x240 screen.
+        let scale = (frame_h as f32 / 960.0).clamp(0.25, 1.0);
+        let margin = (24.0 * scale).round().max(6.0) as i32;
+        let pad = (16.0 * scale).round().max(6.0) as i32;
+        // The game's own message-window picture replaces the generic
+        // box; drawing both buries the native frame. A face graphic
+        // drawn by the game's common event sits over one side of the
+        // window; inset the text past its drawn bounds instead of
+        // drawing over the portrait.
+        let mut native_window: Option<(i32, i32, i32, i32)> = None;
+        let mut face_right_edge: Option<i32> = None;
+        let mut face_left_edge: Option<i32> = None;
+        let mut window_pictures: Vec<(i32, i32, i32, i32)> = Vec::new();
+        for (draw, sheet) in self.pictures.iter().zip(self.picture_sheets.iter()) {
+            let Some(sheet) = sheet else { continue };
+            if draw.slot < 10_000 || draw.opacity <= 0 {
+                continue;
+            }
+            let (dw, dh) = match draw.target_size {
+                Some((w, h)) => (w, h),
+                None => (
+                    sheet.width as i32 * draw.zoom_x.max(0) / 100,
+                    sheet.height as i32 * draw.zoom_y.max(0) / 100,
+                ),
+            };
+            if dw <= 0 || dh <= 0 {
+                continue;
+            }
+            let (left, top) = draw.anchor.top_left(draw.x, draw.y, dw, dh);
+            window_pictures.push((left, top, dw, dh));
+            if draw.target_size.is_some() && dw > frame_w / 2 && draw.y > frame_h / 2 {
+                native_window = Some((left, top, dw, dh));
+                continue;
+            }
+            // Portraits are tall but narrower than half the frame; the
+            // old height>frame/3 test missed the common ~200px face at
+            // 720p and the text ran over it.
+            if dh <= frame_h / 6 || dw >= frame_w / 2 || top + dh < frame_h / 2 {
+                continue;
+            }
+            if left < frame_w / 3 {
+                face_right_edge = Some(face_right_edge.map_or(left + dw, |e: i32| e.max(left + dw)));
+            } else if left > frame_w / 2 {
+                face_left_edge = Some(face_left_edge.map_or(left, |e: i32| e.min(left)));
+            }
+        }
+        let (box_x, box_w) = match native_window {
+            Some((left, _, w, _)) => (left, w),
+            None => (margin, frame_w - margin * 2),
+        };
+        // Sys1/2 and Sys3/4 are where scripts place the message and
+        // choice windows; ignoring them put every window in the same
+        // generic bottom box, over whatever the game drew there.
+        let message_pos = if layout.message_x > 0 || layout.message_y > 0 {
+            Some((layout.message_x, layout.message_y))
+        } else {
+            None
+        };
+        let choice_pos = if layout.choice_x != 0 || layout.choice_y != 0 {
+            Some((layout.choice_x, layout.choice_y))
+        } else {
+            None
+        };
+        let text_origin_x = message_pos.map_or(box_x + pad, |(x, _)| x);
+        let face_inset = face_right_edge
+            .map_or(0, |edge| (edge + pad / 2 - text_origin_x).clamp(0, frame_w / 3));
+        let right_inset = face_left_edge.map_or(0, |edge| {
+            let right = native_window.map_or(frame_w - margin, |(left, _, w, _)| left + w);
+            (right - pad / 2 - edge).clamp(0, frame_w / 3)
+        });
+        let text_width = match message_pos {
+            Some((x, _)) => {
+                let right = native_window.map_or(frame_w - margin, |(left, _, w, _)| left + w);
+                (right - x - pad - face_inset - right_inset).max(40)
+            }
+            None => (box_w - pad * 2 - face_inset - right_inset).max(40),
+        };
+        let choice_width = match choice_pos {
+            Some((x, _)) if x > 0 => (frame_w - x - margin).max(40),
+            Some(_) => (frame_w - margin * 2).max(40),
+            None => (text_width - pad * 2).max(40),
+        };
+        let palette = self.text_palette.clone();
+        // Rich layout: inline \f/\c/<R> markup counts at its real size,
+        // so wrapped line counts match what is drawn.
+        let (message_h, choice_heights, choice_widest, line_h) = match self.font.as_mut() {
+            Some(font) => {
+                let message_h = if self.message.is_empty() {
+                    0.0
+                } else {
+                    text::rich_layout(
+                        font,
+                        &self.message,
+                        Some(text_width as f32),
+                        [255, 255, 255, 255],
+                        &palette,
+                    )
+                    .height
+                };
+                let mut heights = Vec::new();
+                let mut widest = 0.0f32;
+                for choice in &self.choices {
+                    let laid = text::rich_layout(
+                        font,
+                        choice,
+                        Some(choice_width as f32),
+                        [255, 255, 255, 255],
+                        &palette,
                     );
-                } else if left > frame_w / 2 {
-                    right_inset = right_inset.max(
-                        (frame_w - margin - pad - left).clamp(0, frame_w / 3),
-                    );
+                    heights.push(laid.height.max(font.line_height()));
+                    widest = widest.max(laid.width.min(choice_width as f32));
                 }
+                (message_h, heights, widest.ceil() as i32, font.line_height())
             }
-            let (box_x, box_w) = match native_window {
-                Some((left, _, w, _)) => (left, w),
-                None => (margin, frame_w - margin * 2),
-            };
-            // Sys1/2 and Sys3/4 are where scripts place the message and
-            // choice windows; ignoring them put every window in the same
-            // generic bottom box, over whatever the game drew there.
-            let message_pos = if layout.message_x > 0 || layout.message_y > 0 {
-                Some((layout.message_x, layout.message_y))
-            } else {
-                None
-            };
-            let choice_pos = if layout.choice_x != 0 || layout.choice_y != 0 {
-                Some((layout.choice_x, layout.choice_y))
-            } else {
-                None
-            };
-            let text_width = match message_pos {
-                Some((x, _)) => {
-                    let right = native_window.map_or(frame_w - margin, |(left, _, w, _)| left + w);
-                    (right - x - pad - right_inset).max(40)
-                }
-                None => (box_w - pad * 2 - face_inset - right_inset).max(40),
-            };
-            let choice_width = match choice_pos {
-                Some((x, _)) => (frame_w - x - margin).max(40),
-                None => (text_width - pad * 2).max(40),
-            };
-            // The box grows upward to fit the wrapped message and every
-            // wrapped choice row; a fixed quarter-frame box clipped the
-            // last rows of save and title menus.
-            let (message_lines, choice_lines, line_h) = match self.font.as_mut() {
-                Some(font) => {
-                    let message_lines = if self.message.is_empty() {
-                        0
-                    } else {
-                        text::wrap(font, &strip_text_tags(&self.message), Some(text_width as f32))
-                            .len()
-                    };
-                    let choice_lines: Vec<usize> = self
-                        .choices
-                        .iter()
-                        .map(|choice| {
-                            text::wrap(font, &strip_text_tags(choice), Some(choice_width as f32))
-                                .len()
-                                .max(1)
-                        })
-                        .collect();
-                    (message_lines, choice_lines, font.line_height())
-                }
-                None => (0, Vec::new(), 0.0),
-            };
-            let gap = if layout.choice_margin_y > 0 {
-                layout.choice_margin_y
-            } else {
-                (6.0 * scale).round().max(2.0) as i32
-            };
-            let content_h = (line_h * message_lines as f32) as i32
-                + choice_lines
-                    .iter()
-                    .map(|lines| (line_h * *lines as f32) as i32 + gap)
-                    .sum::<i32>()
-                + pad * 2;
-            let box_h = (frame_h / 4)
-                .max(content_h)
-                .min(frame_h - margin * 2);
-            let box_y = match native_window {
-                Some((_, top, _, _)) => top,
-                None => frame_h - box_h - margin,
-            };
-            // The generic full-width box only stands in when the game
-            // gave no window position of its own; with Sys positions set
-            // it would cover the game's own frame and pictures.
-            let scripted = message_pos.is_some() || choice_pos.is_some();
-            if native_window.is_none() && !scripted {
-                draw_message_box(image, margin, box_y, frame_w - margin * 2, box_h);
-            }
-            if let Some(font) = self.font.as_mut() {
-                let (message_x, mut text_y) = match message_pos {
-                    Some((x, y)) => (x + face_inset, y),
+            None => (0.0, Vec::new(), 0, 0.0),
+        };
+        let gap = if layout.choice_margin_y > 0 {
+            layout.choice_margin_y
+        } else {
+            (6.0 * scale).round().max(2.0) as i32
+        };
+        let choices_h: i32 = choice_heights.iter().map(|h| *h as i32).sum::<i32>()
+            + gap * (choice_heights.len().saturating_sub(1) as i32);
+        let content_h = message_h as i32 + choices_h + pad * 2;
+        let box_h = (frame_h / 4).max(content_h).min(frame_h - margin * 2);
+        let box_y = match native_window {
+            Some((_, top, _, _)) => top,
+            None => frame_h - box_h - margin,
+        };
+        // The generic full-width box only stands in when the game
+        // gave no window position of its own; with Sys positions set
+        // it would cover the game's own frame and pictures.
+        let scripted = message_pos.is_some() || choice_pos.is_some();
+        if native_window.is_none() && !scripted {
+            draw_message_box(image, margin, box_y, frame_w - margin * 2, box_h);
+        }
+        let message_text = self.message.clone();
+        let choice_texts = self.choices.clone();
+        let fully_shown = self.message_fully_shown();
+        let auto_close = self.message_auto_close();
+        let reveal_count = self.message_reveal as usize;
+        let blink = self.blink_frames;
+        let selected_choice = self.selected_choice;
+        let Some(font) = self.font.as_mut() else { return };
+        let (message_x, mut text_y) = match message_pos {
+            Some((x, y)) => (x + face_inset, y),
+            None => (
+                box_x + pad + face_inset,
+                box_y + (14.0 * scale).round().max(4.0) as i32,
+            ),
+        };
+        let mut message_bottom;
+        if !self.message.is_empty() {
+            let reveal = if fully_shown { None } else { Some(reveal_count) };
+            let laid = text::draw_rich_text(
+                image,
+                font,
+                &message_text,
+                message_x,
+                text_y,
+                Some(text_width as f32),
+                [255, 255, 255, 255],
+                &palette,
+                reveal,
+            );
+            message_bottom = text_y + laid.height as i32;
+            text_y = message_bottom;
+            // Continue indicator: a blinking caret at the window's
+            // bottom-right once the text is fully shown (not while a
+            // choice list is up, and not for auto-close messages).
+            if choice_texts.is_empty()
+                && fully_shown
+                && !auto_close
+                && (blink / 30) % 2 == 0
+            {
+                let (ix, iy) = match native_window {
+                    Some((left, top, w, h)) => (left + w - pad - 12, top + h - pad - 8),
                     None => (
-                        box_x + pad + face_inset,
-                        box_y + (14.0 * scale).round().max(4.0) as i32,
+                        message_x + text_width - 12,
+                        message_bottom + 2,
                     ),
                 };
-                if !self.message.is_empty() {
-                    let style = TextStyle {
-                        colour: [255, 255, 255, 255],
-                        wrap_width: Some(text_width as f32),
-                        ..Default::default()
-                    };
-                    text::draw_text(image, font, &strip_text_tags(&self.message), message_x, text_y, &style);
-                    // Choices list below the whole wrapped message.
-                    text_y += (font.line_height() * message_lines as f32) as i32;
+                draw_continue_indicator(image, ix, iy, scale);
+            }
+        }
+        if !self.choices.is_empty() {
+            let inset_x = if layout.choice_margin_x > 0 {
+                layout.choice_margin_x
+            } else {
+                pad * 2
+            };
+            // Sys3 is the choice window's top-centre, not its left
+            // edge; -1 is the engine default (centred, 4px left of
+            // true centre, vertically centred).
+            let choice_x = match choice_pos {
+                Some((x, _)) if x > 0 => x - (choice_widest + inset_x) / 2,
+                Some(_) => frame_w / 2 - 4 - (choice_widest + inset_x) / 2,
+                None if self.message.is_empty() => box_x + pad + face_inset,
+                None => message_x,
+            }
+            .clamp(margin / 2, (frame_w - choice_widest - inset_x - margin / 2).max(margin / 2));
+            let row_y = match choice_pos {
+                Some((_, y)) if y > 0 => y,
+                Some(_) => ((frame_h - choices_h) / 2).max(margin),
+                None if self.message.is_empty() => {
+                    box_y + (14.0 * scale).round().max(4.0) as i32
                 }
-                if !self.choices.is_empty() {
-                    let (choice_x, choice_y) = match choice_pos {
-                        Some(pos) => pos,
-                        None if self.message.is_empty() => (
-                            box_x + pad + face_inset,
-                            box_y + (14.0 * scale).round().max(4.0) as i32,
-                        ),
-                        None => (message_x, text_y),
-                    };
-                    let inset_x = if layout.choice_margin_x > 0 {
-                        layout.choice_margin_x
-                    } else {
-                        pad * 2
-                    };
-                    // Sys3 is the choice window's top-centre, not its
-                    // left edge; centre the widest row on it.
-                    let choice_x = if choice_pos.is_some() {
-                        let widest = self
-                            .choices
-                            .iter()
-                            .map(|choice| font.measure(&strip_text_tags(choice)).ceil() as i32)
-                            .max()
-                            .unwrap_or(0);
-                        choice_x - (widest + inset_x) / 2
-                    } else {
-                        choice_x
-                    };
-                    // Sys3/4 of -1 is the engine default: horizontally
-                    // centred (4px left of true centre), vertically centred.
-                    let choice_x = if layout.choice_x <= 0 && choice_pos.is_some() {
-                        let widest = self
-                            .choices
-                            .iter()
-                            .map(|choice| font.measure(&strip_text_tags(choice)).ceil() as i32)
-                            .max()
-                            .unwrap_or(0);
-                        frame_w / 2 - 4 - (widest + inset_x) / 2
-                    } else {
-                        choice_x
-                    };
-                    let mut row_y = if choice_pos.is_some() && layout.choice_y <= 0 {
-                        let total_h: i32 = choice_lines
-                            .iter()
-                            .map(|lines| (font.line_height() * *lines as f32) as i32 + gap)
-                            .sum();
-                        ((frame_h - total_h) / 2).max(margin)
-                    } else {
-                        choice_y
-                    };
-                    let selected = self.selected_choice.clamp(0, self.choices.len() as i32 - 1);
-                    for (index, choice) in self.choices.iter().enumerate() {
-                        let is_selected = index as i32 == selected;
-                        let style = TextStyle {
-                            colour: if is_selected {
-                                [255, 240, 160, 255]
-                            } else {
-                                [220, 220, 230, 255]
-                            },
-                            wrap_width: Some(choice_width as f32),
-                            ..Default::default()
+                None => text_y,
+            }
+            // A scripted Y near the bottom pushed the last rows off
+            // the frame; shift the block up so every row is visible.
+            .clamp(margin / 2, (frame_h - choices_h - margin / 2).max(margin / 2));
+            // Sys14: the choice window frame. When the game drew no
+            // window picture of its own there, the generic frame
+            // stands in instead of floating text.
+            let block = (
+                choice_x - pad,
+                row_y - pad / 2,
+                choice_widest + inset_x + pad * 2,
+                choices_h + pad,
+            );
+            let own_frame = window_pictures.iter().any(|&(x, y, w, h)| {
+                x < block.0 + block.2 && x + w > block.0 && y < block.1 + block.3 && y + h > block.1
+            });
+            // A native message window elsewhere on screen (the empty
+            // frame below the difficulty choices) is not the choice
+            // frame; only an overlapping picture suppresses this.
+            let window_image = if layout.choice_window != 0 && !own_frame {
+                self.choice_window_image.clone()
+            } else {
+                None
+            };
+            let cursor_image = self.choice_cursor_image.clone();
+            if layout.choice_window != 0 && !own_frame {
+                match &window_image {
+                    Some(sheet) => draw_window_image(
+                        image,
+                        sheet,
+                        block,
+                        picture::BLEND_NORMAL,
+                    ),
+                    None => draw_message_box(image, block.0, block.1, block.2, block.3),
+                }
+            }
+            let selected = selected_choice.clamp(0, choice_texts.len() as i32 - 1);
+            let mut y = row_y;
+            for (index, choice) in choice_texts.iter().enumerate() {
+                let is_selected = index as i32 == selected;
+                let colour = if is_selected && cursor_image.is_none() {
+                    [255, 240, 160, 255]
+                } else {
+                    [255, 255, 255, 255]
+                };
+                if is_selected {
+                    if let Some(sheet) = &cursor_image {
+                        let blend = if layout.choice_cursor_mode == 1 {
+                            picture::BLEND_ADD
+                        } else {
+                            picture::BLEND_NORMAL
                         };
-                        // A caret marks the active row, as the original does.
-                        if is_selected {
-                            text::draw_text(image, font, ">", choice_x, row_y, &style);
-                        }
-                        text::draw_text(image, font, &strip_text_tags(choice), choice_x + inset_x, row_y, &style);
-                        let lines = choice_lines.get(index).copied().unwrap_or(1);
-                        row_y += (font.line_height() * lines as f32) as i32 + gap;
+                        draw_window_image(
+                            image,
+                            sheet,
+                            (
+                                block.0 + inset_x / 2,
+                                y - gap / 2,
+                                block.2 - inset_x,
+                                choice_heights.get(index).copied().unwrap_or(line_h) as i32 + gap,
+                            ),
+                            blend,
+                        );
                     }
                 }
+                // A caret is only a fallback for games with no
+                // cursor image.
+                if is_selected && cursor_image.is_none() {
+                    text::draw_text(
+                        image,
+                        font,
+                        ">",
+                        choice_x,
+                        y,
+                        &TextStyle { colour, ..Default::default() },
+                    );
+                }
+                text::draw_rich_text(
+                    image,
+                    font,
+                    choice,
+                    choice_x + inset_x,
+                    y,
+                    Some(choice_width as f32),
+                    colour,
+                    &palette,
+                    None,
+                );
+                y += choice_heights.get(index).copied().unwrap_or(line_h) as i32 + gap;
+            // Host save/load selection: its own centred window
+            // with the game's frame/cursor graphics.
+            if !self.save_selection.is_empty() {
+                let lines: Vec<String> = self
+                    .save_selection
+                    .iter()
+                    .map(|line| line.trim_start_matches(['>', ' ']).to_string())
+                    .collect();
+                let widest = lines
+                    .iter()
+                    .map(|line| font.measure(line).ceil() as i32)
+                    .max()
+                    .unwrap_or(0);
+                let inset_x = pad * 2;
+                let window_w = (widest + inset_x * 2).min(frame_w - margin * 2);
+                let window_h =
+                    (font.line_height() * lines.len() as f32) as i32 + pad * 2;
+                let window_x = (frame_w - window_w) / 2;
+                let window_y = ((frame_h - window_h) / 2).max(margin);
+                if let Some(sheet) = self.choice_window_image.clone() {
+                    draw_window_image(
+                        image,
+                        &sheet,
+                        (window_x, window_y, window_w, window_h),
+                        picture::BLEND_NORMAL,
+                    );
+                } else {
+                    draw_message_box(image, window_x, window_y, window_w, window_h);
+                }
+                let cursor_image = self.choice_cursor_image.clone();
+                let mut row_y = window_y + pad;
+                for (index, line) in lines.iter().enumerate() {
+                    let selected = self
+                        .save_selection
+                        .get(index)
+                        .is_some_and(|raw| raw.starts_with('>'));
+                    if selected {
+                        if let Some(sheet) = &cursor_image {
+                            draw_window_image(
+                                image,
+                                sheet,
+                                (
+                                    window_x + inset_x / 2,
+                                    row_y - gap / 2,
+                                    window_w - inset_x,
+                                    font.line_height() as i32 + gap,
+                                ),
+                                picture::BLEND_NORMAL,
+                            );
+                        }
+                    }
+                    let style = TextStyle {
+                        colour: [255, 255, 255, 255],
+                        ..Default::default()
+                    };
+                    if selected && cursor_image.is_none() {
+                        text::draw_text(
+                            image,
+                            font,
+                            ">",
+                            window_x + inset_x / 2,
+                            row_y,
+                            &style,
+                        );
+                    }
+                    text::draw_text(image, font, line, window_x + inset_x, row_y, &style);
+                    row_y += font.line_height() as i32;
+                }
+            }
+            // Name entry (122): the typed text in a window at
+            // Sys40/41, or centred when the game set no position.
+            if let Some((current, max_length)) = self.name_entry.clone() {
+                let shown = format!("{current}_");
+                let text_w = font.measure(&shown).ceil() as i32;
+                let capacity = if max_length > 0 {
+                    font.measure(&"あ".repeat(max_length.clamp(1, 32) as usize))
+                        .ceil() as i32
+                } else {
+                    0
+                };
+                let window_w = (text_w.max(capacity) + pad * 4)
+                    .clamp(160, (frame_w - margin * 2).max(160));
+                let window_h = font.line_height() as i32 + pad * 2;
+                let window_x = if layout.input_x > 0 {
+                    layout.input_x - pad * 2
+                } else {
+                    (frame_w - window_w) / 2
+                }
+                .clamp(0, (frame_w - window_w).max(0));
+                let window_y = if layout.input_y > 0 {
+                    layout.input_y - pad
+                } else {
+                    ((frame_h - window_h) / 2).max(margin)
+                }
+                .clamp(0, (frame_h - window_h).max(0));
+                if let Some(sheet) = self.choice_window_image.clone() {
+                    draw_window_image(
+                        image,
+                        &sheet,
+                        (window_x, window_y, window_w, window_h),
+                        picture::BLEND_NORMAL,
+                    );
+                } else {
+                    draw_message_box(image, window_x, window_y, window_w, window_h);
+                }
+                let style = TextStyle {
+                    colour: [255, 255, 255, 255],
+                    ..Default::default()
+                };
+                text::draw_text(
+                    image,
+                    font,
+                    &shown,
+                    window_x + pad * 2,
+                    window_y + pad,
+                    &style,
+                );
+            }
+
             }
         }
     }

@@ -41,3 +41,167 @@ impl ColourPulse {
   assert_eq!(ColourPulse::new([10;3],0,false).offsets(),[0;3]);
  }
 }
+
+/// Irreversible picture conversion (effect 290 types 21-24): applied to
+/// the sheet itself, stacks, and lasts until the picture is erased or
+/// the conversion reset runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureFilter {
+    /// Hue shift degrees, saturation delta -255.., brightness delta.
+    Hsv(i32, i32, i32),
+    /// Monotone at the given hue (about 65 reads as sepia).
+    Monotone(i32),
+    /// Box blur radius 1..=16.
+    Blur(i32),
+    Invert,
+}
+
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d == 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let s = if max == 0.0 { 0.0 } else { d / max };
+    (h.rem_euclid(360.0), s, max)
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h / 60.0) as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (r + m, g + m, b + m)
+}
+
+pub fn apply_picture_filter(image: &mut crate::png::Image, filter: PictureFilter) {
+    match filter {
+        PictureFilter::Invert => {
+            for px in image.rgba.chunks_exact_mut(4) {
+                px[0] = 255 - px[0];
+                px[1] = 255 - px[1];
+                px[2] = 255 - px[2];
+            }
+        }
+        PictureFilter::Hsv(hue, sat, bright) => {
+            for px in image.rgba.chunks_exact_mut(4) {
+                if px[3] == 0 { continue; }
+                let (h, s, v) = rgb_to_hsv(
+                    px[0] as f32 / 255.0,
+                    px[1] as f32 / 255.0,
+                    px[2] as f32 / 255.0,
+                );
+                let h = (h + hue as f32).rem_euclid(360.0);
+                let s = (s + sat as f32 / 255.0).clamp(0.0, 1.0);
+                let v = (v + bright as f32 / 255.0).clamp(0.0, 1.0);
+                let (r, g, b) = hsv_to_rgb(h, s, v);
+                px[0] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+                px[1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+                px[2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        PictureFilter::Monotone(hue) => {
+            for px in image.rgba.chunks_exact_mut(4) {
+                if px[3] == 0 { continue; }
+                let lum = (0.299 * px[0] as f32
+                    + 0.587 * px[1] as f32
+                    + 0.114 * px[2] as f32)
+                    / 255.0;
+                let (r, g, b) = hsv_to_rgb(
+                    (hue as f32).rem_euclid(360.0),
+                    0.65,
+                    lum,
+                );
+                px[0] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+                px[1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+                px[2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        PictureFilter::Blur(amount) => {
+            let radius = amount.clamp(1, 16);
+            let (w, h) = (image.width as i32, image.height as i32);
+            if w == 0 || h == 0 { return; }
+            let src = image.rgba.clone();
+            // Premultiplied box blur so transparent edges do not bleed
+            // black into the picture.
+            for y in 0..h {
+                for x in 0..w {
+                    let mut sum = [0u64; 4];
+                    let mut count = 0u64;
+                    for dy in -radius..=radius {
+                        for dx in -radius..=radius {
+                            let sx = (x + dx).clamp(0, w - 1);
+                            let sy = (y + dy).clamp(0, h - 1);
+                            let i = ((sy * w + sx) * 4) as usize;
+                            let a = src[i + 3] as u64;
+                            sum[0] += src[i] as u64 * a;
+                            sum[1] += src[i + 1] as u64 * a;
+                            sum[2] += src[i + 2] as u64 * a;
+                            sum[3] += a;
+                            count += 1;
+                        }
+                    }
+                    let di = ((y * w + x) * 4) as usize;
+                    if sum[3] > 0 {
+                        image.rgba[di] = (sum[0] / sum[3]) as u8;
+                        image.rgba[di + 1] = (sum[1] / sum[3]) as u8;
+                        image.rgba[di + 2] = (sum[2] / sum[3]) as u8;
+                    }
+                    image.rgba[di + 3] = (sum[3] / count) as u8;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    fn image(pixels: &[[u8; 4]]) -> crate::png::Image {
+        let mut img = crate::png::Image::new(pixels.len() as u32, 1);
+        for (i, px) in pixels.iter().enumerate() {
+            img.rgba[i * 4..i * 4 + 4].copy_from_slice(px);
+        }
+        img
+    }
+
+    #[test]
+    fn invert_twice_restores_and_hue_rotates_red_to_green() {
+        let mut img = image(&[[255, 0, 0, 255]]);
+        apply_picture_filter(&mut img, PictureFilter::Invert);
+        assert_eq!(&img.rgba[..4], &[0, 255, 255, 255]);
+        apply_picture_filter(&mut img, PictureFilter::Invert);
+        assert_eq!(&img.rgba[..4], &[255, 0, 0, 255]);
+        apply_picture_filter(&mut img, PictureFilter::Hsv(120, 0, 0));
+        assert_eq!(&img.rgba[..4], &[0, 255, 0, 255]);
+        apply_picture_filter(&mut img, PictureFilter::Hsv(0, -255, 0));
+        assert_eq!(img.rgba[0], img.rgba[1]);
+        assert_eq!(img.rgba[1], img.rgba[2]);
+    }
+
+    #[test]
+    fn monotone_and_blur_keep_alpha_shape() {
+        let mut img = image(&[[255, 255, 255, 255], [0, 0, 0, 0]]);
+        apply_picture_filter(&mut img, PictureFilter::Monotone(65));
+        assert!(img.rgba[0] > img.rgba[2], "sepia hue is warm: {:?}", &img.rgba[..4]);
+        let mut img = image(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        apply_picture_filter(&mut img, PictureFilter::Blur(1));
+        assert!(img.rgba[0] > 0 && img.rgba[2] > 0);
+        assert_eq!(img.rgba[3], 255);
+    }
+}

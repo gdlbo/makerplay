@@ -110,7 +110,8 @@ impl GameDat {
         // The u16 settings block is `[filesize marker][unknown][count][count u2]`.
         // Screen width/height sit at indices 16 and 17; index 18 is the editor
         // version word. Editor 2.10 writes only 16 entries and stores no screen
-        // size at all; those games run at the editor's fixed 640x480.
+        // size at all; the v2 editor fixes the view at 20x15 tiles, so the
+        // screen follows the tile size (16 -> 320x240, 32 -> 640x480).
         let mut width = 0;
         let mut height = 0;
         sr.u32()?; // static randoms section size marker
@@ -131,8 +132,8 @@ impl GameDat {
             }
         }
         if u16_count < 19 {
-            width = 640;
-            height = 480;
+            width = tile_size * 20;
+            height = tile_size * 15;
         } else if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
             return Err(FormatError(format!(
                 "unreasonable Game.dat resolution {width}x{height}"
@@ -294,8 +295,8 @@ mod tests {
         let data = build_full(16, 60, 4, &names(), 0, 0, false, 16, 8, 5);
         let g = GameDat::parse(&data).unwrap();
         assert!(!g.v3);
-        assert_eq!(g.screen_width, 640);
-        assert_eq!(g.screen_height, 480);
+        assert_eq!(g.screen_width, 320, "tile 16 views 20x15 tiles");
+        assert_eq!(g.screen_height, 240);
         assert_eq!(g.chara_directions, 8);
         assert_eq!(g.chara_patterns, 5);
     }

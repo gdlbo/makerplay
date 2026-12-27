@@ -6,6 +6,7 @@ import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
+import io.github.gdlbo.makerplay.wolfformat.DataBaseDat
 import io.github.gdlbo.makerplay.wolfformat.GameDataSource
 import io.github.gdlbo.makerplay.wolfformat.GameDat
 import io.github.gdlbo.makerplay.wolfformat.InitialMap
@@ -26,6 +27,10 @@ import io.github.gdlbo.makerplay.wolfformat.WolfFormatException
  */
 object WolfSceneLoader {
 
+    private const val KINSOKU_NO_START =
+        "、。，．・：；？！ゝゞーぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ)]}）〕］｝〉》」』】〙〗’”｣%‰°…‥,.:;?!"
+    private const val KINSOKU_NO_END = "([{（〔［｛〈《「『【〘〖‘“｢"
+
     data class StaticFrame(val rgba: ByteArray, val width: Int, val height: Int)
 
     /**
@@ -40,7 +45,9 @@ object WolfSceneLoader {
         val choiceX: Int = 0,
         val choiceY: Int = 0,
         val fontSize: Int = 0,
-        val choiceWindow: Int = 0,
+        // Sys14 defaults on in the engine.
+        val choiceWindow: Int = 1,
+        val choiceCursorMode: Int = 0,
         val choiceMarginX: Int = 0,
         val choiceMarginY: Int = 0,
     )
@@ -290,6 +297,7 @@ object WolfSceneLoader {
                 drawMessageOverlay(
                     canvas, frozenBase.width, frozenBase.height,
                     messageText, choiceOptions, selectedChoice, pictures = pictures,
+                    graphics = if (choiceOptions.isNotEmpty()) choiceGraphics(source) else null,
                 )
                 val pixels = IntArray(frozenBase.width * frozenBase.height)
                 bitmap.getPixels(
@@ -327,7 +335,7 @@ object WolfSceneLoader {
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-        canvas.drawColor(0xFF101018.toInt())
+        canvas.drawColor(0xFF000000.toInt())
 
         // Camera follow logic
         val mapPixelW = map.width * tileSize
@@ -385,6 +393,13 @@ object WolfSceneLoader {
                 mapZoom.centerX.toFloat(), mapZoom.centerY.toFloat(),
             )
         }
+
+        // Background pictures (negative slots) sit under the map chips
+        // and show through transparent tile pixels.
+        drawPictures(
+            canvas, bitmap, source, width, height,
+            pictures.filter { it.slot < 0 }.sortedBy { it.slot }, onPictureBounds,
+        )
 
         // ----------------------------------------------------
         // Pass 1: ground layers 0 and 1 (star/triangle chips deferred).
@@ -727,9 +742,16 @@ object WolfSceneLoader {
             paint.isFilterBitmap = true
         }
 
-        drawPictures(canvas, bitmap, source, width, height, pictures, onPictureBounds)
+        drawPictures(
+            canvas, bitmap, source, width, height,
+            pictures.filter { it.slot >= 0 }.sortedBy { it.slot }, onPictureBounds,
+        )
 
-        drawMessageOverlay(canvas, width, height, messageText, choiceOptions, selectedChoice, pictures = pictures)
+        drawMessageOverlay(
+            canvas, width, height, messageText, choiceOptions, selectedChoice,
+            pictures = pictures,
+            graphics = if (choiceOptions.isNotEmpty()) choiceGraphics(source) else null,
+        )
 
         val pixels = IntArray(width * height)
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
@@ -761,7 +783,7 @@ object WolfSceneLoader {
         }
         var picturesDrawn = 0
         var picturesSkipped = 0
-        for (picture in pictures) {
+        for (picture in pictures.sortedBy { it.slot }) {
             if (picture.isText) {
                 drawTextPicture(canvas, picture, width, height, mapCapture)
                 picturesDrawn++
@@ -840,13 +862,22 @@ object WolfSceneLoader {
             if (picture.displayType == DISPLAY_TYPE_EASY_WINDOW &&
                 picture.fillWidth != null && picture.fillHeight != null
             ) {
-                val boxW = picture.fillWidth
-                val boxH = picture.fillHeight
+                // The anchor applies to the window box (scaled by zoom),
+                // not to the sheet cell it is sliced from.
+                val boxW = (picture.fillWidth * zoomX / 100).coerceAtLeast(1)
+                val boxH = (picture.fillHeight * zoomY / 100).coerceAtLeast(1)
+                val (boxX, boxY) = PicturePlacement.topLeft(
+                    x = picture.drawX,
+                    y = picture.drawY,
+                    width = boxW,
+                    height = boxH,
+                    anchor = PictureAnchor.fromCode(picture.anchor),
+                )
                 val slices = PictureGeometry.nineSlice(
                     srcW = cellW,
                     srcH = cellH,
-                    dstX = originX,
-                    dstY = originY,
+                    dstX = boxX,
+                    dstY = boxY,
                     dstW = boxW,
                     dstH = boxH,
                 )
@@ -864,9 +895,9 @@ object WolfSceneLoader {
                 }
                 paint.alpha = prevAlpha
                 pictureState.recordDrawnBounds(
-                    picture.slot, originX, originY, originX + boxW, originY + boxH,
+                    picture.slot, boxX, boxY, boxX + boxW, boxY + boxH,
                 )
-                onPictureBounds?.invoke(picture.slot, originX, originY, originX + boxW, originY + boxH)
+                onPictureBounds?.invoke(picture.slot, boxX, boxY, boxX + boxW, boxY + boxH)
                 picturesDrawn++
                 continue
             }
@@ -958,6 +989,70 @@ object WolfSceneLoader {
 
     }
 
+    /** Choice window/cursor images from system database type 10. */
+    data class ChoiceGraphics(val window: Bitmap?, val cursor: Bitmap?)
+
+    @Volatile
+    private var choiceGraphicsCache: Pair<GameDataSource, ChoiceGraphics>? = null
+
+    /**
+     * Loads the choice window (entry 1) and cursor (entry 2) images.
+     * An empty name means no window frame; the cursor still draws.
+     * Cached per data source so the database is parsed once.
+     */
+    fun choiceGraphics(source: GameDataSource): ChoiceGraphics {
+        choiceGraphicsCache?.let { (cachedSource, graphics) ->
+            if (cachedSource === source) return graphics
+        }
+        val graphics = runCatching {
+            val db = DataBaseDat.parse(source.read("Data/BasicData/SysDatabase.dat"))
+            fun entryImage(entry: Int): Bitmap? {
+                val name = db.types.getOrNull(10)?.entries?.getOrNull(entry)
+                    ?.strings?.firstOrNull()?.trim()?.replace('\\', "/")
+                    ?.removePrefix("/")
+                    ?.removePrefix("Data/")
+                    .orEmpty()
+                if (name.isEmpty()) return null
+                return runCatching { cachedDecode(source, "Data/$name") }.getOrNull()
+            }
+            ChoiceGraphics(entryImage(1), entryImage(2))
+        }.getOrElse { ChoiceGraphics(null, null) }
+        choiceGraphicsCache = source to graphics
+        return graphics
+    }
+
+    /** Draws a 9-slice window/cursor image into the given rect. */
+    private fun drawWindowImage(
+        canvas: Canvas,
+        sheet: Bitmap,
+        left: Float,
+        top: Float,
+        boxW: Float,
+        boxH: Float,
+        additive: Boolean = false,
+    ) {
+        val slices = PictureGeometry.nineSlice(
+            srcW = sheet.width,
+            srcH = sheet.height,
+            dstX = left.toInt(),
+            dstY = top.toInt(),
+            dstW = boxW.toInt().coerceAtLeast(1),
+            dstH = boxH.toInt().coerceAtLeast(1),
+        )
+        val paint = Paint().apply {
+            if (additive) xfermode = PorterDuffXfermode(PorterDuff.Mode.ADD)
+        }
+        for (slice in slices) {
+            if (slice.dstRight <= slice.dstLeft || slice.dstBottom <= slice.dstTop) continue
+            canvas.drawBitmap(
+                sheet,
+                Rect(slice.srcLeft, slice.srcTop, slice.srcRight, slice.srcBottom),
+                Rect(slice.dstLeft, slice.dstTop, slice.dstRight, slice.dstBottom),
+                paint,
+            )
+        }
+    }
+
     /**
      * Draws the dialogue/choice overlay over an already composed frame.
      * The runtime calls this after screen tone and transitions so the
@@ -971,6 +1066,7 @@ object WolfSceneLoader {
         faceInset: Int = 0,
         pictures: List<WolfPictureState.Picture> = emptyList(),
         layout: WindowLayout = WindowLayout(),
+        source: GameDataSource? = null,
     ) {
         if (messageText.isNullOrEmpty() && choiceOptions.isEmpty()) return
         val bitmap = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
@@ -981,6 +1077,7 @@ object WolfSceneLoader {
             drawMessageOverlay(
                 Canvas(bitmap), frame.width, frame.height,
                 messageText, choiceOptions, selectedChoice, faceInset, pictures, layout,
+                source?.let { choiceGraphics(it) },
             )
             val pixels = IntArray(frame.width * frame.height)
             bitmap.getPixels(pixels, 0, frame.width, 0, 0, frame.width, frame.height)
@@ -1000,6 +1097,7 @@ object WolfSceneLoader {
         faceInset: Int = 0,
         pictures: List<WolfPictureState.Picture> = emptyList(),
         layout: WindowLayout = WindowLayout(),
+        graphics: ChoiceGraphics? = null,
     ) {
         // ----------------------------------------------------
         // Pass 5: In-Frame Dialogue & Choice Windows
@@ -1112,34 +1210,64 @@ object WolfSceneLoader {
         if (messageLines.isNotEmpty() && choiceLines.isNotEmpty()) textY += gap
         if (choiceLines.isNotEmpty()) {
             val insetX = if (layout.choiceMarginX > 0) layout.choiceMarginX.toFloat() else pad * 2
+            val insetY = if (layout.choiceMarginY > 0) layout.choiceMarginY.toFloat() else pad
             val widest = choiceOptions.maxOfOrNull {
                 textPaint.measureText(WolfText.stripPresentationMarkup(it))
             } ?: 0f
-            // Sys3 is the choice window's top-centre, not its left edge;
-            // -1 is the engine default (centred, 4px left of true centre).
-            val choiceX = when {
+            val rowsH = choiceLines.sumOf { it.size } * lineH +
+                rowGap * (choiceLines.size - 1).coerceAtLeast(0)
+            val windowW = widest + insetX * 2
+            val windowH = rowsH + insetY * 2
+            // Sys3/4 is the choice window's top-centre; -1 is the
+            // engine default (centred, 4px left of true centre
+            // horizontally, centred vertically).
+            val windowX = when {
                 choicePos == null -> boxX + pad
-                layout.choiceX > 0 -> choicePos.first - (widest + insetX) / 2
-                else -> width / 2f - 4f - (widest + insetX) / 2
-            }
-            var rowY = when {
-                choicePos == null -> textY
-                layout.choiceY > 0 -> choicePos.second + textPaint.textSize
-                else -> {
-                    val totalH = choiceLines.sumOf { it.size } * lineH +
-                        rowGap * choiceLines.size
-                    maxOf(margin, (height - totalH) / 2) + textPaint.textSize
+                layout.choiceX > 0 -> choicePos.first - windowW / 2
+                else -> width / 2f - 4f - windowW / 2
+            }.coerceIn(0f, (width - windowW - margin).coerceAtLeast(0f))
+            val windowY = when {
+                choicePos == null -> textY - textPaint.textSize
+                layout.choiceY > 0 -> choicePos.second
+                else -> maxOf(margin, (height - windowH) / 2)
+            }.coerceIn(0f, (height - windowH - margin).coerceAtLeast(0f))
+            // Native graphics from system database type 10: the
+            // window frame (Sys14) and the cursor bar behind the
+            // selected row (Sys22 additive or not).
+            if (layout.choiceWindow != 0) {
+                graphics?.window?.let { sheet ->
+                    drawWindowImage(canvas, sheet, windowX, windowY, windowW, windowH)
                 }
             }
+            var rowY = windowY + insetY + textPaint.textSize
             choiceLines.forEachIndexed { idx, lines ->
                 val selected = idx == selectedChoice
-                val paint = Paint(textPaint).apply {
-                    color = if (selected) 0xFFFFE08A.toInt() else 0xFFDCDCE6.toInt()
+                if (selected) {
+                    graphics?.cursor?.let { sheet ->
+                        drawWindowImage(
+                            canvas, sheet,
+                            windowX + insetX / 2,
+                            rowY - textPaint.textSize - rowGap / 2,
+                            windowW - insetX,
+                            lines.size * lineH + rowGap,
+                            additive = layout.choiceCursorMode == 1,
+                        )
+                    }
                 }
-                // A caret marks the active row, as the original does.
-                if (selected) canvas.drawText(">", choiceX, rowY, paint)
+                val paint = Paint(textPaint).apply {
+                    color = if (selected && graphics?.cursor == null) {
+                        0xFFFFE08A.toInt()
+                    } else {
+                        0xFFFFFFFF.toInt()
+                    }
+                }
+                // The caret is only a fallback for games with no
+                // cursor image.
+                if (selected && graphics?.cursor == null) {
+                    canvas.drawText(">", windowX + insetX / 2, rowY, paint)
+                }
                 for (line in lines) {
-                    canvas.drawText(line, choiceX + insetX, rowY, paint)
+                    canvas.drawText(line, windowX + insetX, rowY, paint)
                     rowY += lineH
                 }
                 rowY += rowGap
@@ -1156,6 +1284,13 @@ object WolfSceneLoader {
             while (rest.isNotEmpty() && paint.measureText(rest) > maxWidth) {
                 var count = paint.breakText(rest, true, maxWidth, null).coerceAtLeast(1)
                 if (count >= rest.length) break
+                // Kinsoku: closing marks may not open a line and opening
+                // brackets may not close one; carry a character down.
+                if (count >= 2 && (rest[count] in KINSOKU_NO_START ||
+                        rest[count - 1] in KINSOKU_NO_END)
+                ) {
+                    count -= 1
+                }
                 // Prefer a word boundary in the latter half of the line.
                 val space = rest.lastIndexOf(' ', count - 1)
                 if (space > count / 2) count = space

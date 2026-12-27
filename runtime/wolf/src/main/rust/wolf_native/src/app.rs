@@ -41,6 +41,19 @@ struct PatternEffect {
     restore: i32,
 }
 
+/// A running show/move/erase tween (処理時間): the spec in
+/// `picture_specs` holds the current interpolated values, this holds
+/// where it started and where it is going. Erase tweens fade opacity
+/// to zero and remove the slot at the end.
+struct PictureTween {
+    from: crate::picture::PictureSpec,
+    to: crate::picture::PictureSpec,
+    total: i32,
+    left: i32,
+    delay: i32,
+    erase_after: bool,
+}
+
 struct EventActorState {
     actor: crate::move_route::ActorState,
     page_index: Option<usize>,
@@ -244,6 +257,8 @@ pub struct AppState {
     map_snapshot_cache: Option<(String, crate::frame_host::MapSnapshot)>,
     /// Picture pattern-switch effects by slot.
     picture_pattern_effects: std::collections::HashMap<i32, PatternEffect>,
+    /// Running show/move/erase tweens by slot.
+    picture_tweens: std::collections::HashMap<i32, PictureTween>,
     /// Last 270 leader graphic applied to the hero, if any.
     hero_graphic_name: Option<String>,
     party_hero_visible: bool,
@@ -288,6 +303,10 @@ pub struct AppState {
     map_context: String,
     pub event_scheduler: crate::event_scheduler::EventScheduler,
     selected_choice: i32,
+    /// Held direction in a choice window and for how many frames,
+    /// for Sys15/16 key repeat.
+    choice_hold_key: i32,
+    choice_hold_frames: i32,
     /// Blocking signature the window layout was snapshot for; parallel
     /// basic-system events rewrite Sys1-4 after a window opens, so the
     /// layout must be captured when it opens, not read live.
@@ -473,6 +492,7 @@ impl AppState {
             capture_revision: 0,
             map_snapshot_cache: None,
             picture_pattern_effects: std::collections::HashMap::new(),
+            picture_tweens: std::collections::HashMap::new(),
             hero_graphic_name: None,
             party_hero_visible: true,
             saved_party_graphic: None,
@@ -513,6 +533,8 @@ impl AppState {
             map_context: String::new(),
             event_scheduler: crate::event_scheduler::EventScheduler::default(),
             selected_choice: 0,
+            choice_hold_key: 0,
+            choice_hold_frames: 0,
             window_layout_key: String::new(),
             last_refused_touch: None,
             inside_player_touch: std::collections::HashSet::new(),
@@ -1252,6 +1274,7 @@ impl AppState {
         self.movement_banned_keys = snapshot.movement_banned_keys;
         self.picture_specs = snapshot.pictures;
         self.picture_pattern_effects.clear();
+        self.picture_tweens.clear();
         self.event_positions = snapshot.event_positions;
         self.event_opacities = snapshot.event_opacities;
         self.event_directions = snapshot.event_directions;
@@ -1467,10 +1490,54 @@ impl AppState {
                 spec.colour = picture.colour;
                 spec.shift_x = picture.shift_x;
                 spec.shift_y = picture.shift_y;
+                // Saved names are the raw command strings: shapes, text,
+                // screenshots and cuts need the same generated-picture
+                // form a live show produces, and a window picture's
+                // division operands are its pixel box.
+                let raw = picture.file_name.replace('\\', "/");
+                if let Some(shape) = crate::picture::Shape::parse(&raw) {
+                    spec.name = format!(
+                        "@shape:{}:{}:{}",
+                        shape.descriptor(),
+                        picture.division_width,
+                        picture.division_height
+                    );
+                    spec.columns = 1;
+                    spec.rows = 1;
+                } else if raw.eq_ignore_ascii_case("<SCREENSHOT>") {
+                    self.capture_revision += 1;
+                    spec.name = format!("@screenshot:{}", self.capture_revision);
+                } else if raw.eq_ignore_ascii_case("<MAP_SCREENSHOT>") {
+                    self.capture_revision += 1;
+                    spec.name = format!("@map-screenshot:{}", self.capture_revision);
+                } else if let Some((left, top, right, bottom, path)) =
+                    crate::picture::parse_cut(&raw)
+                {
+                    spec.name = format!("@cut:{left}:{top}:{right}:{bottom}:{path}");
+                } else if picture.is_text {
+                    spec.name = format!(
+                        "@text:{}",
+                        raw.as_bytes()
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>()
+                    );
+                    spec.columns = 1;
+                    spec.rows = 1;
+                } else if picture.division_width > 64 || picture.division_height > 64 {
+                    spec.window_size = Some((
+                        picture.division_width.clamp(1, 8192),
+                        picture.division_height.clamp(1, 8192),
+                    ));
+                    spec.display_type = 4;
+                    spec.columns = 1;
+                    spec.rows = 1;
+                }
                 spec
             })
             .collect();
         self.picture_pattern_effects.clear();
+        self.picture_tweens.clear();
         let tile = self
             .session
             .as_ref()
@@ -1671,12 +1738,15 @@ impl AppState {
                 SaveSelectionResult::Cancelled => {
                     self.save_selection = None;
                     if let Some(session) = self.session.as_mut() {
-                        session.set_message(None);
+                        session.set_save_selection(Vec::new());
                     }
                     return true;
                 }
                 SaveSelectionResult::Confirmed(action, slot) => {
                     self.save_selection = None;
+                    if let Some(session) = self.session.as_mut() {
+                        session.set_save_selection(Vec::new());
+                    }
                     let result = match action {
                         SaveAction::Save => self.save_slot(slot).map(|()| true),
                         SaveAction::Load => self.load_slot(slot),
@@ -1696,10 +1766,9 @@ impl AppState {
             }
         }
         if let Some(selection) = &self.save_selection {
-            let lines = selection.lines().join("\n");
+            let lines = selection.lines();
             if let Some(session) = self.session.as_mut() {
-                session.set_message(Some(lines));
-                session.set_choices(Vec::new(), 0);
+                session.set_save_selection(lines);
             }
         }
         true
@@ -2475,6 +2544,32 @@ impl AppState {
         self.hero_route_speed = self.hero_actor.move_speed_setting.max(0) as u16;
     }
 
+    /// Queues a choice SE: Sys17 decide, Sys18 move, Sys19 cancel,
+    /// each a system-database SE entry (defaults 0/1/2 as the basic
+    /// system initialises them).
+    fn queue_choice_se(&mut self, sys: i32, default_entry: i32) {
+        use crate::interpreter::refs::sys_var_key;
+        let entry = self
+            .interpreter
+            .variables
+            .get(&sys_var_key(sys))
+            .copied()
+            .unwrap_or(default_entry);
+        if entry < 0 {
+            return;
+        }
+        self.pending_route_sounds.push(
+            crate::wolfformat::event_command::EventCommand {
+                param_count: 2,
+                command_type: 140,
+                params: vec![(2 << 4) | (entry << 8)],
+                branch_depth: 0,
+                strings: Vec::new(),
+                route: None,
+            },
+        );
+    }
+
     /// Snapshots Sys1-4/8/14/26/27 window geometry when a message or
     /// choice window opens. Parallel basic-system events rewrite those
     /// variables in the same frame the window appears, so reading them
@@ -2492,6 +2587,21 @@ impl AppState {
             return;
         }
         self.window_layout_key = key;
+        // A newly opened choice window starts on Sys7's row (the
+        // title menu sets it to Continue when a save exists).
+        if let Some(crate::interpreter::Blocking::Choices(options)) =
+            self.interpreter.blocking()
+        {
+            use crate::interpreter::refs::sys_var_key;
+            let initial = self
+                .interpreter
+                .variables
+                .get(&sys_var_key(7))
+                .copied()
+                .unwrap_or(0);
+            self.selected_choice =
+                initial.clamp(0, (options.len() as i32 - 1).max(0));
+        }
         if self.window_layout_key.is_empty() {
             return;
         }
@@ -2503,17 +2613,25 @@ impl AppState {
             choice_x: get(3),
             choice_y: get(4),
             font_size: get(8),
-            choice_window: get(14),
+            // Sys14 defaults on; only an explicit 0 hides the frame.
+            choice_window: vars.get(&sys_var_key(14)).copied().unwrap_or(1),
+            choice_cursor_mode: get(22),
+            input_x: get(40),
+            input_y: get(41),
             choice_margin_x: get(26),
             choice_margin_y: get(27),
+            message_speed: get(9),
+            message_wait: get(10),
         };
+        let palette = self.interpreter.text_palette();
         if let Some(session) = self.session.as_mut() {
             session.set_window_layout(layout);
+            session.set_text_palette(palette);
         }
     }
 
     pub fn step_native(&mut self, events: &[AppEvent]) -> crate::frame_host::LoopHost {
-        if let Some(session)=self.session.as_mut() {session.tick_picture_effects();}
+        if let Some(session)=self.session.as_mut() {session.tick_picture_effects(); session.tick_message();}
         if self.quit_requested { return crate::frame_host::LoopHost::default(); }
         for event in events { self.apply_event(event); }
         if self.gameplay_ready && self.interpreter.is_finished() {
@@ -2580,32 +2698,132 @@ impl AppState {
         let active = !self.interpreter.is_finished();
         let new_press = self.input.press_edges() != self.ui_press_edges;
         self.ui_press_edges = self.input.press_edges();
+        // \^ messages close themselves once the text is fully shown.
+        if matches!(self.interpreter.blocking(), Some(crate::interpreter::Blocking::Message(_)))
+            && self.session.as_ref().is_some_and(|s| s.message_auto_close())
+        {
+            self.interpreter.advance();
+        }
+        // Holding a direction in a choice window repeats after the
+        // Sys15 delay, then every Sys16 frames (basic-system defaults
+        // 14/8 at 60fps when the scripts never set them).
+        if !new_press {
+            if let Some(crate::interpreter::Blocking::Choices(options)) =
+                self.interpreter.blocking()
+            {
+                let count = options.len() as i32;
+                let held = [8, 2, 4, 6]
+                    .into_iter()
+                    .find(|key| self.input.is_key_down(*key))
+                    .unwrap_or(0);
+                if held == 0 || count == 0 {
+                    self.choice_hold_key = 0;
+                    self.choice_hold_frames = 0;
+                } else {
+                    if held != self.choice_hold_key {
+                        self.choice_hold_key = held;
+                        self.choice_hold_frames = 0;
+                    }
+                    self.choice_hold_frames += 1;
+                    use crate::interpreter::refs::sys_var_key;
+                    let get = |n: i32, fallback: i32| {
+                        let value = self
+                            .interpreter
+                            .variables
+                            .get(&sys_var_key(n))
+                            .copied()
+                            .unwrap_or(0);
+                        if value > 0 { value } else { fallback }
+                    };
+                    let delay = get(15, 14);
+                    let interval = get(16, 8);
+                    let frames = self.choice_hold_frames;
+                    if frames > delay && (frames - delay - 1) % interval == 0 {
+                        match held {
+                            8 | 4 => {
+                                self.selected_choice =
+                                    (self.selected_choice - 1 + count) % count
+                            }
+                            _ => self.selected_choice = (self.selected_choice + 1) % count,
+                        }
+                        if let Some(session) = self.session.as_mut() {
+                            let options = options.clone();
+                            session.set_choices(options, self.selected_choice);
+                        }
+                    }
+                }
+            } else {
+                self.choice_hold_key = 0;
+                self.choice_hold_frames = 0;
+            }
+        }
         if new_press {
             let key = self.input.poll_key();
             match self.interpreter.blocking() {
                 Some(crate::interpreter::Blocking::Message(_)) if key == 10 || key == 11 || key == 20 => {
-                    self.interpreter.advance();
+                    // While the typewriter is still running (or paused
+                    // at \!), a press completes/resumes the text
+                    // instead of closing the window unread.
+                    let consumed = self
+                        .session
+                        .as_mut()
+                        .is_some_and(|session| session.complete_message());
+                    if !consumed {
+                        self.interpreter.advance();
+                    }
                     self.input.consume_key();
                 }
                 Some(crate::interpreter::Blocking::Choices(options)) => {
                     let count = options.len() as i32;
                     match key {
                         8 if count > 0 => {
-                            self.selected_choice = (self.selected_choice - 1 + count) % count
+                            self.selected_choice = (self.selected_choice - 1 + count) % count;
+                            self.queue_choice_se(18, 1);
                         }
-                        2 if count > 0 => self.selected_choice = (self.selected_choice + 1) % count,
-                        4 if !self.interpreter.choose_extra_case(true) && count > 0 => {
-                            self.selected_choice = (self.selected_choice - 1 + count) % count
+                        2 if count > 0 => {
+                            self.selected_choice = (self.selected_choice + 1) % count;
+                            self.queue_choice_se(18, 1);
                         }
-                        6 if !self.interpreter.choose_extra_case(false) && count > 0 => {
-                            self.selected_choice = (self.selected_choice + 1) % count
+                        4 if count > 0 => {
+                            if self.interpreter.choose_extra_case(true) {
+                                self.queue_choice_se(17, 0);
+                            } else {
+                                self.selected_choice =
+                                    (self.selected_choice - 1 + count) % count;
+                                self.queue_choice_se(18, 1);
+                            }
                         }
-                        10 | 20 => self.interpreter.choose(self.selected_choice),
+                        6 if count > 0 => {
+                            if self.interpreter.choose_extra_case(false) {
+                                self.queue_choice_se(17, 0);
+                            } else {
+                                self.selected_choice = (self.selected_choice + 1) % count;
+                                self.queue_choice_se(18, 1);
+                            }
+                        }
+                        10 | 20 => {
+                            self.queue_choice_se(17, 0);
+                            self.interpreter.choose(self.selected_choice);
+                        }
                         11 => {
-                            self.interpreter.cancel_choice();
+                            if self.interpreter.cancel_choice() {
+                                self.queue_choice_se(19, 2);
+                            }
                         }
                         _ => {}
                     }
+                    self.input.consume_key();
+                }
+                Some(crate::interpreter::Blocking::StringInput { current, .. })
+                    if key == 10 || key == 20 =>
+                {
+                    // Confirm submits the queued text, or keeps the
+                    // current name when nothing was typed.
+                    let value = self
+                        .text_input
+                        .take()
+                        .unwrap_or_else(|| current.clone());
+                    self.interpreter.submit_string_input(&value);
                     self.input.consume_key();
                 }
                 _ => {}
@@ -2642,9 +2860,18 @@ impl AppState {
                 .as_ref()
                 .is_some_and(|session| session.hero_is_moving());
             let screen = self.session.as_ref().map(|session| session.screen_size());
+            // Sys20 is the choice cursor's current row, -1 while no
+            // choice window is up; picture menus read it live.
+            let cursor_row =
+                if matches!(self.interpreter.blocking(), Some(crate::interpreter::Blocking::Choices(_))) {
+                    self.selected_choice
+                } else {
+                    -1
+                };
             let vars = &mut self.interpreter.variables;
             vars.insert(sys_var_key(13), foreground);
             vars.insert(sys_var_key(35), i32::from(moving));
+            vars.insert(sys_var_key(20), cursor_row);
             vars.insert(sys_var_key(115), 300);
             if let Some((width, height)) = screen {
                 if width > 0 {
@@ -2787,52 +3014,117 @@ impl AppState {
             self.capture_window_layout();
             if let Some(session) = self.session.as_mut() {
                 match self.interpreter.blocking() {
-                    Some(crate::interpreter::Blocking::Message(text)) => session.set_message(Some(text.clone())),
+                    Some(crate::interpreter::Blocking::Message(text)) => {
+                        session.set_message(Some(text.clone()));
+                        session.set_choices(Vec::new(), 0);
+                        session.set_name_entry(None);
+                    }
                     Some(crate::interpreter::Blocking::Choices(options)) => {
-                        session.set_message(None);
-                        session.set_choices(options.clone(), self.selected_choice)
+                        // A message directly before the choice stays
+                        // on screen with it.
+                        session.set_message(
+                            self.interpreter.choice_message().map(str::to_string),
+                        );
+                        session.set_choices(options.clone(), self.selected_choice);
+                        session.set_name_entry(None);
+                    }
+                    Some(crate::interpreter::Blocking::StringInput {
+                        max_length,
+                        current,
+                        ..
+                    }) => {
+                        session.set_name_entry(Some((current.clone(), *max_length)));
                     }
                     _ => {
                         session.set_message(None);
                         session.set_choices(Vec::new(), 0);
+                        session.set_name_entry(None);
                     }
                 }
             }
         }
-        if !matches!(self.interpreter.blocking(), Some(crate::interpreter::Blocking::Choices(_))) {
-            self.selected_choice = 0;
+        if let Some(crate::interpreter::Blocking::Choices(options)) =
+            self.interpreter.blocking()
+        {
+            if !options.is_empty() {
+                self.selected_choice =
+                    self.selected_choice.clamp(0, options.len() as i32 - 1);
+            }
         }
         self.banned_keys = host.banned_keys.clone();
         self.movement_banned_keys = host.movement_banned_keys.clone();
         self.text_input = host.text_input.clone();
         if host.key_consumed { self.input.consume_key(); }
         host.pictures_changed = host.pictures_changed || !host.pictures.is_empty();
+        self.tick_picture_tweens(&mut host);
         for operation in host.picture_ops.drain(..) {
             match operation {
-                crate::frame_host::PictureOp::Erase(from,to) => {
-                    if let Some(session)=self.session.as_mut() {
-                        for picture in &self.picture_specs {
-                            if (from..=to).contains(&picture.slot) {session.clear_picture_effects(picture.slot);}
+                crate::frame_host::PictureOp::Erase(from,to,duration,delay) => {
+                    if duration > 0 || delay > 0 {
+                        // Fade out over the erase duration, then remove;
+                        // the picture stays drawn (and queryable) until
+                        // the fade ends, like the official save's
+                        // erasing records.
+                        let fading: Vec<crate::picture::PictureSpec> = self.picture_specs
+                            .iter()
+                            .filter(|picture| (from..=to).contains(&picture.slot))
+                            .cloned()
+                            .collect();
+                        for current in fading {
+                            let mut target = current.clone();
+                            target.opacity = 0;
+                            target.duration = duration;
+                            target.delay = delay;
+                            self.start_picture_tween(current, target, true);
                         }
+                    } else {
+                        if let Some(session)=self.session.as_mut() {
+                            for picture in &self.picture_specs {
+                                if (from..=to).contains(&picture.slot) {session.clear_picture_effects(picture.slot);}
+                            }
+                        }
+                        self.picture_specs.retain(|picture| !(from..=to).contains(&picture.slot));
+                        self.picture_pattern_effects.retain(|slot, _| !(from..=to).contains(slot));
+                        self.picture_tweens.retain(|slot, _| !(from..=to).contains(slot));
                     }
-                    self.picture_specs.retain(|picture| !(from..=to).contains(&picture.slot));
-                    self.picture_pattern_effects.retain(|slot, _| !(from..=to).contains(slot));
                     host.pictures_changed=true;
                 }
                 crate::frame_host::PictureOp::ResetEffects(from,to) => {
+                    // Process 3 clears the pending processing queue: the
+                    // picture stays where it is, the tween stops.
+                    self.picture_tweens.retain(|slot, _| !(from..=to).contains(slot));
                     if let Some(session)=self.session.as_mut() {session.clear_picture_queue(from,to);}
                 }
                 crate::frame_host::PictureOp::Update(mut update) => {
-                    if let Some(session)=self.session.as_mut() {session.clear_picture_effects(update.slot);}
+                    if let Some(session)=self.session.as_mut() {session.clear_picture_effects(update.slot); session.clear_picture_filters(update.slot);}
                     let previous=self.picture_specs.iter().find(|p|p.slot==update.slot).cloned();
                     update.resolve_same(previous.as_ref());
                     self.picture_specs.retain(|picture| picture.slot != update.slot);
-                    if !update.name.is_empty() { self.picture_specs.push(update); }
+                    if !update.name.is_empty() {
+                        // A timed show fades/moves from the slot's current
+                        // values, or from transparent when the slot is new.
+                        let from = previous.unwrap_or_else(|| {
+                            let mut start = update.clone();
+                            start.opacity = 0;
+                            start
+                        });
+                        let current = self.start_picture_tween(from, update, false);
+                        self.picture_specs.push(current);
+                    } else {
+                        self.picture_tweens.remove(&update.slot);
+                    }
                     host.pictures_changed=true;
                 }
                 crate::frame_host::PictureOp::Move(incoming) => {
-                    if let Some(existing)=self.picture_specs.iter_mut().find(|p|p.slot==incoming.slot) {
-                        existing.apply_move(&incoming);
+                    if let Some(existing)=self.picture_specs.iter().find(|p|p.slot==incoming.slot).cloned() {
+                        let mut target = existing.clone();
+                        target.apply_move(&incoming);
+                        let current = self.start_picture_tween(existing, target, false);
+                        if let Some(slot) = self.picture_specs.iter_mut()
+                            .find(|p| p.slot == incoming.slot)
+                        {
+                            *slot = current;
+                        }
                         host.pictures_changed=true;
                     }
                 }
@@ -2957,10 +3249,73 @@ impl AppState {
                                     }
                                     host.pictures_changed = true;
                                 }
+                                // Shift before angle/zoom, zoom/angle/
+                                // opacity corrections (additive).
+                                12 => {
+                                    for picture in &mut self.picture_specs {
+                                        if (from..=to).contains(&picture.slot) {
+                                            picture.shift_x = value(4);
+                                            picture.shift_y = value(5);
+                                        }
+                                    }
+                                    host.pictures_changed = true;
+                                }
+                                13 => {
+                                    for picture in &mut self.picture_specs {
+                                        if (from..=to).contains(&picture.slot) {
+                                            picture.zoom_x = picture.zoom_x * value(4) / 100;
+                                            picture.zoom_y = picture.zoom_y * value(4) / 100;
+                                        }
+                                    }
+                                    host.pictures_changed = true;
+                                }
+                                14 => {
+                                    for picture in &mut self.picture_specs {
+                                        if (from..=to).contains(&picture.slot) {
+                                            picture.angle_tenths += value(4) * 10;
+                                        }
+                                    }
+                                    host.pictures_changed = true;
+                                }
+                                15 => {
+                                    for picture in &mut self.picture_specs {
+                                        if (from..=to).contains(&picture.slot) {
+                                            picture.opacity =
+                                                (picture.opacity + value(4)).clamp(0, 255);
+                                        }
+                                    }
+                                    host.pictures_changed = true;
+                                }
+                                // Conversion filters: irreversible,
+                                // stack until erase or conversion reset.
+                                21 | 22 | 23 | 24 => {
+                                    use crate::picture_effect::PictureFilter;
+                                    let filter = match kind {
+                                        21 => PictureFilter::Hsv(value(4), value(5), value(6)),
+                                        22 => PictureFilter::Monotone(value(4)),
+                                        23 => PictureFilter::Blur(value(4)),
+                                        _ => PictureFilter::Invert,
+                                    };
+                                    if let Some(session) = self.session.as_mut() {
+                                        for slot in &slots {
+                                            session.apply_picture_filter(*slot, filter);
+                                        }
+                                    }
+                                    host.pictures_changed = true;
+                                }
+                                27 => {
+                                    if let Some(session) = self.session.as_mut() {
+                                        for slot in &slots {
+                                            session.clear_picture_filters(*slot);
+                                        }
+                                    }
+                                    host.pictures_changed = true;
+                                }
                                 // Video speed/seek/volume: playback lives
                                 // in the Kotlin overlay, nothing to draw.
                                 18 | 19 | 20 => {}
                                 25 => {
+                                    self.picture_tweens.retain(|slot, _| !(from..=to).contains(slot));
                                     if let Some(session) = self.session.as_mut() {
                                         for slot in &slots {
                                             session.clear_picture_effects(*slot);
@@ -3433,6 +3788,22 @@ impl AppState {
                 }
                 CharacterOp::Toggle { target, kind, value, rgb, duration } => {
                     self.character_toggles.insert((target, kind), value);
+                    if kind == 11 || kind == 12 {
+                        let actor = if target == -2 {
+                            Some(&mut self.hero_actor)
+                        } else if (-7..=-3).contains(&target) {
+                            self.follower_actors.get_mut((-target - 3) as usize)
+                        } else {
+                            self.event_actors.get_mut(&target).map(|state| &mut state.actor)
+                        };
+                        if let Some(actor) = actor {
+                            if kind == 11 {
+                                actor.idle_animation = value != 0;
+                            } else {
+                                actor.move_animation = value != 0;
+                            }
+                        }
+                    }
                     if kind == 2 || kind == 3 {
                         if rgb == [0; 3] || duration <= 0 {
                             self.character_flickers.remove(&(target, kind));
@@ -3751,6 +4122,96 @@ impl AppState {
         }
     }
 
+    /// Starts a tween toward `to` when the command carried a duration;
+    /// the slot's current spec becomes the start values. Returns the
+    /// spec to publish now (start values while tweening).
+    fn start_picture_tween(
+        &mut self,
+        from: crate::picture::PictureSpec,
+        to: crate::picture::PictureSpec,
+        erase_after: bool,
+    ) -> crate::picture::PictureSpec {
+        let duration = to.duration;
+        if duration <= 0 && to.delay <= 0 {
+            self.picture_tweens.remove(&to.slot);
+            return to;
+        }
+        let mut current = to.clone();
+        current.x = from.x;
+        current.y = from.y;
+        current.opacity = from.opacity;
+        current.zoom_x = from.zoom_x;
+        current.zoom_y = from.zoom_y;
+        current.angle_tenths = from.angle_tenths;
+        self.picture_tweens.insert(to.slot, PictureTween {
+            from,
+            total: duration.max(1),
+            left: duration.max(1),
+            delay: to.delay,
+            to,
+            erase_after,
+        });
+        current
+    }
+
+    /// Advances show/move/erase tweens one frame, publishing through
+    /// the host like pattern effects do.
+    fn tick_picture_tweens(&mut self, host: &mut crate::frame_host::LoopHost) {
+        if self.picture_tweens.is_empty() {
+            return;
+        }
+        let slots: Vec<i32> = self.picture_tweens.keys().copied().collect();
+        for slot in slots {
+            if self.stop_non_picture && slot < 0 {
+                continue;
+            }
+            let Some(tween) = self.picture_tweens.get_mut(&slot) else { continue };
+            if tween.delay > 0 {
+                tween.delay -= 1;
+                continue;
+            }
+            tween.left -= 1;
+            let done = tween.total - tween.left;
+            let lerp = |from: i32, to: i32| {
+                if tween.left <= 0 {
+                    to
+                } else {
+                    from + ((to - from) as i64 * done as i64 / tween.total as i64) as i32
+                }
+            };
+            let values = (
+                lerp(tween.from.x, tween.to.x),
+                lerp(tween.from.y, tween.to.y),
+                lerp(tween.from.opacity, tween.to.opacity),
+                lerp(tween.from.zoom_x, tween.to.zoom_x),
+                lerp(tween.from.zoom_y, tween.to.zoom_y),
+                lerp(tween.from.angle_tenths, tween.to.angle_tenths),
+            );
+            let finished = tween.left <= 0;
+            let erase_after = tween.erase_after;
+            if finished {
+                self.picture_tweens.remove(&slot);
+            }
+            if finished && erase_after {
+                self.picture_specs.retain(|picture| picture.slot != slot);
+                self.picture_pattern_effects.remove(&slot);
+                if let Some(session) = self.session.as_mut() {
+                    session.clear_picture_effects(slot);
+                }
+            } else if let Some(picture) =
+                self.picture_specs.iter_mut().find(|p| p.slot == slot)
+            {
+                picture.x = values.0;
+                picture.y = values.1;
+                picture.opacity = values.2;
+                picture.zoom_x = values.3;
+                picture.zoom_y = values.4;
+                picture.angle_tenths = values.5;
+            }
+            host.pictures_changed = true;
+        }
+    }
+
     /// Advances 290 picture pattern-switch effects one frame.
     fn tick_pattern_effects(&mut self, host: &mut crate::frame_host::LoopHost) {
         let slots: Vec<i32> = self.picture_pattern_effects.keys().copied().collect();
@@ -3781,7 +4242,15 @@ impl AppState {
             }
             effect.current += effect.direction;
             if effect.once && effect.current > effect.end {
+                // Restore now: the effect is removed below, so no later
+                // tick would publish the restored pattern.
                 effect.current = effect.restore;
+                if let Some(picture) =
+                    self.picture_specs.iter_mut().find(|p| p.slot == slot)
+                {
+                    picture.pattern = effect.restore;
+                    host.pictures_changed = true;
+                }
                 finished.push(slot);
             } else if effect.current > effect.end {
                 if effect.round_trip {
@@ -3827,6 +4296,21 @@ impl AppState {
         offset
     }
 
+    /// Shadow sheet file for a SysDB type 9 entry; empty file means
+    /// the entry is "no shadow".
+    fn shadow_file(&self, id: i32) -> Option<String> {
+        if id < 0 { return None; }
+        let bank = self.interpreter.database()?
+            .bank(crate::interpreter::database::Kind::System)?;
+        let entry_type = bank.type_at(9)?;
+        let entry = usize::try_from(id).ok()?;
+        if entry_type.entries.get(entry).is_none() || !entry_type.is_string_field(0) {
+            return None;
+        }
+        let file = entry_type.read_string(entry, 0).replace('\\', "/");
+        (!file.trim().is_empty()).then(|| file.trim().to_string())
+    }
+
     fn refresh_native_events(&mut self) -> Result<(), String> {
         self.refresh_native_events_inner(true)
     }
@@ -3839,6 +4323,10 @@ impl AppState {
         let mut specs = Vec::new();
         let mut colour_offsets: Vec<[i32; 3]> = Vec::new();
         let mut follower_colours: Vec<[i32; 3]> = Vec::new();
+        let mut event_shadows: Vec<Option<String>> = Vec::new();
+        let mut event_heights: Vec<i32> = Vec::new();
+        let mut follower_shadows: Vec<Option<String>> = Vec::new();
+        let mut follower_heights: Vec<i32> = Vec::new();
         {
             let Some(session) = self.session.as_ref() else {
                 return Err("native events require render session".into());
@@ -3866,19 +4354,13 @@ impl AppState {
                     pixel_x += dx * sign;
                     pixel_y += dy * sign;
                 }
-                let mut opacity = state.actor.opacity.clamp(0, 255);
-                let flickering = [2, 3].iter().any(|kind| {
-                    self.character_toggles
-                        .get(&(event.event_id, *kind))
-                        .is_some_and(|value| *value != 0)
-                });
-                if flickering && self.frames % 2 == 0 {
-                    opacity = 0;
-                }
-                if self.character_flashes.contains_key(&event.event_id) {
-                    opacity = 255;
-                }
+                // Flicker (点滅) is a colour blink, handled by the
+                // colour offset; it never hides the sprite, and a
+                // flash does not override the page opacity.
+                let opacity = state.actor.opacity.clamp(0, 255);
                 colour_offsets.push(self.character_colour_offset(event.event_id));
+                event_shadows.push(self.shadow_file(i32::from(page.shadow_graphic_id)));
+                event_heights.push(state.actor.height_px.round() as i32);
                 specs.push((
                     graphic,
                     pixel_x.div_euclid(tile),
@@ -3916,19 +4398,16 @@ impl AppState {
                     pixel_x += dx * sign;
                     pixel_y += dy * sign;
                 }
-                let mut opacity = actor.opacity.clamp(0, 255);
-                let flickering = [2, 3].iter().any(|kind| {
-                    self.character_toggles
-                        .get(&(target, *kind))
-                        .is_some_and(|value| *value != 0)
-                });
-                if flickering && self.frames % 2 == 0 {
-                    opacity = 0;
-                }
-                if self.character_flashes.contains_key(&target) {
-                    opacity = 255;
-                }
+                let opacity = actor.opacity.clamp(0, 255);
                 follower_colours.push(self.character_colour_offset(target));
+                {
+                    use crate::interpreter::refs::sys_var_key;
+                    let vars = &self.interpreter.variables;
+                    let leader = vars.get(&sys_var_key(36)).copied().unwrap_or(0);
+                    let own = vars.get(&sys_var_key(87 + index as i32)).copied().unwrap_or(-1);
+                    follower_shadows.push(self.shadow_file(if own < 0 { leader } else { own }));
+                }
+                follower_heights.push(actor.height_px.round() as i32);
                 follower_specs.push((
                     graphic,
                     crate::game_session::FollowerSprite {
@@ -3942,6 +4421,7 @@ impl AppState {
                         },
                         opacity,
                         above_hero: actor.above_hero,
+                        height_px: actor.height_px.round() as i32,
                     },
                 ));
             }
@@ -3960,8 +4440,13 @@ impl AppState {
         // Colour offsets are index-parallel to the drawn event/follower
         // specs above, so flash/flicker tints survive the route actors.
         let hero_colour = self.character_colour_offset(-2);
+        let hero_shake = self.character_shakes.get(&-2).map_or((0, 0), |(frames, dx, dy)| {
+            let sign = if frames % 2 == 0 { 1 } else { -1 };
+            (dx * sign, dy * sign)
+        });
         if let Some(session) = self.session.as_mut() {
             session.set_character_colour_offsets(hero_colour, colour_offsets, follower_colours);
+            session.set_hero_shake_offset(hero_shake.0, hero_shake.1);
         }
         if self.native_event_specs != specs {
             let Some(session) = self.session.as_mut() else {
@@ -3976,6 +4461,21 @@ impl AppState {
             };
             session.set_followers(&follower_specs)?;
             self.native_follower_specs = follower_specs;
+        }
+        let hero_shadow = {
+            use crate::interpreter::refs::sys_var_key;
+            let leader = self.interpreter.variables
+                .get(&sys_var_key(36)).copied().unwrap_or(0);
+            self.shadow_file(leader)
+        };
+        if let Some(session) = self.session.as_mut() {
+            session.set_shadow_sheets(
+                hero_shadow.as_deref(),
+                &event_shadows,
+                &follower_shadows,
+            );
+            session.set_entity_heights(&event_heights, &follower_heights);
+            session.set_hero_height_px(self.hero_actor.height_px.round() as i32);
         }
         Ok(())
     }
@@ -4281,6 +4781,62 @@ mod tests {
         ]);
         assert!(state.interpreter.is_finished());
         assert!(state.runtime_error.is_none());
+    }
+
+    #[test]
+    fn choice_initial_row_and_cursor_variable_follow_sys7_and_sys20() {
+        use crate::interpreter::refs::sys_var_key;
+        use crate::wolfformat::event_command::EventCommand;
+        let mut state = AppState::new(320, 240);
+        state
+            .interpreter
+            .variables
+            .insert(sys_var_key(7), 1);
+        state.interpreter.start(vec![EventCommand {
+            command_type: 102, param_count: 1, params: vec![], branch_depth: 0,
+            strings: vec!["first".into(), "second".into()], route: None,
+        }]);
+        state.step_native(&[]);
+        state.step_native(&[]);
+        assert_eq!(state.selected_choice, 1, "Sys7 picks the initial row");
+        assert_eq!(
+            state.interpreter.variables.get(&sys_var_key(20)),
+            Some(&1),
+            "Sys20 tracks the cursor row"
+        );
+        // Moving queues the Sys18 select SE (entry 1 by default).
+        let host = state
+            .step_native(&[AppEvent::Key { scancode: 82, down: true, repeat: false }]);
+        assert_eq!(state.selected_choice, 0);
+        assert!(
+            host.sound_commands
+                .iter()
+                .any(|c| c.command_type == 140 && c.params == vec![(2 << 4) | (1 << 8)]),
+            "select SE queued: {:?}",
+            host.sound_commands
+        );
+    }
+
+    #[test]
+    fn holding_a_direction_repeats_in_choices() {
+        use crate::wolfformat::event_command::EventCommand;
+        let mut state = AppState::new(320, 240);
+        state.interpreter.start(vec![EventCommand {
+            command_type: 102, param_count: 1, params: vec![], branch_depth: 0,
+            strings: vec!["a".into(), "b".into(), "c".into()], route: None,
+        }]);
+        state.step_native(&[]);
+        state.step_native(&[AppEvent::Key { scancode: 81, down: true, repeat: false }]);
+        assert_eq!(state.selected_choice, 1);
+        // Held: no repeat during the Sys15 delay, then Sys16 repeats.
+        for _ in 0..13 {
+            state.step_native(&[]);
+        }
+        assert_eq!(state.selected_choice, 1);
+        for _ in 0..27 {
+            state.step_native(&[]);
+        }
+        assert_ne!(state.selected_choice, 1, "hold must repeat");
     }
 
     #[test]

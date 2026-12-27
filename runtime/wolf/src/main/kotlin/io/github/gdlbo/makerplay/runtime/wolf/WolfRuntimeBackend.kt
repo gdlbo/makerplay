@@ -605,6 +605,7 @@ class WolfRuntimeBackend(
                 // Full picture spec for the Rust compositor:
                 // pic=slot|file|x|y|option|columns|rows|pattern|opacity|
                 //     zoomX|zoomY|angleTenths|colourR|colourG|colourB|displayType
+                //     [|windowWidth|windowHeight]
                 // option packs anchor (bits 12..15) and blend (bits 8..11).
                 val option = (picture.anchor shl 12) or (picture.blendMode shl 8)
                 val tail = buildString {
@@ -616,6 +617,8 @@ class WolfRuntimeBackend(
                     append('|').append(picture.colourG + picture.effectColourG)
                     append('|').append(picture.colourB + picture.effectColourB)
                     append('|').append(picture.displayType)
+                    append('|').append(if (picture.displayType == 4) picture.fillWidth ?: 0 else 0)
+                    append('|').append(if (picture.displayType == 4) picture.fillHeight ?: 0 else 0)
                 }
                 val shape = WolfPictureState.parseShape(picture.fileName)
                 if (picture.isText) {
@@ -652,7 +655,16 @@ class WolfRuntimeBackend(
                         .append(picture.drawY).append('|')
                         .append(option).append('|')
                         .append(picture.divisionWidth).append('|').append(picture.divisionHeight).append('|')
-                        .append(picture.pattern).append(tail).append('\n')
+                        .append(picture.pattern).append(tail)
+                    // The easy-window box; without it the Rust compositor
+                    // drew the window at the sheet's native size.
+                    if (picture.displayType == 4 &&
+                        picture.fillWidth != null && picture.fillHeight != null
+                    ) {
+                        append('|').append(picture.fillWidth)
+                            .append('|').append(picture.fillHeight)
+                    }
+                    append('\n')
                 }
             }
             eventStates.forEach { state ->
@@ -1318,7 +1330,11 @@ class WolfRuntimeBackend(
                         forceCompose = true
                     }
                     override fun onChoices(options: List<String>) {
-                        choiceIndex = 0
+                        // Sys7 is the next choice window's initial row
+                        // (the title menu sets it to Continue when a
+                        // save exists).
+                        choiceIndex = readNumberRef(9_000_007)
+                            .coerceIn(0, (options.size - 1).coerceAtLeast(0))
                         choiceArmed = true // latch already cleared; first confirm selects
                         choicesOpenedAtMs = android.os.SystemClock.elapsedRealtime()
                         pendingConfirmEdges.set(0)
@@ -1543,69 +1559,6 @@ class WolfRuntimeBackend(
                             engine.queueTransfer(mapId, tileX, tileY)
                         }
                     }
-                    override fun onSaveLoad(): Boolean {
-                        // From the title Continue path the script opens its
-                        // picture save/load UI (220). Bridge that to MakerPlay
-                        // snapshots when we already have a non-title slot.
-                        if (mapPath.contains("title", ignoreCase = true)) {
-                            // Slot choice lives in WolfSaveSelection so the read path
-                            // is unit-tested rather than only reachable by clicking
-                            // through the title menu.
-                            val slot = WolfSaveSelection.findResumableSlot { name ->
-                                saveManager.load(name)
-                            }
-                            if (slot != null) {
-                                val state = saveManager.load(slotSaveName(slot))
-                                android.util.Log.i(
-                                    "WolfRuntime",
-                                    "continue via save-load ui slot=$slot -> ${state.mapPath} " +
-                                        "pos=${state.tileX},${state.tileY}",
-                                )
-                                onLoad(slot)
-                                return true
-                            }
-                            // No MakerPlay snapshot: a shipped official
-                            // save is still a Continue target.
-                            for (official in 1..WolfSaveSelection.MAX_PROBE_SLOTS) {
-                                if (officialSaveName(official) != null &&
-                                    loadOfficialSlot(official)
-                                ) {
-                                    return true
-                                }
-                            }
-                        }
-                        // In game, 220 opens the host save/load selection.
-                        // The loop pauses the event while it is open and
-                        // renders it through the in-frame message path.
-                        val sysDat = runCatching {
-                            io.github.gdlbo.makerplay.wolfformat.DataBaseDat.parse(
-                                source.read("Data/BasicData/SysDatabase.dat"),
-                            )
-                        }.getOrNull()
-                        val slots = (1..WolfSaveSelection.MAX_PROBE_SLOTS).map { slot ->
-                            val state = runCatching { saveManager.load(slotSaveName(slot)) }
-                                .getOrNull()
-                            when {
-                                state != null -> WolfSaveSlotInfo(
-                                    slot = slot,
-                                    occupied = true,
-                                    mapPath = state.mapPath,
-                                    tileX = state.tileX,
-                                    tileY = state.tileY,
-                                )
-                                else -> officialSlotInfo(slot, sysDat)
-                                    ?: WolfSaveSlotInfo(slot = slot, occupied = false)
-                            }
-                        }
-                        saveLoadUi = WolfSaveLoadUi(slots)
-                        pendingConfirmEdges.set(0)
-                        latchedWolfKey.set(0)
-                        latchedWolfKeyTtl.set(0)
-                        ui.message = saveLoadUi?.lines()?.joinToString("\n")
-                        forceCompose = true
-                        return true
-                    }
-
                     override fun onFileExists(name: String): Boolean {
                         val cleaned = name.removePrefix("/").replace("\\", "/")
                         if (cleaned.isEmpty()) return false
@@ -3093,6 +3046,14 @@ class WolfRuntimeBackend(
                         if (active != null && !active.finished) 1 else 0
                     machineVariables[WolfInterpreter.sysVarKey(35)] =
                         if (engine.heroMoving) 1 else 0
+                    // Sys20 is the choice cursor's current row, -1
+                    // while no choice window is up.
+                    machineVariables[WolfInterpreter.sysVarKey(20)] =
+                        if (active?.currentBlocking() is WolfInterpreter.Blocking.Choices) {
+                            choiceIndex
+                        } else {
+                            -1
+                        }
                     if (!uiOpen && active != null && !active.finished) {
                         // Advance routes before interpreter MoveWait polls idle state.
                         engine.advanceRouteAndEffects()
@@ -3125,6 +3086,25 @@ class WolfRuntimeBackend(
                                 val openedAgo = android.os.SystemClock.elapsedRealtime() - choicesOpenedAtMs
                                 val stale = openedAgo < 50L
                                 var confirmedThisTick = false
+                                // Choice SE: Sys17 decide, Sys18 move,
+                                // Sys19 cancel (SE entries, defaults
+                                // 0/1/2 as the basic system sets).
+                                fun choiceSe(sys: Int, defaultEntry: Int) {
+                                    val entry = machineVariables[
+                                        WolfInterpreter.sysVarKey(sys)
+                                    ] ?: defaultEntry
+                                    if (entry < 0) return
+                                    hostCallbacks.onSound(
+                                        EventCommand(
+                                            paramCount = 2,
+                                            commandType = 140,
+                                            params = intArrayOf((2 shl 4) or (entry shl 8)),
+                                            branchDepth = 0,
+                                            strings = emptyList(),
+                                            route = null,
+                                        ),
+                                    )
+                                }
                                 fun confirmChoice() {
                                     if (stale || confirmedThisTick) return
                                     if (active.currentBlocking() !is WolfInterpreter.Blocking.Choices) return
@@ -3133,6 +3113,7 @@ class WolfRuntimeBackend(
                                         "WolfRuntime",
                                         "choices confirm idx=$choiceIndex opts=${blocking.options.size}",
                                     )
+                                    choiceSe(17, 0)
                                     active.choose(choiceIndex)
                                     choiceIndex = 0
                                     choiceArmed = false
@@ -3158,6 +3139,7 @@ class WolfRuntimeBackend(
                                         if (blocking.options.isNotEmpty()) {
                                             choiceIndex = (choiceIndex - 1 +
                                                 blocking.options.size) % blocking.options.size
+                                            choiceSe(18, 1)
                                         }
                                         forceCompose = true
                                     }
@@ -3165,6 +3147,7 @@ class WolfRuntimeBackend(
                                         clearLatch()
                                         if (blocking.options.isNotEmpty()) {
                                             choiceIndex = (choiceIndex + 1) % blocking.options.size
+                                            choiceSe(18, 1)
                                         }
                                         forceCompose = true
                                     }
@@ -3177,6 +3160,7 @@ class WolfRuntimeBackend(
                                         } else if (blocking.options.isNotEmpty()) {
                                             choiceIndex = (choiceIndex - 1 +
                                                 blocking.options.size) % blocking.options.size
+                                            choiceSe(18, 1)
                                         }
                                         forceCompose = true
                                     }
@@ -3188,6 +3172,7 @@ class WolfRuntimeBackend(
                                             ui.choices = emptyList()
                                         } else if (blocking.options.isNotEmpty()) {
                                             choiceIndex = (choiceIndex + 1) % blocking.options.size
+                                            choiceSe(18, 1)
                                         }
                                         forceCompose = true
                                     }
@@ -3198,6 +3183,7 @@ class WolfRuntimeBackend(
                                     WolfInputState.KEY_CANCEL -> {
                                         clearLatch()
                                         if (active.cancelChoice()) {
+                                            choiceSe(19, 2)
                                             choiceIndex = 0
                                             choiceArmed = false
                                             ui.choices = emptyList()
@@ -3231,7 +3217,14 @@ class WolfRuntimeBackend(
                                         choiceX = readNumberRef(9_000_003),
                                         choiceY = readNumberRef(9_000_004),
                                         fontSize = readNumberRef(9_000_008),
-                                        choiceWindow = readNumberRef(9_000_014),
+                                        // Sys14 defaults on; only an
+                                        // explicit 0 hides the frame.
+                                        choiceWindow = if (machineVariables.containsKey(WolfInterpreter.sysVarKey(14))) {
+                                            readNumberRef(9_000_014)
+                                        } else {
+                                            1
+                                        },
+                                        choiceCursorMode = readNumberRef(9_000_022),
                                         choiceMarginX = readNumberRef(9_000_026),
                                         choiceMarginY = readNumberRef(9_000_027),
                                     )
@@ -3500,14 +3493,25 @@ class WolfRuntimeBackend(
                     } else {
                         engine.position()
                     }
-                    val msgText = saveLoadUi?.lines()?.joinToString("\n")
-                        ?: (interpreter?.currentBlocking() as? WolfInterpreter.Blocking.Message)?.text
-                    val choiceOpts = if (saveLoadUi != null) {
-                        emptyList()
+                    // The save/load selection is its own centred
+                    // choice window, not message text at the scripted
+                    // message position.
+                    val saveLines = saveLoadUi?.lines()
+                    val msgText = if (saveLines != null) {
+                        null
+                    } else {
+                        (interpreter?.currentBlocking() as? WolfInterpreter.Blocking.Message)?.text
+                            ?: interpreter?.choiceMessage
+                    }
+                    val choiceOpts = if (saveLines != null) {
+                        saveLines.map { it.trimStart('>', ' ') }
                     } else {
                         (interpreter?.currentBlocking() as? WolfInterpreter.Blocking.Choices)?.options
                             ?: emptyList()
                     }
+                    val saveChoiceIndex = saveLines
+                        ?.indexOfFirst { it.startsWith('>') }
+                        ?.coerceAtLeast(0)
                     // Recompose while routes/shakes animate even if hero tile is unchanged.
                     if (!engine.routesIdle()) forceCompose = true
                     val camKey = engine.cameraOffset()
@@ -3642,8 +3646,17 @@ class WolfRuntimeBackend(
                         }
                         val composeMsg = msgText
                         val composeChoices = choiceOpts
-                        val composeChoiceIndex = choiceIndex
-                        val composeLayout = windowLayout
+                        val composeChoiceIndex = saveChoiceIndex ?: choiceIndex
+                        val composeLayout = if (saveLines != null) {
+                            WolfSceneLoader.WindowLayout(
+                                choiceX = -1,
+                                choiceY = -1,
+                                fontSize = windowLayout.fontSize,
+                                choiceWindow = 1,
+                            )
+                        } else {
+                            windowLayout
+                        }
                         val composeCam = engine.cameraOffset()
                         val composeStates = npcStates
                         val composeFollowers = followerSprites
@@ -3881,6 +3894,7 @@ class WolfRuntimeBackend(
                                     frame, composeMsg, composeChoices,
                                     composeChoiceIndex, faceInset,
                                     composePics, composeLayout,
+                                    source = source,
                                 )
                                 lastPresentedFrame = frame
                                 lastFrame = frame

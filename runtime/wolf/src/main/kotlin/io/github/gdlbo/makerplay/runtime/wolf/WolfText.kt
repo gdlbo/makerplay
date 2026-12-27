@@ -7,7 +7,7 @@ package io.github.gdlbo.makerplay.runtime.wolf
  * `\sdb[t:e:f]` (and the same forms with names). Unknown tags are left intact.
  */
 object WolfText {
-    private val simpleRef = Regex("""\\(v|cself|sys|s)\[(\d+)\]""", RegexOption.IGNORE_CASE)
+    private val simpleRef = Regex("""\\(v|cself|self|sysS|sys|s)\[(\d+)\]""", RegexOption.IGNORE_CASE)
     private val dbRef = Regex(
         """\\(cdb|udb|sdb)\[([^:\]]+):([^:\]]+)(?::([^\]]+))?\]""",
         RegexOption.IGNORE_CASE,
@@ -50,6 +50,13 @@ object WolfText {
                 // System variables live in their own bank below CSelf
                 // (-2_000_000 - n); face scripts build paths from \sys[0].
                 "sys" -> (variables[-2_000_000 - id] ?: 0).toString()
+                // Map-event Self0-9 share the CSelf bank in this model.
+                "self" -> {
+                    val decoded = -1_000_000 - id
+                    strings[decoded] ?: (variables[decoded] ?: 0).toString()
+                }
+                // System strings; unmodelled slots read as empty.
+                "syss" -> strings[-2_000_000 - id].orEmpty()
                 "s" -> strings[id].orEmpty()
                 else -> match.value
             }
@@ -91,7 +98,9 @@ object WolfText {
         .replace(Regex("""\\i\[[^]]*]""", RegexOption.IGNORE_CASE), "")
         .replace(Regex("""\\w\[[^]]*]""", RegexOption.IGNORE_CASE), "")
         .replace(Regex("""\\s\[[^]]*]""", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("""\\space\[[^]]*]""", RegexOption.IGNORE_CASE), " ")
+        .replace(Regex("""\\r\[([^,\]]+)(?:,[^]]*)?]""", RegexOption.IGNORE_CASE), "$1")
+        // \space[n] is line-break height, not a space character.
+        .replace(Regex("""\\space\[[^]]*]""", RegexOption.IGNORE_CASE), "")
         .replace(Regex("""\\(?:a[xy]|[a-z]+\d*)\[[^]]*]""", RegexOption.IGNORE_CASE), "")
         .replace(Regex("""^@\d+\s*""", RegexOption.MULTILINE), "")
         .replace(Regex("""<[^>]*>"""), "")

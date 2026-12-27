@@ -49,7 +49,6 @@ class WolfInterpreterTest {
         val chipChanges = mutableListOf<EventCommand>()
         val banInput = mutableListOf<Boolean>()
         val autoInputs = mutableListOf<EventCommand>()
-        var saveLoads = 0
         var returnToTitle = 0
         var endGames = 0
         var keyWaitPolls = 0
@@ -85,7 +84,6 @@ class WolfInterpreterTest {
         override fun onChipChange(command: EventCommand) { chipChanges.add(command) }
         override fun onBanInput(banned: Boolean) { banInput.add(banned) }
         override fun onAutoInput(command: EventCommand) { autoInputs.add(command) }
-        override fun onSaveLoad(): Boolean { saveLoads++; return true }
         override fun onReturnToTitle() { returnToTitle++ }
         override fun onEndGame() { endGames++ }
         override fun onKeyWait(command: EventCommand): Boolean {
@@ -1093,12 +1091,13 @@ class WolfInterpreterTest {
         interpreter.start(
             listOf(
                 cmd(125, params = listOf(1, 0)),
-                cmd(220),
+                // 220 saves a slot directly; it opens no host UI.
+                cmd(220, params = listOf(0, 45)),
             ),
         )
         interpreter.tick()
         assertEquals(1, h.autoInputs.size)
-        assertEquals(1, h.saveLoads)
+        assertEquals(listOf(45), h.saves)
         assertTrue("125/220 must not fall through to onUnhandled", h.unhandled.isEmpty())
     }
 

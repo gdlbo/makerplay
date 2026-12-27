@@ -41,9 +41,10 @@ class WolfPictureStateTest {
     fun eraseWithoutFileNameRemovesSlot() {
         val state = WolfPictureState()
         state.apply(cmd(0x0F, 3, "a.png"))
-        assertTrue(state.apply(cmd(0x02, 3)))
+        // The real erase form is three params: process, slot, duration.
+        assertTrue(state.apply(rawCmd(intArrayOf(2, 3, 0))))
         assertTrue(state.all().isEmpty())
-        assertFalse(state.apply(cmd(0x02, 3))) // erasing empty slot is a no-op
+        assertFalse(state.apply(rawCmd(intArrayOf(2, 3, 0)))) // erasing empty slot is a no-op
     }
 
     @Test
@@ -145,6 +146,44 @@ class WolfPictureStateTest {
     }
 
     @Test
+    fun easyWindowKeepsBoxDivisionAndDisplayTypeAcrossMove() {
+        val state = WolfPictureState()
+        // The basic system's 19500 message frame: pixel box in the
+        // division operands, centre anchor.
+        val show = EventCommand(
+            paramCount = 12,
+            commandType = 150,
+            params = intArrayOf(4160, 19500, 5, 1010, 210, 1, 255, 640, 600, 100, 0),
+            branchDepth = 0,
+            strings = listOf("Picture/window.png"),
+            route = null,
+        )
+        assertTrue(state.apply(show))
+        var picture = state.all().single()
+        assertEquals(4, picture.displayType)
+        assertEquals(1010, picture.fillWidth)
+        assertEquals(210, picture.fillHeight)
+        // The box is not a sheet division.
+        assertEquals(1, picture.divisionWidth)
+        assertEquals(1, picture.divisionHeight)
+        // A move's low byte is the process, not a display type.
+        val move = EventCommand(
+            paramCount = 12,
+            commandType = 150,
+            params = intArrayOf(1, 19500, 5, 0, 0, 1, 255, 640, 500, 100, 0),
+            branchDepth = 0,
+            strings = emptyList(),
+            route = null,
+        )
+        assertTrue(state.apply(move))
+        picture = state.all().single()
+        assertEquals(500, picture.y)
+        assertEquals(4, picture.displayType)
+        assertEquals(1010, picture.fillWidth)
+        assertEquals(210, picture.fillHeight)
+    }
+
+    @Test
     fun cutPrefixCropsFilePicture() {
         val state = WolfPictureState()
         assertTrue(state.apply(cmd(0x0F, 3, "<CUT=X10-150-Y40-300>Picture/a.jpg")))
@@ -233,6 +272,95 @@ class WolfPictureStateTest {
         }
         override fun list(path: String) = emptyList<String>()
         override fun close() = Unit
+    }
+
+    private fun rawCmd(params: IntArray, file: String? = null) = EventCommand(
+        paramCount = params.size,
+        commandType = 150,
+        params = params,
+        branchDepth = 0,
+        strings = if (file == null) emptyList() else listOf(file),
+        route = null,
+    )
+
+    @Test
+    fun moveSentinelsKeepOpacityZoomAndAngle() {
+        val state = WolfPictureState()
+        state.apply(rawCmd(
+            intArrayOf(0, 5, 0, 1, 1, 1, 128, 100, 100, 50, 900), "a.png",
+        ))
+        // The common move form: -1000000 "same as before" everywhere.
+        state.apply(rawCmd(intArrayOf(
+            1, 5, 0, 0, 0, -1_000_000, -1_000_000, 200, 150,
+            -1_000_000, -1_000_000,
+        )))
+        val picture = state.all().single()
+        assertEquals(200, picture.x)
+        assertEquals(128, picture.opacity)
+        assertEquals(50, picture.zoom)
+        assertEquals(900, picture.angleTenths)
+    }
+
+    @Test
+    fun timedMoveAndEraseTweenInsteadOfSnapping() {
+        val state = WolfPictureState()
+        state.apply(rawCmd(intArrayOf(0, 5, 0, 1, 1, 1, 255, 0, 0, 100, 0), "a.png"))
+        state.apply(rawCmd(intArrayOf(
+            1, 5, 0, 0, 0, -1_000_000, -1_000_000, 100, 50,
+            -1_000_000, -1_000_000, 0, 16_777_216, 10,
+        )))
+        assertEquals(0, state.all().single().x)
+        repeat(5) { state.advanceEffects() }
+        assertEquals(50, state.all().single().x)
+        repeat(5) { state.advanceEffects() }
+        assertEquals(100, state.all().single().x)
+        // Erase over 4 frames fades, then removes.
+        state.apply(rawCmd(intArrayOf(2, 5, 4)))
+        assertEquals(1, state.all().size)
+        state.advanceEffects()
+        val fading = state.all().single()
+        assertTrue(fading.opacity in 1 until 255)
+        repeat(3) { state.advanceEffects() }
+        assertTrue(state.all().isEmpty())
+    }
+
+    @Test
+    fun processThreeClearsQueueAndKeepsPicture() {
+        val state = WolfPictureState()
+        state.apply(rawCmd(intArrayOf(0, 5, 0, 1, 1, 1, 255, 0, 0, 100, 0), "a.png"))
+        state.apply(rawCmd(intArrayOf(3, 5)))
+        assertEquals(1, state.all().size)
+    }
+
+    @Test
+    fun smallWindowPictureKeepsItsBox() {
+        val state = WolfPictureState()
+        // Type 3 (window file), 48x48 box in the division operands.
+        state.apply(rawCmd(
+            intArrayOf(0x30, 8, 0, 48, 48, 1, 255, 0, 0, 100, 0), "window.png",
+        ))
+        val picture = state.all().single()
+        assertEquals(4, picture.displayType)
+        assertEquals(48, picture.fillWidth)
+        assertEquals(1, picture.divisionWidth)
+    }
+
+    @Test
+    fun separateZoomReadsZoomY() {
+        val state = WolfPictureState()
+        val params = IntArray(19)
+        params[0] = 3 shl 20
+        params[1] = 5
+        params[3] = 1
+        params[4] = 1
+        params[5] = 1
+        params[6] = 255
+        params[9] = 200
+        params[18] = 50
+        state.apply(rawCmd(params, "a.png"))
+        val picture = state.all().single()
+        assertEquals(200, picture.zoom)
+        assertEquals(50, picture.zoomY)
     }
 
     @Test

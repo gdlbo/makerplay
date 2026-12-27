@@ -223,8 +223,9 @@ class GameDatTest {
             WolfFixture.gameDat(v3 = false, u16Count = 16, charaDirections = 8, charaPatterns = 5),
         )
         assertFalse(dat.v3)
-        assertEquals(640, dat.screenWidth)
-        assertEquals(480, dat.screenHeight)
+        // The v2 view is 20x15 tiles: tile 40 -> 800x600.
+        assertEquals(800, dat.screenWidth)
+        assertEquals(600, dat.screenHeight)
         assertEquals(8, dat.charaDirections)
         assertEquals(5, dat.charaPatterns)
     }

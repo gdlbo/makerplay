@@ -112,6 +112,27 @@ fn try_expand(
             let id = arg.trim().parse::<i32>().ok()?;
             strings.get(&id).cloned().unwrap_or_default()
         }
+        // Map-event Self0-9 share the CSelf bank in this model (the
+        // event bank is swapped in around the running event).
+        "self" => {
+            let id = arg.trim().parse::<i32>().ok()?;
+            let decoded = -1_000_000 - id;
+            if let Some(s) = strings.get(&decoded) {
+                s.clone()
+            } else {
+                variables.get(&decoded).copied().unwrap_or(0).to_string()
+            }
+        }
+        // System strings (SysS26/27 message prefix/suffix and kin);
+        // unmodelled slots read as empty instead of leaking the tag
+        // into the dialogue.
+        "syss" => {
+            let id = arg.trim().parse::<i32>().ok()?;
+            strings
+                .get(&super::refs::sys_var_key(id))
+                .cloned()
+                .unwrap_or_default()
+        }
         // System variables live in their own bank (see refs::sys_var_key);
         // face scripts build database paths from \sys[0].
         "sys" => {
@@ -147,11 +168,13 @@ pub fn strip_presentation_markup(raw: &str) -> String {
                     k += 1;
                 }
                 if k < chars.len() {
-                    // `\space[...]` becomes a single space; everything else goes.
+                    // `\space[n]` is line-break height, not a space;
+                    // `\r[base,ruby]` keeps the base text.
                     let name: String =
                         chars[i + 1..j].iter().collect::<String>().to_ascii_lowercase();
-                    if name == "space" {
-                        out.push(' ');
+                    if name == "r" {
+                        let arg: String = chars[j + 1..k].iter().collect();
+                        out.push_str(arg.split(',').next().unwrap_or_default());
                     }
                     i = k + 1;
                     continue;
@@ -264,10 +287,18 @@ mod tests {
     }
 
     #[test]
+    fn expands_self_and_system_strings() {
+        let v = vars(&[(-1_000_002, 9)]);
+        assert_eq!(interpolate(r"\self[2]", &v, &strs(&[])), "9");
+        assert_eq!(interpolate(r"a\sysS[26]b", &vars(&[]), &strs(&[])), "ab");
+    }
+
+    #[test]
     fn strips_presentation_markup() {
         assert_eq!(strip_presentation_markup(r"a\f[3]b"), "ab");
         assert_eq!(strip_presentation_markup(r"a\c[5]b"), "ab");
-        assert_eq!(strip_presentation_markup(r"a\space[2]b"), "a b");
+        assert_eq!(strip_presentation_markup(r"a\space[2]b"), "ab");
+        assert_eq!(strip_presentation_markup(r"\r[ab,xy]c"), "abc");
         assert_eq!(strip_presentation_markup(r"a\Eb"), "ab");
     }
 }

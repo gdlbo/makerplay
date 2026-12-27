@@ -70,6 +70,9 @@ impl Anchor {
     }
 }
 
+/// The editor's "same as before" sentinel in picture operands.
+pub const SAME_AS_BEFORE: i32 = -1_000_000;
+
 /// Documented blend modes.
 pub const BLEND_NORMAL: i32 = 0;
 pub const BLEND_ADD: i32 = 1;
@@ -117,6 +120,17 @@ pub struct PictureSpec {
     /// Effect 290 draw shift, independent of the picture position.
     pub shift_x: i32,
     pub shift_y: i32,
+    /// 処理時間: frames a show/move/erase takes to reach its target
+    /// values (params[13] on show/move, params[2] on erase). 0 snaps.
+    pub duration: i32,
+    /// 発動ディレイ: frames to hold the start values first (params[14]).
+    pub delay: i32,
+    /// The command carried the -1000000 "same as before" sentinel for
+    /// these fields; resolve against the slot's previous picture instead
+    /// of the defaults. Most move commands use it for all three.
+    pub keep_opacity: bool,
+    pub keep_zoom: bool,
+    pub keep_angle: bool,
 }
 
 impl PictureSpec {
@@ -136,6 +150,11 @@ impl PictureSpec {
             window_size: None,
             shift_x: 0,
             shift_y: 0,
+            duration: 0,
+            delay: 0,
+            keep_opacity: false,
+            keep_zoom: false,
+            keep_angle: false,
         }
     }
 
@@ -156,12 +175,28 @@ impl PictureSpec {
             get(8).or_else(|| get(3)).unwrap_or(0),
             option,
         );
+        // -1000000 is the editor's "same as before" sentinel, not a value:
+        // taking it literally rotated every moved picture by -100000
+        // degrees and reset its opacity/zoom to the defaults.
+        spec.keep_opacity = get(6) == Some(SAME_AS_BEFORE);
+        spec.keep_zoom = get(9) == Some(SAME_AS_BEFORE);
+        spec.keep_angle = get(10) == Some(SAME_AS_BEFORE);
         if let Some(v) = get(6).filter(|v| (0..=255).contains(v)) { spec.opacity = v; }
         if let Some(v) = get(9).filter(|v| (0..=1000).contains(v)) {
             spec.zoom_x = v;
             spec.zoom_y = v;
         }
-        if let Some(v) = get(10) { spec.angle_tenths = v; }
+        // Separate X/Y zoom (mode 3) carries zoomY at params[18].
+        if spec.zoom_mode() == ZOOM_DIFFERENT {
+            if let Some(v) = get(18).filter(|v| (0..=1000).contains(v)) {
+                spec.zoom_y = v;
+            }
+        }
+        if let Some(v) = get(10).filter(|v| *v != SAME_AS_BEFORE) {
+            spec.angle_tenths = v;
+        }
+        if let Some(v) = get(13) { spec.duration = v.clamp(0, 10_000); }
+        if let Some(v) = get(14) { spec.delay = v.clamp(0, 10_000); }
         if let Some(v) = get(3) { spec.columns = v.clamp(1, 64); }
         if let Some(v) = get(4) { spec.rows = v.clamp(1, 64); }
         // Window pictures pass their pixel box in the division operands
@@ -176,14 +211,17 @@ impl PictureSpec {
             }
         }
         if let Some(v) = get(5) { spec.pattern = v.max(1) - 1; }
-        let colour = |i: usize| get(i).filter(|v| *v != -1_000_000).unwrap_or(COLOUR_NEUTRAL);
+        let colour = |i: usize| get(i).filter(|v| *v != SAME_AS_BEFORE).unwrap_or(COLOUR_NEUTRAL);
         spec.colour = (colour(15), colour(16), colour(17));
         spec
     }
 
     /// Parses `slot|file|x|y|option[|columns|rows|pattern[|opacity|zoomX|
-    /// zoomY|angle[|colourR|colourG|colourB|displayType]]]`.
+    /// zoomY|angle[|colourR|colourG|colourB|displayType[|windowW|windowH]]]]`.
     /// The 5- and 8-field forms are the legacy scene spec and keep working.
+    /// The window box must ride along: without it an easy-window frame
+    /// (the basic system's 19500 message frame) reaches the compositor
+    /// with no target size and draws at the tile's native size.
     pub fn parse_pipe(parts: &[&str]) -> Option<Self> {
         if parts.len() < 5 { return None; }
         let num = |i: usize, fallback: i32| parts.get(i)
@@ -198,6 +236,17 @@ impl PictureSpec {
         spec.angle_tenths = num(11, 0);
         spec.colour = (num(12, COLOUR_NEUTRAL), num(13, COLOUR_NEUTRAL), num(14, COLOUR_NEUTRAL));
         if parts.len() > 15 { spec.display_type = num(15, 0); }
+        if parts.len() > 17 {
+            let (w, h) = (num(16, 0), num(17, 0));
+            // Text/shape pictures also carry a fill size in these
+            // fields; only an easy window turns it into a 9-slice box.
+            if w > 0 && h > 0 && spec.display_type == 4 {
+                spec.window_size = Some((w.clamp(1, 8192), h.clamp(1, 8192)));
+                spec.display_type = 4;
+                spec.columns = 1;
+                spec.rows = 1;
+            }
+        }
         Some(spec)
     }
 
@@ -221,6 +270,20 @@ impl PictureSpec {
                 self.zoom_y = previous.zoom_y;
             }
         }
+        if let Some(previous) = previous {
+            if self.keep_opacity { self.opacity = previous.opacity; }
+            if self.keep_zoom {
+                self.zoom_x = previous.zoom_x;
+                // Mode 3 still overrides zoomY from its own operand.
+                if self.zoom_mode() != ZOOM_DIFFERENT {
+                    self.zoom_y = previous.zoom_y;
+                }
+            }
+            if self.keep_angle { self.angle_tenths = previous.angle_tenths; }
+        }
+        self.keep_opacity = false;
+        self.keep_zoom = false;
+        self.keep_angle = false;
     }
 
     /// Applies a move (process 1) onto the shown picture: position (relative
@@ -246,10 +309,26 @@ impl PictureSpec {
         };
         self.option = (self.option & 0xFF) | (incoming.option & !0xFFFF) | anchor_bits
             | (incoming.option & 0xF00);
+        // A move that carries a new easy-window box resizes the frame;
+        // one without keeps the shown box (and its display type).
+        if incoming.window_size.is_some() {
+            self.window_size = incoming.window_size;
+            self.display_type = 4;
+        }
         self.opacity = incoming.opacity;
         self.zoom_x = incoming.zoom_x;
         self.zoom_y = incoming.zoom_y;
         self.angle_tenths = incoming.angle_tenths;
+        self.duration = incoming.duration;
+        self.delay = incoming.delay;
+        // A move in window form resizes the easy window; a plain move of
+        // a window picture keeps its box.
+        if incoming.display_type == 4 {
+            self.display_type = 4;
+            if incoming.window_size.is_some() {
+                self.window_size = incoming.window_size;
+            }
+        }
     }
 
     pub fn to_draw(&self) -> PictureDraw {
@@ -602,7 +681,11 @@ pub fn draw_picture(frame: &mut Image, sheet: &Image, picture: &PictureDraw) {
 
     if picture.display_type == 4 {
         // 9-slice: corners keep their size, edges and centre stretch.
-        let (dw, dh) = picture.target_size.unwrap_or((base_w, base_h));
+        // The box scales with zoom like any other picture; ignoring zoom
+        // here froze window/shape gauges at their native box.
+        let (tw, th) = picture.target_size.unwrap_or((sheet.width as i32, sheet.height as i32));
+        let dw = ((tw as f32 * zx).round() as i32).max(1);
+        let dh = ((th as f32 * zy).round() as i32).max(1);
         let (left, top) = picture.anchor.top_left(picture.x, picture.y, dw, dh);
         let cw = (sheet.width as i32) / 3;
         let ch = (sheet.height as i32) / 3;
@@ -1647,6 +1730,28 @@ mod tests {
     }
 
     #[test]
+    fn pipe_spec_carries_the_easy_window_box() {
+        // The Kotlin scene spec for the 19500 message frame: without
+        // the trailing box the Rust compositor drew the 60x60 tile at
+        // native size and never detected the native window.
+        let frame = PictureSpec::parse_pipe(&[
+            "19500", "window.png", "640", "600", "4096", "1", "1", "0",
+            "255", "100", "100", "0", "100", "100", "100", "4", "1010", "210",
+        ])
+        .unwrap();
+        assert_eq!(frame.window_size, Some((1010, 210)));
+        assert_eq!(frame.display_type, 4);
+        assert_eq!(frame.to_draw().target_size, Some((1010, 210)));
+        // A text picture's fill size is not a window box.
+        let text = PictureSpec::parse_pipe(&[
+            "2", "@text:61", "0", "0", "0", "1", "1", "0",
+            "255", "100", "100", "0", "100", "100", "100", "0", "300", "40",
+        ])
+        .unwrap();
+        assert_eq!(text.window_size, None);
+    }
+
+    #[test]
     fn spec_same_blend_and_zoom_resolve_against_previous() {
         let mut previous = PictureSpec::new(1, "a.png".into(), 0, 0, BLEND_ADD << 8);
         previous.zoom_x = 200;
@@ -1693,6 +1798,59 @@ mod tests {
         assert_eq!((shown.x, shown.y), (760, 600));
         assert_eq!(shown.anchor(), Anchor::Center);
         assert_eq!(shown.to_draw().target_size, Some((1010, 210)));
+    }
+
+    #[test]
+    fn move_sentinels_keep_opacity_zoom_and_angle() {
+        let mut shown = PictureSpec::from_params(
+            &[0, 5, 0, 1, 1, 1, 128, 100, 100, 50, 900], "a.png".into());
+        // The common move form: pattern/opacity/zoom/angle all carry the
+        // -1000000 "same as before" sentinel.
+        let incoming = PictureSpec::from_params(
+            &[1, 5, 0, 0, 0, SAME_AS_BEFORE, SAME_AS_BEFORE, 200, 150,
+              SAME_AS_BEFORE, SAME_AS_BEFORE, 0, 16_777_216, 10],
+            String::new());
+        assert_eq!(incoming.duration, 10);
+        shown.apply_move(&incoming);
+        assert_eq!((shown.x, shown.y), (200, 150));
+        assert_eq!((shown.opacity, shown.zoom_x, shown.angle_tenths), (128, 50, 900));
+    }
+
+    #[test]
+    fn separate_zoom_reads_zoom_y_and_pipe_carries_window_box() {
+        // Zoom mode 3 (different) at bits 20..23, zoomY at params[18].
+        let mut params = vec![3 << 20, 5, 0, 1, 1, 1, 255, 0, 0, 200, 0,
+            0, 0, 0, 0, 100, 100, 100, 50];
+        let spec = PictureSpec::from_params(&params, "a.png".into());
+        assert_eq!((spec.zoom_x, spec.zoom_y), (200, 50));
+        params[9] = SAME_AS_BEFORE;
+        let mut shown = PictureSpec::new(5, "a.png".into(), 0, 0, 0);
+        shown.zoom_x = 80;
+        shown.zoom_y = 90;
+        let mut incoming = PictureSpec::from_params(&params, String::new());
+        incoming.resolve_same(Some(&shown));
+        assert_eq!((incoming.zoom_x, incoming.zoom_y), (80, 50));
+
+        let pipe = PictureSpec::parse_pipe(&["3", "window.png", "10", "20", "4096",
+            "1", "1", "0", "255", "100", "100", "0", "100", "100", "100", "4",
+            "640", "200"]).unwrap();
+        assert_eq!(pipe.window_size, Some((640, 200)));
+        assert_eq!(pipe.display_type, 4);
+    }
+
+    #[test]
+    fn window_box_scales_with_zoom() {
+        let mut frame = solid(40, 40, [0, 0, 0, 255]);
+        let sheet = solid(6, 6, [255, 0, 0, 255]);
+        let mut p = PictureDraw::new(1, 0, 0);
+        p.display_type = 4;
+        p.target_size = Some((10, 10));
+        p.zoom_x = 200;
+        p.zoom_y = 100;
+        draw_picture(&mut frame, &sheet, &p);
+        assert_eq!(frame.pixel(19, 9), [255, 0, 0, 255]);
+        assert_eq!(frame.pixel(20, 9), [0, 0, 0, 255]);
+        assert_eq!(frame.pixel(19, 10), [0, 0, 0, 255]);
     }
 
     #[test]
