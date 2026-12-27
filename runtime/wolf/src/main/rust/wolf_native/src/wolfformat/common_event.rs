@@ -222,8 +222,22 @@ fn read_event(r: &mut BoundedReader<'_>, v3: bool) -> Result<CommonEvent> {
 
     r.skip(5, "common event unknown block")?;
     r.string(v3)?; // memo
-    require_separator(r, SEPARATOR_ARGS, "arguments", id)?;
-    let metadata = read_event_metadata(r, v3, id, true)?;
+    // The oldest alpha records end at the memo with a 0x8E terminator
+    // and carry no argument metadata at all.
+    let separator = r.u8()?;
+    let metadata = if separator == EVENT_HEADER {
+        EventMetadata {
+            numeric_arg_defaults: Vec::new(),
+            return_self_index: -1,
+        }
+    } else if separator == SEPARATOR_ARGS {
+        read_event_metadata(r, v3, id, true)?
+    } else {
+        return Err(FormatError(format!(
+            "common event {id} missing 'arguments' separator \
+             (expected 0x{SEPARATOR_ARGS:02x}, got 0x{separator:02x})"
+        )));
+    };
 
     Ok(CommonEvent {
         id,
@@ -264,7 +278,25 @@ fn read_event_metadata(r: &mut BoundedReader<'_>, v3: bool, id: i32, legacy: boo
     }
     let numeric_arg_defaults = read_i32_array(r)?;
 
-    require_separator(r, SEPARATOR_COLOR, "color", id)?;
+    // Alpha-era records end here: a 0x8F terminator instead of the
+    // colour / cself-name / return blocks later editors append.
+    if legacy {
+        let separator = r.u8()?;
+        if separator == SEPARATOR_ARGS {
+            return Ok(EventMetadata {
+                numeric_arg_defaults,
+                return_self_index: -1,
+            });
+        }
+        if separator != SEPARATOR_COLOR {
+            return Err(FormatError(format!(
+                "common event {id} missing 'color' separator \
+                 (expected 0x{SEPARATOR_COLOR:02x}, got 0x{separator:02x})"
+            )));
+        }
+    } else {
+        require_separator(r, SEPARATOR_COLOR, "color", id)?;
+    }
     r.u32()?; // colour
     for _ in 0..CSELF_SLOTS {
         r.string(v3)?;
@@ -499,6 +531,84 @@ mod tests {
                 v.push(0x91);
             }
         }
+    }
+
+    #[test]
+    fn parses_alpha_events_without_the_colour_tail() {
+        // Alpha records end after the numeric defaults with 0x8F: no
+        // colour, cself names or return block.
+        let mut v = Vec::new();
+        v.extend_from_slice(&WolfContainer::CORE_MAGIC);
+        v.push(WolfContainer::VERSION_V2);
+        v.extend_from_slice(&[b'F', b'C', 0x00]);
+        v.push(0x8F);
+        v.extend_from_slice(&2u32.to_le_bytes());
+        for (id, title) in [(0i32, "first"), (1, "second")] {
+            v.push(EVENT_HEADER);
+            v.extend_from_slice(&id.to_le_bytes());
+            v.push(0x20);
+            v.extend_from_slice(&9_000_007i32.to_le_bytes());
+            v.extend_from_slice(&0i32.to_le_bytes());
+            v.extend_from_slice(&[1, 0]);
+            let mut b = title.as_bytes().to_vec();
+            b.push(0);
+            v.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            v.extend_from_slice(&b);
+            v.extend_from_slice(&0u32.to_le_bytes()); // no commands
+            v.extend_from_slice(&[1, 0, 0, 0, 0]);
+            v.extend_from_slice(&1u32.to_le_bytes()); // memo
+            v.push(0);
+            v.push(SEPARATOR_ARGS);
+            for _ in 0..4 {
+                v.extend_from_slice(&0u32.to_le_bytes());
+            }
+            v.extend_from_slice(&5u32.to_le_bytes());
+            for value in [0i32, 0, 0, 0, 0] {
+                v.extend_from_slice(&value.to_le_bytes());
+            }
+            v.push(SEPARATOR_ARGS);
+        }
+        v.push(0x8F);
+        let parsed = CommonEventDat::parse(&v).unwrap();
+        assert_eq!(parsed.events.len(), 2);
+        assert_eq!(parsed.events[1].title, "second");
+        assert_eq!(parsed.events[0].return_self_index, -1);
+        assert_eq!(parsed.events[0].numeric_arg_defaults, vec![0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn parses_oldest_alpha_events_ending_at_the_memo() {
+        // The oldest alpha records end at the memo with a 0x8E
+        // terminator and carry no argument metadata.
+        let mut v = Vec::new();
+        v.extend_from_slice(&WolfContainer::CORE_MAGIC);
+        v.push(WolfContainer::VERSION_V2);
+        v.extend_from_slice(&[b'F', b'C', 0x00]);
+        v.push(0x8F);
+        v.extend_from_slice(&2u32.to_le_bytes());
+        for (id, title) in [(0i32, "first"), (1, "second")] {
+            v.push(EVENT_HEADER);
+            v.extend_from_slice(&id.to_le_bytes());
+            v.push(0x20);
+            v.extend_from_slice(&2_000_000i32.to_le_bytes());
+            v.extend_from_slice(&0i32.to_le_bytes());
+            v.extend_from_slice(&[1, 0]);
+            let mut b = title.as_bytes().to_vec();
+            b.push(0);
+            v.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            v.extend_from_slice(&b);
+            v.extend_from_slice(&0u32.to_le_bytes()); // no commands
+            v.extend_from_slice(&[1, 0, 0, 0, 0]);
+            v.extend_from_slice(&1u32.to_le_bytes()); // memo
+            v.push(0);
+            v.push(EVENT_HEADER); // terminator
+        }
+        v.push(0x8F);
+        let parsed = CommonEventDat::parse(&v).unwrap();
+        assert_eq!(parsed.events.len(), 2);
+        assert_eq!(parsed.events[1].title, "second");
+        assert_eq!(parsed.events[0].return_self_index, -1);
+        assert!(parsed.events[0].numeric_arg_defaults.is_empty());
     }
 
     #[test]

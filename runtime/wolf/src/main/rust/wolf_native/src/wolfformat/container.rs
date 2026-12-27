@@ -14,6 +14,8 @@ impl WolfContainer {
     pub const VERSION_V3: u8 = 0x55;
 
     /// Database-family footer bytes.
+    /// 1.x editors close databases with 0xC0.
+    pub const FOOTER_V1: u8 = 0xC0;
     /// Editor 2.10 (e.g. Misao) closes databases with 0xC1.
     pub const FOOTER_V210: u8 = 0xC1;
     pub const FOOTER_V2: u8 = 0xC2;

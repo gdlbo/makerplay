@@ -1,16 +1,19 @@
 //! `TileSetData.dat`.
 //!
-//! Port of `core/wolfformat/TileSetData.kt`. Two record revisions exist: 209
-//! (v2, 15 autotile slots) and 210+ (v3, 31 slots). Passability is a bitfield per
-//! tile.
+//! Port of `core/wolfformat/TileSetData.kt`. Record revisions by autotile
+//! slots: up to 208 (1.x, 7 slots), 209 (v2, 15 slots) and 210+ (v3, 31
+//! slots) — 8/16/32 palette cells including the base chip sheet.
+//! Passability is a bitfield per tile.
 //!
 //! The deployment ships revision `0xD3` (211), which uses the v3 layout.
 
 use super::bounded::{BoundedReader, FormatError, Result};
 use super::container::WolfContainer;
 
+const REVISION_V1_MAX: u8 = 208;
 const REVISION_V2: u8 = 209;
 /// Autotile slots appended after the base chip sheet, per revision.
+pub const AUTOTILE_SLOTS_V1: usize = 7;
 pub const AUTOTILE_SLOTS_V2: usize = 15;
 pub const AUTOTILE_SLOTS_V3: usize = 31;
 
@@ -86,7 +89,9 @@ impl TileSetData {
         }
         let revision = r.u8()?;
         // Revisions above 209 keep the v3 layout with 31 slots.
-        let auto_tile_slots = if revision <= REVISION_V2 {
+        let auto_tile_slots = if revision <= REVISION_V1_MAX {
+            AUTOTILE_SLOTS_V1
+        } else if revision == REVISION_V2 {
             AUTOTILE_SLOTS_V2
         } else {
             AUTOTILE_SLOTS_V3
@@ -114,7 +119,9 @@ impl TileSetData {
             let passable_count = r.count("passability entry")?;
             let mut tile_passability = Vec::with_capacity(passable_count);
             for _ in 0..passable_count {
-                tile_passability.push(read_passability(&mut r)?);
+                // Revision 0xCF stores one passability byte per tile;
+                // 0xD0 and later store four.
+                tile_passability.push(read_passability(&mut r, revision <= 0xCF)?);
             }
             tilesets.push(Tileset {
                 title,
@@ -133,10 +140,15 @@ impl TileSetData {
     }
 }
 
-fn read_passability(r: &mut BoundedReader<'_>) -> Result<Passability> {
+fn read_passability(r: &mut BoundedReader<'_>, single_byte: bool) -> Result<Passability> {
     let b0 = r.u8()?;
-    let b1 = r.u8()?;
-    r.u16()?; // reserved
+    let b1 = if single_byte {
+        0
+    } else {
+        let b1 = r.u8()?;
+        r.u16()?; // reserved
+        b1
+    };
     Ok(Passability {
         counter_enabled: b0 & (1 << 7) != 0,
         square: b0 & (1 << 6) != 0,
@@ -194,10 +206,13 @@ mod tests {
         v.push(0xFF);
         v.extend_from_slice(&(passable as u32).to_le_bytes());
         for i in 0..passable {
-            // alternate fully-blocked (0x0F) and fully-open (0x00)
+            // alternate fully-blocked (0x0F) and fully-open (0x00);
+            // revision 0xCF stores the single flag byte only
             v.push(if i % 2 == 0 { 0x0F } else { 0x00 });
-            v.push(0);
-            v.extend_from_slice(&0u16.to_le_bytes());
+            if revision > 0xCF {
+                v.push(0);
+                v.extend_from_slice(&0u16.to_le_bytes());
+            }
         }
         v.push(WolfContainer::FOOTER_TILESET);
         v
@@ -217,6 +232,26 @@ mod tests {
         assert_eq!(t.tile_passability.len(), 40);
         assert!(t.tile_passability[0].fully_blocked());
         assert!(!t.tile_passability[1].fully_blocked());
+    }
+
+    #[test]
+    fn parses_a_1x_tileset_with_7_slots() {
+        // Revision 0xD0 (208): 1 base sheet + 7 autotiles.
+        let data = tileset_data(0xD0, AUTOTILE_SLOTS_V1, 16);
+        let parsed = TileSetData::parse(&data).unwrap();
+        assert_eq!(parsed.revision, 0xD0);
+        assert_eq!(parsed.tilesets[0].auto_tile_files.len(), AUTOTILE_SLOTS_V1);
+        assert_eq!(autotile_cell_count(&parsed.tilesets[0]), 8);
+    }
+
+    #[test]
+    fn parses_a_cf_tileset_with_single_byte_passability() {
+        let data = tileset_data(0xCF, AUTOTILE_SLOTS_V1, 16);
+        let parsed = TileSetData::parse(&data).unwrap();
+        assert_eq!(parsed.revision, 0xCF);
+        assert_eq!(parsed.tilesets[0].tile_passability.len(), 16);
+        assert!(parsed.tilesets[0].tile_passability[0].fully_blocked());
+        assert!(!parsed.tilesets[0].tile_passability[1].fully_blocked());
     }
 
     #[test]

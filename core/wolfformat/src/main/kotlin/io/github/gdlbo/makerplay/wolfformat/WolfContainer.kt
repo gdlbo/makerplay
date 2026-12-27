@@ -31,11 +31,13 @@ object WolfContainer {
 
     /** Minor-revision footer bytes used by Game.dat and database-family files. */
     /** Editor 2.10 (e.g. Misao) closes databases with 0xC1. */
+    /** 1.x editors close databases with 0xC0. */
+    const val FOOTER_V1: Int = 0xC0
     const val FOOTER_V210: Int = 0xC1
     const val FOOTER_V2: Int = 0xC2
     const val FOOTER_V30: Int = 0xC3
     const val FOOTER_V33: Int = 0xC4
-    val DATABASE_FOOTERS: Set<Int> = setOf(FOOTER_V210, FOOTER_V2, FOOTER_V30, FOOTER_V33)
+    val DATABASE_FOOTERS: Set<Int> = setOf(FOOTER_V1, FOOTER_V210, FOOTER_V2, FOOTER_V30, FOOTER_V33)
 
     /** TileSetData.dat closes with its own constant. */
     const val FOOTER_TILESET: Int = 0xCF

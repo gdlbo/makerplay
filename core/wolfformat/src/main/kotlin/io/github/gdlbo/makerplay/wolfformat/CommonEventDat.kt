@@ -119,7 +119,31 @@ data class CommonEventDat(
             // Trailing editor metadata block.
             reader.skip(5, "common event unknown block") // contents [1,0,0,0,0]
             reader.readString(v3) // memo
-            requireSeparator(reader, SEPARATOR_ARGS, "arguments", id)
+            // The oldest alpha records end at the memo with a 0x8E
+            // terminator and carry no argument metadata at all.
+            val separator = reader.readU1()
+            if (separator == EVENT_HEADER) {
+                return CommonEvent(
+                    id = id,
+                    runCondition = runCondition,
+                    conditionVariableRaw = conditionVariable,
+                    conditionValue = conditionValue,
+                    conditionOperator = (conditionBits ushr 4) and 0xF,
+                    title = title,
+                    commands = commands,
+                    numberArgCount = argumentNumberCount,
+                    stringArgCount = argumentStringCount,
+                    numericArgDefaults = emptyList(),
+                    returnSelfIndex = -1,
+                )
+            }
+            if (separator != SEPARATOR_ARGS) {
+                throw WolfFormatException(
+                    "Common event $id missing 'arguments' separator " +
+                        "(expected 0x${SEPARATOR_ARGS.toString(16)}, " +
+                        "got 0x${separator.toString(16)})",
+                )
+            }
 
             readStringArray(reader, v3) // argument names
             val modePageCount = reader.readCount("special specification mode page")
@@ -130,15 +154,29 @@ data class CommonEventDat(
             repeat(optionValuePageCount) { readU4Array(reader) }
             val numericArgDefaults = readS4Array(reader)
 
-            requireSeparator(reader, SEPARATOR_COLOR, "color", id)
-            reader.readU4() // color
-            repeat(100) { reader.readString(v3) } // cself variable names
-            requireSeparator(reader, SEPARATOR_CSELF, "cself", id)
-            reader.skip(5, "common event unknown tail")
-            requireSeparator(reader, SEPARATOR_RETURN, "return", id)
-            reader.readString(v3) // return name
-            val returnSelfIndex = reader.readS4()
-            requireSeparator(reader, SEPARATOR_RETURN, "return end", id)
+            // Alpha-era records end here: a 0x8F terminator instead of
+            // the colour / cself-name / return blocks later editors append.
+            val tailSeparator = reader.readU1()
+            val returnSelfIndex = if (tailSeparator == SEPARATOR_ARGS) {
+                -1
+            } else {
+                if (tailSeparator != SEPARATOR_COLOR) {
+                    throw WolfFormatException(
+                        "Common event $id missing 'color' separator " +
+                            "(expected 0x${SEPARATOR_COLOR.toString(16)}, " +
+                            "got 0x${tailSeparator.toString(16)})",
+                    )
+                }
+                reader.readU4() // color
+                repeat(100) { reader.readString(v3) } // cself variable names
+                requireSeparator(reader, SEPARATOR_CSELF, "cself", id)
+                reader.skip(5, "common event unknown tail")
+                requireSeparator(reader, SEPARATOR_RETURN, "return", id)
+                reader.readString(v3) // return name
+                val index = reader.readS4()
+                requireSeparator(reader, SEPARATOR_RETURN, "return end", id)
+                index
+            }
 
             return CommonEvent(
                 id = id,

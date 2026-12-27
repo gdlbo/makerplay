@@ -1,6 +1,6 @@
 //! Reader for WOLF `.wolf` archives (DxLib DXArchive containers).
 //!
-//! Supported families: legacy DX3-DX6 (WOLF 2.0x-2.20), classic DX8
+//! Supported families: legacy DX3-DX6 (WOLF 1.x-2.20), classic DX8
 //! (2.225-3.30, default and custom key strings), modern DX8 (3.31/3.50),
 //! ChaCha2, and Pro archives whose key material comes from a sibling key
 //! archive. Entries may be stored, LZ-pressed, Huffman coded, or partially
@@ -60,7 +60,15 @@ const CHACHA_KEY: [u8; 32] = [
 const CHACHA_NONCE: [u8; 12] = [
     0xff, 0xbc, 0x2d, 0xab, 0x9d, 0x8b, 0x0f, 0xb4, 0xbb, 0x9a, 0x69, 0x85,
 ];
-const LEGACY_KEYS: [(&str, [u8; 12]); 3] = [
+const LEGACY_KEYS: [(&str, [u8; 12]); 4] = [
+    (
+        // The 1.x default key string, repeated to 12 bytes like the
+        // later keys repeat their Game.dat encryption key.
+        "WOLF RPG 1.x",
+        [
+            0x3d, 0x47, 0x52, 0x55, 0x36, 0x2b, 0x34, 0x66, 0x3d, 0x47, 0x52, 0x55,
+        ],
+    ),
     (
         "WOLF RPG 2.01",
         [
@@ -1194,7 +1202,12 @@ fn write_entry(
     }
     // Write beside the target, then rename, so a failed extraction never
     // leaves a truncated file that later looks like a loose deployment file.
-    let temporary = destination.with_extension(format!("makerplay-partial-{}", std::process::id()));
+    // The entry index keeps same-stem entries (DataBase.dat beside
+    // DataBase.project) from sharing one temporary path across workers.
+    let temporary = destination.with_extension(format!(
+        "makerplay-partial-{}-{index}",
+        std::process::id()
+    ));
     std::fs::write(&temporary, &data)
         .map_err(|error| format!("{}: {error}", temporary.display()))?;
     std::fs::rename(&temporary, destination)
@@ -1230,10 +1243,16 @@ fn find_archives(root: &Path) -> Vec<PathBuf> {
                 if name != "MakerPlaySaves" && !name.starts_with('.') {
                     visit(&path, root, out);
                 }
-            } else if path
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("wolf"))
-            {
+            } else if path.extension().is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("wolf")
+                    // 1.x deployments ship one archive named after the
+                    // game (`Sample.data`) in the root instead.
+                    || (extension.eq_ignore_ascii_case("data")
+                        && directory == root
+                        && !path
+                            .file_stem()
+                            .is_some_and(|stem| stem.eq_ignore_ascii_case("Game")))
+            }) {
                 if let Ok(relative) = path.strip_prefix(root) {
                     out.push(relative.to_path_buf());
                 }
@@ -1319,8 +1338,29 @@ impl DeploymentArchives {
 
     /// Deployment-relative path of an entry: the archive replaces the
     /// folder of the same stem (`Data/BasicData.wolf` holds the contents
-    /// of `Data/BasicData/`).
+    /// of `Data/BasicData/`). A root `.data` archive holds the whole
+    /// deployment with the contents of `Data/` flattened to its top
+    /// level, so folder entries move back under `Data/`; root files
+    /// (executables, ini, manuals) keep their stored paths.
     fn deployment_path(archive_relative: &Path, entry_path: &str) -> String {
+        if archive_relative
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("data"))
+        {
+            let normalized = entry_path.replace('\\', "/");
+            let first = normalized.split('/').next().unwrap_or("");
+            let in_data = if normalized.contains('/') {
+                !first.eq_ignore_ascii_case("Data")
+                    && !first.eq_ignore_ascii_case("Manual")
+            } else {
+                normalized.eq_ignore_ascii_case("RPG.dat")
+            };
+            return if in_data {
+                format!("Data/{normalized}")
+            } else {
+                normalized
+            };
+        }
         let parent = archive_relative.parent().unwrap_or(Path::new(""));
         let stem = archive_relative
             .file_stem()
@@ -1390,12 +1430,41 @@ impl DeploymentArchives {
     pub fn extract_to(&self, destination: &Path, overwrite: bool) -> Result<usize, String> {
         let mut written = 0;
         for (relative, archive) in &self.archives {
-            let parent = relative.parent().unwrap_or(Path::new(""));
-            let stem = relative
-                .file_stem()
-                .map(|value| value.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let target = destination.join(parent).join(stem);
+            if relative
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("data"))
+            {
+                for (index, entry) in archive.inner.entries.iter().enumerate() {
+                    let deployment = Self::deployment_path(relative, &entry.path);
+                    if deployment
+                        .split('/')
+                        .any(|part| part == ".." || part.is_empty())
+                    {
+                        return Err(format!("unsafe archive entry path {deployment:?}"));
+                    }
+                    let target = destination.join(&deployment);
+                    if !overwrite && target.is_file() {
+                        continue;
+                    }
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("extract {deployment}: {e}"))?;
+                    }
+                    let bytes = archive.read_entry(index)?;
+                    std::fs::write(&target, bytes)
+                        .map_err(|e| format!("extract {deployment}: {e}"))?;
+                    written += 1;
+                }
+                continue;
+            }
+            let target = {
+                let parent = relative.parent().unwrap_or(Path::new(""));
+                let stem = relative
+                    .file_stem()
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                destination.join(parent).join(stem)
+            };
             written += archive.extract_to(&target, overwrite)?;
         }
         Ok(written)

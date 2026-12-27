@@ -65,15 +65,27 @@ data class MapFile(
         private const val EMPTY_MAP_MARKER = -1
 
         fun parse(data: ByteArray): MapFile {
-            validateMagic(data)
+            // Alpha-era maps carry no plain magic: a 20-byte seed header
+            // replaces it and the body from the revision byte on is
+            // stride-scrambled like the v2 BasicData files. Only a
+            // candidate that then parses through the footer is accepted
+            // (the title-offset scan below is that check).
+            var alpha = false
+            val plain = try {
+                validateMagic(data)
+                data
+            } catch (error: WolfFormatException) {
+                alpha = true
+                unscrambleAlpha(data) ?: throw error
+            }
             // v3.5+ maps (revision byte at offset 20) LZ4-pack the body from
             // offset 25 onward; decompress into a header-prefixed buffer and
             // parse from there.
-            val revision = if (data.size > 20) data[20].toInt() and 0xFF else 0
-            var working = data
+            val revision = if (plain.size > 20) plain[20].toInt() and 0xFF else 0
+            var working = plain
             var bodyOffset = -1
             if (revision >= 0x65) {
-                val head = BoundedReader(data, offset = 25)
+                val head = BoundedReader(plain, offset = 25)
                 val decompressedSize = head.readU4().toInt()
                 val compressedSize = head.readU4().toInt()
                 if (decompressedSize < 0 || compressedSize < 0 || compressedSize > head.remaining) {
@@ -81,7 +93,7 @@ data class MapFile(
                 }
                 val compressed = head.readBytes(compressedSize, "v3.5 map payload")
                 val decompressed = WolfLz4.decompress(compressed, decompressedSize)
-                working = data.copyOfRange(0, 25) + decompressed
+                working = plain.copyOfRange(0, 25) + decompressed
                 bodyOffset = 25
             }
             // Editor revisions add differing header fields before the map
@@ -91,7 +103,7 @@ data class MapFile(
             for (titleLenOffset in (if (bodyOffset >= 0) bodyOffset..bodyOffset else TITLE_LEN_MIN..TITLE_LEN_MAX)) {
                 if (titleLenOffset + 4 > working.size) break
                 try {
-                    return parseBody(working, titleLenOffset, revision)
+                    return parseBody(working, titleLenOffset, revision, alpha)
                 } catch (e: WolfFormatException) {
                     lastError = e
                 }
@@ -100,7 +112,7 @@ data class MapFile(
         }
 
         /** Parses everything from the title length field onward. */
-        private fun parseBody(data: ByteArray, titleLenOffset: Int, revision: Int = 0): MapFile {
+        private fun parseBody(data: ByteArray, titleLenOffset: Int, revision: Int = 0, alpha: Boolean = false): MapFile {
             val head = BoundedReader(data)
             val magic = head.readBytes(16, "mps magic")
             val expectedTail = "WOLFM".map { it.code.toByte() }.toByteArray()
@@ -172,7 +184,7 @@ data class MapFile(
             }
 
             val events = ArrayList<MapEvent>(eventCount)
-            repeat(eventCount) { events.add(readEvent(reader, v3, revision)) }
+            repeat(eventCount) { events.add(readEvent(reader, v3, revision, alpha)) }
             reader.readU1() // footer byte varies by editor revision
             if (placeholder && reader.remaining != 0) {
                 // The footer must be the last byte; otherwise this candidate
@@ -192,6 +204,39 @@ data class MapFile(
             )
         }
 
+        /**
+         * Rebuilds a plain map from the alpha-era scrambled form, or
+         * null when the unscrambled header does not look like a map
+         * header. Seeds sit at header bytes 0, 3 and 9, as in the
+         * other BasicData files; the scramble is the same three
+         * MSVC-rand stride passes (1, 2, 5) over the body starting at
+         * the revision byte (offset 20).
+         */
+        private fun unscrambleAlpha(data: ByteArray): ByteArray? {
+            if (data.size < 29) return null
+            val body = data.copyOfRange(20, data.size)
+            val seeds = intArrayOf(data[0].toInt() and 0xFF, data[3].toInt() and 0xFF, data[9].toInt() and 0xFF)
+            val steps = intArrayOf(1, 2, 5)
+            for (pass in 0..2) {
+                val rand = MsvcRandom(seeds[pass])
+                var i = 0
+                while (i < body.size) {
+                    body[i] = (body[i].toInt() xor (rand.next() ushr 12)).toByte()
+                    i += steps[pass]
+                }
+            }
+            // Revision byte, then three zero bytes before the next field.
+            if ((body[0].toInt() and 0xFF) !in 0x60..0x64 ||
+                body[1] != 0.toByte() || body[2] != 0.toByte() || body[3] != 0.toByte()
+            ) {
+                return null
+            }
+            val header = ByteArray(20)
+            "WOLFM".forEachIndexed { index, c -> header[10 + index] = c.code.toByte() }
+            header[16] = WolfContainer.VERSION_V2.toByte()
+            return header + body
+        }
+
         private fun validateMagic(data: ByteArray) {
             if (data.size < 16) throw WolfFormatException("Map file too small")
             val tail = "WOLFM".map { it.code.toByte() }.toByteArray()
@@ -204,7 +249,7 @@ data class MapFile(
         private const val TITLE_LEN_MIN = 21
         private const val TITLE_LEN_MAX = 64
 
-        private fun readEvent(reader: BoundedReader, v3: Boolean, revision: Int): MapEvent {
+        private fun readEvent(reader: BoundedReader, v3: Boolean, revision: Int, alpha: Boolean = false): MapEvent {
             if (reader.readU1() != EVENT_HEADER) throw WolfFormatException("Event missing header")
             if (reader.readU4() != 0x3039L) throw WolfFormatException("Event missing header2")
             val eventId = reader.readS4()
@@ -214,7 +259,7 @@ data class MapFile(
             val pageCount = reader.readCount("event page")
             if (reader.readU4() != 0L) throw WolfFormatException("Event separator must be zero")
             val pages = ArrayList<Page>(pageCount)
-            repeat(pageCount) { pages.add(readPage(reader, v3, revision)) }
+            repeat(pageCount) { pages.add(readPage(reader, v3, revision, alpha)) }
             val eventFooter = reader.readU1()
             if (eventFooter != EVENT_FOOTER) {
                 throw WolfFormatException(
@@ -224,7 +269,7 @@ data class MapFile(
             return MapEvent(eventId, title, x, y, pages)
         }
 
-        private fun readPage(reader: BoundedReader, v3: Boolean, revision: Int): Page {
+        private fun readPage(reader: BoundedReader, v3: Boolean, revision: Int, alpha: Boolean = false): Page {
             if (reader.readU1() != PAGE_HEADER) throw WolfFormatException("Page missing header")
             val chipId = reader.readS4()
             val file = reader.readString(v3)
@@ -242,11 +287,22 @@ data class MapFile(
             val route = MoveRoute.parse(reader)
             val commands = EventCommand.parseList(reader, v3, revision >= 0x67)
             // Feature flags word; values > 3 add a page-transfer byte.
+            // Alpha pages store the word as the count of tail bytes
+            // that follow (1 = shadow only, 3 = shadow plus range).
             val features = reader.readU4().toInt()
-            val shadowGraphicId = reader.readU1()
-            val rangeX = reader.readU1()
-            val rangeY = reader.readU1()
-            if (features > 3) reader.readU1() // page transfer
+            val tail = IntArray(3)
+            if (alpha) {
+                for (i in 0 until features.coerceIn(0, 3)) tail[i] = reader.readU1()
+                if (features > 3) reader.skip((features - 3).toLong(), "alpha page tail")
+            } else {
+                tail[0] = reader.readU1()
+                tail[1] = reader.readU1()
+                tail[2] = reader.readU1()
+                if (features > 3) reader.readU1() // page transfer
+            }
+            val shadowGraphicId = tail[0]
+            val rangeX = tail[1]
+            val rangeY = tail[2]
             if (reader.readU1() != PAGE_FOOTER) throw WolfFormatException("Page missing footer")
             return Page(
                 graphicChipId = chipId,

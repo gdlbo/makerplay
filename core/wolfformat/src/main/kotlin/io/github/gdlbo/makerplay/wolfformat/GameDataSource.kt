@@ -18,6 +18,9 @@ interface GameDataSource : AutoCloseable {
     companion object {
         const val GAME_DAT: String = "Game.dat"
         const val DATA_GAME_DAT: String = "Data/BasicData/Game.dat"
+        /** 1.x deployments without Game.dat keep settings in RPG.dat. */
+        const val DATA_RPG_DAT: String = "Data/BasicData/RPG.dat"
+        const val RPG_DAT: String = "Data/RPG.dat"
 
         fun open(gameRoot: File): GameDataSource = DirectoryGameDataSource(gameRoot)
     }

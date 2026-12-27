@@ -87,16 +87,22 @@ impl DataBaseDat {
             data.to_vec()
         };
 
+        let revision = working.get(10).copied().unwrap_or(0);
         let mut r = BoundedReader::new(&working);
         let v3 = WolfContainer::read_standard_dat_header(&mut r)?;
         let count = r.count("database type")?;
         let mut types = Vec::with_capacity(count);
         for _ in 0..count {
-            types.push(read_type(&mut r, v3)?);
+            types.push(if revision == WolfContainer::FOOTER_V1 {
+                read_alpha_type(&mut r, v3)?
+            } else {
+                read_type(&mut r, v3)?
+            });
         }
         WolfContainer::read_footer(
             &mut r,
             &[
+                WolfContainer::FOOTER_V1,
                 WolfContainer::FOOTER_V210,
                 WolfContainer::FOOTER_V2,
                 WolfContainer::FOOTER_V30,
@@ -124,6 +130,23 @@ fn read_type(r: &mut BoundedReader<'_>, v3: bool) -> Result<DbType> {
         None
     };
     read_type_body(r, v3, data_id_method, data_id_string, property_count)
+}
+
+/// 1.x type record (revision 0xC0): the bare body, optionally preceded
+/// by a 0xFFFFFFFF word where later editors write the type sub-header
+/// and data-id method.
+fn read_alpha_type(r: &mut BoundedReader<'_>, v3: bool) -> Result<DbType> {
+    let first = r.u32()?;
+    let property_count = if first == 0xFFFF_FFFF {
+        r.count("property position")?
+    } else if first <= 100_000 {
+        first as usize
+    } else {
+        return Err(FormatError(format!(
+            "unreasonable database property count {first}"
+        )));
+    };
+    read_type_body(r, v3, 0, None, property_count)
 }
 
 /// Type body without the sub-header: positions, then entries. This is the
@@ -265,6 +288,39 @@ mod tests {
         let parsed = DataBaseDat::parse(&data).unwrap();
         assert!(!parsed.v3);
         assert_eq!(parsed.types.len(), 1);
+    }
+
+    #[test]
+    fn parses_a_1x_database_with_bare_types() {
+        // Revision 0xC0 types are bare bodies; the first may carry a
+        // 0xFFFFFFFF word instead of the later sub-header and method.
+        let mut v = Vec::new();
+        v.extend_from_slice(&WolfContainer::CORE_MAGIC);
+        v.push(WolfContainer::VERSION_V2);
+        v.extend_from_slice(&[b'F', b'M', 0x00]);
+        v.push(WolfContainer::FOOTER_V1);
+        v.extend_from_slice(&2u32.to_le_bytes());
+        // Type 0 with the 0xFFFFFFFF word: one number, one string slot.
+        v.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        v.extend_from_slice(&2u32.to_le_bytes());
+        v.extend_from_slice(&INT_START.to_le_bytes());
+        v.extend_from_slice(&STRING_START.to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&7i32.to_le_bytes());
+        v.extend_from_slice(&2u32.to_le_bytes());
+        v.extend_from_slice(b"x\0");
+        // Type 1 bare: one string slot, one entry.
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&STRING_START.to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&2u32.to_le_bytes());
+        v.extend_from_slice(b"y\0");
+        v.push(WolfContainer::FOOTER_V1);
+        let parsed = DataBaseDat::parse(&v).unwrap();
+        assert_eq!(parsed.types.len(), 2);
+        assert_eq!(parsed.types[0].entries[0].numbers, vec![7]);
+        assert_eq!(parsed.types[0].entries[0].strings, vec!["x".to_string()]);
+        assert_eq!(parsed.types[1].entries[0].strings, vec!["y".to_string()]);
     }
 
     #[test]

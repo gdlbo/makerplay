@@ -40,6 +40,33 @@ class GameDetectorTest {
         assertEquals("WOLF RPG v3", detected.engineVersion)
     }
 
+    @Test
+    fun detects1xSingleDataArchiveDeployment() {
+        // 1.x: the whole game in one root archive named after it,
+        // beside a same-stem .ini and Game.exe; no loose data files.
+        val entries = listOf(
+            entry("Game.exe", byteArrayOf(0x4d, 0x5a)),
+            entry("Sample.data", ByteArray(64) { 0x5a }),
+            entry("Sample.ini", "Start=0".toByteArray()),
+        )
+        val detected = GameDetector().detect(entries, "sample")
+        assertEquals(GameEngine.WOLF, detected.engine)
+        assertEquals("sample", detected.title)
+    }
+
+    @Test
+    fun detectsSplitWolfArchivesDeployment() {
+        val entries = listOf(
+            entry("Game.exe", byteArrayOf(0x4d, 0x5a)),
+            entry("Data/BasicData.wolf", ByteArray(64) { 0x5a }),
+            entry("Data/Picture.wolf", ByteArray(64) { 0x5a }),
+            entry("Data/Script.wolf", ByteArray(64) { 0x5a }),
+            entry("Data/Sound.wolf", ByteArray(64) { 0x5a }),
+        )
+        val detected = GameDetector().detect(entries, "Split sample")
+        assertEquals(GameEngine.WOLF, detected.engine)
+    }
+
     private fun entry(path: String, bytes: ByteArray) = ImportEntry(
         relativePath = path,
         size = bytes.size.toLong(),

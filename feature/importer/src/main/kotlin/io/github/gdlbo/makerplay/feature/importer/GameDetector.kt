@@ -56,11 +56,18 @@ class GameDetector(
         // (e.g. Data/BasicData.wolf) with no loose .dat files. Archives are
         // read directly; imports fail when a custom encryption key is needed.
         val wolfArchives = entries.keys.filter { it.endsWith(".wolf") }
+        // 1.x deployments pack the whole game into one root archive
+        // named after it (`Sample.data` beside `Sample.ini`).
+        val dataArchive = entries.keys.any { path ->
+            '/' !in path && path.endsWith(".data") && path != "game.data" &&
+                entries.containsKey(path.removeSuffix(".data") + ".ini") &&
+                entries.containsKey("game.exe")
+        }
         val hasPlainWolfData = entries.keys.any {
             it == "commonevent.dat" || it == "data/basicdata/commonevent.dat" ||
                 it.endsWith("/mapdata/maptree.dat") || it.endsWith("/maptree.dat")
         }
-        if (wolfArchives.isNotEmpty() && !hasPlainWolfData) {
+        if ((wolfArchives.isNotEmpty() || dataArchive) && !hasPlainWolfData) {
             val title2 = fallbackTitle?.trim().orEmpty().ifBlank { "Imported WOLF RPG game" }
             return DetectedGame(
                 sourcePrefix = "",

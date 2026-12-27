@@ -78,11 +78,20 @@ data class DataBaseDat(
             } else {
                 data
             }
+            val revision = if (working.size > 10) working[10].toInt() and 0xFF else 0
             val reader = BoundedReader(working)
             val v3 = WolfContainer.readStandardDatHeader(reader)
             val count = reader.readCount("database type")
             val types = ArrayList<DbType>(count)
-            repeat(count) { types.add(readType(reader, v3)) }
+            repeat(count) {
+                types.add(
+                    if (revision == WolfContainer.FOOTER_V1) {
+                        readAlphaType(reader, v3)
+                    } else {
+                        readType(reader, v3)
+                    },
+                )
+            }
             WolfContainer.readFooter(reader)
             return DataBaseDat(v3, types)
         }
@@ -106,6 +115,23 @@ data class DataBaseDat(
                 null
             }
             return readTypeBody(reader, v3, dataIdMethod, dataIdString, propertyCount)
+        }
+
+        /**
+         * 1.x type record (revision 0xC0): the bare body, optionally
+         * preceded by a 0xFFFFFFFF word where later editors write the
+         * type sub-header and data-id method.
+         */
+        private fun readAlphaType(reader: BoundedReader, v3: Boolean): DbType {
+            val first = reader.readU4()
+            val propertyCount = when {
+                first == 0xFFFFFFFFL -> reader.readCount("property position")
+                first in 0..100_000L -> first.toInt()
+                else -> throw WolfFormatException(
+                    "Unreasonable database property count $first",
+                )
+            }
+            return readTypeBody(reader, v3, 0, null, propertyCount)
         }
 
         /**

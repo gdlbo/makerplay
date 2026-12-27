@@ -60,7 +60,22 @@ pub fn probe_deployment(data_dir: &Path) -> DeploymentSummary {
     let basic = crate::deployment_files::resolve_dir(data_dir, "BasicData")
         .unwrap_or_else(|| data_dir.join("BasicData"));
 
-    match gamedat::GameDat::parse(&read_or_record(&basic, "Game.dat", &mut summary)) {
+    // Alpha-era deployments keep Game.dat in the game root, beside
+    // Data/; 1.x deployments without Game.dat keep RPG.dat instead.
+    let root = data_dir.parent();
+    let game_dat = [
+        crate::deployment_files::resolve_path(&basic, "Game.dat"),
+        root.and_then(|root| crate::deployment_files::resolve_path(root, "Game.dat")),
+        crate::deployment_files::resolve_path(&basic, "RPG.dat"),
+        crate::deployment_files::resolve_path(&data_dir, "RPG.dat"),
+        root.and_then(|root| crate::deployment_files::resolve_path(root, "RPG.dat")),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    .map(|path| std::fs::read(path).unwrap_or_default())
+    .unwrap_or_else(|| read_or_record(&basic, "Game.dat", &mut summary));
+    match gamedat::GameDat::parse(&game_dat) {
         Ok(g) => {
             summary.title = g.title;
             summary.tile_size = g.tile_size;
@@ -91,9 +106,16 @@ pub fn probe_deployment(data_dir: &Path) -> DeploymentSummary {
         Err(e) => record(&mut summary, "TileSetData.dat", e),
     }
 
-    match maptree::MapTree::parse(&read_or_record(&basic, "MapTree.dat", &mut summary)) {
-        Ok(t) => summary.map_tree_nodes = t.nodes.len(),
-        Err(e) => record(&mut summary, "MapTree.dat", e),
+    // The map tree is editor metadata; alpha-era deployments ship
+    // without it. A present but malformed file still counts as damage.
+    if let Some(path) = crate::deployment_files::resolve_path(&basic, "MapTree.dat") {
+        match std::fs::read(&path) {
+            Ok(bytes) => match maptree::MapTree::parse(&bytes) {
+                Ok(t) => summary.map_tree_nodes = t.nodes.len(),
+                Err(e) => record(&mut summary, "MapTree.dat", e),
+            },
+            Err(e) => record(&mut summary, "MapTree.dat", e),
+        }
     }
 
     match common_event::CommonEventDat::parse(&read_or_record(
@@ -109,7 +131,23 @@ pub fn probe_deployment(data_dir: &Path) -> DeploymentSummary {
         Err(e) => record(&mut summary, "CommonEvent.dat", e),
     }
 
-    if let Ok(entries) = std::fs::read_dir(crate::deployment_files::resolve_dir(data_dir, "MapData").unwrap_or_else(|| data_dir.join("MapData"))) {
+    let map_dir = crate::deployment_files::resolve_dir(data_dir, "MapData")
+        .unwrap_or_else(|| data_dir.join("MapData"));
+    // Script-driven deployments ship their only map in BasicData.
+    let map_dir = if std::fs::read_dir(&map_dir).is_ok_and(|mut entries| {
+        entries.any(|e| {
+            e.is_ok_and(|e| {
+                e.path()
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("mps"))
+            })
+        })
+    }) {
+        map_dir
+    } else {
+        basic.clone()
+    };
+    if let Ok(entries) = std::fs::read_dir(&map_dir) {
         let mut paths: Vec<_> = entries
             .flatten()
             .map(|e| e.path())

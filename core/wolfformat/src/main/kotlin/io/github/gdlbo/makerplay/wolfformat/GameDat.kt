@@ -83,7 +83,64 @@ data class GameDat(
                     lastError = error
                 }
             }
+            // 1.x deployments without Game.dat keep the same settings
+            // head in RPG.dat (see parseRpgDat).
+            try {
+                return parseRpgDat(data)
+            } catch (_: WolfFormatException) {
+                // Not an RPG.dat either; report the Game.dat failure.
+            }
             throw lastError ?: WolfFormatException("No unprotected candidate")
+        }
+
+        /**
+         * `RPG.dat` of a 1.x deployment: a zero header instead of the
+         * WOLF magic, 13 u8 settings, the string table, then project
+         * data the runtime does not need. No u16 block, so the screen
+         * is the fixed 20x15 tiles and default speed stages stand.
+         */
+        private fun parseRpgDat(data: ByteArray): GameDat {
+            if (data.size < 14 || (0 until 10).any { data[it] != 0.toByte() }) {
+                throw WolfFormatException("Not an RPG.dat file")
+            }
+            val reader = BoundedReader(data, offset = 10)
+            val u8len = reader.readU4().toInt()
+            if (u8len !in 13..64) {
+                throw WolfFormatException("Unexpected RPG.dat u8 settings length $u8len")
+            }
+            val settings = reader.readBytes(u8len, "RPG.dat u8 settings")
+            fun setting(index: Int): Int =
+                if (index < settings.size) settings[index].toInt() and 0xFF else 0
+            val tileSize = when (val raw = setting(0)) {
+                16, 32, 40, 48 -> raw
+                else -> throw WolfFormatException("Unknown tile size $raw")
+            }
+            val stringCount = reader.readCount("RPG.dat strings")
+            if (stringCount > 16) {
+                throw WolfFormatException("Unreasonable RPG.dat string count $stringCount")
+            }
+            val strings = List(stringCount) { reader.readString(false) }
+            fun string(index: Int): String = strings.getOrElse(index) { "" }
+            return GameDat(
+                v3 = false,
+                wolfVersionWord = 0,
+                title = string(0),
+                serial = string(1),
+                encryptionKey = string(2),
+                mainFont = string(3),
+                subFonts = listOf(string(4), string(5), string(6)),
+                startingHeroGraphic = string(7),
+                screenWidth = tileSize * 20,
+                screenHeight = tileSize * 15,
+                tileSize = tileSize,
+                fps = if (setting(4) == 30) 30 else 60,
+                heroMoveSpeed = setting(16).coerceIn(4, 9),
+                eventMoveSpeed = setting(15).coerceIn(4, 9),
+                charaDirections = if (setting(1) == 8) 8 else 4,
+                charaPatterns = if (setting(7) == 5) 5 else 3,
+                moveDirections = if (setting(2) == 8) 8 else 4,
+                heroSquareHitbox = setting(9) == 1,
+            )
         }
 
         private fun parsePlain(data: ByteArray): GameDat {
@@ -112,7 +169,9 @@ data class GameDat(
             }
 
             val u8len = reader.readU4().toInt()
-            if (u8len !in 20..64) {
+            // 1.x editors write 15 settings (no move-speed adjustment
+            // bytes at indices 15/16); 2.10 writes 20-21, v3 more.
+            if (u8len !in 15..64) {
                 throw WolfFormatException("Unexpected Game.dat u8 settings length $u8len")
             }
             val u8Settings = reader.slice(u8len, "Game.dat u8 settings")
@@ -122,15 +181,15 @@ data class GameDat(
             }
             // u8 settings indices (per game_dat.ksy): 4 = fps,
             // 15 = event move speed, 16 = hero/allies move speed.
-            val fpsByte = u8SettingsByte(data, 4)
-            val heroMoveSpeedByte = u8SettingsByte(data, 16).coerceIn(4, 9)
-            val eventMoveSpeedByte = u8SettingsByte(data, 15).coerceIn(4, 9)
+            val fpsByte = u8SettingsByte(data, u8len, 4)
+            val heroMoveSpeedByte = u8SettingsByte(data, u8len, 16).coerceIn(4, 9)
+            val eventMoveSpeedByte = u8SettingsByte(data, u8len, 15).coerceIn(4, 9)
             // game_dat.ksy: index 1 = character directions image (4 or 8),
             // index 7 = character animation patterns (3 or 5).
-            val charaDirections = if (u8SettingsByte(data, 1) == 8) 8 else 4
-            val charaPatterns = if (u8SettingsByte(data, 7) == 5) 5 else 3
-            val moveDirections = if (u8SettingsByte(data, 2) == 8) 8 else 4
-            val heroSquareHitbox = u8SettingsByte(data, 9) == 1
+            val charaDirections = if (u8SettingsByte(data, u8len, 1) == 8) 8 else 4
+            val charaPatterns = if (u8SettingsByte(data, u8len, 7) == 5) 5 else 3
+            val moveDirections = if (u8SettingsByte(data, u8len, 2) == 8) 8 else 4
+            val heroSquareHitbox = u8SettingsByte(data, u8len, 9) == 1
 
             // Editor revisions differ by a few bytes between the u8 settings
             // block and the string table (Pro fields, extra counters), so scan
@@ -169,8 +228,11 @@ data class GameDat(
             // Editor 2.10 writes only 16 u16 settings and stores no screen
             // size at all; the v2 editor fixes the view at 20x15 tiles, so
             // the screen follows the tile size (16 -> 320x240, 32 -> 640x480).
+            // 1.x editors write fewer still: 15 entries (the speed stages
+            // with no trailing word) down to a single entry, in which case
+            // the default speed stages stand.
             val u16Count = afterStrings.readCount("Game.dat u16 settings").also {
-                val minCount = if (v3) 19 else 16
+                val minCount = if (v3) 19 else 1
                 if (it < minCount) {
                     throw WolfFormatException("Game.dat u16 settings too short: $it")
                 }
@@ -257,7 +319,11 @@ data class GameDat(
             throw WolfFormatException("Could not locate Game.dat string table")
         }
 
-        private fun u8SettingsByte(data: ByteArray, index: Int): Int {
+        private fun u8SettingsByte(data: ByteArray, u8len: Int, index: Int): Int {
+            // Settings past the stored block (1.x writes 15, so the
+            // speed adjustment bytes are absent) read as zero; callers
+            // clamp or default from there.
+            if (index >= u8len) return 0
             // Layout: 9 magic + 1 version + 4 len(u8 block). The block itself follows.
             val base = 9 + 1 + 4
             if (base + index >= data.size) throw WolfFormatException("Game.dat truncated in u8 settings")

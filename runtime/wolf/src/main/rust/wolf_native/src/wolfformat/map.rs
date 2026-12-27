@@ -116,7 +116,24 @@ impl MapEvent {
 
 impl MapFile {
     pub fn parse(data: &[u8]) -> Result<Self> {
-        validate_magic(data)?;
+        if let Err(error) = validate_magic(data) {
+            // Alpha-era maps carry no plain magic: a 20-byte seed header
+            // replaces it and the body from the revision byte on is
+            // stride-scrambled like the v2 BasicData files. Only a
+            // candidate that then parses through the footer is accepted.
+            if let Some(plain) = unscramble_alpha(data) {
+                let revision = plain[20];
+                for title_len_offset in TITLE_LEN_MIN..=TITLE_LEN_MAX {
+                    if title_len_offset + 4 > plain.len() {
+                        break;
+                    }
+                    if let Ok(map) = parse_body(&plain, title_len_offset, revision, true) {
+                        return Ok(map);
+                    }
+                }
+            }
+            return Err(error);
+        }
         let revision = if data.len() > 20 { data[20] } else { 0 };
 
         let (working, body_offset): (Vec<u8>, Option<usize>) = if revision >= REVISION_PACKED {
@@ -144,7 +161,7 @@ impl MapFile {
             if title_len_offset + 4 > working.len() {
                 break;
             }
-            match parse_body(&working, title_len_offset, revision) {
+            match parse_body(&working, title_len_offset, revision, false) {
                 Ok(map) => return Ok(map),
                 Err(e) => last_error = Some(e),
             }
@@ -160,6 +177,33 @@ impl MapFile {
             None
         }
     }
+}
+
+/// Rebuilds a plain map from the alpha-era scrambled form, or `None`
+/// when the unscrambled header does not look like a map header. Seeds
+/// sit at header bytes 0, 3 and 9, as in the other BasicData files;
+/// the scramble is the same three MSVC-rand stride passes (1, 2, 5)
+/// over the body starting at the revision byte (offset 20).
+fn unscramble_alpha(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 29 {
+        return None;
+    }
+    let mut body = data[20..].to_vec();
+    for (seed, step) in [data[0], data[3], data[9]].into_iter().zip([1usize, 2, 5]) {
+        let mut rand = super::archive_crypt::MsvcRandom::new(u32::from(seed));
+        for byte in body.iter_mut().step_by(step) {
+            *byte ^= (rand.next() >> 12) as u8;
+        }
+    }
+    // Revision byte, then three zero bytes before the next field.
+    if !(0x60..=0x64).contains(&body[0]) || body[1..4] != [0, 0, 0] {
+        return None;
+    }
+    let mut plain = vec![0u8; 10];
+    plain.extend_from_slice(b"WOLFM");
+    plain.extend_from_slice(&[0, WolfContainer::VERSION_V2, 0, 0, 0]);
+    plain.extend_from_slice(&body);
+    Some(plain)
 }
 
 fn validate_magic(data: &[u8]) -> Result<()> {
@@ -178,7 +222,7 @@ fn validate_magic(data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn parse_body(data: &[u8], title_len_offset: usize, revision: u8) -> Result<MapFile> {
+fn parse_body(data: &[u8], title_len_offset: usize, revision: u8, alpha: bool) -> Result<MapFile> {
     let mut head = BoundedReader::new(data);
     head.bytes(16, "mps magic")?;
     let v3 = match head.u8()? {
@@ -252,7 +296,7 @@ fn parse_body(data: &[u8], title_len_offset: usize, revision: u8) -> Result<MapF
 
     let mut events = Vec::with_capacity(event_count);
     for _ in 0..event_count {
-        events.push(read_event(&mut r, v3, revision)?);
+        events.push(read_event(&mut r, v3, revision, alpha)?);
     }
     r.u8()?; // footer byte varies by editor revision
     if placeholder && r.remaining() != 0 {
@@ -275,7 +319,7 @@ fn parse_body(data: &[u8], title_len_offset: usize, revision: u8) -> Result<MapF
     })
 }
 
-fn read_event(r: &mut BoundedReader<'_>, v3: bool, revision: u8) -> Result<MapEvent> {
+fn read_event(r: &mut BoundedReader<'_>, v3: bool, revision: u8, alpha: bool) -> Result<MapEvent> {
     if r.u8()? != EVENT_HEADER {
         return Err(FormatError("map event missing header".into()));
     }
@@ -292,7 +336,7 @@ fn read_event(r: &mut BoundedReader<'_>, v3: bool, revision: u8) -> Result<MapEv
     }
     let mut pages = Vec::with_capacity(page_count);
     for _ in 0..page_count {
-        pages.push(read_page(r, v3, revision)?);
+        pages.push(read_page(r, v3, revision, alpha)?);
     }
     let footer = r.u8()?;
     if footer != EVENT_FOOTER {
@@ -309,7 +353,7 @@ fn read_event(r: &mut BoundedReader<'_>, v3: bool, revision: u8) -> Result<MapEv
     })
 }
 
-fn read_page(r: &mut BoundedReader<'_>, v3: bool, revision: u8) -> Result<MapPage> {
+fn read_page(r: &mut BoundedReader<'_>, v3: bool, revision: u8, alpha: bool) -> Result<MapPage> {
     if r.u8()? != PAGE_HEADER {
         return Err(FormatError("map page missing header".into()));
     }
@@ -333,14 +377,28 @@ fn read_page(r: &mut BoundedReader<'_>, v3: bool, revision: u8) -> Result<MapPag
     for value in &mut trigger_values { *value = r.i32()?; }
     let route = MoveRoute::parse(r)?;
     let commands = EventCommand::parse_list(r, v3, revision >= REVISION_LAYER_COUNT)?;
-    // Feature flags; values above 3 add a page-transfer byte.
+    // Feature flags; values above 3 add a page-transfer byte. Alpha
+    // pages store the word as the count of tail bytes that follow
+    // (1 = shadow only, 3 = shadow plus range extension).
     let features = r.i32()?;
-    let shadow_graphic_id = r.u8()?;
-    let range_extension_x = r.u8()?;
-    let range_extension_y = r.u8()?;
-    if features > 3 {
-        r.u8()?;
-    }
+    let (shadow_graphic_id, range_extension_x, range_extension_y) = if alpha {
+        let mut tail = [0u8; 3];
+        for slot in tail.iter_mut().take(features.clamp(0, 3) as usize) {
+            *slot = r.u8()?;
+        }
+        if features > 3 {
+            r.skip((features - 3) as usize, "alpha page tail")?;
+        }
+        (tail[0], tail[1], tail[2])
+    } else {
+        let shadow = r.u8()?;
+        let range_x = r.u8()?;
+        let range_y = r.u8()?;
+        if features > 3 {
+            r.u8()?;
+        }
+        (shadow, range_x, range_y)
+    };
     if r.u8()? != PAGE_FOOTER {
         return Err(FormatError("map page missing footer".into()));
     }
@@ -432,7 +490,7 @@ mod tests {
         bytes.extend_from_slice(&0u32.to_le_bytes()); // commands
         bytes.extend_from_slice(&0i32.to_le_bytes()); // features
         bytes.extend_from_slice(&[0, 0, 0, PAGE_FOOTER]);
-        read_page(&mut BoundedReader::new(&bytes), true, 0x64).unwrap()
+        read_page(&mut BoundedReader::new(&bytes), true, 0x64, false).unwrap()
     }
 
     #[test]
@@ -514,6 +572,37 @@ mod tests {
         let map = MapFile::parse(&v).unwrap();
         assert_eq!(map.layers.len(), 3);
         assert!(map.layers.iter().all(|l| l.iter().all(|v| *v == 0)));
+    }
+
+    #[test]
+    fn parses_an_alpha_scrambled_map() {
+        // Plain form: revision 0x64 at 20, title length at 25.
+        let mut plain = tiny_map(4, 3, 1);
+        plain.splice(21..21, [0, 0, 0, 0x65]);
+        plain[20] = 0x64;
+        let expected = MapFile::parse(&plain).unwrap();
+
+        // Alpha form: 20-byte seed header, body stride-scrambled.
+        let seeds = [0x35u8, 0xae, 0xed];
+        let mut body = plain[20..].to_vec();
+        for (seed, step) in seeds.into_iter().zip([1usize, 2, 5]) {
+            let mut rand = super::super::archive_crypt::MsvcRandom::new(u32::from(seed));
+            for byte in body.iter_mut().step_by(step) {
+                *byte ^= (rand.next() >> 12) as u8;
+            }
+        }
+        let mut alpha = vec![0x5au8; 20];
+        alpha[0] = seeds[0];
+        alpha[3] = seeds[1];
+        alpha[9] = seeds[2];
+        alpha.extend_from_slice(&body);
+
+        let map = MapFile::parse(&alpha).unwrap();
+        assert_eq!(map.revision, 0x64);
+        assert_eq!(map.title, expected.title);
+        assert_eq!(map.width, expected.width);
+        assert_eq!(map.layers, expected.layers);
+        assert_eq!(map.events.len(), 1);
     }
 
     #[test]

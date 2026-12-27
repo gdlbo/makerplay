@@ -12,6 +12,14 @@ pub fn read_file(root: &Path, name: &str) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
+/// Reads a map by stem: `Data/MapData/<name>.mps`, falling back to
+/// `Data/BasicData/<name>.mps` for script-driven deployments whose
+/// only map ships beside the databases.
+pub fn read_map_file(root: &Path, name: &str) -> Option<Vec<u8>> {
+    read_file(root, &format!("Data/MapData/{name}.mps"))
+        .or_else(|| read_file(root, &format!("Data/BasicData/{name}.mps")))
+}
+
 /// Resolves a deployment-relative name to the path on disk, matching each
 /// component case-insensitively. Deployments are authored on Windows:
 /// `SysDataBase.dat` and `SysDatabase.dat` are the same file there, and a

@@ -185,6 +185,21 @@ pub fn pick_initial_start_with_basic(
 ) -> Result<InitialStart, String> {
     let dir = crate::deployment_files::resolve_dir(root, "Data/MapData")
         .unwrap_or_else(|| root.join("Data/MapData"));
+    // Script-driven deployments ship their only map in BasicData.
+    let dir = if std::fs::read_dir(&dir).is_ok_and(|mut entries| {
+        entries.any(|e| {
+            e.is_ok_and(|e| {
+                e.path()
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("mps"))
+            })
+        })
+    }) {
+        dir
+    } else {
+        crate::deployment_files::resolve_dir(root, "Data/BasicData")
+            .unwrap_or_else(|| root.join("Data/BasicData"))
+    };
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .flatten()
@@ -199,7 +214,7 @@ pub fn pick_initial_start_with_basic(
     let mut candidates: Vec<(String, MapFile)> = Vec::new();
     let mut first_error: Option<String> = None;
     for name in &names {
-        let bytes = match crate::deployment_files::read_file(root, &format!("Data/MapData/{name}.mps")) {
+        let bytes = match crate::deployment_files::read_map_file(root, name) {
             Some(bytes) => bytes,
             None => continue,
         };

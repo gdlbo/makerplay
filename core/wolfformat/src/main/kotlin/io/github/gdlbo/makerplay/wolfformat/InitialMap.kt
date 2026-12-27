@@ -23,9 +23,17 @@ package io.github.gdlbo.makerplay.wolfformat
  */
 object InitialMap {
 
-    /** One parseable candidate: file [name] under Data/MapData and its map. */
-    data class Candidate(val name: String, val map: MapFile) {
-        val path: String get() = "Data/MapData/$name"
+    /**
+     * One parseable candidate: file [name] under Data/[directory] and
+     * its map. Script-driven deployments ship their only map in
+     * BasicData instead of MapData.
+     */
+    data class Candidate(
+        val name: String,
+        val map: MapFile,
+        val directory: String = "MapData",
+    ) {
+        val path: String get() = "Data/$directory/$name"
     }
 
     /**
@@ -203,18 +211,30 @@ object InitialMap {
      * position list, when the boot map is the position map.
      */
     fun loadStart(source: GameDataSource): Start {
-        val names = source.list("Data/MapData")
+        var directory = "MapData"
+        var names = source.list("Data/MapData")
             .filter { it.endsWith(".mps", ignoreCase = true) }
             .sorted()
             .ifEmpty {
                 (0..20).map { "Map%03d.mps".format(it) }
                     .filter { source.has("Data/MapData/$it") }
             }
+        if (names.isEmpty()) {
+            // Script-driven deployments ship their only map in BasicData.
+            directory = "BasicData"
+            names = source.list("Data/BasicData")
+                .filter { it.endsWith(".mps", ignoreCase = true) }
+                .sorted()
+        }
         val errors = mutableListOf<String>()
         val candidates = mutableListOf<Candidate>()
         for (name in names) {
             try {
-                candidates += Candidate(name, MapFile.parse(source.read("Data/MapData/$name")))
+                candidates += Candidate(
+                    name,
+                    MapFile.parse(source.read("Data/$directory/$name")),
+                    directory,
+                )
             } catch (e: Exception) {
                 errors += "$name: ${e.message?.take(60)}"
             }

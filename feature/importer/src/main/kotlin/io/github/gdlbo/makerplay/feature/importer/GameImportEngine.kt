@@ -355,6 +355,13 @@ class GameImportEngine(
         return entries
     }
 
+    /** `.wolf` containers, plus the 1.x root archive named after the game. */
+    private fun isWolfArchiveFile(root: File, file: File): Boolean =
+        file.extension.equals("wolf", true) ||
+            (file.extension.equals("data", true) &&
+                file.parentFile == root &&
+                !file.nameWithoutExtension.equals("Game", true))
+
     /**
      * Rejects `.wolf` archives in families the runtime reader does not
      * implement. Header probing only: table/entry decoding happens in the
@@ -365,10 +372,10 @@ class GameImportEngine(
         val archives = if (knownRelativePaths != null) {
             knownRelativePaths
                 .map { File(root, it) }
-                .filter { it.extension.equals("wolf", true) }
+                .filter { isWolfArchiveFile(root, it) }
         } else {
             root.walkTopDown()
-                .filter { it.isFile && it.extension.equals("wolf", true) }
+                .filter { it.isFile && isWolfArchiveFile(root, it) }
                 .toList()
         }
         val hasDataArchive = archives.any { !WolfArchiveProbe.isProKeyArchiveName(it.name) }

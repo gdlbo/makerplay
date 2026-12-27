@@ -3,8 +3,10 @@ package io.github.gdlbo.makerplay.wolfformat
 /**
  * Parser for `TileSetData.dat`: the tileset definitions referenced by maps.
  *
- * Two record revisions exist: 209 (v2, Shift-JIS, 15 autotile slots) and
- * 210 (v3+, UTF-8, 31 autotile slots). Passability is a bitfield per tile.
+ * Record revisions by autotile slots: up to 208 (1.x, 7 slots), 209
+ * (v2, Shift-JIS, 15 slots) and 210+ (v3+, UTF-8, 31 slots) — 8/16/32
+ * palette cells including the base chip sheet. Passability is a
+ * bitfield per tile.
  */
 data class TileSetData(
     val v3: Boolean,
@@ -40,6 +42,7 @@ data class TileSetData(
     )
 
     companion object {
+        private const val REVISION_V1_MAX = 208
         private const val REVISION_V2 = 209
         private const val REVISION_V3 = 210
 
@@ -65,7 +68,11 @@ data class TileSetData(
             val revision = reader.readU1()
             // Revisions beyond 211 exist in newer editors; they keep the
             // v3 record layout. Only the slot count differs for v2.
-            val autoTileSlots = if (revision <= REVISION_V2) 15 else 31
+            val autoTileSlots = when {
+                revision <= REVISION_V1_MAX -> 7
+                revision == REVISION_V2 -> 15
+                else -> 31
+            }
             val count = reader.readCount("tileset")
 
             fun readTileset(): Tileset {
@@ -80,7 +87,7 @@ data class TileSetData(
                 if (reader.readU1() != 0xFF) throw WolfFormatException("Missing tileset separator 2")
                 val passableCount = reader.readCount("passability entry")
                 val passability = ArrayList<Passability>(passableCount)
-                repeat(passableCount) { passability.add(readPassability(reader)) }
+                repeat(passableCount) { passability.add(readPassability(reader, revision <= 0xCF)) }
                 return Tileset(title, baseFile, autos, tags, passability)
             }
 
@@ -90,11 +97,17 @@ data class TileSetData(
             return TileSetData(v3, tilesets)
         }
 
-        private fun readPassability(reader: BoundedReader): Passability {
-            // Bit-level layout per tilesetdata_dat.ksy: two flag bytes + reserved word.
+        private fun readPassability(reader: BoundedReader, singleByte: Boolean): Passability {
+            // Bit-level layout per tilesetdata_dat.ksy: two flag bytes +
+            // reserved word. Revision 0xCF stores one byte per tile.
             val b0 = reader.readU1()
-            val b1 = reader.readU1()
-            reader.readU2() // reserved
+            val b1 = if (singleByte) {
+                0
+            } else {
+                val value = reader.readU1()
+                reader.readU2() // reserved
+                value
+            }
             return Passability(
                 counterEnabled = b0 and (1 shl 7) != 0,
                 square = b0 and (1 shl 6) != 0,

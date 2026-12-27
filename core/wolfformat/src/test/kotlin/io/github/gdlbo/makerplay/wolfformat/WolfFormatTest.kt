@@ -67,8 +67,9 @@ object WolfFixture {
         u16Count: Int = 19,
         charaDirections: Int = 4,
         charaPatterns: Int = 3,
+        u8Count: Int = 23,
     ): ByteArray {
-        val u8Settings = byteArrayOf(
+        val u8SettingsAll = byteArrayOf(
             tileSize.toByte(),
             4, 4, // directions image/move
             0, // guruguru
@@ -82,8 +83,9 @@ object WolfFixture {
             1, // language japanese
             0, 0, 0, 0, 0, // image scale, inactive, system language...
         )
-        u8Settings[1] = charaDirections.toByte()
-        u8Settings[7] = charaPatterns.toByte()
+        u8SettingsAll[1] = charaDirections.toByte()
+        u8SettingsAll[7] = charaPatterns.toByte()
+        val u8Settings = u8SettingsAll.copyOf(u8Count)
         val strings = if (v3) {
             listOf(title, "SERIAL", encryptionKey, "font.fnt", "", "", "", "hero.png", "", "", "", "", "")
         } else {
@@ -237,13 +239,64 @@ class GameDatTest {
 
     @Test
     fun rejectsShortU16SettingsBlock() {
-        // 16 entries are only enough for v2; v3 stores the screen size.
+        // v3 stores the screen size in the block, so it needs 19 entries;
+        // a v2 block with no entries at all is not a settings block.
         assertThrows(WolfFormatException::class.java) {
             GameDat.parse(WolfFixture.gameDat(u16Count = 16))
         }
         assertThrows(WolfFormatException::class.java) {
-            GameDat.parse(WolfFixture.gameDat(v3 = false, u16Count = 15))
+            GameDat.parse(WolfFixture.gameDat(v3 = false, u16Count = 0))
         }
+    }
+
+    @Test
+    fun parses1xGameDatWith15U16Settings() {
+        // 1.x: the speed stages are all there, the trailing word is not.
+        val dat = GameDat.parse(
+            WolfFixture.gameDat(v3 = false, u16Count = 15, tileSize = 32),
+        )
+        assertEquals(640, dat.screenWidth)
+        assertEquals(480, dat.screenHeight)
+        assertEquals(listOf(10, 11, 12, 13, 14, 15, 16), dat.heroSpeedStages)
+        assertEquals(listOf(20, 21, 22, 23, 24, 25, 26), dat.eventSpeedStages)
+    }
+
+    @Test
+    fun parsesAlphaGameDatWith15U8AndOneU16Setting() {
+        // Alpha-era: 15 u8 settings (no speed adjustment bytes) and a
+        // single u16 entry, so speeds and stages take the defaults.
+        val dat = GameDat.parse(
+            WolfFixture.gameDat(v3 = false, u16Count = 1, u8Count = 15, tileSize = 32),
+        )
+        assertEquals(640, dat.screenWidth)
+        assertEquals(480, dat.screenHeight)
+        assertEquals(4, dat.heroMoveSpeed)
+        assertEquals(4, dat.eventMoveSpeed)
+        assertEquals(GameDat.DEFAULT_SPEED_STAGES, dat.heroSpeedStages)
+        assertEquals(GameDat.DEFAULT_SPEED_STAGES, dat.eventSpeedStages)
+    }
+
+    @Test
+    fun parses1xRpgDatSettingsHead() {
+        // RPG.dat: zero header, 13 u8 settings, string table, then
+        // project data. Tile 16 fixes the screen at 320x240.
+        val out = ByteArrayOutputStream()
+        out.write(ByteArray(10))
+        WolfFixture.writeU4(out, 13)
+        out.write(byteArrayOf(16, 8, 8, 0, 60, 1, 0, 3, 0, 0, 0, 17, 6))
+        WolfFixture.writeU4(out, 4)
+        for (text in listOf("sample", "0000-0000", "", "")) {
+            out.write(WolfFixture.sjisString(text))
+        }
+        repeat(64) { out.write(0xAB) } // project data tail
+        val dat = GameDat.parse(out.toByteArray())
+        assertEquals("sample", dat.title)
+        assertEquals(16, dat.tileSize)
+        assertEquals(320, dat.screenWidth)
+        assertEquals(240, dat.screenHeight)
+        assertEquals(60, dat.fps)
+        assertEquals(4, dat.heroMoveSpeed)
+        assertEquals(GameDat.DEFAULT_SPEED_STAGES, dat.heroSpeedStages)
     }
 
     @Test
@@ -383,6 +436,34 @@ class MapFileTest {
         val map = MapFile.parse(data)
         assertEquals(listOf(10, 20, 11, 21), map.layers[0].toList())
         assertEquals(listOf(1, 1, 1, 1), map.layers[1].toList())
+    }
+
+
+    @Test
+    fun parsesAlphaScrambledMap() {
+        // Alpha form: 20-byte seed header, body stride-scrambled from
+        // the revision byte at offset 20.
+        val plain = minimalMap()
+        val body = plain.copyOfRange(20, plain.size)
+        val seeds = intArrayOf(0x35, 0xAE, 0xED)
+        val steps = intArrayOf(1, 2, 5)
+        for (pass in 0..2) {
+            val rand = MsvcRandom(seeds[pass])
+            var i = 0
+            while (i < body.size) {
+                body[i] = (body[i].toInt() xor (rand.next() ushr 12)).toByte()
+                i += steps[pass]
+            }
+        }
+        val alpha = ByteArray(20) { 0x5A }
+        alpha[0] = seeds[0].toByte()
+        alpha[3] = seeds[1].toByte()
+        alpha[9] = seeds[2].toByte()
+        val map = MapFile.parse(alpha + body)
+        assertEquals("Test Map", map.title)
+        assertEquals(2, map.width)
+        assertEquals(2, map.height)
+        assertEquals(3, map.layers.size)
     }
 
     @Test(expected = WolfFormatException::class)
@@ -811,6 +892,93 @@ class WolfxTest {
     }
 }
 
+class TileSetDataTest {
+
+    @Test
+    fun parses1xTilesetWith7AutotileSlots() {
+        // Revision 0xD0: 1 base sheet + 7 autotiles (8 palette cells).
+        val out = ByteArrayOutputStream()
+        out.write(WolfFixture.coreMagic())
+        out.write(0x00) // v2
+        out.write(byteArrayOf('F'.code.toByte(), 'M'.code.toByte(), 0))
+        out.write(0xD0)
+        WolfFixture.writeU4(out, 1)
+        out.write(WolfFixture.sjisString("dungeon"))
+        out.write(WolfFixture.sjisString("BasicData/TileSet.png"))
+        repeat(7) { out.write(WolfFixture.sjisString("")) }
+        out.write(0xFF)
+        WolfFixture.writeU4(out, 16)
+        repeat(16) { out.write(0) }
+        out.write(0xFF)
+        WolfFixture.writeU4(out, 16)
+        repeat(16) { out.write(byteArrayOf(0, 0, 0, 0)) }
+        out.write(WolfContainer.FOOTER_TILESET)
+        val parsed = TileSetData.parse(out.toByteArray())
+        assertEquals(1, parsed.tilesets.size)
+        assertEquals(7, parsed.tilesets[0].autoTileFiles.size)
+        assertEquals(16, parsed.tilesets[0].tilePassability.size)
+    }
+}
+
+class TileSetDataCfTest {
+
+    @Test
+    fun parsesCfTilesetWithSingleBytePassability() {
+        val out = ByteArrayOutputStream()
+        out.write(WolfFixture.coreMagic())
+        out.write(0x00) // v2
+        out.write(byteArrayOf('F'.code.toByte(), 'M'.code.toByte(), 0))
+        out.write(0xCF)
+        WolfFixture.writeU4(out, 1)
+        out.write(WolfFixture.sjisString("dungeon"))
+        out.write(WolfFixture.sjisString("MapChipSet/base.png"))
+        repeat(7) { out.write(WolfFixture.sjisString("")) }
+        out.write(0xFF)
+        WolfFixture.writeU4(out, 16)
+        repeat(16) { out.write(0) }
+        out.write(0xFF)
+        WolfFixture.writeU4(out, 16)
+        repeat(16) { out.write(0x0F) }
+        out.write(WolfContainer.FOOTER_TILESET)
+        val parsed = TileSetData.parse(out.toByteArray())
+        assertEquals(7, parsed.tilesets[0].autoTileFiles.size)
+        assertEquals(16, parsed.tilesets[0].tilePassability.size)
+        assertTrue(parsed.tilesets[0].tilePassability[0].downwardsNotPassable)
+    }
+}
+
+class DataBaseDatAlphaTest {
+
+    @Test
+    fun parses1xDatabaseWithBareTypes() {
+        // Revision 0xC0 types are bare bodies; the first may carry a
+        // 0xFFFFFFFF word instead of the later sub-header and method.
+        val out = ByteArrayOutputStream()
+        out.write(WolfFixture.coreMagic())
+        out.write(0x00) // v2
+        out.write(byteArrayOf('F'.code.toByte(), 'M'.code.toByte(), 0))
+        out.write(WolfContainer.FOOTER_V1)
+        WolfFixture.writeU4(out, 2)
+        WolfFixture.writeU4(out, 0xFFFFFFFFL)
+        WolfFixture.writeU4(out, 2)
+        WolfFixture.writeU4(out, 1000)
+        WolfFixture.writeU4(out, 2000)
+        WolfFixture.writeU4(out, 1)
+        out.write(WolfFixture.s4(7))
+        out.write(WolfFixture.sjisString("x"))
+        WolfFixture.writeU4(out, 1)
+        WolfFixture.writeU4(out, 2000)
+        WolfFixture.writeU4(out, 1)
+        out.write(WolfFixture.sjisString("y"))
+        out.write(WolfContainer.FOOTER_V1)
+        val parsed = DataBaseDat.parse(out.toByteArray())
+        assertEquals(2, parsed.types.size)
+        assertEquals(7, parsed.types[0].entries[0].numbers[0])
+        assertEquals("x", parsed.types[0].entries[0].strings[0])
+        assertEquals("y", parsed.types[1].entries[0].strings[0])
+    }
+}
+
 class CommonEventDatTest {
 
     @Test
@@ -860,5 +1028,73 @@ class CommonEventDatTest {
         assertEquals(1, event.stringArgCount)
         assertEquals(listOf(10, 20), event.numericArgDefaults)
         assertEquals(10, event.returnSelfIndex)
+    }
+
+    @Test
+    fun parsesAlphaEventWithoutColourTail() {
+        // Alpha records end after the numeric defaults with 0x8F: no
+        // colour, cself names or return block.
+        val out = ByteArrayOutputStream()
+        out.write(WolfFixture.coreMagic())
+        out.write(0x00) // v2
+        out.write(byteArrayOf('F'.code.toByte(), 'C'.code.toByte(), 0))
+        out.write(0x8F)
+        WolfFixture.writeU4(out, 2)
+        for ((id, title) in listOf(0 to "first", 1 to "second")) {
+            out.write(0x8E)
+            WolfFixture.writeU4(out, id.toLong())
+            out.write(0x20)
+            WolfFixture.writeU4(out, 9_000_007)
+            WolfFixture.writeU4(out, 0)
+            out.write(1)
+            out.write(0)
+            out.write(WolfFixture.sjisString(title))
+            WolfFixture.writeU4(out, 0) // no commands
+            out.write(byteArrayOf(1, 0, 0, 0, 0))
+            out.write(WolfFixture.sjisString(""))
+            out.write(0x8F)
+            repeat(4) { WolfFixture.writeU4(out, 0) }
+            WolfFixture.writeU4(out, 5)
+            repeat(5) { out.write(WolfFixture.s4(0)) }
+            out.write(0x8F)
+        }
+        out.write(0x8F)
+        val parsed = CommonEventDat.parse(out.toByteArray())
+        assertEquals(2, parsed.events.size)
+        assertEquals("second", parsed.events[1].title)
+        assertEquals(-1, parsed.events[0].returnSelfIndex)
+        assertEquals(listOf(0, 0, 0, 0, 0), parsed.events[0].numericArgDefaults)
+    }
+
+    @Test
+    fun parsesOldestAlphaEventEndingAtTheMemo() {
+        // The oldest alpha records end at the memo with a 0x8E
+        // terminator and carry no argument metadata.
+        val out = ByteArrayOutputStream()
+        out.write(WolfFixture.coreMagic())
+        out.write(0x00) // v2
+        out.write(byteArrayOf('F'.code.toByte(), 'C'.code.toByte(), 0))
+        out.write(0x8F)
+        WolfFixture.writeU4(out, 2)
+        for ((id, title) in listOf(0 to "first", 1 to "second")) {
+            out.write(0x8E)
+            WolfFixture.writeU4(out, id.toLong())
+            out.write(0x20)
+            WolfFixture.writeU4(out, 2_000_000)
+            WolfFixture.writeU4(out, 0)
+            out.write(1)
+            out.write(0)
+            out.write(WolfFixture.sjisString(title))
+            WolfFixture.writeU4(out, 0) // no commands
+            out.write(byteArrayOf(1, 0, 0, 0, 0))
+            out.write(WolfFixture.sjisString(""))
+            out.write(0x8E) // terminator
+        }
+        out.write(0x8F)
+        val parsed = CommonEventDat.parse(out.toByteArray())
+        assertEquals(2, parsed.events.size)
+        assertEquals("second", parsed.events[1].title)
+        assertEquals(-1, parsed.events[0].returnSelfIndex)
+        assertTrue(parsed.events[0].numericArgDefaults.isEmpty())
     }
 }

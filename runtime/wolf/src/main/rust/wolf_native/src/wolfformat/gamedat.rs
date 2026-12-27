@@ -110,9 +110,72 @@ impl GameDat {
                 Err(error) => last_error = Some(error),
             }
         }
+        // 1.x deployments without Game.dat keep the same settings head
+        // in RPG.dat (see parse_rpg_dat).
+        if let Ok(parsed) = Self::parse_rpg_dat(data) {
+            return Ok(parsed);
+        }
         Err(last_error.unwrap_or_else(|| {
             super::bounded::FormatError("no unprotected candidate".into())
         }))
+    }
+
+    /// `RPG.dat` of a 1.x deployment: a zero header instead of the WOLF
+    /// magic, 13 u8 settings, the string table, then project data the
+    /// runtime does not need. No u16 block, so the screen is the fixed
+    /// 20x15 tiles and the default speed stages stand.
+    fn parse_rpg_dat(data: &[u8]) -> Result<Self> {
+        if data.len() < 14 || data[..10].iter().any(|byte| *byte != 0) {
+            return Err(FormatError("not an RPG.dat file".into()));
+        }
+        let mut r = BoundedReader::at(data, 10)?;
+        let u8_len = r.u32()? as usize;
+        if !(13..=64).contains(&u8_len) {
+            return Err(FormatError(format!(
+                "unexpected RPG.dat u8 settings length {u8_len}"
+            )));
+        }
+        let u8_settings = r.bytes(u8_len, "RPG.dat u8 settings")?;
+        let tile_size = u8_settings[0] as i32;
+        if !matches!(tile_size, 16 | 32 | 40 | 48) {
+            return Err(FormatError(format!("unknown tile size {tile_size}")));
+        }
+        let fps = match u8_settings.get(4).copied().unwrap_or(0) {
+            0 => 60,
+            value => value as i32,
+        };
+        let string_count = r.count("RPG.dat strings")?;
+        if string_count > 16 {
+            return Err(FormatError(format!(
+                "unreasonable RPG.dat string count {string_count}"
+            )));
+        }
+        let mut strings = Vec::new();
+        for _ in 0..string_count {
+            strings.push(r.string(false)?);
+        }
+        let get = |index: usize| strings.get(index).cloned().unwrap_or_default();
+        Ok(Self {
+            v3: false,
+            title: get(0),
+            serial: get(1),
+            encryption_key: get(2),
+            main_font: get(3),
+            sub_fonts: [get(4), get(5), get(6)],
+            starting_hero_graphic: get(7),
+            screen_width: tile_size * 20,
+            screen_height: tile_size * 15,
+            tile_size,
+            fps,
+            hero_move_speed: u8_settings.get(16).copied().unwrap_or(4).clamp(4, 9) as i32,
+            event_move_speed: u8_settings.get(15).copied().unwrap_or(4).clamp(4, 9) as i32,
+            hero_speed_stages: DEFAULT_SPEED_STAGES,
+            event_speed_stages: DEFAULT_SPEED_STAGES,
+            chara_directions: if u8_settings.get(1) == Some(&8) { 8 } else { 4 },
+            chara_patterns: if u8_settings.get(7) == Some(&5) { 5 } else { 3 },
+            move_directions: if u8_settings.get(2) == Some(&8) { 8 } else { 4 },
+            hero_square_hitbox: u8_settings.get(9) == Some(&1),
+        })
     }
 
     fn parse_plain(data: &[u8]) -> Result<Self> {
@@ -136,7 +199,9 @@ impl GameDat {
         };
 
         let u8_len = r.u32()? as usize;
-        if !(20..=64).contains(&u8_len) {
+        // 1.x editors write 15 settings (no move-speed adjustment bytes
+        // at indices 15/16); 2.10 writes 20-21, v3 more.
+        if !(15..=64).contains(&u8_len) {
             return Err(FormatError(format!(
                 "unexpected Game.dat u8 settings length {u8_len}"
             )));
@@ -185,6 +250,9 @@ impl GameDat {
         // version word. Editor 2.10 writes only 16 entries and stores no screen
         // size at all; the v2 editor fixes the view at 20x15 tiles, so the
         // screen follows the tile size (16 -> 320x240, 32 -> 640x480).
+        // 1.x editors write fewer still: 15 entries (the speed stages with
+        // no trailing word) down to a single entry, in which case the
+        // default speed stages above stand.
         let mut width = 0;
         let mut height = 0;
         let mut hero_speed_stages = DEFAULT_SPEED_STAGES;
@@ -192,7 +260,7 @@ impl GameDat {
         sr.u32()?; // static randoms section size marker
         sr.u32()?; // unknown
         let u16_count = sr.count("Game.dat u16 settings")?;
-        let min_u16_count = if v3 { 19 } else { 16 };
+        let min_u16_count = if v3 { 19 } else { 1 };
         if u16_count < min_u16_count {
             return Err(FormatError(format!(
                 "Game.dat u16 settings too short: {u16_count}"
@@ -305,6 +373,23 @@ mod tests {
         directions: u8,
         patterns: u8,
     ) -> Vec<u8> {
+        build_full_u8(tile, fps, speed, strings, w, h, v3, u16_count, directions, patterns, 32)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_full_u8(
+        tile: u8,
+        fps: u8,
+        speed: u8,
+        strings: &[&str],
+        w: u16,
+        h: u16,
+        v3: bool,
+        u16_count: usize,
+        directions: u8,
+        patterns: u8,
+        u8_len: usize,
+    ) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(&WolfContainer::CORE_MAGIC);
         let version = if v3 {
@@ -313,13 +398,17 @@ mod tests {
             WolfContainer::VERSION_V2
         };
         v.extend_from_slice(&[0x00, b'F', b'M', version]);
-        let mut u8s = vec![0u8; 32];
+        let mut u8s = vec![0u8; u8_len];
         u8s[0] = tile;
         u8s[1] = directions;
         u8s[4] = fps;
         u8s[7] = patterns;
-        u8s[15] = 6;
-        u8s[16] = speed;
+        if u8_len > 15 {
+            u8s[15] = 6;
+        }
+        if u8_len > 16 {
+            u8s[16] = speed;
+        }
         v.extend_from_slice(&(u8s.len() as u32).to_le_bytes());
         v.extend_from_slice(&u8s);
         v.extend_from_slice(&(strings.len() as u32).to_le_bytes());
@@ -393,11 +482,63 @@ mod tests {
 
     #[test]
     fn rejects_a_short_u16_settings_block() {
-        // 16 entries are only enough for v2; v3 stores the screen size.
+        // v3 stores the screen size in the block, so it needs 19 entries;
+        // a v2 block with no entries at all is not a settings block.
         let v3_short = build_full(40, 60, 4, &names(), 640, 480, true, 16, 4, 3);
         assert!(GameDat::parse(&v3_short).is_err());
-        let v2_short = build_full(16, 60, 4, &names(), 0, 0, false, 15, 4, 3);
-        assert!(GameDat::parse(&v2_short).is_err());
+        let v2_empty = build_full(16, 60, 4, &names(), 0, 0, false, 0, 4, 3);
+        assert!(GameDat::parse(&v2_empty).is_err());
+    }
+
+    #[test]
+    fn parses_a_1x_game_dat_with_15_u16_settings() {
+        // 1.x: the speed stages are all there, the trailing word is not.
+        let data = build_full(32, 60, 4, &names(), 0, 0, false, 15, 8, 3);
+        let g = GameDat::parse(&data).unwrap();
+        assert_eq!(g.screen_width, 640);
+        assert_eq!(g.screen_height, 480);
+        assert_eq!(g.hero_speed_stages, [10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(g.event_speed_stages, [20, 21, 22, 23, 24, 25, 26]);
+    }
+
+    #[test]
+    fn parses_an_alpha_game_dat_with_15_u8_and_one_u16_setting() {
+        // Alpha-era: 15 u8 settings (no speed adjustment bytes) and a
+        // single u16 entry, so speeds and stages take the defaults.
+        let data = build_full_u8(32, 60, 9, &names(), 0, 0, false, 1, 8, 3, 15);
+        let g = GameDat::parse(&data).unwrap();
+        assert_eq!(g.tile_size, 32);
+        assert_eq!(g.screen_width, 640);
+        assert_eq!(g.screen_height, 480);
+        assert_eq!(g.hero_move_speed, 4);
+        assert_eq!(g.event_move_speed, 4);
+        assert_eq!(g.hero_speed_stages, DEFAULT_SPEED_STAGES);
+        assert_eq!(g.event_speed_stages, DEFAULT_SPEED_STAGES);
+    }
+
+    #[test]
+    fn parses_a_1x_rpg_dat_settings_head() {
+        // RPG.dat: zero header, 13 u8 settings, string table, then
+        // project data. Tile 16 fixes the screen at 320x240.
+        let mut v = vec![0u8; 10];
+        v.extend_from_slice(&13u32.to_le_bytes());
+        v.extend_from_slice(&[16, 8, 8, 0, 60, 1, 0, 3, 0, 0, 0, 17, 6]);
+        v.extend_from_slice(&4u32.to_le_bytes());
+        for text in ["sample", "0000-0000", "", ""] {
+            let mut b = text.as_bytes().to_vec();
+            b.push(0);
+            v.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            v.extend_from_slice(&b);
+        }
+        v.extend_from_slice(&[0xAB; 64]); // project data tail
+        let g = GameDat::parse(&v).unwrap();
+        assert_eq!(g.title, "sample");
+        assert_eq!(g.tile_size, 16);
+        assert_eq!(g.screen_width, 320);
+        assert_eq!(g.screen_height, 240);
+        assert_eq!(g.fps, 60);
+        assert_eq!(g.hero_move_speed, 4);
+        assert_eq!(g.hero_speed_stages, DEFAULT_SPEED_STAGES);
     }
 
     #[test]

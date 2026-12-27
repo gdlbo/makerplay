@@ -130,13 +130,34 @@ fn parse_options() -> Result<Options, String> {
 }
 
 /// A deployment root holds `Data/BasicData/Game.dat`, or `.wolf` archives
-/// that extract into that shape. The argument may also be a parent folder
-/// with the game one level down, which is how game zips usually unpack.
+/// that extract into that shape: one `Data.wolf`, or a split set under
+/// `Data/` (`BasicData.wolf`, `Picture.wolf`, ...). Alpha-era layouts
+/// keep `Game.dat` in the root beside a loose `Data/`, or pack the whole
+/// game into one root archive named after it (`Sample.data`). The
+/// argument may also be a parent folder with the game one level down,
+/// which is how game zips usually unpack.
 fn find_root(dir: &Path) -> Option<PathBuf> {
     let is_root = |p: &Path| {
         p.join("Data/BasicData/Game.dat").is_file()
             || p.join("Data.wolf").is_file()
             || p.join("Game.wolf").is_file()
+            || p.join("Data/BasicData.wolf").is_file()
+            || (p.join("Game.dat").is_file() && p.join("Data/BasicData").is_dir())
+            || ((p.join("Data/BasicData/RPG.dat").is_file()
+                || p.join("Data/RPG.dat").is_file())
+                && p.join("Data/BasicData").is_dir())
+            || std::fs::read_dir(p).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    let path = entry.path();
+                    path.is_file()
+                        && path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("data"))
+                        && !path
+                            .file_stem()
+                            .is_some_and(|stem| stem.eq_ignore_ascii_case("Game"))
+                })
+            })
     };
     if is_root(dir) {
         return Some(dir.to_path_buf());
@@ -155,7 +176,15 @@ fn find_root(dir: &Path) -> Option<PathBuf> {
 /// `.wolf` archives under `out` when the deployment ships packed. The
 /// game folder itself is never written to.
 fn materialise(root: &Path, out: &Path) -> Result<PathBuf, String> {
-    if root.join("Data/BasicData/Game.dat").is_file() {
+    if root.join("Data/BasicData/Game.dat").is_file()
+        // Alpha layout: loose Data/ with Game.dat in the root; the
+        // probe and session read it from there. 1.x layout: RPG.dat
+        // instead of Game.dat.
+        || (root.join("Game.dat").is_file() && root.join("Data/BasicData").is_dir())
+        || ((root.join("Data/BasicData/RPG.dat").is_file()
+            || root.join("Data/RPG.dat").is_file())
+            && root.join("Data/BasicData").is_dir())
+    {
         return Ok(root.to_path_buf());
     }
     let archives = DeploymentArchives::open(root, None)?;
@@ -165,7 +194,12 @@ fn materialise(root: &Path, out: &Path) -> Result<PathBuf, String> {
     // Loose files beside the archives (fonts in Data/, for one) still count.
     copy_loose(root, &dest)?;
     println!("extracted {written} archive files to {}", dest.display());
-    if dest.join("Data/BasicData/Game.dat").is_file() {
+    if dest.join("Data/BasicData/Game.dat").is_file()
+        || (dest.join("Game.dat").is_file() && dest.join("Data/BasicData").is_dir())
+        || ((dest.join("Data/BasicData/RPG.dat").is_file()
+            || dest.join("Data/RPG.dat").is_file())
+            && dest.join("Data/BasicData").is_dir())
+    {
         Ok(dest)
     } else {
         Err("archives extracted but Data/BasicData/Game.dat is still missing".into())
@@ -180,7 +214,9 @@ fn copy_loose(from: &Path, to: &Path) -> Result<(), String> {
             let dest = to.join(&name);
             std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
             copy_loose(&path, &dest)?;
-        } else if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wolf")) {
+        } else if !path.extension().is_some_and(|e| {
+            e.eq_ignore_ascii_case("wolf") || e.eq_ignore_ascii_case("data")
+        }) {
             let dest = to.join(&name);
             if !dest.exists() {
                 std::fs::copy(&path, &dest).map_err(|e| e.to_string())?;
@@ -757,6 +793,33 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_root_recognises_split_and_alpha_layouts() {
+        let base = std::env::temp_dir().join(format!("wolf-headless-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Split archives: Data/{BasicData,Picture,Script,Sound}.wolf.
+        let split = base.join("split");
+        std::fs::create_dir_all(split.join("Data")).unwrap();
+        for name in ["BasicData", "Picture", "Script", "Sound"] {
+            std::fs::write(split.join(format!("Data/{name}.wolf")), b"x").unwrap();
+        }
+        assert_eq!(find_root(&split), Some(split.clone()));
+        // Alpha loose layout: Game.dat in the root, loose Data/.
+        let alpha = base.join("alpha");
+        std::fs::create_dir_all(alpha.join("Data/BasicData")).unwrap();
+        std::fs::write(alpha.join("Game.dat"), b"x").unwrap();
+        assert_eq!(find_root(&alpha), Some(alpha.clone()));
+        // One root archive named after the game.
+        let packed = base.join("packed");
+        std::fs::create_dir_all(&packed).unwrap();
+        std::fs::write(packed.join("Sample.data"), b"x").unwrap();
+        std::fs::write(packed.join("Game.exe"), b"x").unwrap();
+        assert_eq!(find_root(&packed), Some(packed.clone()));
+        // A parent folder with the game one level down.
+        assert_eq!(find_root(&base), Some(alpha));
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn script_parses_taps_clicks_and_intervals() {
