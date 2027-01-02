@@ -1,0 +1,4 @@
+# Nested futures embed the child future whole, so sizes add up along an
+# await chain; 16 KiB default is too large for Android thread stacks.
+# Box::pin only the futures this flags.
+future-size-threshold = 4096
